@@ -292,6 +292,7 @@ void CrankNicolson::prepare(bool log_warnings) {
     _rhs = VectorXd::Zero(nd);
     _capacities_n0 = VectorXd::Zero(nd);
     _t_n0 = VectorXd::Zero(nd);
+    _start_rate_weight = VectorXd::Ones(nd);
     _capacities = VectorXd::Zero(nd);
     _capacities_inverse = VectorXd::Zero(nd);
     _capacity_diagonal = VectorXd::Zero(nd);
@@ -320,8 +321,8 @@ SolverMemory CrankNicolson::memory_now() const {
         memory.matrix = _network->matrix_bytes();
     }
     memory.matrix += bytes_of(_rhs) + bytes_of(_capacities_n0) +
-                     bytes_of(_t_n0) + bytes_of(_capacities) +
-                     bytes_of(_capacities_inverse) +
+                     bytes_of(_t_n0) + bytes_of(_start_rate_weight) +
+                     bytes_of(_capacities) + bytes_of(_capacities_inverse) +
                      bytes_of(_capacity_diagonal) + bytes_of(_t3_domain) +
                      bytes_of(_t4_domain) + bytes_of(_t4_boundary) +
                      bytes_of(_radiation_linear_term) + bytes_of(_kt_q_n0) +
@@ -599,22 +600,30 @@ void CrankNicolson::store_heat_flux_at_n0() {
     _kt_q_n0 = Qd - _kt_q_n0 + _capacity_diagonal.cwiseProduct(Td);
     _capacities_n0 = _capacities;
     _t_n0 = Td;
+    // Read from the model's capacities, before capacity_delta: a callback
+    // may give a node a capacity, or take it away, during the run.
+    _start_rate_weight = (Cd.array() > 0.0).cast<double>().matrix();
     _inside_step = true;
 }
 
+// In both schemes an arithmetic node's row leaves out f^n, its heat flow at
+// the start of the step: it is in balance at the end of the step (see the
+// class documentation).
 void CrankNicolson::build_rhs() {
     PYCANHA_PROFILE_SCOPE("Build rhs");
     if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
         // (C^n + C)/dt (T - T^n) = f^n + f, f = K T + Q: the diagonal holds
         // (C^n + C)/dt.
-        _rhs = Qd + _kt_q_n0 + _capacity_diagonal.cwiseProduct(_t_n0);
+        _rhs = Qd + _start_rate_weight.cwiseProduct(_kt_q_n0) +
+               _capacity_diagonal.cwiseProduct(_t_n0);
         return;
     }
     // 2C/dt (T - T^n) = C (f^n / C^n) + f: the rates of change at both ends,
-    // thesis eq. 4.24. A node without capacity at the start of the step
-    // keeps f^n, as when C is constant.
+    // thesis eq. 4.24. Where C^n is zero (capacity_delta = 0) the ratio is
+    // not formed: that node is arithmetic and its f^n is left out.
     _rhs = Qd + (2.0 / _resolved.time_step) * _capacities.cwiseProduct(_t_n0);
     _rhs.array() +=
+        _start_rate_weight.array() *
         (_capacities_n0.array() > 0.0)
             .select(_capacities.array() / _capacities_n0.array(), 1.0) *
         _kt_q_n0.array();
