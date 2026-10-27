@@ -309,13 +309,14 @@ TEST_CASE("Relaxation converges the time steps of a node without capacity",
         coated_transient(0.0, 10.0, RelaxationMode::ADAPTIVE);
     REQUIRE(plain.nonconverged_steps > 0);
     REQUIRE(adaptive.converged());
-    // Each step converges, but the step is the trapezoidal rule on a node
-    // whose capacity is only capacity_delta (1e-7 J/K): the heat at the two
-    // ends of the step cancels, f(T^{n+1}) = -f(T^n), so from 300 K the node
-    // alternates between 300 K and the temperature where f = -f(300 K)
-    // instead of settling.
+    // Each step converges and leaves the node, whose capacity is only
+    // capacity_delta (1e-7 J/K), in balance: from 300 K it reaches its steady
+    // temperature in the first step and stays there. The trapezoidal rule
+    // would cancel the heat at the two ends of the step, f(T^{n+1}) =
+    // -f(T^n), and make it alternate between 300 K and the temperature where
+    // f = -f(300 K).
+    REQUIRE(adaptive_t == Catch::Approx(steady_root()).margin(1e-4));
     const double alternate = temperature_at(-net_heat(300.0));
-    REQUIRE(adaptive_t == Catch::Approx(alternate).margin(1e-4));
     REQUIRE(std::abs(alternate - steady_root()) > 1.0);
 }
 
