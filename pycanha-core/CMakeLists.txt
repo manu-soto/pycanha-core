@@ -129,9 +129,11 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/thermaldata/sparse_time_series.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formula.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formula_program.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formula_shape.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/parameters.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formulas.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/variable.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/table.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/coupling.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/couplings.cpp
@@ -145,6 +147,8 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/thermalmodel.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/logger.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/threads.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/thread_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/SparseUtils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/callback_registry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/solver.cpp
@@ -169,6 +173,8 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/exchange_assemble.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/gebhart.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/pair_walk.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/retracer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/retracer_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vf_assemble.cpp
     ${PYCANHA_RADIATIVE_SOURCES}
 )

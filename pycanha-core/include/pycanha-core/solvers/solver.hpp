@@ -11,6 +11,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/report.hpp"
+#include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
@@ -19,7 +20,6 @@
 namespace pycanha::solvers {
 
 using SpMatRow = Eigen::SparseMatrix<double, Eigen::RowMajor>;
-using SpVec = Eigen::SparseVector<double>;
 using VectorXd = Eigen::VectorXd;
 using WrappVectorXd = Eigen::Map<Eigen::VectorXd, Eigen::Unaligned>;
 
@@ -36,6 +36,9 @@ using WrappVectorXd = Eigen::Map<Eigen::VectorXd, Eigen::Unaligned>;
  * callback. An iteration loop that stops at max_iterations logs one WARN
  * (and, in a transient, one summary WARN at the end); report() has the
  * details.
+ *
+ * A Retracer attached with set_retracer() recomputes radiative couplings
+ * during the solve (see Retracer for when it is called).
  */
 class Solver {
   public:
@@ -71,6 +74,15 @@ class Solver {
     [[nodiscard]] bool initialized() const noexcept { return _initialized; }
     /// The last solve() converged in every iteration loop.
     [[nodiscard]] bool converged() const noexcept { return _converged; }
+
+    /// Attaches a retracer, or detaches it with nullptr. Throws
+    /// std::invalid_argument for JacobianPropagation, whose sensitivities
+    /// do not include couplings that depend on the temperatures through a
+    /// retracer, and on a solver initialised with fixed_couplings.
+    void set_retracer(std::shared_ptr<Retracer> retracer);
+    [[nodiscard]] const std::shared_ptr<Retracer>& retracer() const noexcept {
+        return _retracer;
+    }
 
     /// What the last solve() did; initialize() clears it.
     [[nodiscard]] const SolverReport& report() const noexcept {
@@ -193,11 +205,14 @@ class Solver {
     WrappVectorXd Cd;
     WrappVectorXd Cb;
 
-    const SpVec& QI_sp;
-    const SpVec& QS_sp;
-    const SpVec& QA_sp;
-    const SpVec& QE_sp;
-    const SpVec& QR_sp;
+    // The node loads, each empty or one value per node. Held by reference
+    // and checked on every sum_loads(), so a load that becomes dense during
+    // a solve is picked up.
+    const std::vector<double>& QI_load;
+    const std::vector<double>& QS_load;
+    const std::vector<double>& QA_load;
+    const std::vector<double>& QE_load;
+    const std::vector<double>& QR_load;
 
     VectorXd Q;
 
@@ -232,6 +247,10 @@ class Solver {
     [[nodiscard]] virtual SolverMemory memory_now() const = 0;
     /// Bytes of the vectors every solver sizes in initialize_common().
     [[nodiscard]] std::int64_t common_bytes() const noexcept;
+
+    /// Q = QI + QS + QA + QE + QR over every node, skipping the empty loads,
+    /// plus the retracer's internal load.
+    void sum_loads();
     void mark_prepared();
     /// The last prepare() was not followed by initialize() and still matches
     /// the settings and the model structure.
@@ -257,6 +276,7 @@ class Solver {
     void finish_solve_report(Clock::time_point start, bool failed = false);
 
     SolverReport _report;
+    std::shared_ptr<Retracer> _retracer;
     // True from a successful prepare() until initialize() completes or the
     // solver is released.
     bool _prepared = false;
@@ -276,6 +296,30 @@ class Solver {
 
     [[nodiscard]] bool temperature_convergence_check();
 
+    /// Starts the relaxation of a solve(): call after
+    /// refresh_live_settings().
+    void begin_relaxation();
+    /// Starts an iteration loop: the steady state, or one time step.
+    void begin_relaxation_loop() noexcept;
+    /// Sizes the vectors of the adaptive relaxation for relaxation_mode.
+    void size_relaxation();
+    /// The relaxation factor of the current iteration, whose linear solve
+    /// asks for the change dTd. `whole`: the iteration met the tolerance and
+    /// takes the whole change (the factor is then 1). Records the factors
+    /// used in the report.
+    [[nodiscard]] double relaxation_factor(bool whole);
+
+    /// The retracer's begin_solve(), when there is one.
+    void begin_retracer();
+    /// Right after a linear solve: true without a retracer, otherwise
+    /// whether it accepts convergence.
+    [[nodiscard]] bool retracer_accepts() const;
+    /// Copies the retracer's counters into the report.
+    void record_retracer();
+    /// The retracer's end_solve(); deinitializes the solver when it changed
+    /// the model's coupling structure.
+    void end_retracer();
+
     /// The model has radiative couplings (between diffusive nodes or to
     /// boundary nodes).
     [[nodiscard]] bool has_radiation() const noexcept;
@@ -283,6 +327,7 @@ class Solver {
   private:
     void prepare_formulas_for_execution();
     void release_formulas_after_execution() noexcept;
+    void report_table_ranges();
     void record_nonconverged(int step, double time, int iterations);
     void record_reuse_error() noexcept;
     [[nodiscard]] SolverMemory estimate_memory_quietly();
@@ -302,6 +347,13 @@ class Solver {
     std::vector<std::string> _initialize_warnings;
     // The model's structure versions when initialize() last ran.
     StructureVersions _initialized_structure;
+
+    // The adaptive relaxation: the change of the previous iteration of the
+    // loop, a work vector, and the factor that iteration applied.
+    VectorXd _relaxation_previous;
+    VectorXd _relaxation_difference;
+    double _relaxation_applied = 1.0;
+    bool _relaxation_has_previous = false;
 };
 
 }  // namespace pycanha::solvers
