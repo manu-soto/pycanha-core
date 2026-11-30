@@ -383,6 +383,80 @@ TEST_CASE("radiative solar: determinism, additivity and sun consistency",
                       std::invalid_argument);
 }
 
+TEST_CASE("radiative solar: Sobol spreads the first reflection as well",
+          "[radiative][gpu][solar][qmc]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A sunlit diffuse plate (faces 0/1, side 1 up at z = 0) and a black
+    // unit plate standing on its edge x = 0 (faces 2/3, side 1 toward +x).
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    auto model = std::make_unique<pycanha::gmm::GeometryModel>("corner");
+    model->add(std::make_shared<GeometryItem>(
+        "floor", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+        ThermalMesh{}));
+    model->add(std::make_shared<GeometryItem>(
+        "wall", Rectangle({0.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}),
+        ThermalMesh{}));
+    constexpr float floor_absorptivity = 0.2F;
+    const std::array<std::array<float, 6>, 2> rows{gray_row(floor_absorptivity),
+                                                   gray_row(1.0F)};
+    const std::array<int, 2> pair_rows{0, 1};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    // The sun at 45 degrees from the floor's normal, toward -x: it lights the
+    // floor and the wall's side 1, and neither shades the other.
+    const double cos_sun = std::cos(std::numbers::pi / 4.0);
+    const rad::SolarState sun{.direction = {-cos_sun, 0.0, -cos_sun},
+                              .irradiance = solar_constant};
+    // View factor between two unit squares at right angles on a common
+    // edge.
+    const double sqrt2 = std::sqrt(2.0);
+    const double view_factor =
+        ((std::numbers::pi / 2.0) - (sqrt2 * std::atan(1.0 / sqrt2)) +
+         (0.25 * std::log(0.75))) /
+        std::numbers::pi;
+    const double reflected = 1.0 - static_cast<double>(floor_absorptivity);
+    const double expected = solar_constant * cos_sun * reflected * view_factor;
+    constexpr std::uint32_t rays = 1U << 14U;
+    constexpr int seeds = 8;
+
+    // Mean square error over independent seeds of the reflected power the
+    // wall absorbs (its total minus its direct part).
+    auto mse = [&](rad::Sampler sampler) {
+        double sum = 0.0;
+        for (int seed = 1; seed <= seeds; ++seed) {
+            rad::SolarAccumulator acc(scene);
+            rad::TraceSettings settings;
+            settings.rays_per_face = rays;
+            settings.seed = static_cast<std::uint32_t>(seed);
+            settings.sampler = sampler;
+            scene.accumulate_solar(sun, acc, settings);
+            const rad::SolarResult result = acc.result();
+            const double error = result.total(2) - result.direct(2) - expected;
+            sum += error * error;
+        }
+        return sum / seeds;
+    };
+    const double scale = solar_constant * cos_sun * reflected;
+    const double binomial_variance =
+        scale * scale * view_factor * (1.0 - view_factor) / rays;
+    const double sobol = mse(rad::Sampler::Sobol);
+    const double random = mse(rad::Sampler::Random);
+    // Unbiased: the Sobol RMS error is within the random sampling's spread.
+    REQUIRE(std::sqrt(sobol) < 3.0 * std::sqrt(binomial_variance));
+    // With the point (dimensions 0-1) and the reflected direction (2-3) from
+    // one 4-D net, the reflected estimate has far less variance than the
+    // binomial; with the direction from the PCG stream it would not.
+    REQUIRE(sobol < 0.25 * binomial_variance);
+    REQUIRE(random > sobol);
+}
+
 // ---- SolarSource::SunPlane: rays from a plane square to the sun ----------
 
 namespace {
