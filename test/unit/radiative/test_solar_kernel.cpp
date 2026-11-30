@@ -106,22 +106,32 @@ make_plate_under_sheets(std::span<const std::array<double, 2>> sheets) {
     return model;
 }
 
-// The sun straight down (-z) on a scene built on a Device of its own.
-[[nodiscard]] rad::SolarResult trace_vertical_sun(
+// The sun along `direction` (sun -> scene) on a scene built on a Device of
+// its own.
+[[nodiscard]] rad::SolarResult trace_sun(
     const pycanha::gmm::GeometryModel& model,
-    std::span<const std::array<float, 6>> rows,
-    std::span<const int> pair_rows) {
+    std::span<const std::array<float, 6>> rows, std::span<const int> pair_rows,
+    const std::array<double, 3>& direction) {
     rad::Device device = rad::Device::create();
     rad::RadiativeScene scene(device, model.mesh_parts(),
                               make_materials(rows, pair_rows));
-    const rad::SolarState sun{.direction = {0.0, 0.0, -1.0},
-                              .irradiance = solar_constant};
+    const rad::SolarState sun{
+        .direction = {direction[0], direction[1], direction[2]},
+        .irradiance = solar_constant};
     rad::TraceSettings settings;
     settings.rays_per_face = 5'000;
     settings.seed = 29;
     rad::SolarAccumulator acc(scene);
     scene.accumulate_solar(sun, acc, settings);
     return acc.result();
+}
+
+// The sun straight down (-z).
+[[nodiscard]] rad::SolarResult trace_vertical_sun(
+    const pycanha::gmm::GeometryModel& model,
+    std::span<const std::array<float, 6>> rows,
+    std::span<const int> pair_rows) {
+    return trace_sun(model, rows, pair_rows, {0.0, 0.0, -1.0});
 }
 
 // Bit-equality of two solar results (integer cells make this exact).
@@ -256,6 +266,39 @@ TEST_CASE("radiative solar: layers closer than the ray offset still shadow",
     check_clear_sheets_apart();
     check_clear_sheets_meeting();
     check_black_sheet_on_plate();
+}
+
+TEST_CASE("radiative solar: a close layer still shadows at grazing sun",
+          "[radiative][gpu][solar]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A black sheet 5 um over a black unit plate, the sun 2e-5 rad above
+    // their plane, coming from +x. To clear a face by the ray offset (140-200
+    // um here) the shadow-ray origin would have to go 7-10 m along the shadow
+    // line; it stops at the scene's diagonal, lower than the offset, and the
+    // two rays must still cover the whole line.
+    constexpr double gap = 5e-6;
+    constexpr double cos_sun = 2e-5;
+    const double sin_sun = std::sqrt(1.0 - (cos_sun * cos_sun));
+    const std::array<std::array<double, 2>, 1> sheets{{{gap, gap}}};
+    const auto model = make_plate_under_sheets(sheets);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(1.0F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    const rad::SolarResult result =
+        trace_sun(*model, rows, pair_rows, {-sin_sun, 0.0, -cos_sun});
+
+    // Nothing shades the sheet: the cosine law holds at that angle too.
+    const double grazing = solar_constant * cos_sun;
+    CHECK(result.direct(2) == Catch::Approx(grazing).margin(1e-3 * grazing));
+    // The plate sees the sun only under the sheet's edge x = 1, on a strip
+    // gap * tan(theta) wide (a quarter of it): gap * sin(theta) of collector,
+    // where it would be cos(theta) if the sheet let the sun through.
+    const double strip = solar_constant * gap * sin_sun;
+    CHECK(result.direct(0) == Catch::Approx(strip).margin(0.15 * strip));
+    CHECK(result.direct(1) == 0.0);
+    CHECK(result.direct(3) == 0.0);
 }
 
 TEST_CASE("radiative solar: mirrors add a reflected component",

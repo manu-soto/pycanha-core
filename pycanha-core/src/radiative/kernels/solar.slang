@@ -60,6 +60,11 @@ void scatter(inout float3 origin, inout float3 dir, float3 position, float3 n,
     }
 }
 
+// Longest lift of a face sample's shadow-ray origin along its shadow line, in
+// ray offsets (csMain): the scene's diagonal with the default offset, which
+// is 1e-4 of it.
+static const float MAX_SHADOW_LIFT = 1.0e4;
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csMain(uint3 gid: SV_DispatchThreadID) {
@@ -89,8 +94,16 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
     // it), and a second ray traced back from there checks the stretch the
     // first one skips: the first face it meets must be this one.
     float3 lifted = offset_origin(sample.position, sample.normal);
-    float lift = dot(lifted - sample.position, sample.normal) / cos_theta;
-    lift = min(lift, 1.0e30);  // finite at grazing sun; e0 is ~0 there
+    float rise = dot(lifted - sample.position, sample.normal);
+    // At grazing sun the shadow line gains that height only far from the
+    // face: the origin then lies outside the scene, where a position has no
+    // precision left and the ray traced back walks most of the acceleration
+    // structure (walls edge-on to the sun made a trace hundreds of times
+    // slower). The lift therefore stops at MAX_SHADOW_LIFT offsets. Below
+    // cos(theta) = 1 / MAX_SHADOW_LIFT the origin is lower than the offset,
+    // still on the shadow line, which the two rays cover as before; such a
+    // sample carries less than that fraction of the energy of full sun.
+    float lift = min(rise / cos_theta, MAX_SHADOW_LIFT * rise);
     float3 origin = sample.position - sun_dir * lift;
     Hit shadow = trace_ray(origin, -sun_dir);
     if (!shadow.miss) {
