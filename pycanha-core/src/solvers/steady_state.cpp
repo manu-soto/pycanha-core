@@ -19,6 +19,7 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
+#include "pycanha-core/parameters/formula_kind.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
@@ -32,7 +33,8 @@ namespace pycanha::solvers::steady {
 namespace {
 
 // What each selected parameter changes in the network: d(entity)/d(parameter)
-// of every ParameterFormula, collected as JacobianPropagation does.
+// of every formula that reads only parameters, collected as
+// JacobianPropagation does.
 struct ParameterChanges {
     std::vector<std::string> names;
     // Per parameter: the upper triangle among the diffusive nodes, and the
@@ -103,20 +105,38 @@ void add_change(const Entity& entity, Index column, double value,
 ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
                                            Index nd, Index nb) {
     std::unordered_set<std::string> produced;
+    // Parameter -> target of the first formula that reads it together with
+    // entities. Such a formula has no derivatives, so its share of the
+    // sensitivity would be missing without an error.
+    std::unordered_map<std::string, std::string> read_with_entities;
     for (const auto& formula : model.formulas().formulas()) {
-        if (dynamic_cast<ParameterFormula*>(formula.get()) != nullptr) {
-            const auto& dependencies = formula->parameter_dependencies();
-            produced.insert(dependencies.begin(), dependencies.end());
+        const auto& dependencies = formula->parameter_dependencies();
+        if (formula->kind() != FormulaKind::Parameters) {
+            for (const auto& dependency : dependencies) {
+                if (!read_with_entities.contains(dependency)) {
+                    read_with_entities.emplace(
+                        dependency, formula->entity().string_representation());
+                }
+            }
+            continue;
         }
+        produced.insert(dependencies.begin(), dependencies.end());
     }
 
     ParameterChanges changes;
     for (const auto& name :
          model.formulas().parameters_with_derivatives().parameter_names()) {
         if (!produced.contains(name)) {
-            throw std::invalid_argument("Derivative parameter '" + name +
-                                        "' is not produced by any "
-                                        "ParameterFormula");
+            throw std::invalid_argument(
+                "Derivative parameter '" + name +
+                "' is not read by any formula that reads only parameters");
+        }
+        const auto mixed = read_with_entities.find(name);
+        if (mixed != read_with_entities.end()) {
+            throw std::invalid_argument(
+                "Derivative parameter '" + name +
+                "' is also read by the formula of " + mixed->second +
+                ", which reads entities and has no derivatives");
         }
         changes.names.push_back(name);
     }
@@ -140,12 +160,10 @@ ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
     }
 
     for (const auto& formula : model.formulas().formulas()) {
-        auto* parameter_formula =
-            dynamic_cast<ParameterFormula*>(formula.get());
-        if (parameter_formula == nullptr) {
+        if (formula->kind() != FormulaKind::Parameters) {
             continue;
         }
-        parameter_formula->calculate_derivatives();
+        formula->calculate_derivatives();
         const auto* derivatives = formula->get_derivative_values();
         if ((derivatives == nullptr) || derivatives->empty()) {
             continue;

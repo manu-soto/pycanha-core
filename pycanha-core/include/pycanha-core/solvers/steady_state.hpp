@@ -73,7 +73,7 @@ class SteadyState : public Solver {
      * The network is linearized at the converged temperatures, which gives
      * the exact tangent of the energy balance, factorized once, and solved
      * for the change of the balance each parameter makes through the
-     * ParameterFormula entities it enters: conductive and radiative
+     * entities whose formulas read only parameters: conductive and radiative
      * couplings, the heat loads (QI, QS, QA, QE, QR) and the temperatures
      * of boundary nodes. Capacities, and the temperatures of diffusive
      * nodes (a start value), do not enter a steady state. A coupling that a
@@ -82,8 +82,10 @@ class SteadyState : public Solver {
      *
      * Throws std::logic_error when the solver is not initialized or the last
      * solve() did not converge, std::invalid_argument when no derivative
-     * parameter is selected or a selected one enters no ParameterFormula,
-     * and std::runtime_error when the factorization fails.
+     * parameter is selected, a selected one is read by no formula that reads
+     * only parameters, or it is also read by a formula that reads entities
+     * (which has no derivatives), and std::runtime_error when the
+     * factorization fails.
      */
     [[nodiscard]] Eigen::MatrixXd jacobian();
     /// The parameters of the columns of the last jacobian().

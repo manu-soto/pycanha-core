@@ -66,8 +66,7 @@ Model make_parametric_radiative_model() {
     for (const auto& parameter : radiative_parameters()) {
         model->parameters().add_parameter(parameter.name, parameter.value);
         for (const auto& [entity, expression] : parameter.formulas) {
-            static_cast<void>(
-                model->formulas().add_parameter_formula(entity, expression));
+            model->formulas().add_formula(entity, expression);
         }
         model->formulas().parameters_with_derivatives().add_parameter(
             parameter.name);
@@ -213,11 +212,10 @@ TEST_CASE("SteadyState jacobian is the same in every configuration",
         model->parameters().add_parameter("k", 0.5);
         model->parameters().add_parameter("q", 2.0);
         model->parameters().add_parameter("te", 293.15);
-        static_cast<void>(
-            model->formulas().add_parameter_formula("GL(8,9)", "k"));
-        static_cast<void>(model->formulas().add_parameter_formula("QI15", "q"));
-        static_cast<void>(model->formulas().add_parameter_formula(
-            "T" + std::to_string(models::boundary_node), "te"));
+        model->formulas().add_formula("GL(8,9)", "k");
+        model->formulas().add_formula("QI15", "q");
+        model->formulas().add_formula(
+            "T" + std::to_string(models::boundary_node), "te");
         for (const char* name : {"k", "q", "te"}) {
             model->formulas().parameters_with_derivatives().add_parameter(name);
         }
@@ -269,8 +267,7 @@ TEST_CASE("SteadyState jacobian of a conductive link is exact",
              {"C", 7.0, "C1"},
          }}) {
         model->parameters().add_parameter(name, value);
-        static_cast<void>(
-            model->formulas().add_parameter_formula(entity, name));
+        model->formulas().add_formula(entity, name);
         model->formulas().parameters_with_derivatives().add_parameter(name);
     }
     model->formulas().apply_formulas();
@@ -372,7 +369,7 @@ TEST_CASE("SteadyState jacobian and linear response take zero columns",
     // iteration on the factors fails on a zero right-hand side.
     const auto model = make_parametric_radiative_model();
     model->parameters().add_parameter("c", 2.0e5);
-    static_cast<void>(model->formulas().add_parameter_formula("C10", "c"));
+    model->formulas().add_formula("C10", "c");
     model->formulas().parameters_with_derivatives().add_parameter("c");
     model->formulas().apply_formulas();
     const auto nd = model->nodes().get_num_diff_nodes();
