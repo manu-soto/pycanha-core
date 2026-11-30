@@ -2,7 +2,9 @@
 // The source is a parallel sun along sun_direction() (unit, sun -> scene); the
 // host sets FLAG_SOLAR_BAND so every material lookup uses the solar triplet.
 // Each thread samples one point on its face, casts a shadow ray toward the
-// sun (any hit — including a planet part — means occluded/eclipsed), scores
+// sun (any hit — including a planet part — means occluded/eclipsed; the
+// stretch next to the face that its origin offset skips is checked by a
+// second, short ray traced back toward the face), scores
 // the absorbed direct energy, then follows the reflected/transmitted path
 // with the shared bounce physics, scoring absorption into total[] at every
 // hit.
@@ -54,6 +56,32 @@ void scatter(inout float3 origin, inout float3 dir, float3 position, float3 n,
         origin = offset_origin(position, -n);  // thin-surface transmission
     } else {
         dir = cosine_hemisphere(n, rng);
+        origin = offset_origin(position, n);
+    }
+}
+
+// The first interaction, on the sunlit face itself. In QMC mode a diffuse
+// reflection takes its direction from Sobol' dimensions 2-3 of the ray, which
+// the sun's fixed direction leaves unused (the face point uses 0-1), so the
+// first reflected rays of a face are as evenly spread as its points; the
+// event draw and every later bounce stay on the PCG stream. Face samples
+// only: a sun-plane ray keeps scatter() for its first interaction.
+void scatter_first(inout float3 origin, inout float3 dir, float3 position,
+                   float3 n, float s, float t, float d, inout Rng rng,
+                   uint face, uint ray_index) {
+    if (!qmc_mode()) {
+        scatter(origin, dir, position, n, s, t, d, rng);
+        return;
+    }
+    float u_event = rng_next(rng) * (s + t + d);
+    if (u_event < s) {
+        dir = normalize(reflect(dir, n));
+        origin = offset_origin(position, n);
+    } else if (u_event < s + t) {
+        origin = offset_origin(position, -n);  // thin-surface transmission
+    } else {
+        dir = cosine_hemisphere_from(n, qmc_sample(face, ray_index, 2u),
+                                     qmc_sample(face, ray_index, 3u));
         origin = offset_origin(position, n);
     }
 }
@@ -176,9 +204,26 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
     if (cos_theta <= 0.0) {
         return;  // this side faces away from the sun
     }
-    float3 origin = offset_origin(sample.position, sample.normal);
+    // The shadow ray cannot start on the face (it would hit it again), and an
+    // origin pushed off along the normal starts beyond any layer nearer to
+    // the face than the offset: the face then counts itself sunlit behind
+    // that layer, so an opaque sheet that close lets the sun through and a
+    // pair of clear sheets that close passes it twice. The ray starts on the
+    // shadow line instead, as high above the face as the offset (lift along
+    // it), and a second ray traced back from there checks the stretch the
+    // first one skips: the first face it meets must be this one.
+    float3 lifted = offset_origin(sample.position, sample.normal);
+    float lift = dot(lifted - sample.position, sample.normal) / cos_theta;
+    lift = min(lift, 1.0e30);  // finite at grazing sun; e0 is ~0 there
+    float3 origin = sample.position - sun_dir * lift;
     if (occluded(origin, -sun_dir)) {
         return;  // occluded by other geometry (or eclipsed by the planet)
+    }
+    // Back toward the face the closest hit is needed, not just any hit.
+    Hit below = trace_ray(origin, sun_dir);
+    if (!below.miss && below.face != face &&
+        dot(below.position - origin, sun_dir) < lift) {
+        return;  // occluded by a layer between the face and `origin`
     }
 
     float a;
@@ -198,6 +243,7 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         return;
     }
     float3 dir = sun_dir;
-    scatter(origin, dir, sample.position, sample.normal, s, t, d, rng);
+    scatter_first(origin, dir, sample.position, sample.normal, s, t, d, rng,
+                  face, ray_index);
     follow_reflections(origin, dir, energy, rng);
 }
