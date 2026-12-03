@@ -515,6 +515,19 @@ namespace {
     return settings;
 }
 
+// Two estimates of the same fluxes agree face by face, within 1 % of the
+// solar constant.
+void require_same_fluxes(const rad::SolarResult& result,
+                         const rad::SolarResult& reference) {
+    const double margin = 0.01 * solar_constant;
+    for (Eigen::Index face = 0; face < reference.total.rows(); ++face) {
+        REQUIRE(result.direct(face) ==
+                Catch::Approx(reference.direct(face)).margin(margin));
+        REQUIRE(result.total(face) ==
+                Catch::Approx(reference.total(face)).margin(margin));
+    }
+}
+
 }  // namespace
 
 TEST_CASE("radiative solar plane: direct flux follows the cosine law",
@@ -646,14 +659,7 @@ TEST_CASE("radiative solar plane: agrees with face samples, reflections too",
     rad::SolarAccumulator by_plane(plate_scene);
     plate_scene.accumulate_solar(oblique, by_plane,
                                  sun_plane_settings(1U << 21U, 23));
-    const rad::SolarResult f = by_faces.result();
-    const rad::SolarResult p = by_plane.result();
-    for (Eigen::Index face = 0; face < f.total.rows(); ++face) {
-        REQUIRE(p.direct(face) ==
-                Catch::Approx(f.direct(face)).margin(0.01 * solar_constant));
-        REQUIRE(p.total(face) ==
-                Catch::Approx(f.total(face)).margin(0.01 * solar_constant));
-    }
+    require_same_fluxes(by_plane.result(), by_faces.result());
 }
 
 TEST_CASE("radiative solar plane: determinism and additivity",
