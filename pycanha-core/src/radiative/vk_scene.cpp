@@ -1072,9 +1072,9 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
     }
 
     KernelDispatch kernel;
-    kernel.pipeline = pipeline_for(_vf_pipeline, _vf_pipeline_qmc,
-                                   kernels::vf_qmc_spv,
-                                   "VF QMC pipeline creation", settings);
+    kernel.pipeline =
+        pipeline_for(_vf_pipeline, _vf_pipeline_qmc, kernels::vf_qmc_spv,
+                     "VF QMC pipeline creation", settings);
     kernel.flags = (settings.normal_emission ? flag_normal_emission : 0U) |
                    sampler_flags(settings);
     write_storage_descriptor(9, acc.buffer());
@@ -1120,10 +1120,9 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
     const float fp_scale = acc.prepare_batch(settings.rays_per_face);
 
     KernelDispatch kernel;
-    kernel.pipeline =
-        pipeline_for(_exchange_pipeline, _exchange_pipeline_qmc,
-                     kernels::exchange_qmc_spv, "exchange QMC pipeline creation",
-                     settings);
+    kernel.pipeline = pipeline_for(_exchange_pipeline, _exchange_pipeline_qmc,
+                                   kernels::exchange_qmc_spv,
+                                   "exchange QMC pipeline creation", settings);
     kernel.flags = (acc.band() == Band::Solar ? flag_solar_band : 0U) |
                    sampler_flags(settings);
     if (settings.normal_emission) {
