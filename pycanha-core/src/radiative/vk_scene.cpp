@@ -149,6 +149,23 @@ void validate_material_properties(const MaterialTable& materials) {
     return rows;
 }
 
+// Corner `corner` of `box` (bit k set: the maximum along axis k), moved by
+// the transform rows of its part.
+[[nodiscard]] Vector3D world_corner(
+    const Eigen::AlignedBox3d& box,
+    const std::array<std::array<float, 4>, 3>& rows, unsigned corner) {
+    const Vector3D local((corner & 1U) != 0U ? box.max().x() : box.min().x(),
+                         (corner & 2U) != 0U ? box.max().y() : box.min().y(),
+                         (corner & 4U) != 0U ? box.max().z() : box.min().z());
+    Vector3D world;
+    for (std::size_t r = 0; r < 3; ++r) {
+        world(static_cast<Eigen::Index>(r)) =
+            (rows.at(r).at(0) * local.x()) + (rows.at(r).at(1) * local.y()) +
+            (rows.at(r).at(2) * local.z()) + rows.at(r).at(3);
+    }
+    return world;
+}
+
 }  // namespace
 
 GpuBuffer SceneImpl::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
@@ -1178,9 +1195,9 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     const double sign = d.z() >= 0.0 ? 1.0 : -1.0;
     const double a = -1.0 / (sign + d.z());
     const double b = d.x() * d.y() * a;
-    const Vector3D e1(1.0 + sign * d.x() * d.x() * a, sign * b,
+    const Vector3D e1(1.0 + (sign * d.x() * d.x() * a), sign * b,
                       -sign * d.x());
-    const Vector3D e2(b, sign + d.y() * d.y() * a, -d.y());
+    const Vector3D e2(b, sign + (d.y() * d.y() * a), -d.y());
 
     double lo1 = std::numeric_limits<double>::infinity();
     double hi1 = -lo1;
@@ -1199,19 +1216,8 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
             continue;
         }
         const auto& rows = _instances_host[p].tf_rows;
-        for (int corner = 0; corner < 8; ++corner) {
-            const Vector3D local((corner & 1) != 0 ? box.max().x()
-                                                   : box.min().x(),
-                                 (corner & 2) != 0 ? box.max().y()
-                                                   : box.min().y(),
-                                 (corner & 4) != 0 ? box.max().z()
-                                                   : box.min().z());
-            Vector3D world;
-            for (std::size_t r = 0; r < 3; ++r) {
-                world(static_cast<Eigen::Index>(r)) =
-                    rows.at(r).at(0) * local.x() + rows.at(r).at(1) * local.y() +
-                    rows.at(r).at(2) * local.z() + rows.at(r).at(3);
-            }
+        for (unsigned corner = 0; corner < 8; ++corner) {
+            const Vector3D world = world_corner(box, rows, corner);
             lo1 = std::min(lo1, world.dot(e1));
             hi1 = std::max(hi1, world.dot(e1));
             lo2 = std::min(lo2, world.dot(e2));
@@ -1227,8 +1233,8 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     // float basis of the kernel and the float transforms stay inside.
     const double extent = std::max({hi1 - lo1, hi2 - lo2, hi0 - lo0, 1e-6});
     const double margin = 1e-3 * extent;
-    const double len1 = (hi1 - lo1) + 2.0 * margin;
-    const double len2 = (hi2 - lo2) + 2.0 * margin;
+    const double len1 = (hi1 - lo1) + (2.0 * margin);
+    const double len2 = (hi2 - lo2) + (2.0 * margin);
     const Vector3D origin =
         (lo1 - margin) * e1 + (lo2 - margin) * e2 + (lo0 - margin) * d;
     const double area = len1 * len2;
