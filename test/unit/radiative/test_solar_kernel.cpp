@@ -110,7 +110,7 @@ make_plate_under_sheets(std::span<const std::array<double, 2>> sheets) {
 // The sun along `direction` (sun -> scene) on a scene built on a Device of
 // its own.
 [[nodiscard]] rad::SolarResult trace_sun(
-    pycanha::gmm::GeometryModel& model,
+    const pycanha::gmm::GeometryModel& model,
     std::span<const std::array<float, 6>> rows, std::span<const int> pair_rows,
     const std::array<double, 3>& direction) {
     rad::Device device = rad::Device::create();
@@ -129,7 +129,7 @@ make_plate_under_sheets(std::span<const std::array<double, 2>> sheets) {
 
 // The sun straight down (-z).
 [[nodiscard]] rad::SolarResult trace_vertical_sun(
-    pycanha::gmm::GeometryModel& model,
+    const pycanha::gmm::GeometryModel& model,
     std::span<const std::array<float, 6>> rows,
     std::span<const int> pair_rows) {
     return trace_sun(model, rows, pair_rows, {0.0, 0.0, -1.0});
@@ -157,7 +157,7 @@ void check_clear_sheets_apart() {
     const std::array<std::array<double, 2>, 2> sheets{
         {{layer_height, layer_height},
          {layer_height + layer_gap, layer_height + layer_gap}}};
-    auto model = make_plate_under_sheets(sheets);
+    const auto model = make_plate_under_sheets(sheets);
     const std::array<std::array<float, 6>, 2> rows{gray_row(1.0F), clear_row};
     const std::array<int, 3> pair_rows{0, 1, 1};
     const rad::SolarResult result = trace_vertical_sun(*model, rows, pair_rows);
@@ -175,7 +175,7 @@ void check_clear_sheets_meeting() {
     const std::array<std::array<double, 2>, 2> sheets{
         {{layer_height, layer_height},
          {layer_height, layer_height + (10.0 * layer_gap)}}};
-    auto model = make_plate_under_sheets(sheets);
+    const auto model = make_plate_under_sheets(sheets);
     const std::array<std::array<float, 6>, 2> rows{gray_row(1.0F), clear_row};
     const std::array<int, 3> pair_rows{0, 1, 1};
     const rad::SolarResult result = trace_vertical_sun(*model, rows, pair_rows);
@@ -187,7 +187,7 @@ void check_clear_sheets_meeting() {
 // and the sheet takes the whole sun.
 void check_black_sheet_on_plate() {
     const std::array<std::array<double, 2>, 1> sheets{{{layer_gap, layer_gap}}};
-    auto model = make_plate_under_sheets(sheets);
+    const auto model = make_plate_under_sheets(sheets);
     const std::array<std::array<float, 6>, 1> rows{gray_row(1.0F)};
     const std::array<int, 2> pair_rows{0, 0};
     const rad::SolarResult result = trace_vertical_sun(*model, rows, pair_rows);
@@ -336,7 +336,7 @@ TEST_CASE("radiative solar: a close layer still shadows at grazing sun",
     constexpr double cos_sun = 2e-5;
     const double sin_sun = std::sqrt(1.0 - (cos_sun * cos_sun));
     const std::array<std::array<double, 2>, 1> sheets{{{gap, gap}}};
-    auto model = make_plate_under_sheets(sheets);
+    const auto model = make_plate_under_sheets(sheets);
     const std::array<std::array<float, 6>, 1> rows{gray_row(1.0F)};
     const std::array<int, 2> pair_rows{0, 0};
     const rad::SolarResult result =
