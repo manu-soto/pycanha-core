@@ -133,8 +133,8 @@ TEST_CASE("radiative: a scene traces the same whatever else is on its Device",
 
     SECTION("built while a larger scene is alive on the same Device") {
         rad::Device device = rad::Device::create();
-        rad::RadiativeScene larger(device, large->mesh_parts(),
-                                   shaded_plate_materials(large_cells));
+        const rad::RadiativeScene larger(device, large->mesh_parts(),
+                                         shaded_plate_materials(large_cells));
         rad::RadiativeScene scene(device, small->mesh_parts(),
                                   shaded_plate_materials(small_cells));
         REQUIRE(larger.num_faces() > scene.num_faces());
@@ -144,8 +144,8 @@ TEST_CASE("radiative: a scene traces the same whatever else is on its Device",
         rad::Device device = rad::Device::create();
         rad::RadiativeScene scene(device, small->mesh_parts(),
                                   shaded_plate_materials(small_cells));
-        rad::RadiativeScene larger(device, large->mesh_parts(),
-                                   shaded_plate_materials(large_cells));
+        const rad::RadiativeScene larger(device, large->mesh_parts(),
+                                         shaded_plate_materials(large_cells));
         REQUIRE(larger.num_faces() > scene.num_faces());
         require_bit_identical(trace_sun(scene), reference);
     }
