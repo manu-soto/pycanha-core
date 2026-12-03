@@ -81,10 +81,8 @@ class HostCountRow {
     // wraps to 0, and a zero cell adds nothing.
     template <typename Cell>
     void add_dense(std::span<const Cell> cells) {
-        std::size_t nonzero = 0;
-        for (const Cell cell : cells) {
-            nonzero += cell != 0 ? 1U : 0U;
-        }
+        const auto nonzero = static_cast<std::size_t>(std::ranges::count_if(
+            cells, [](const Cell cell) { return cell != 0; }));
         if (nonzero == 0) {
             return;
         }
