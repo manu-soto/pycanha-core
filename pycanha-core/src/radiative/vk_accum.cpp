@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -778,10 +779,10 @@ SolarAccumImpl::SolarAccumImpl(SceneImpl& scene) : _scene(scene) {
     // their area bounds every cell. A planet's area here drove the
     // fixed-point scale to 1: one deposit unit per square metre, and every
     // lit face got S A whatever its angle to the sun.
-    double total_area = 0.0;
-    for (const std::uint32_t face : _scene.default_emitters()) {
-        total_area += areas[face];
-    }
+    const std::span<const std::uint32_t> emitters = _scene.default_emitters();
+    const double total_area = std::accumulate(
+        emitters.begin(), emitters.end(), 0.0,
+        [areas](double sum, std::uint32_t face) { return sum + areas[face]; });
     _area_units = std::max<std::uint64_t>(
         1, static_cast<std::uint64_t>(std::ceil(total_area)));
     reset();
