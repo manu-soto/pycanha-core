@@ -544,17 +544,24 @@ constexpr float absorptance_step = 1.0F / 1024.0F;
     return acc.result();
 }
 
-// One entry of a group's derivative against its central difference. Float
-// rounding of the deposits and shares, amplified by a / (2 step), and the
-// step's second order: both well below 1e-3 of the entry `value`.
+// Whether an entry of a group's derivative is within tolerance of its central
+// difference. Float rounding of the deposits and shares, amplified by
+// a / (2 step), and the step's second order: both well below 1e-3 of the
+// entry `value`.
+[[nodiscard]] bool derivative_close(double actual, double expected,
+                                    double value) {
+    const double tolerance = 2e-3 * (std::abs(expected) + std::abs(value));
+    return !(std::abs(actual - expected) > tolerance);
+}
+
+// One entry of a group's derivative against its central difference.
 void require_derivative_close(double actual, double expected, double value,
                               int group, Eigen::Index row, Eigen::Index col) {
-    const double tolerance = 2e-3 * (std::abs(expected) + std::abs(value));
-    if (std::abs(actual - expected) > tolerance) {
+    if (!derivative_close(actual, expected, value)) {
         INFO("group " << group << ", node " << row << ", column " << col << ": "
                       << actual << " against " << expected << " (entry "
                       << value << ")");
-        REQUIRE(std::abs(actual - expected) <= tolerance);
+        REQUIRE(derivative_close(actual, expected, value));
     }
 }
 
