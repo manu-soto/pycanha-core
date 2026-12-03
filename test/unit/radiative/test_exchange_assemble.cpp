@@ -311,9 +311,10 @@ TEST_CASE("radiative exchange assemble: the stored value is the weighted H",
             1.3125);
 }
 
-TEST_CASE("radiative exchange assemble: area weights leave a uniform trace "
-          "unchanged",
-          "[radiative][exchange][assemble]") {
+TEST_CASE(
+    "radiative exchange assemble: area weights leave a uniform trace "
+    "unchanged",
+    "[radiative][exchange][assemble]") {
     // Every face of make_scene emitted 1024 rays, so the mean is 1024 and the
     // weights are the same doubles: the tabulated exponent too.
     const Cells cells = make_scene();
@@ -327,9 +328,10 @@ TEST_CASE("radiative exchange assemble: area weights leave a uniform trace "
     }
 }
 
-TEST_CASE("radiative exchange assemble: area weights do not follow the "
-          "allocation",
-          "[radiative][exchange][assemble]") {
+TEST_CASE(
+    "radiative exchange assemble: area weights do not follow the "
+    "allocation",
+    "[radiative][exchange][assemble]") {
     // The same pair estimates traced twice: face 0 with four times the rays
     // of face 1, then both with the same rays. The two directions disagree
     // (as faces that touch can), so the combined value is wherever the
