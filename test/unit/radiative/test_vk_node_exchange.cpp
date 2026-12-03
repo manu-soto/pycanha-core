@@ -7,16 +7,17 @@
 
 #include <algorithm>
 #include <array>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <vector>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/ids.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
@@ -115,6 +116,11 @@ struct Summed {
                                   const rad::ExchangeResult& face,
                                   std::span<const NodeNum> node_of) {
     Summed out;
+    REQUIRE(face.full_factors.has_value());
+    if (!face.full_factors.has_value()) {
+        return out;  // the REQUIRE above already failed; do not dereference
+    }
+    const rad::SparseMatrix& full = *face.full_factors;
     out.nodes = rad::aggregate_nodes(node_of);
     const rad::AggregateResult aggregated =
         rad::aggregate_matrix(face.factors, node_of);
@@ -132,10 +138,9 @@ struct Summed {
     for (std::uint32_t row = 0; row < num_faces; ++row) {
         emissive_area(row) =
             areas[row] *
-            absorptivity[static_cast<std::size_t>(pair_material(row / 2))];
+            absorptivity.at(static_cast<std::size_t>(pair_material(row / 2)));
     }
-    const rad::SparseMatrix forward =
-        emissive_area.asDiagonal() * (*face.full_factors);
+    const rad::SparseMatrix forward = emissive_area.asDiagonal() * full;
     out.forward = rad::aggregate_matrix(forward, node_of).matrix;
     for (std::uint32_t row = 0; row < num_faces; ++row) {
         if (node_of[row] == pycanha::gmm::NO_NODE) {
@@ -143,14 +148,14 @@ struct Summed {
         }
         std::array<double, 4>& bucket = out.buckets[slot(node_of[row])];
         for (std::size_t k = 0; k < 3; ++k) {
-            bucket[k] += csr_value(face.factors, row,
-                                   static_cast<Eigen::Index>(num_faces + k));
+            bucket.at(k) += csr_value(face.factors, row,
+                                      static_cast<Eigen::Index>(num_faces + k));
         }
         const double emissive =
             areas[row] *
-            absorptivity[static_cast<std::size_t>(pair_material(row / 2))];
-        for (rad::SparseMatrix::InnerIterator entry(*face.full_factors, row);
-             entry; ++entry) {
+            absorptivity.at(static_cast<std::size_t>(pair_material(row / 2)));
+        for (rad::SparseMatrix::InnerIterator entry(full, row); entry;
+             ++entry) {
             if (entry.col() < static_cast<Eigen::Index>(num_faces) &&
                 node_of[static_cast<std::size_t>(entry.col())] ==
                     pycanha::gmm::NO_NODE) {
@@ -176,6 +181,46 @@ struct Summed {
                (weight * forward) + absolute;
 }
 
+// Upper triangle only, the diagonal left out.
+void require_upper_triangle(const rad::SparseMatrix& factors,
+                            Eigen::Index row) {
+    for (rad::SparseMatrix::InnerIterator entry(factors, row); entry; ++entry) {
+        REQUIRE(entry.col() > row);
+    }
+}
+
+void require_couplings_match(const rad::NodeExchangeResult& node,
+                             const Summed& face, Eigen::Index row) {
+    const auto nodes = static_cast<Eigen::Index>(face.nodes.size());
+    for (Eigen::Index col = row + 1; col < nodes; ++col) {
+        const double expected = csr_value(face.couplings, row, col);
+        const double actual = csr_value(node.factors, row, col);
+        const double forward = csr_value(face.forward, row, col);
+        if (!close(actual, expected, forward)) {
+            INFO("node pair " << row << ", " << col << ": " << actual
+                              << " against " << expected << ", forward "
+                              << forward);
+            REQUIRE(close(actual, expected, forward));
+        }
+    }
+}
+
+void require_buckets_match(const rad::NodeExchangeResult& node,
+                           const Summed& face, Eigen::Index row) {
+    const auto nodes = static_cast<Eigen::Index>(face.nodes.size());
+    const auto& bucket = face.buckets[static_cast<std::size_t>(row)];
+    bool buckets_close = true;
+    for (std::size_t k = 0; k < 4; ++k) {
+        const double actual =
+            csr_value(node.factors, row, nodes + static_cast<Eigen::Index>(k));
+        INFO("node " << row << ", virtual column " << k << ": " << actual
+                     << " against " << bucket.at(k));
+        CHECK(close(actual, bucket.at(k)));
+        buckets_close = buckets_close && close(actual, bucket.at(k));
+    }
+    REQUIRE(buckets_close);
+}
+
 void require_matches(const rad::NodeExchangeResult& node, const Summed& face) {
     REQUIRE(node.nodes == face.nodes);
     const auto nodes = static_cast<Eigen::Index>(face.nodes.size());
@@ -183,33 +228,9 @@ void require_matches(const rad::NodeExchangeResult& node, const Summed& face) {
     REQUIRE(node.factors.cols() == nodes + rad::num_node_virtual_columns);
     REQUIRE(face.couplings.nonZeros() > 0);
     for (Eigen::Index row = 0; row < nodes; ++row) {
-        // Upper triangle only, the diagonal left out.
-        for (rad::SparseMatrix::InnerIterator entry(node.factors, row); entry;
-             ++entry) {
-            REQUIRE(entry.col() > row);
-        }
-        for (Eigen::Index col = row + 1; col < nodes; ++col) {
-            const double expected = csr_value(face.couplings, row, col);
-            const double actual = csr_value(node.factors, row, col);
-            const double forward = csr_value(face.forward, row, col);
-            if (!close(actual, expected, forward)) {
-                INFO("node pair " << row << ", " << col << ": " << actual
-                                  << " against " << expected << ", forward "
-                                  << forward);
-                REQUIRE(close(actual, expected, forward));
-            }
-        }
-        const auto& bucket = face.buckets[static_cast<std::size_t>(row)];
-        bool buckets_close = true;
-        for (std::size_t k = 0; k < 4; ++k) {
-            const double actual = csr_value(
-                node.factors, row, nodes + static_cast<Eigen::Index>(k));
-            INFO("node " << row << ", virtual column " << k << ": " << actual
-                         << " against " << bucket[k]);
-            CHECK(close(actual, bucket[k]));
-            buckets_close = buckets_close && close(actual, bucket[k]);
-        }
-        REQUIRE(buckets_close);
+        require_upper_triangle(node.factors, row);
+        require_couplings_match(node, face, row);
+        require_buckets_match(node, face, row);
     }
     REQUIRE(face.intra_node_total > 0.0);
     REQUIRE(close(node.intra_node_total, face.intra_node_total));
@@ -254,6 +275,55 @@ void trace_two_batches(rad::RadiativeScene& scene, Accumulator& acc,
     return config;
 }
 
+// The node rows of `mode` traced from `emitters` (every face when empty):
+// the Dense layout against the face result summed to nodes, then the Tiled
+// layout in several block sizes against the Dense one.
+void require_node_rows_match(Bench& bench, rad::TriangulationMode mode,
+                             std::span<const std::uint32_t> emitters) {
+    rad::ExchangeAccumulator face(bench.scene, rad::Band::IR,
+                                  with_triangulation(mode, /*keep_full=*/true));
+    trace_two_batches(bench.scene, face, emitters);
+    const Summed summed = sum_to_nodes(bench.scene, face.result(), bench.nodes);
+
+    rad::NodeExchangeAccumulator dense(
+        bench.scene, rad::Band::IR, bench.nodes,
+        with_triangulation(mode, /*keep_full=*/false));
+    trace_two_batches(bench.scene, dense, emitters);
+    const rad::NodeExchangeResult reference = dense.result();
+    require_matches(reference, summed);
+    REQUIRE(reference.stats.rays_per_face == 4'000);
+
+    // Tiled node rows: the same integer cells, block by block.
+    for (const std::uint32_t tile_rows : {7U, 50U, 1000U}) {
+        rad::AccumConfig config = with_triangulation(mode, /*keep_full=*/false);
+        config.layout = rad::AccumLayout::Tiled;
+        config.tile_rows = tile_rows;
+        rad::NodeExchangeAccumulator tiled(bench.scene, rad::Band::IR,
+                                           bench.nodes, config);
+        trace_two_batches(bench.scene, tiled, emitters);
+        const rad::NodeExchangeResult result = tiled.result();
+        REQUIRE(csr_bit_identical(result.factors, reference.factors));
+        REQUIRE(result.intra_node_total == reference.intra_node_total);
+    }
+}
+
+// No node accumulator is built on the bench's nodes with `config`.
+void require_config_refused(const Bench& bench,
+                            const rad::AccumConfig& config) {
+    REQUIRE_THROWS_AS(rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR,
+                                                   bench.nodes, config),
+                      std::invalid_argument);
+}
+
+// `acc` does not take a batch traced from `emitters`.
+void require_emitters_refused(rad::RadiativeScene& scene,
+                              rad::NodeExchangeAccumulator& acc,
+                              const rad::TraceSettings& settings,
+                              std::span<const std::uint32_t> emitters) {
+    REQUIRE_THROWS_AS(scene.accumulate_exchange(acc, settings, emitters),
+                      std::invalid_argument);
+}
+
 }  // namespace
 
 TEST_CASE("radiative vulkan: node rows match the face result summed to nodes",
@@ -276,32 +346,7 @@ TEST_CASE("radiative vulkan: node rows match the face result summed to nodes",
                           : std::span<const std::uint32_t>(subset);
             INFO("mode " << static_cast<int>(mode) << ", all faces "
                          << all_faces);
-            rad::ExchangeAccumulator face(bench.scene, rad::Band::IR,
-                                          with_triangulation(mode, true));
-            trace_two_batches(bench.scene, face, emitters);
-            const Summed summed =
-                sum_to_nodes(bench.scene, face.result(), bench.nodes);
-
-            rad::NodeExchangeAccumulator dense(bench.scene, rad::Band::IR,
-                                               bench.nodes,
-                                               with_triangulation(mode, false));
-            trace_two_batches(bench.scene, dense, emitters);
-            const rad::NodeExchangeResult reference = dense.result();
-            require_matches(reference, summed);
-            REQUIRE(reference.stats.rays_per_face == 4'000);
-
-            // Tiled node rows: the same integer cells, block by block.
-            for (const std::uint32_t tile_rows : {7U, 50U, 1000U}) {
-                rad::AccumConfig config = with_triangulation(mode, false);
-                config.layout = rad::AccumLayout::Tiled;
-                config.tile_rows = tile_rows;
-                rad::NodeExchangeAccumulator tiled(bench.scene, rad::Band::IR,
-                                                   bench.nodes, config);
-                trace_two_batches(bench.scene, tiled, emitters);
-                const rad::NodeExchangeResult result = tiled.result();
-                REQUIRE(csr_bit_identical(result.factors, reference.factors));
-                REQUIRE(result.intra_node_total == reference.intra_node_total);
-            }
+            require_node_rows_match(bench, mode, emitters);
         }
     }
 }
@@ -313,17 +358,13 @@ TEST_CASE("radiative vulkan: node rows refuse what they cannot reproduce",
         return;
     }
     Bench bench;
-    const auto make = [&](const rad::AccumConfig& config) {
-        return rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR,
-                                            bench.nodes, config);
-    };
-    REQUIRE_THROWS_AS(
-        make(with_triangulation(rad::TriangulationMode::ConstrainedLeastSquares,
-                                false)),
-        std::invalid_argument);
-    REQUIRE_THROWS_AS(
-        make(with_triangulation(rad::TriangulationMode::RayDensity, true)),
-        std::invalid_argument);
+    require_config_refused(
+        bench,
+        with_triangulation(rad::TriangulationMode::ConstrainedLeastSquares,
+                           /*keep_full=*/false));
+    require_config_refused(
+        bench, with_triangulation(rad::TriangulationMode::RayDensity,
+                                  /*keep_full=*/true));
     const std::vector<NodeNum> short_nodes(num_faces - 1, 1);
     REQUIRE_THROWS_AS(
         rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR, short_nodes),
@@ -335,14 +376,12 @@ TEST_CASE("radiative vulkan: node rows refuse what they cannot reproduce",
     const std::vector<std::uint32_t> other = {0, 1, 2, 4};
     const std::vector<std::uint32_t> twice = {0, 1, 1, 2};
     rad::NodeExchangeAccumulator acc(bench.scene, rad::Band::IR, bench.nodes);
-    REQUIRE_THROWS_AS(bench.scene.accumulate_exchange(acc, settings, twice),
-                      std::invalid_argument);
+    require_emitters_refused(bench.scene, acc, settings, twice);
     bench.scene.accumulate_exchange(acc, settings, first);
     // The same set in another order is the same set.
     const std::vector<std::uint32_t> reordered = {3, 2, 1, 0};
     bench.scene.accumulate_exchange(acc, settings, reordered);
-    REQUIRE_THROWS_AS(bench.scene.accumulate_exchange(acc, settings, other),
-                      std::invalid_argument);
+    require_emitters_refused(bench.scene, acc, settings, other);
     // A reset accumulator takes a new set.
     acc.reset();
     bench.scene.accumulate_exchange(acc, settings, other);
@@ -366,7 +405,8 @@ TEST_CASE("radiative vulkan: one face a node gives the face rows' balances",
     }
     rad::ExchangeAccumulator face(
         bench.scene, rad::Band::IR,
-        with_triangulation(rad::TriangulationMode::RayDensity, true));
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*keep_full=*/true));
     trace_two_batches(bench.scene, face, {});
     const Summed summed = sum_to_nodes(bench.scene, face.result(), nodes);
     rad::NodeExchangeAccumulator acc(bench.scene, rad::Band::IR, nodes);
@@ -379,7 +419,7 @@ TEST_CASE("radiative vulkan: one face a node gives the face rows' balances",
             const double actual = csr_value(result.factors, row,
                                             n + static_cast<Eigen::Index>(k));
             const double expected =
-                summed.buckets[static_cast<std::size_t>(row)][k];
+                summed.buckets[static_cast<std::size_t>(row)].at(k);
             INFO("face " << row << ", virtual column " << k << ": " << actual
                          << " against " << expected);
             REQUIRE(std::abs(actual - expected) <= 1e-12 * std::abs(expected));

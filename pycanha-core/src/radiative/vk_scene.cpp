@@ -1196,8 +1196,9 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
             if (last == first) {
                 continue;
             }
-            const std::span<const std::uint32_t> block(list.data() + first,
-                                                       last - first);
+            const std::span<const std::uint32_t> block =
+                std::span<const std::uint32_t>(list).subspan(first,
+                                                             last - first);
             first = last;
             acc.clear_block_scratch();
             kernel.row_offset = row_offset;

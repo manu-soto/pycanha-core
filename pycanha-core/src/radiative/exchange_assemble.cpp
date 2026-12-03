@@ -487,20 +487,153 @@ std::uint64_t exchange_conservation_error(
     return max_error;
 }
 
+namespace {
+
+// The bucket columns of a result row: space, inactive, lost, unassigned.
+constexpr auto node_buckets =
+    static_cast<std::size_t>(num_node_virtual_columns);
+
+// The accumulated node rows in either layout: one of the two is set.
+struct NodeCells {
+    const std::span<const std::uint64_t>* dense = nullptr;
+    const std::span<const HostCountRow>* host = nullptr;
+    // A kernel row: the node columns, the faces in no node, the buckets.
+    std::size_t stride = 0;
+};
+
+// Visits row `row`'s nonzero cells in ascending column, either layout.
+template <typename Visit>
+void visit_node_row(const NodeCells& cells, std::size_t row,
+                    const Visit& visit) {
+    if (cells.dense != nullptr) {
+        const std::span<const std::uint64_t> line =
+            cells.dense->subspan(row * cells.stride, cells.stride);
+        for (std::size_t column = 0; column < cells.stride; ++column) {
+            if (line[column] != 0) {
+                visit(column, line[column]);
+            }
+        }
+        return;
+    }
+    for (const auto& [column, cell] : (*cells.host)[row]) {
+        if (cell != 0) {
+            visit(static_cast<std::size_t>(column), cell);
+        }
+    }
+}
+
+// What the merge of one output row reads, and the two vectors it writes
+// aside (one cell per row, so the rows merge in parallel).
+struct NodeMerge {
+    NodeCells cells;
+    std::size_t nodes = 0;
+    // What one fixed-point unit of a row is worth in H (m^2).
+    std::span<const double> unit;
+    std::span<const double> node_emissive_area;
+    double threshold = 0.0;
+    // The upper entries gathered from the rows below: those of target row n
+    // are [start[n], start[n + 1]) of lower_row and lower_value.
+    std::span<const std::size_t> start;
+    std::span<const std::uint32_t> lower_row;
+    std::span<const double> lower_value;
+    std::span<double> diagonal;
+    std::span<double> lost;
+};
+
+[[nodiscard]] bool keep_entry(const NodeMerge& merge, double value,
+                              std::size_t row, std::size_t column) {
+    if (value == 0.0) {
+        return false;
+    }
+    const double smaller = std::min(merge.node_emissive_area[row],
+                                    merge.node_emissive_area[column]);
+    return !(smaller > 0.0) || (std::abs(value) / smaller) > merge.threshold;
+}
+
+// Emits, from `at` on, the kept upper entries of other rows that precede
+// `column` in row `row`.
+template <typename Emit>
+void emit_lower_before(const NodeMerge& merge, std::size_t row,
+                       std::size_t column, std::size_t& at, const Emit& emit) {
+    const std::size_t end = merge.start[row + 1];
+    for (; at < end && merge.lower_row[at] < column; ++at) {
+        if (keep_entry(merge, merge.lower_value[at], row,
+                       merge.lower_row[at])) {
+            emit(merge.lower_row[at], merge.lower_value[at]);
+        }
+    }
+}
+
+// One output row in ascending column: this row's deposits on higher
+// nodes merged with the lower list gathered for it, then the buckets
+// (result columns space, inactive, lost, unassigned). `emit` receives
+// each stored (column, value); the diagonal and the lost bucket are
+// written aside.
+template <typename Emit>
+void merge_node_row(const NodeMerge& merge, std::size_t row, const Emit& emit) {
+    constexpr auto lost_bucket = static_cast<std::size_t>(lost_column_offset);
+    constexpr auto unassigned_bucket =
+        static_cast<std::size_t>(unassigned_column_offset);
+    const std::size_t nodes = merge.nodes;
+    const std::size_t unassigned = nodes;
+    const std::size_t lost_cell = unassigned + 1 + lost_bucket;
+    std::size_t at = merge.start[row];
+    const std::size_t end = merge.start[row + 1];
+    std::array<double, node_buckets> buckets{};
+    visit_node_row(
+        merge.cells, row, [&](std::size_t column, std::uint64_t cell) {
+            if (column < row) {
+                return;
+            }
+            if (column == row) {
+                merge.diagonal[row] =
+                    static_cast<double>(cell) * merge.unit[row];
+                return;
+            }
+            if (column < nodes) {
+                // Upper entries of other rows that precede this column.
+                emit_lower_before(merge, row, column, at, emit);
+                double value = static_cast<double>(cell) * merge.unit[row];
+                if (at < end && merge.lower_row[at] == column) {
+                    value += merge.lower_value[at++];
+                }
+                if (keep_entry(merge, value, row, column)) {
+                    emit(column, value);
+                }
+                return;
+            }
+            const double energy =
+                column == lost_cell
+                    ? static_cast<double>(static_cast<std::int64_t>(cell))
+                    : static_cast<double>(cell);
+            const std::size_t bucket = column == unassigned
+                                           ? unassigned_bucket
+                                           : column - unassigned - 1;
+            buckets.at(bucket) = energy * merge.unit[row];
+        });
+    for (; at < end; ++at) {
+        if (keep_entry(merge, merge.lower_value[at], row,
+                       merge.lower_row[at])) {
+            emit(merge.lower_row[at], merge.lower_value[at]);
+        }
+    }
+    merge.lost[row] = buckets[lost_bucket];
+    for (std::size_t bucket = 0; bucket < buckets.size(); ++bucket) {
+        if (buckets.at(bucket) != 0.0) {
+            emit(nodes + bucket, buckets.at(bucket));
+        }
+    }
+}
+
+}  // namespace
+
 NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
                                           const AccumConfig& config) {
     const std::size_t nodes = in.num_nodes;
     // A kernel row: the node columns, the faces in no node, the buckets.
     constexpr auto buckets_after =
         static_cast<std::size_t>(num_virtual_columns);
-    constexpr auto lost_bucket = static_cast<std::size_t>(lost_column_offset);
-    constexpr auto unassigned_bucket =
-        static_cast<std::size_t>(unassigned_column_offset);
-    constexpr auto node_buckets =
-        static_cast<std::size_t>(num_node_virtual_columns);
-    const std::size_t unassigned = nodes;
     const std::size_t stride = nodes + 1 + buckets_after;
-    const std::size_t lost_cell = unassigned + 1 + lost_bucket;
     NodeExchangeResult result;
     result.band = in.band;
     const auto result_cols = static_cast<Eigen::Index>(nodes + node_buckets);
@@ -519,24 +652,7 @@ NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
             "pycanha::radiative: the tiled cell rows do not match the node "
             "count");
     }
-    // Visits row `row`'s nonzero cells in ascending column, either layout.
-    const auto visit = [&](std::size_t row, const auto& fn) {
-        if (dense != nullptr) {
-            const std::span<const std::uint64_t> line =
-                dense->subspan(row * stride, stride);
-            for (std::size_t column = 0; column < stride; ++column) {
-                if (line[column] != 0) {
-                    fn(column, line[column]);
-                }
-            }
-            return;
-        }
-        for (const auto& [column, cell] : (*host)[row]) {
-            if (cell != 0) {
-                fn(static_cast<std::size_t>(column), cell);
-            }
-        }
-    };
+    const NodeCells cells{.dense = dense, .host = host, .stride = stride};
 
     // What one fixed-point unit of a row is worth in H (m^2).
     std::vector<double> unit(nodes);
@@ -551,11 +667,12 @@ NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
     // ascending order, so each target's list comes out sorted by m.
     std::vector<std::size_t> start(nodes + 1, 0);
     for (std::size_t row = 0; row < nodes; ++row) {
-        visit(row, [&](std::size_t column, std::uint64_t /*cell*/) {
-            if (column < row) {
-                ++start[column + 1];
-            }
-        });
+        visit_node_row(cells, row,
+                       [&](std::size_t column, std::uint64_t /*cell*/) {
+                           if (column < row) {
+                               ++start[column + 1];
+                           }
+                       });
     }
     std::partial_sum(start.begin(), start.end(), start.begin());
     std::vector<std::uint32_t> lower_row(start[nodes]);
@@ -563,108 +680,54 @@ NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
     {
         std::vector<std::size_t> next(start.begin(), start.end() - 1);
         for (std::size_t row = 0; row < nodes; ++row) {
-            visit(row, [&](std::size_t column, std::uint64_t cell) {
-                if (column < row) {
-                    const std::size_t at = next[column]++;
-                    lower_row[at] = static_cast<std::uint32_t>(row);
-                    lower_value[at] = static_cast<double>(cell) * unit[row];
-                }
-            });
+            visit_node_row(
+                cells, row, [&](std::size_t column, std::uint64_t cell) {
+                    if (column < row) {
+                        const std::size_t at = next[column]++;
+                        lower_row[at] = static_cast<std::uint32_t>(row);
+                        lower_value[at] = static_cast<double>(cell) * unit[row];
+                    }
+                });
         }
     }
 
-    const double threshold = config.sparse_threshold;
-    const auto keep = [&](double value, std::size_t row, std::size_t column) {
-        if (value == 0.0) {
-            return false;
-        }
-        const double smaller =
-            std::min(in.node_emissive_area[row], in.node_emissive_area[column]);
-        return !(smaller > 0.0) || (std::abs(value) / smaller) > threshold;
-    };
     std::vector<double> diagonal(nodes, 0.0);
     std::vector<double> lost(nodes, 0.0);
-    // One output row in ascending column: this row's deposits on higher
-    // nodes merged with the lower list gathered for it, then the buckets
-    // (result columns space, inactive, lost, unassigned). `emit` receives
-    // each stored (column, value); the diagonal and the lost bucket are
-    // written aside.
-    const auto merge_row = [&](std::size_t row, const auto& emit) {
-        std::size_t at = start[row];
-        const std::size_t end = start[row + 1];
-        std::array<double, node_buckets> buckets{};
-        visit(row, [&](std::size_t column, std::uint64_t cell) {
-            if (column < row) {
-                return;
-            }
-            if (column == row) {
-                diagonal[row] = static_cast<double>(cell) * unit[row];
-                return;
-            }
-            if (column < nodes) {
-                // Upper entries of other rows that precede this column.
-                for (; at < end && lower_row[at] < column; ++at) {
-                    if (keep(lower_value[at], row, lower_row[at])) {
-                        emit(lower_row[at], lower_value[at]);
-                    }
-                }
-                double value = static_cast<double>(cell) * unit[row];
-                if (at < end && lower_row[at] == column) {
-                    value += lower_value[at++];
-                }
-                if (keep(value, row, column)) {
-                    emit(column, value);
-                }
-                return;
-            }
-            const double energy =
-                column == lost_cell
-                    ? static_cast<double>(static_cast<std::int64_t>(cell))
-                    : static_cast<double>(cell);
-            const std::size_t bucket = column == unassigned
-                                           ? unassigned_bucket
-                                           : column - unassigned - 1;
-            buckets[bucket] = energy * unit[row];
-        });
-        for (; at < end; ++at) {
-            if (keep(lower_value[at], row, lower_row[at])) {
-                emit(lower_row[at], lower_value[at]);
-            }
-        }
-        lost[row] = buckets[lost_bucket];
-        for (std::size_t bucket = 0; bucket < buckets.size(); ++bucket) {
-            if (buckets[bucket] != 0.0) {
-                emit(nodes + bucket, buckets[bucket]);
-            }
-        }
-    };
+    const NodeMerge merge{.cells = cells,
+                          .nodes = nodes,
+                          .unit = unit,
+                          .node_emissive_area = in.node_emissive_area,
+                          .threshold = config.sparse_threshold,
+                          .start = start,
+                          .lower_row = lower_row,
+                          .lower_value = lower_value,
+                          .diagonal = diagonal,
+                          .lost = lost};
     // Written straight into the result's CSR arrays: the rows counted
     // first, then filled in place, so no per-row copy is held beside them.
     std::vector<std::size_t> counts(nodes, 0);
     parallel_for_index(nodes, threads, [&](std::size_t row) {
         std::size_t count = 0;
-        merge_row(row, [&count](std::size_t /*column*/, double /*value*/) {
-            ++count;
-        });
+        merge_node_row(
+            merge, row,
+            [&count](std::size_t /*column*/, double /*value*/) { ++count; });
         counts[row] = count;
     });
-    std::size_t total = 0;
-    for (const std::size_t count : counts) {
-        total += count;
-    }
+    const std::size_t total =
+        std::accumulate(counts.begin(), counts.end(), std::size_t{0});
     check_sparse_capacity(total);
     SparseMatrix& factors = result.factors;
     factors.resizeNonZeros(static_cast<Eigen::Index>(total));
-    SparseIndex* const outer = factors.outerIndexPtr();
-    SparseIndex* const inner = factors.innerIndexPtr();
-    double* const values = factors.valuePtr();
+    const std::span<SparseIndex> outer(factors.outerIndexPtr(), nodes + 1);
+    const std::span<SparseIndex> inner(factors.innerIndexPtr(), total);
+    const std::span<double> values(factors.valuePtr(), total);
     outer[0] = 0;
     for (std::size_t row = 0; row < nodes; ++row) {
         outer[row + 1] = outer[row] + static_cast<SparseIndex>(counts[row]);
     }
     parallel_for_index(nodes, threads, [&](std::size_t row) {
         auto at = static_cast<std::size_t>(outer[row]);
-        merge_row(row, [&](std::size_t column, double value) {
+        merge_node_row(merge, row, [&](std::size_t column, double value) {
             inner[at] = static_cast<SparseIndex>(column);
             values[at] = value;
             ++at;

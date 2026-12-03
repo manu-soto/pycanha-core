@@ -14,6 +14,7 @@
 
 #include "exchange_assemble.hpp"
 #include "pair_walk.hpp"
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/ids.hpp"
 #include "pycanha-core/radiative/aggregate.hpp"
 #include "pycanha-core/radiative/materials.hpp"
@@ -326,9 +327,10 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
         _face_column[face] = slot;
         ++node_faces[slot];
     }
-    for (const std::uint64_t count : node_faces) {
-        _max_node_faces = std::max(_max_node_faces, count);
-    }
+    const std::uint64_t most_faces =
+        node_faces.empty() ? std::uint64_t{0}
+                           : *std::ranges::max_element(node_faces);
+    _max_node_faces = std::max(_max_node_faces, most_faces);
 
     std::uint64_t buffer_rows = nodes;
     if (_config.layout == AccumLayout::Tiled) {
