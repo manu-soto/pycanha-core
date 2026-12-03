@@ -72,6 +72,7 @@ double step(double temperature, double dt) {
 
 std::vector<double> output_times(const pycanha::DenseTimeSeries& table) {
     std::vector<double> times;
+    times.reserve(static_cast<std::size_t>(table.num_timesteps()));
     for (Eigen::Index row = 0; row < table.num_timesteps(); ++row) {
         times.push_back(table.times()(row));
     }
