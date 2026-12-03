@@ -410,6 +410,9 @@ if (PYCANHA_OPTION_CLANG_TIDY)
   if (PYCANHA_OPTION_RAYTRACING AND TARGET ${LIB_NAME}_clangtidy)
     add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_vf
         pycanha_kernel_exchange pycanha_kernel_solar)
+    if (TARGET pycanha_kernel_compact)
+      add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_compact)
+    endif()
   endif()
 endif()
 
