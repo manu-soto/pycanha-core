@@ -228,13 +228,13 @@ class SceneImpl {
     // block cannot go this way (no compaction kernel, more rows than one
     // launch takes): the caller then reads
     // it back whole. The block's cells are left as they were either way.
-    // `rows` are the block's accumulator rows (absolute: the emitter faces,
+    // `block` are the block's accumulator rows (absolute: the emitter faces,
     // or in node rows the nodes), `columns` a row's real columns; the
     // accumulator takes them through absorb_compact. Defined in the .cpp,
     // which holds every use.
     template <class Accumulator>
     [[nodiscard]] bool compact_block(Accumulator& acc,
-                                     std::span<const std::uint32_t> rows,
+                                     std::span<const std::uint32_t> block,
                                      std::uint32_t row_offset,
                                      std::uint32_t columns);
     // Shared argument validation of the accumulate_* entry points; returns
