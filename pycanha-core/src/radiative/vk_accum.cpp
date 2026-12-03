@@ -363,9 +363,9 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
     }
     _nodes = aggregate_nodes(node_numbers);
     const std::uint64_t nodes = _nodes.size();
-    const std::uint64_t columns =
+    const std::uint64_t cols =
         nodes + 1 + static_cast<std::uint64_t>(num_virtual_columns);
-    if (columns > std::numeric_limits<std::uint32_t>::max()) {
+    if (cols > std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("pycanha::radiative: too many nodes");
     }
     _face_column.assign(faces, static_cast<std::uint32_t>(nodes));
@@ -425,8 +425,8 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
         buffer_rows = _config.tile_rows;
         _host_rows.resize(nodes);
     }
-    const VkDeviceSize cell_bytes = std::max<std::uint64_t>(buffer_rows, 1) *
-                                    columns * sizeof(std::uint64_t);
+    const VkDeviceSize cell_bytes =
+        std::max<std::uint64_t>(buffer_rows, 1) * cols * sizeof(std::uint64_t);
     check_storage_range(_scene, cell_bytes);
     _cells = _scene.create_buffer(cell_bytes, accum_usage,
                                   BufferMemory::DeviceLocal);
