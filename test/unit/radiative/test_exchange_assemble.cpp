@@ -311,9 +311,10 @@ TEST_CASE("radiative exchange assemble: the stored value is the weighted H",
             1.3125);
 }
 
-TEST_CASE("radiative exchange assemble: area weights leave a uniform trace "
-          "unchanged",
-          "[radiative][exchange][assemble]") {
+TEST_CASE(
+    "radiative exchange assemble: area weights leave a uniform trace "
+    "unchanged",
+    "[radiative][exchange][assemble]") {
     // Every face of make_scene emitted 1024 rays, so the mean is 1024 and the
     // weights are the same doubles: the tabulated exponent too.
     const Cells cells = make_scene();
@@ -327,9 +328,10 @@ TEST_CASE("radiative exchange assemble: area weights leave a uniform trace "
     }
 }
 
-TEST_CASE("radiative exchange assemble: area weights do not follow the "
-          "allocation",
-          "[radiative][exchange][assemble]") {
+TEST_CASE(
+    "radiative exchange assemble: area weights do not follow the "
+    "allocation",
+    "[radiative][exchange][assemble]") {
     // The same pair estimates traced twice: face 0 with four times the rays
     // of face 1, then both with the same rays. The two directions disagree
     // (as faces that touch can), so the combined value is wherever the
@@ -764,9 +766,8 @@ TEST_CASE("radiative tiled host rows: sorted merges match the map semantics",
     row.add_dense(std::span<const std::uint64_t>(second));
     const std::vector<detail::HostCountRow::value_type> expected{
         {0, 2}, {1, 6}, {3, 0}, {4, 4}, {5, 10}};
-    REQUIRE(std::vector<detail::HostCountRow::value_type>(row.begin(),
-                                                           row.end()) ==
-            expected);
+    REQUIRE(std::vector<detail::HostCountRow::value_type>(
+                row.begin(), row.end()) == expected);
     // u32 cells (the view-factor counts) and the map-like operations.
     const std::vector<std::uint32_t> counts{0, 0, 3};
     row.add_dense(std::span<const std::uint32_t>(counts));

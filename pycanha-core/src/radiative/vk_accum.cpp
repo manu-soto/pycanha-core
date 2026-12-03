@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,7 @@
 
 #include "exchange_assemble.hpp"
 #include "pair_walk.hpp"
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/ids.hpp"
 #include "pycanha-core/radiative/aggregate.hpp"
 #include "pycanha-core/radiative/materials.hpp"
@@ -94,6 +96,79 @@ void check_storage_range(const SceneImpl& scene, VkDeviceSize bytes) {
             std::to_string(range) +
             " bytes); use AccumLayout::Tiled with fewer tile_rows");
     }
+}
+
+// The absorptance group of each face as the kernel reads it (UINT32_MAX:
+// none) and the number of groups, the largest + 1.
+struct FaceGroups {
+    std::vector<std::uint32_t> groups;
+    std::uint32_t count = 0;
+};
+
+// Throws when `absorptance_groups` is not one group a face or holds a group
+// out of range.
+[[nodiscard]] FaceGroups face_groups(
+    std::span<const std::int32_t> absorptance_groups, std::size_t faces) {
+    if (absorptance_groups.size() != faces) {
+        throw std::invalid_argument(
+            "pycanha::radiative: absorptance_groups size must match the "
+            "face count");
+    }
+    FaceGroups out;
+    out.groups.assign(faces, std::numeric_limits<std::uint32_t>::max());
+    std::int32_t largest = -1;
+    for (std::size_t face = 0; face < faces; ++face) {
+        const std::int32_t group = absorptance_groups[face];
+        if (group < -1 ||
+            group >= static_cast<std::int32_t>(max_absorptance_groups)) {
+            throw std::invalid_argument(
+                "pycanha::radiative: an absorptance group is -1 (none) or "
+                "0 to " +
+                std::to_string(max_absorptance_groups - 1));
+        }
+        if (group >= 0) {
+            out.groups[face] = static_cast<std::uint32_t>(group);
+            largest = std::max(largest, group);
+        }
+    }
+    out.count = static_cast<std::uint32_t>(largest + 1);
+    return out;
+}
+
+// The smallest ray count `rays_per_face` gives a face of a node (a face
+// whose column is below `nodes`). Throws when it is not one count a face,
+// gives no face of a node any rays, or meets RayDensity without area weights.
+[[nodiscard]] std::uint64_t allocation_reference(
+    std::span<const std::uint64_t> rays_per_face,
+    std::span<const std::uint32_t> face_column, std::uint64_t nodes,
+    const TriangulationConfig& tri) {
+    if (rays_per_face.size() != face_column.size()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: rays_per_face size must match the face "
+            "count");
+    }
+    std::uint64_t reference = 0;
+    for (std::size_t face = 0; face < rays_per_face.size(); ++face) {
+        if (rays_per_face[face] > 0 && face_column[face] < nodes) {
+            reference = reference == 0
+                            ? rays_per_face[face]
+                            : std::min(reference, rays_per_face[face]);
+        }
+    }
+    if (reference == 0) {
+        throw std::invalid_argument(
+            "pycanha::radiative: rays_per_face gives no face of a node "
+            "any rays");
+    }
+    if (tri.mode == TriangulationMode::RayDensity && !tri.area_weights) {
+        // The face assembly would weigh a pair's directions by each
+        // face's own rays, which node rows cannot know while tracing.
+        throw std::invalid_argument(
+            "pycanha::radiative: rays_per_face with RayDensity needs "
+            "TriangulationConfig::area_weights (the directions weighed "
+            "by area, as node rows weigh them)");
+    }
+    return reference;
 }
 
 }  // namespace
@@ -312,28 +387,9 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
     }
     std::vector<std::uint32_t> groups;
     if (!absorptance_groups.empty()) {
-        if (absorptance_groups.size() != faces) {
-            throw std::invalid_argument(
-                "pycanha::radiative: absorptance_groups size must match the "
-                "face count");
-        }
-        groups.assign(faces, std::numeric_limits<std::uint32_t>::max());
-        std::int32_t largest = -1;
-        for (std::size_t face = 0; face < faces; ++face) {
-            const std::int32_t group = absorptance_groups[face];
-            if (group < -1 ||
-                group >= static_cast<std::int32_t>(max_absorptance_groups)) {
-                throw std::invalid_argument(
-                    "pycanha::radiative: an absorptance group is -1 (none) or "
-                    "0 to " +
-                    std::to_string(max_absorptance_groups - 1));
-            }
-            if (group >= 0) {
-                groups[face] = static_cast<std::uint32_t>(group);
-                largest = std::max(largest, group);
-            }
-        }
-        _derivative_count = static_cast<std::uint32_t>(largest + 1);
+        FaceGroups by_face = face_groups(absorptance_groups, faces);
+        _derivative_count = by_face.count;
+        groups = std::move(by_face.groups);
         if (_derivative_count > 0 && config.layout != AccumLayout::Dense) {
             throw std::invalid_argument(
                 "pycanha::radiative: absorptance derivatives need the Dense "
@@ -361,9 +417,9 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
     }
     _nodes = aggregate_nodes(node_numbers);
     const std::uint64_t nodes = _nodes.size();
-    const std::uint64_t columns =
+    const std::uint64_t cols =
         nodes + 1 + static_cast<std::uint64_t>(num_virtual_columns);
-    if (columns > std::numeric_limits<std::uint32_t>::max()) {
+    if (cols > std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("pycanha::radiative: too many nodes");
     }
     _face_column.assign(faces, static_cast<std::uint32_t>(nodes));
@@ -378,37 +434,14 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
         _face_column[face] = slot;
         ++node_faces[slot];
     }
-    for (const std::uint64_t count : node_faces) {
-        _max_node_faces = std::max(_max_node_faces, count);
-    }
+    const std::uint64_t most_faces =
+        node_faces.empty() ? std::uint64_t{0}
+                           : *std::ranges::max_element(node_faces);
+    _max_node_faces = std::max(_max_node_faces, most_faces);
     if (!rays_per_face.empty()) {
-        if (rays_per_face.size() != faces) {
-            throw std::invalid_argument(
-                "pycanha::radiative: rays_per_face size must match the face "
-                "count");
-        }
+        _allocation_ref =
+            allocation_reference(rays_per_face, _face_column, nodes, tri);
         _allocation.assign(rays_per_face.begin(), rays_per_face.end());
-        for (std::size_t face = 0; face < faces; ++face) {
-            if (_allocation[face] > 0 && _face_column[face] < nodes) {
-                _allocation_ref =
-                    _allocation_ref == 0
-                        ? _allocation[face]
-                        : std::min(_allocation_ref, _allocation[face]);
-            }
-        }
-        if (_allocation_ref == 0) {
-            throw std::invalid_argument(
-                "pycanha::radiative: rays_per_face gives no face of a node "
-                "any rays");
-        }
-        if (tri.mode == TriangulationMode::RayDensity && !tri.area_weights) {
-            // The face assembly would weigh a pair's directions by each
-            // face's own rays, which node rows cannot know while tracing.
-            throw std::invalid_argument(
-                "pycanha::radiative: rays_per_face with RayDensity needs "
-                "TriangulationConfig::area_weights (the directions weighed "
-                "by area, as node rows weigh them)");
-        }
     }
 
     std::uint64_t buffer_rows = nodes;
@@ -422,8 +455,8 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
         buffer_rows = _config.tile_rows;
         _host_rows.resize(nodes);
     }
-    const VkDeviceSize cell_bytes = std::max<std::uint64_t>(buffer_rows, 1) *
-                                    columns * sizeof(std::uint64_t);
+    const VkDeviceSize cell_bytes =
+        std::max<std::uint64_t>(buffer_rows, 1) * cols * sizeof(std::uint64_t);
     check_storage_range(_scene, cell_bytes);
     _cells = _scene.create_buffer(cell_bytes, accum_usage,
                                   BufferMemory::DeviceLocal);
@@ -607,13 +640,15 @@ void NodeExchangeAccumImpl::fix_weights() {
 void NodeExchangeAccumImpl::check_allocation(
     std::span<const std::uint32_t> emitters,
     std::uint64_t rays_per_face) const {
-    for (const std::uint32_t face : emitters) {
-        if (_allocation[face] != rays_per_face) {
-            throw std::invalid_argument(
-                "pycanha::radiative: face " + std::to_string(face) +
-                " is allocated " + std::to_string(_allocation[face]) +
-                " rays; this batch traces " + std::to_string(rays_per_face));
-        }
+    const auto other = std::ranges::find_if(
+        emitters, [this, rays_per_face](std::uint32_t face) {
+            return _allocation[face] != rays_per_face;
+        });
+    if (other != emitters.end()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: face " + std::to_string(*other) +
+            " is allocated " + std::to_string(_allocation[*other]) +
+            " rays; this batch traces " + std::to_string(rays_per_face));
     }
 }
 
@@ -778,10 +813,10 @@ SolarAccumImpl::SolarAccumImpl(SceneImpl& scene) : _scene(scene) {
     // their area bounds every cell. A planet's area here drove the
     // fixed-point scale to 1: one deposit unit per square metre, and every
     // lit face got S A whatever its angle to the sun.
-    double total_area = 0.0;
-    for (const std::uint32_t face : _scene.default_emitters()) {
-        total_area += areas[face];
-    }
+    const std::span<const std::uint32_t> emitters = _scene.default_emitters();
+    const double total_area = std::accumulate(
+        emitters.begin(), emitters.end(), 0.0,
+        [areas](double sum, std::uint32_t face) { return sum + areas[face]; });
     _area_units = std::max<std::uint64_t>(
         1, static_cast<std::uint64_t>(std::ceil(total_area)));
     reset();

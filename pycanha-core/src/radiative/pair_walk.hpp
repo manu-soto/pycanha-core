@@ -81,10 +81,8 @@ class HostCountRow {
     // wraps to 0, and a zero cell adds nothing.
     template <typename Cell>
     void add_dense(std::span<const Cell> cells) {
-        std::size_t nonzero = 0;
-        for (const Cell cell : cells) {
-            nonzero += cell != 0 ? 1U : 0U;
-        }
+        const auto nonzero = static_cast<std::size_t>(std::ranges::count_if(
+            cells, [](const Cell cell) { return cell != 0; }));
         if (nonzero == 0) {
             return;
         }
@@ -92,8 +90,9 @@ class HostCountRow {
             _entries.reserve(nonzero);
             for (std::size_t col = 0; col < cells.size(); ++col) {
                 if (cells[col] != 0) {
-                    _entries.emplace_back(static_cast<std::uint32_t>(col),
-                                          static_cast<std::uint64_t>(cells[col]));
+                    _entries.emplace_back(
+                        static_cast<std::uint32_t>(col),
+                        static_cast<std::uint64_t>(cells[col]));
                 }
             }
             return;
@@ -111,7 +110,8 @@ class HostCountRow {
             }
             if (it != _entries.end() && it->first == column) {
                 merged.emplace_back(
-                    column, it->second + static_cast<std::uint64_t>(cells[col]));
+                    column,
+                    it->second + static_cast<std::uint64_t>(cells[col]));
                 ++it;
             } else {
                 merged.emplace_back(column,
@@ -134,8 +134,9 @@ class HostCountRow {
         if (_entries.empty()) {
             _entries.reserve(count);
             for (std::size_t k = 0; k < count; ++k) {
-                _entries.emplace_back(static_cast<std::uint32_t>(entries[2 * k]),
-                                      entries[(2 * k) + 1]);
+                _entries.emplace_back(
+                    static_cast<std::uint32_t>(entries[2 * k]),
+                    entries[(2 * k) + 1]);
             }
             return;
         }
@@ -162,11 +163,10 @@ class HostCountRow {
   private:
     [[nodiscard]] std::vector<value_type>::iterator lower(
         std::uint32_t column) {
-        return std::lower_bound(
-            _entries.begin(), _entries.end(), column,
-            [](const value_type& entry, std::uint32_t c) {
-                return entry.first < c;
-            });
+        return std::lower_bound(_entries.begin(), _entries.end(), column,
+                                [](const value_type& entry, std::uint32_t c) {
+                                    return entry.first < c;
+                                });
     }
 
     std::vector<value_type> _entries;

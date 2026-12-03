@@ -5,7 +5,6 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
-#include <cmath>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -90,6 +89,12 @@ void configure(SteadyState& solver, Settings settings) {
 Eigen::VectorXd diffusive_temperatures(const Model& model) {
     return models::temperatures(model).head(
         model->nodes().get_num_diff_nodes());
+}
+
+Eigen::Index index_of(const Model& model, int number) {
+    const auto index = model->nodes().get_idx_from_node_num(number);
+    REQUIRE(index.has_value());
+    return index.value_or(-1);
 }
 
 // Central differences of the diffusive temperatures, the parameter moved by
@@ -296,7 +301,7 @@ TEST_CASE("SteadyState linear response is the jacobian of a load",
 
     // QI15 = q: one watt more on node 15 is the column of q.
     const auto nd = model->nodes().get_num_diff_nodes();
-    const auto row_15 = *model->nodes().get_idx_from_node_num(15);
+    const auto row_15 = index_of(model, 15);
     Eigen::MatrixXd heat = Eigen::MatrixXd::Zero(nd, 2);
     heat(row_15, 0) = 1.0;
     heat(row_15, 1) = -2.5;
@@ -325,12 +330,16 @@ TEST_CASE("SteadyState jacobian leaves the next solve as it was",
             1e-9);
 }
 
-TEST_CASE("SteadyState jacobian needs a converged solve and a parameter",
-          "[solver][steady][jacobian]") {
+TEST_CASE("SteadyState jacobian needs a solve", "[solver][steady][jacobian]") {
     const auto model = make_parametric_radiative_model();
     SteadyState solver(model);
     REQUIRE_THROWS_AS(solver.jacobian(), std::logic_error);
+}
 
+TEST_CASE("SteadyState jacobian needs a converged solve",
+          "[solver][steady][jacobian]") {
+    const auto model = make_parametric_radiative_model();
+    SteadyState solver(model);
     Settings settings;
     settings.max_iterations = 1;
     settings.tolerance = solve_tolerance;
@@ -343,8 +352,12 @@ TEST_CASE("SteadyState jacobian needs a converged solve and a parameter",
     REQUIRE_THROWS_AS(solver.linear_response(Eigen::MatrixXd::Zero(
                           model->nodes().get_num_diff_nodes(), 1)),
                       std::logic_error);
+}
 
-    solver.deinitialize();
+TEST_CASE("SteadyState jacobian needs a parameter",
+          "[solver][steady][jacobian]") {
+    const auto model = make_parametric_radiative_model();
+    SteadyState solver(model);
     configure(solver, {});
     solver.initialize();
     solve(solver, model, 250.0);
@@ -373,7 +386,7 @@ TEST_CASE("SteadyState jacobian and linear response take zero columns",
     model->formulas().parameters_with_derivatives().add_parameter("c");
     model->formulas().apply_formulas();
     const auto nd = model->nodes().get_num_diff_nodes();
-    const auto row_15 = *model->nodes().get_idx_from_node_num(15);
+    const auto row_15 = index_of(model, 15);
 
     for (const auto& configuration : configurations(/*radiation=*/true)) {
         INFO(configuration.name);

@@ -258,9 +258,10 @@ TEST_CASE("radiative exchange: Russian roulette is threshold-invariant",
     REQUIRE(fine.conservation_error() == 0);
 }
 
-TEST_CASE("radiative exchange: Sobol emission conserves energy and agrees "
-          "with random",
-          "[radiative][gpu][exchange][qmc]") {
+TEST_CASE(
+    "radiative exchange: Sobol emission conserves energy and agrees "
+    "with random",
+    "[radiative][gpu][exchange][qmc]") {
     if (!rad::is_available()) {
         SUCCEED("no RT-capable GPU device: skipped");
         return;
@@ -291,9 +292,9 @@ TEST_CASE("radiative exchange: Sobol emission conserves energy and agrees "
     const double tolerance = (4.0 * (random_result.stats.max_stderr +
                                      sobol_result.stats.max_stderr)) +
                              0.005;
-    REQUIRE(
-        csr_value(sobol_result.factors, 0, 2) ==
-        Catch::Approx(csr_value(random_result.factors, 0, 2)).margin(tolerance));
+    REQUIRE(csr_value(sobol_result.factors, 0, 2) ==
+            Catch::Approx(csr_value(random_result.factors, 0, 2))
+                .margin(tolerance));
     REQUIRE(random.conservation_error() == 0);
     REQUIRE(sobol.conservation_error() == 0);
 }

@@ -110,7 +110,7 @@ make_plate_under_sheets(std::span<const std::array<double, 2>> sheets) {
 // The sun along `direction` (sun -> scene) on a scene built on a Device of
 // its own.
 [[nodiscard]] rad::SolarResult trace_sun(
-    pycanha::gmm::GeometryModel& model,
+    const pycanha::gmm::GeometryModel& model,
     std::span<const std::array<float, 6>> rows, std::span<const int> pair_rows,
     const std::array<double, 3>& direction) {
     rad::Device device = rad::Device::create();
@@ -129,7 +129,7 @@ make_plate_under_sheets(std::span<const std::array<double, 2>> sheets) {
 
 // The sun straight down (-z).
 [[nodiscard]] rad::SolarResult trace_vertical_sun(
-    pycanha::gmm::GeometryModel& model,
+    const pycanha::gmm::GeometryModel& model,
     std::span<const std::array<float, 6>> rows,
     std::span<const int> pair_rows) {
     return trace_sun(model, rows, pair_rows, {0.0, 0.0, -1.0});
@@ -140,6 +140,63 @@ void require_bit_identical(const rad::SolarResult& result,
                            const rad::SolarResult& reference) {
     REQUIRE(result.direct.cwiseEqual(reference.direct).all());
     REQUIRE(result.total.cwiseEqual(reference.total).all());
+}
+
+// The scenes of the layers closer than the ray offset: 50 um between the
+// layers, a vertical sun. CHECK, not REQUIRE, so that a failure reports all
+// of them.
+constexpr double layer_height = 0.5;
+constexpr double layer_gap = 5e-5;
+constexpr double layer_margin = 1e-3 * solar_constant;
+constexpr std::array<float, 6> clear_row{1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+
+// Two clear sheets 50 um apart over a black plate. Every ray through the
+// upper sheet reaches the plate; the lower sheet is in the upper one's
+// shadow and adds no sun of its own, so the plate gets one sun, not two.
+void check_clear_sheets_apart() {
+    const std::array<std::array<double, 2>, 2> sheets{
+        {{layer_height, layer_height},
+         {layer_height + layer_gap, layer_height + layer_gap}}};
+    const auto model = make_plate_under_sheets(sheets);
+    const std::array<std::array<float, 6>, 2> rows{gray_row(1.0F), clear_row};
+    const std::array<int, 3> pair_rows{0, 1, 1};
+    const rad::SolarResult result = trace_vertical_sun(*model, rows, pair_rows);
+    CHECK(result.direct(0) == 0.0);
+    CHECK(result.total(0) ==
+          Catch::Approx(solar_constant).margin(layer_margin));
+    CHECK(result.total.sum() ==
+          Catch::Approx(solar_constant).margin(layer_margin));
+}
+
+// The same sheets meeting along the edge x = 0 and 0.5 mm apart at x = 1:
+// over the strip where they are closer than the offset (a third of the
+// plate or more) the sun must not pass twice either.
+void check_clear_sheets_meeting() {
+    const std::array<std::array<double, 2>, 2> sheets{
+        {{layer_height, layer_height},
+         {layer_height, layer_height + (10.0 * layer_gap)}}};
+    const auto model = make_plate_under_sheets(sheets);
+    const std::array<std::array<float, 6>, 2> rows{gray_row(1.0F), clear_row};
+    const std::array<int, 3> pair_rows{0, 1, 1};
+    const rad::SolarResult result = trace_vertical_sun(*model, rows, pair_rows);
+    CHECK(result.total(0) ==
+          Catch::Approx(solar_constant).margin(layer_margin));
+}
+
+// One black sheet 50 um over the black plate: the plate is in its shadow,
+// and the sheet takes the whole sun.
+void check_black_sheet_on_plate() {
+    const std::array<std::array<double, 2>, 1> sheets{{{layer_gap, layer_gap}}};
+    const auto model = make_plate_under_sheets(sheets);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(1.0F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    const rad::SolarResult result = trace_vertical_sun(*model, rows, pair_rows);
+    CHECK(result.direct(0) == 0.0);
+    CHECK(result.total(0) == 0.0);
+    CHECK(result.direct(2) ==
+          Catch::Approx(solar_constant).margin(layer_margin));
+    CHECK(result.total.sum() ==
+          Catch::Approx(solar_constant).margin(layer_margin));
 }
 
 }  // namespace
@@ -257,61 +314,11 @@ TEST_CASE("radiative solar: layers closer than the ray offset still shadow",
     }
     // Shadow rays leave a face by the ray-origin offset, 1e-4 of the scene's
     // diagonal (times |p| past 1 m): 140-225 um in these 1.4-1.5 m scenes,
-    // three times or more the 50 um between the layers below. A layer that
-    // close to a face must still shadow it. CHECK, not REQUIRE, so that a
-    // failure reports all three scenes.
-    constexpr double height = 0.5;
-    constexpr double gap = 5e-5;
-    const std::array<float, 6> black = gray_row(1.0F);
-    const std::array<float, 6> clear{1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
-    const double margin = 1e-3 * solar_constant;
-
-    // Two clear sheets 50 um apart over a black plate. Every ray through the
-    // upper sheet reaches the plate; the lower sheet is in the upper one's
-    // shadow and adds no sun of its own, so the plate gets one sun, not two.
-    {
-        const std::array<std::array<double, 2>, 2> sheets{
-            {{height, height}, {height + gap, height + gap}}};
-        auto model = make_plate_under_sheets(sheets);
-        const std::array<std::array<float, 6>, 2> rows{black, clear};
-        const std::array<int, 3> pair_rows{0, 1, 1};
-        const rad::SolarResult result =
-            trace_vertical_sun(*model, rows, pair_rows);
-        CHECK(result.direct(0) == 0.0);
-        CHECK(result.total(0) == Catch::Approx(solar_constant).margin(margin));
-        CHECK(result.total.sum() ==
-              Catch::Approx(solar_constant).margin(margin));
-    }
-
-    // The same sheets meeting along the edge x = 0 and 0.5 mm apart at x = 1:
-    // over the strip where they are closer than the offset (a third of the
-    // plate or more) the sun must not pass twice either.
-    {
-        const std::array<std::array<double, 2>, 2> sheets{
-            {{height, height}, {height, height + (10.0 * gap)}}};
-        auto model = make_plate_under_sheets(sheets);
-        const std::array<std::array<float, 6>, 2> rows{black, clear};
-        const std::array<int, 3> pair_rows{0, 1, 1};
-        const rad::SolarResult result =
-            trace_vertical_sun(*model, rows, pair_rows);
-        CHECK(result.total(0) == Catch::Approx(solar_constant).margin(margin));
-    }
-
-    // One black sheet 50 um over the black plate: the plate is in its
-    // shadow, and the sheet takes the whole sun.
-    {
-        const std::array<std::array<double, 2>, 1> sheets{{{gap, gap}}};
-        auto model = make_plate_under_sheets(sheets);
-        const std::array<std::array<float, 6>, 1> rows{black};
-        const std::array<int, 2> pair_rows{0, 0};
-        const rad::SolarResult result =
-            trace_vertical_sun(*model, rows, pair_rows);
-        CHECK(result.direct(0) == 0.0);
-        CHECK(result.total(0) == 0.0);
-        CHECK(result.direct(2) == Catch::Approx(solar_constant).margin(margin));
-        CHECK(result.total.sum() ==
-              Catch::Approx(solar_constant).margin(margin));
-    }
+    // three times or more the 50 um between the layers of the three scenes.
+    // A layer that close to a face must still shadow it.
+    check_clear_sheets_apart();
+    check_clear_sheets_meeting();
+    check_black_sheet_on_plate();
 }
 
 TEST_CASE("radiative solar: a close layer still shadows at grazing sun",
@@ -329,7 +336,7 @@ TEST_CASE("radiative solar: a close layer still shadows at grazing sun",
     constexpr double cos_sun = 2e-5;
     const double sin_sun = std::sqrt(1.0 - (cos_sun * cos_sun));
     const std::array<std::array<double, 2>, 1> sheets{{{gap, gap}}};
-    auto model = make_plate_under_sheets(sheets);
+    const auto model = make_plate_under_sheets(sheets);
     const std::array<std::array<float, 6>, 1> rows{gray_row(1.0F)};
     const std::array<int, 2> pair_rows{0, 0};
     const rad::SolarResult result =
@@ -459,7 +466,7 @@ TEST_CASE("radiative solar: Sobol spreads the first reflection as well",
                               .irradiance = solar_constant};
     // View factor between two unit squares at right angles on a common
     // edge.
-    const double sqrt2 = std::sqrt(2.0);
+    const double sqrt2 = std::numbers::sqrt2;
     const double view_factor =
         ((std::numbers::pi / 2.0) - (sqrt2 * std::atan(1.0 / sqrt2)) +
          (0.25 * std::log(0.75))) /
@@ -513,6 +520,19 @@ namespace {
     settings.sampler = sampler;
     settings.solar_source = rad::SolarSource::SunPlane;
     return settings;
+}
+
+// Two estimates of the same fluxes agree face by face, within 1 % of the
+// solar constant.
+void require_same_fluxes(const rad::SolarResult& result,
+                         const rad::SolarResult& reference) {
+    const double margin = 0.01 * solar_constant;
+    for (Eigen::Index face = 0; face < reference.total.rows(); ++face) {
+        REQUIRE(result.direct(face) ==
+                Catch::Approx(reference.direct(face)).margin(margin));
+        REQUIRE(result.total(face) ==
+                Catch::Approx(reference.total(face)).margin(margin));
+    }
 }
 
 }  // namespace
@@ -646,14 +666,7 @@ TEST_CASE("radiative solar plane: agrees with face samples, reflections too",
     rad::SolarAccumulator by_plane(plate_scene);
     plate_scene.accumulate_solar(oblique, by_plane,
                                  sun_plane_settings(1U << 21U, 23));
-    const rad::SolarResult f = by_faces.result();
-    const rad::SolarResult p = by_plane.result();
-    for (Eigen::Index face = 0; face < f.total.rows(); ++face) {
-        REQUIRE(p.direct(face) ==
-                Catch::Approx(f.direct(face)).margin(0.01 * solar_constant));
-        REQUIRE(p.total(face) ==
-                Catch::Approx(f.total(face)).margin(0.01 * solar_constant));
-    }
+    require_same_fluxes(by_plane.result(), by_faces.result());
 }
 
 TEST_CASE("radiative solar plane: determinism and additivity",
@@ -670,8 +683,8 @@ TEST_CASE("radiative solar plane: determinism and additivity",
                               make_materials(rows, pair_rows));
     const rad::SolarState sun{.direction = {0.3, -0.2, -1.0},
                               .irradiance = solar_constant};
-    for (const rad::Sampler sampler : {rad::Sampler::Random,
-                                       rad::Sampler::Sobol}) {
+    for (const rad::Sampler sampler :
+         {rad::Sampler::Random, rad::Sampler::Sobol}) {
         rad::TraceSettings settings = sun_plane_settings(1U << 18U, 19);
         settings.sampler = sampler;
         rad::SolarAccumulator first(scene);

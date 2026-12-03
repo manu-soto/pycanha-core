@@ -55,7 +55,7 @@ constexpr std::uint32_t workgroup_size_x = 64;
 // Whether an environment variable is set to "1" (std::getenv is deprecated
 // under MSVC, whose builds treat that warning as an error).
 [[nodiscard]] bool env_is_one(const char* name) {
-#if defined(_MSC_VER)
+#ifdef _MSC_VER
     char* value = nullptr;
     std::size_t length = 0;
     const bool one = _dupenv_s(&value, &length, name) == 0 &&
@@ -191,6 +191,43 @@ void validate_material_properties(const MaterialTable& materials) {
         }
     }
     return rows;
+}
+
+// Corner `corner` of `box` (bit k set: the maximum along axis k), moved by
+// the transform rows of its part.
+[[nodiscard]] Vector3D world_corner(
+    const Eigen::AlignedBox3d& box,
+    const std::array<std::array<float, 4>, 3>& rows, unsigned corner) {
+    const Vector3D local((corner & 1U) != 0U ? box.max().x() : box.min().x(),
+                         (corner & 2U) != 0U ? box.max().y() : box.min().y(),
+                         (corner & 4U) != 0U ? box.max().z() : box.min().z());
+    Vector3D world;
+    for (std::size_t r = 0; r < 3; ++r) {
+        world(static_cast<Eigen::Index>(r)) =
+            (rows.at(r).at(0) * local.x()) + (rows.at(r).at(1) * local.y()) +
+            (rows.at(r).at(2) * local.z()) + rows.at(r).at(3);
+    }
+    return world;
+}
+
+// The emitters of `list` from `first` on whose node rows lie in the block of
+// `tile_rows` rows at `row_offset`: one past the last of them, their rows
+// (ascending, each once) appended to `rows`.
+[[nodiscard]] std::size_t block_end(const NodeExchangeAccumImpl& acc,
+                                    std::span<const std::uint32_t> list,
+                                    std::size_t first, std::uint32_t row_offset,
+                                    std::uint32_t tile_rows,
+                                    std::vector<std::uint32_t>& rows) {
+    std::size_t last = first;
+    while (last < list.size() &&
+           acc.row_of(list[last]) - row_offset < tile_rows) {
+        const std::uint32_t row = acc.row_of(list[last]);
+        if (rows.empty() || rows.back() != row) {
+            rows.push_back(row);
+        }
+        ++last;
+    }
+    return last;
 }
 
 }  // namespace
@@ -1276,21 +1313,15 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
         for (std::uint32_t row_offset = 0;
              row_offset < acc.num_nodes() && first < list.size();
              row_offset += tile_rows) {
-            std::size_t last = first;
             std::vector<std::uint32_t> rows;  // the block's nodes, ascending
-            while (last < list.size() &&
-                   acc.row_of(list[last]) - row_offset < tile_rows) {
-                const std::uint32_t row = acc.row_of(list[last]);
-                if (rows.empty() || rows.back() != row) {
-                    rows.push_back(row);
-                }
-                ++last;
-            }
+            const std::size_t last =
+                block_end(acc, list, first, row_offset, tile_rows, rows);
             if (last == first) {
                 continue;
             }
-            const std::span<const std::uint32_t> block(list.data() + first,
-                                                       last - first);
+            const std::span<const std::uint32_t> block =
+                std::span<const std::uint32_t>(list).subspan(first,
+                                                             last - first);
             first = last;
             acc.clear_block_scratch();
             kernel.row_offset = row_offset;
@@ -1356,8 +1387,9 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     const double sign = d.z() >= 0.0 ? 1.0 : -1.0;
     const double a = -1.0 / (sign + d.z());
     const double b = d.x() * d.y() * a;
-    const Vector3D e1(1.0 + sign * d.x() * d.x() * a, sign * b, -sign * d.x());
-    const Vector3D e2(b, sign + d.y() * d.y() * a, -d.y());
+    const Vector3D e1(1.0 + (sign * d.x() * d.x() * a), sign * b,
+                      -sign * d.x());
+    const Vector3D e2(b, sign + (d.y() * d.y() * a), -d.y());
 
     double lo1 = std::numeric_limits<double>::infinity();
     double hi1 = -lo1;
@@ -1376,18 +1408,8 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
             continue;
         }
         const auto& rows = _instances_host[p].tf_rows;
-        for (int corner = 0; corner < 8; ++corner) {
-            const Vector3D local(
-                (corner & 1) != 0 ? box.max().x() : box.min().x(),
-                (corner & 2) != 0 ? box.max().y() : box.min().y(),
-                (corner & 4) != 0 ? box.max().z() : box.min().z());
-            Vector3D world;
-            for (std::size_t r = 0; r < 3; ++r) {
-                world(static_cast<Eigen::Index>(r)) =
-                    rows.at(r).at(0) * local.x() +
-                    rows.at(r).at(1) * local.y() +
-                    rows.at(r).at(2) * local.z() + rows.at(r).at(3);
-            }
+        for (unsigned corner = 0; corner < 8; ++corner) {
+            const Vector3D world = world_corner(box, rows, corner);
             lo1 = std::min(lo1, world.dot(e1));
             hi1 = std::max(hi1, world.dot(e1));
             lo2 = std::min(lo2, world.dot(e2));
@@ -1403,8 +1425,8 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     // float basis of the kernel and the float transforms stay inside.
     const double extent = std::max({hi1 - lo1, hi2 - lo2, hi0 - lo0, 1e-6});
     const double margin = 1e-3 * extent;
-    const double len1 = (hi1 - lo1) + 2.0 * margin;
-    const double len2 = (hi2 - lo2) + 2.0 * margin;
+    const double len1 = (hi1 - lo1) + (2.0 * margin);
+    const double len2 = (hi2 - lo2) + (2.0 * margin);
     const Vector3D origin =
         (lo1 - margin) * e1 + (lo2 - margin) * e2 + (lo0 - margin) * d;
     const double area = len1 * len2;
@@ -1606,7 +1628,8 @@ bool SceneImpl::compact_block(Accumulator& acc,
     vmaInvalidateAllocation(_device.allocator, _compact_counts_io.allocation, 0,
                             VK_WHOLE_SIZE);
     auto* io = static_cast<std::uint32_t*>(checked_mapped(_compact_counts_io));
-    const std::vector<std::uint32_t> counts(io, io + rows);
+    const std::span<const std::uint32_t> counted(io, rows);
+    const std::vector<std::uint32_t> counts(counted.begin(), counted.end());
     std::vector<std::uint32_t> first(rows);
     std::uint64_t total = 0;
     for (std::uint32_t row = 0; row < rows; ++row) {
@@ -1623,7 +1646,7 @@ bool SceneImpl::compact_block(Accumulator& acc,
     const VkDeviceSize entry_bytes = total * 2 * sizeof(std::uint64_t);
     if (_compact_entries.size < entry_bytes) {
         const VkDeviceSize grown = std::max(
-            entry_bytes, _compact_entries.size + _compact_entries.size / 2);
+            entry_bytes, _compact_entries.size + (_compact_entries.size / 2));
         destroy_buffer(_compact_entries);
         destroy_buffer(_compact_entries_rb);
         _compact_entries = create_buffer(grown, storage_and_transfer,
