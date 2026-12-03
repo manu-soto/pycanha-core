@@ -15,6 +15,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -313,12 +314,15 @@ void require_node_rows_match(Bench& bench, rad::TriangulationMode mode,
     }
 }
 
-// No node accumulator is built on the bench's nodes with `config`.
-void require_config_refused(const Bench& bench,
-                            const rad::AccumConfig& config) {
-    REQUIRE_THROWS_AS(rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR,
-                                                   bench.nodes, config),
-                      std::invalid_argument);
+// No node accumulator is built on the bench's nodes with `config`, the
+// absorptance groups and the rays per face (none of either when empty).
+void require_config_refused(const Bench& bench, const rad::AccumConfig& config,
+                            std::span<const std::int32_t> groups = {},
+                            std::span<const std::uint64_t> rays = {}) {
+    REQUIRE_THROWS_AS(
+        rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR, bench.nodes,
+                                     config, groups, rays),
+        std::invalid_argument);
 }
 
 // `acc` does not take a batch traced from `emitters`.
@@ -328,6 +332,11 @@ void require_emitters_refused(rad::RadiativeScene& scene,
                               std::span<const std::uint32_t> emitters) {
     REQUIRE_THROWS_AS(scene.accumulate_exchange(acc, settings, emitters),
                       std::invalid_argument);
+}
+
+// `acc` gives no result: part of its allocation is not traced yet.
+void require_no_result(const rad::NodeExchangeAccumulator& acc) {
+    REQUIRE_THROWS_AS(acc.result(), std::logic_error);
 }
 
 }  // namespace
@@ -348,9 +357,12 @@ TEST_CASE("radiative vulkan: node rows match the face result summed to nodes",
         rad::TriangulationMode mode;
         bool area_weights;
     };
-    for (const Mode mode : {Mode{rad::TriangulationMode::RayDensity, false},
-                            Mode{rad::TriangulationMode::RayDensity, true},
-                            Mode{rad::TriangulationMode::None, false}}) {
+    for (const Mode mode :
+         {Mode{.mode = rad::TriangulationMode::RayDensity,
+               .area_weights = false},
+          Mode{.mode = rad::TriangulationMode::RayDensity,
+               .area_weights = true},
+          Mode{.mode = rad::TriangulationMode::None, .area_weights = false}}) {
         for (const bool all_faces : {true, false}) {
             const std::span<const std::uint32_t> emitters =
                 all_faces ? std::span<const std::uint32_t>{}
@@ -492,15 +504,15 @@ constexpr float absorptance_step = 1.0F / 1024.0F;
 [[nodiscard]] rad::MaterialTable optics_materials(int shifted, float step) {
     std::array<std::array<float, 6>, 3> rows{};
     for (std::size_t m = 0; m < rows.size(); ++m) {
-        float a = optics[m][0];
-        float s = optics[m][1];
-        const float t = optics[m][2];
-        if (static_cast<int>(m) == shifted) {
+        float a = optics.at(m)[0];
+        float s = optics.at(m)[1];
+        const float t = optics.at(m)[2];
+        if (std::cmp_equal(m, shifted)) {
             const float share = s / (1.0F - a - t);
             a += step;
             s = share * (1.0F - a - t);
         }
-        rows[m] = {a, s, t, a, s, t};
+        rows.at(m) = {a, s, t, a, s, t};
     }
     std::vector<int> pair_rows(num_pairs);
     for (std::size_t index = 0; index < num_pairs; ++index) {
@@ -512,8 +524,8 @@ constexpr float absorptance_step = 1.0F / 1024.0F;
 [[nodiscard]] std::vector<std::int32_t> material_groups() {
     std::vector<std::int32_t> groups(num_faces);
     for (std::uint32_t face = 0; face < num_faces; ++face) {
-        groups[face] =
-            material_group[static_cast<std::size_t>(optics_material(face / 2))];
+        groups[face] = material_group.at(
+            static_cast<std::size_t>(optics_material(face / 2)));
     }
     return groups;
 }
@@ -530,6 +542,72 @@ constexpr float absorptance_step = 1.0F / 1024.0F;
         scene.accumulate_exchange(acc, settings, {});
     }
     return acc.result();
+}
+
+// One entry of a group's derivative against its central difference. Float
+// rounding of the deposits and shares, amplified by a / (2 step), and the
+// step's second order: both well below 1e-3 of the entry `value`.
+void require_derivative_close(double actual, double expected, double value,
+                              int group, Eigen::Index row, Eigen::Index col) {
+    const double tolerance = 2e-3 * (std::abs(expected) + std::abs(value));
+    if (std::abs(actual - expected) > tolerance) {
+        INFO("group " << group << ", node " << row << ", column " << col << ": "
+                      << actual << " against " << expected << " (entry "
+                      << value << ")");
+        REQUIRE(std::abs(actual - expected) <= tolerance);
+    }
+}
+
+// The derivative of `central` with respect to `group` against the central
+// difference of the factors traced with the group's absorptance moved up and
+// down, `span` apart: the node columns' upper triangle and the buckets.
+void require_derivative_matches(const rad::NodeExchangeResult& central,
+                                const rad::NodeExchangeResult& up,
+                                const rad::NodeExchangeResult& down, int group,
+                                double span) {
+    const Eigen::Index rows = central.factors.rows();
+    const Eigen::Index cols = central.factors.cols();
+    const rad::SparseMatrix& derivative =
+        central.absorptance_derivatives[static_cast<std::size_t>(group)];
+    REQUIRE(derivative.rows() == rows);
+    REQUIRE(derivative.cols() == cols);
+    std::size_t compared = 0;
+    double largest = 0.0;
+    for (Eigen::Index row = 0; row < rows; ++row) {
+        for (Eigen::Index col = row + 1; col < cols; ++col) {
+            const double expected = (csr_value(up.factors, row, col) -
+                                     csr_value(down.factors, row, col)) /
+                                    span;
+            const double actual = csr_value(derivative, row, col);
+            const double value = csr_value(central.factors, row, col);
+            require_derivative_close(actual, expected, value, group, row, col);
+            compared += value != 0.0 ? 1 : 0;
+            largest = std::max(largest, std::abs(expected));
+        }
+    }
+    REQUIRE(compared > 1'000);
+    REQUIRE(largest > 0.0);
+}
+
+// The derivatives of the two halves of a group add up to the whole group's,
+// entry by entry.
+void require_halves_add_up(const rad::SparseMatrix& sum,
+                           const rad::SparseMatrix& first,
+                           const rad::SparseMatrix& second, std::size_t group) {
+    REQUIRE(sum.nonZeros() > 0);
+    for (Eigen::Index row = 0; row < sum.rows(); ++row) {
+        for (Eigen::Index col = row + 1; col < sum.cols(); ++col) {
+            const double expected = csr_value(sum, row, col);
+            const double parts =
+                csr_value(first, row, col) + csr_value(second, row, col);
+            const double scale = std::abs(csr_value(first, row, col)) +
+                                 std::abs(csr_value(second, row, col)) +
+                                 std::abs(expected);
+            INFO("group " << group << ", node " << row << ", column " << col
+                          << ": " << parts << " against " << expected);
+            REQUIRE(std::abs(parts - expected) <= (1e-5 * scale) + 1e-18);
+        }
+    }
 }
 
 }  // namespace
@@ -558,10 +636,8 @@ TEST_CASE(
     REQUIRE(plain.absorptance_derivatives.empty());
     REQUIRE(csr_bit_identical(central.factors, plain.factors));
 
-    const Eigen::Index rows = central.factors.rows();
-    const Eigen::Index cols = central.factors.cols();
     for (std::size_t m = 0; m < optics.size(); ++m) {
-        const int group = material_group[m];
+        const int group = material_group.at(m);
         if (group < 0) {
             continue;
         }
@@ -575,40 +651,9 @@ TEST_CASE(
         scene.update_materials(optics_materials(-1, 0.0F));
         // The step as the float rows hold it.
         const double span =
-            static_cast<double>(optics[m][0] + absorptance_step) -
-            static_cast<double>(optics[m][0] - absorptance_step);
-
-        const rad::SparseMatrix& derivative =
-            central.absorptance_derivatives[static_cast<std::size_t>(group)];
-        REQUIRE(derivative.rows() == rows);
-        REQUIRE(derivative.cols() == cols);
-        std::size_t compared = 0;
-        double largest = 0.0;
-        for (Eigen::Index row = 0; row < rows; ++row) {
-            // The node columns' upper triangle and the buckets.
-            for (Eigen::Index col = row + 1; col < cols; ++col) {
-                const double expected = (csr_value(up.factors, row, col) -
-                                         csr_value(down.factors, row, col)) /
-                                        span;
-                const double actual = csr_value(derivative, row, col);
-                const double value = csr_value(central.factors, row, col);
-                // Float rounding of the deposits and shares, amplified by
-                // a / (2 step), and the step's second order: both well
-                // below 1e-3 of the entry.
-                const double tolerance =
-                    2e-3 * (std::abs(expected) + std::abs(value));
-                if (std::abs(actual - expected) > tolerance) {
-                    INFO("group " << group << ", node " << row << ", column "
-                                  << col << ": " << actual << " against "
-                                  << expected << " (entry " << value << ")");
-                    REQUIRE(std::abs(actual - expected) <= tolerance);
-                }
-                compared += value != 0.0 ? 1 : 0;
-                largest = std::max(largest, std::abs(expected));
-            }
-        }
-        REQUIRE(compared > 1'000);
-        REQUIRE(largest > 0.0);
+            static_cast<double>(optics.at(m)[0] + absorptance_step) -
+            static_cast<double>(optics.at(m)[0] - absorptance_step);
+        require_derivative_matches(central, up, down, group, span);
     }
 }
 
@@ -642,25 +687,10 @@ TEST_CASE("radiative vulkan: absorptance derivatives add up across groups",
             static_cast<std::size_t>(rad::max_absorptance_groups));
     REQUIRE(csr_bit_identical(by_whole.factors, by_halves.factors));
     for (std::size_t group = 0; group < 2; ++group) {
-        const rad::SparseMatrix& sum = by_whole.absorptance_derivatives[group];
-        const rad::SparseMatrix& first =
-            by_halves.absorptance_derivatives[2 * group];
-        const rad::SparseMatrix& second =
-            by_halves.absorptance_derivatives[(2 * group) + 1];
-        REQUIRE(sum.nonZeros() > 0);
-        for (Eigen::Index row = 0; row < sum.rows(); ++row) {
-            for (Eigen::Index col = row + 1; col < sum.cols(); ++col) {
-                const double expected = csr_value(sum, row, col);
-                const double parts =
-                    csr_value(first, row, col) + csr_value(second, row, col);
-                const double scale = std::abs(csr_value(first, row, col)) +
-                                     std::abs(csr_value(second, row, col)) +
-                                     std::abs(expected);
-                INFO("group " << group << ", node " << row << ", column " << col
-                              << ": " << parts << " against " << expected);
-                REQUIRE(std::abs(parts - expected) <= (1e-5 * scale) + 1e-18);
-            }
-        }
+        require_halves_add_up(
+            by_whole.absorptance_derivatives[group],
+            by_halves.absorptance_derivatives[2 * group],
+            by_halves.absorptance_derivatives[(2 * group) + 1], group);
     }
 }
 
@@ -680,16 +710,16 @@ TEST_CASE("radiative vulkan: absorptance groups refuse what they cannot trace",
     groups[0] = 0;
     REQUIRE_NOTHROW(make(groups, {}));
     const std::vector<std::int32_t> short_groups(num_faces - 1, 0);
-    REQUIRE_THROWS_AS(make(short_groups, {}), std::invalid_argument);
+    require_config_refused(bench, {}, short_groups);
     groups[1] = rad::max_absorptance_groups;
-    REQUIRE_THROWS_AS(make(groups, {}), std::invalid_argument);
+    require_config_refused(bench, {}, groups);
     groups[1] = -2;
-    REQUIRE_THROWS_AS(make(groups, {}), std::invalid_argument);
+    require_config_refused(bench, {}, groups);
     groups[1] = 1;
     rad::AccumConfig tiled;
     tiled.layout = rad::AccumLayout::Tiled;
     tiled.tile_rows = 50;
-    REQUIRE_THROWS_AS(make(groups, tiled), std::invalid_argument);
+    require_config_refused(bench, tiled, groups);
     // No face in a group: nothing to trace, any layout.
     const std::vector<std::int32_t> none(num_faces, -1);
     rad::NodeExchangeAccumulator acc = make(none, tiled);
@@ -732,7 +762,8 @@ TEST_CASE(
     // weighed by area.
     rad::ExchangeAccumulator face(
         bench.scene, rad::Band::IR,
-        with_triangulation(rad::TriangulationMode::RayDensity, true, true));
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/true, /*keep_full=*/true));
     settings.rays_per_face = high;
     bench.scene.accumulate_exchange(face, settings, many);
     settings.rays_per_face = low;
@@ -750,14 +781,16 @@ TEST_CASE(
     };
     rad::NodeExchangeAccumulator dense(
         bench.scene, rad::Band::IR, bench.nodes,
-        with_triangulation(rad::TriangulationMode::RayDensity, true, false), {},
-        rays);
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/true, /*keep_full=*/false),
+        {}, rays);
     const rad::NodeExchangeResult reference = trace(dense);
     require_matches(reference, summed);
     REQUIRE(reference.stats.rays_per_face == low);
 
     rad::AccumConfig config =
-        with_triangulation(rad::TriangulationMode::RayDensity, true, false);
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/true, /*keep_full=*/false);
     config.layout = rad::AccumLayout::Tiled;
     config.tile_rows = 7;
     rad::NodeExchangeAccumulator tiled(bench.scene, rad::Band::IR, bench.nodes,
@@ -787,7 +820,7 @@ TEST_CASE("radiative vulkan: rays per face alike give the uniform trace",
         const rad::AccumConfig config =
             with_triangulation(area_weights ? rad::TriangulationMode::RayDensity
                                             : rad::TriangulationMode::None,
-                               area_weights, false);
+                               area_weights, /*keep_full=*/false);
         rad::NodeExchangeAccumulator uniform(bench.scene, rad::Band::IR,
                                              bench.nodes, config);
         bench.scene.accumulate_exchange(uniform, settings, subset);
@@ -810,49 +843,42 @@ TEST_CASE("radiative vulkan: rays per face refuse what they cannot trace",
     }
     Bench bench;
     const rad::AccumConfig area =
-        with_triangulation(rad::TriangulationMode::RayDensity, true, false);
-    const auto make = [&](std::span<const std::uint64_t> rays,
-                          const rad::AccumConfig& config) {
-        return rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR,
-                                            bench.nodes, config, {}, rays);
-    };
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/true, /*keep_full=*/false);
     const std::vector<std::uint64_t> short_rays(num_faces - 1, 100);
-    REQUIRE_THROWS_AS(make(short_rays, area), std::invalid_argument);
+    require_config_refused(bench, area, {}, short_rays);
     const std::vector<std::uint64_t> none(num_faces, 0);
-    REQUIRE_THROWS_AS(make(none, area), std::invalid_argument);
+    require_config_refused(bench, area, {}, none);
     std::vector<std::uint64_t> rays(num_faces, 0);
     rays[0] = 100;
     rays[1] = 100;
     rays[2] = 400;
     // RayDensity weighing each face by its own rays: not node rows' weights.
-    REQUIRE_THROWS_AS(
-        make(rays, with_triangulation(rad::TriangulationMode::RayDensity, false,
-                                      false)),
-        std::invalid_argument);
+    require_config_refused(
+        bench,
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/false, /*keep_full=*/false),
+        {}, rays);
 
-    rad::NodeExchangeAccumulator acc = make(rays, area);
+    rad::NodeExchangeAccumulator acc(bench.scene, rad::Band::IR, bench.nodes,
+                                     area, {}, rays);
     rad::TraceSettings settings;
     settings.rays_per_face = 100;
     const std::vector<std::uint32_t> first = {0, 1};
     const std::vector<std::uint32_t> wrong_rays = {2};
     const std::vector<std::uint32_t> not_allocated = {3};
-    REQUIRE_THROWS_AS(
-        bench.scene.accumulate_exchange(acc, settings, wrong_rays),
-        std::invalid_argument);
-    REQUIRE_THROWS_AS(
-        bench.scene.accumulate_exchange(acc, settings, not_allocated),
-        std::invalid_argument);
+    require_emitters_refused(bench.scene, acc, settings, wrong_rays);
+    require_emitters_refused(bench.scene, acc, settings, not_allocated);
     bench.scene.accumulate_exchange(acc, settings, first);
-    REQUIRE_THROWS_AS(bench.scene.accumulate_exchange(acc, settings, first),
-                      std::invalid_argument);
+    require_emitters_refused(bench.scene, acc, settings, first);
     // Face 2 not traced yet.
-    REQUIRE_THROWS_AS(acc.result(), std::logic_error);
+    require_no_result(acc);
     settings.rays_per_face = 400;
     bench.scene.accumulate_exchange(acc, settings, wrong_rays);
     REQUIRE(acc.result().stats.rays_per_face == 100);
     // A reset accumulator traces the allocation again.
     acc.reset();
-    REQUIRE_THROWS_AS(acc.result(), std::logic_error);
+    require_no_result(acc);
     bench.scene.accumulate_exchange(acc, settings, wrong_rays);
     settings.rays_per_face = 100;
     bench.scene.accumulate_exchange(acc, settings, first);

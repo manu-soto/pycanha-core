@@ -55,7 +55,7 @@ constexpr std::uint32_t workgroup_size_x = 64;
 // Whether an environment variable is set to "1" (std::getenv is deprecated
 // under MSVC, whose builds treat that warning as an error).
 [[nodiscard]] bool env_is_one(const char* name) {
-#if defined(_MSC_VER)
+#ifdef _MSC_VER
     char* value = nullptr;
     std::size_t length = 0;
     const bool one = _dupenv_s(&value, &length, name) == 0 &&
@@ -208,6 +208,26 @@ void validate_material_properties(const MaterialTable& materials) {
             (rows.at(r).at(2) * local.z()) + rows.at(r).at(3);
     }
     return world;
+}
+
+// The emitters of `list` from `first` on whose node rows lie in the block of
+// `tile_rows` rows at `row_offset`: one past the last of them, their rows
+// (ascending, each once) appended to `rows`.
+[[nodiscard]] std::size_t block_end(const NodeExchangeAccumImpl& acc,
+                                    std::span<const std::uint32_t> list,
+                                    std::size_t first, std::uint32_t row_offset,
+                                    std::uint32_t tile_rows,
+                                    std::vector<std::uint32_t>& rows) {
+    std::size_t last = first;
+    while (last < list.size() &&
+           acc.row_of(list[last]) - row_offset < tile_rows) {
+        const std::uint32_t row = acc.row_of(list[last]);
+        if (rows.empty() || rows.back() != row) {
+            rows.push_back(row);
+        }
+        ++last;
+    }
+    return last;
 }
 
 }  // namespace
@@ -1293,16 +1313,9 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
         for (std::uint32_t row_offset = 0;
              row_offset < acc.num_nodes() && first < list.size();
              row_offset += tile_rows) {
-            std::size_t last = first;
             std::vector<std::uint32_t> rows;  // the block's nodes, ascending
-            while (last < list.size() &&
-                   acc.row_of(list[last]) - row_offset < tile_rows) {
-                const std::uint32_t row = acc.row_of(list[last]);
-                if (rows.empty() || rows.back() != row) {
-                    rows.push_back(row);
-                }
-                ++last;
-            }
+            const std::size_t last =
+                block_end(acc, list, first, row_offset, tile_rows, rows);
             if (last == first) {
                 continue;
             }

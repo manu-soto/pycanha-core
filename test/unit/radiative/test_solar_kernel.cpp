@@ -466,7 +466,7 @@ TEST_CASE("radiative solar: Sobol spreads the first reflection as well",
                               .irradiance = solar_constant};
     // View factor between two unit squares at right angles on a common
     // edge.
-    const double sqrt2 = std::sqrt(2.0);
+    const double sqrt2 = std::numbers::sqrt2;
     const double view_factor =
         ((std::numbers::pi / 2.0) - (sqrt2 * std::atan(1.0 / sqrt2)) +
          (0.25 * std::log(0.75))) /
