@@ -141,6 +141,36 @@ void require_nontrivial(const Traced& reference) {
     REQUIRE((reference.solar.total - reference.solar.direct).sum() > 0.0);
 }
 
+// Two exchange batches of `emitters` (every face when empty) in the Dense
+// layout, then in Tiled layouts of several block sizes: each Tiled result
+// must be the Dense one bit for bit and keep its energy balance.
+void require_compacted_tiled_matches_dense(
+    rad::RadiativeScene& scene, std::span<const std::uint32_t> emitters) {
+    rad::TraceSettings settings;
+    settings.rays_per_face = 500;
+    rad::ExchangeAccumulator dense(scene, rad::Band::IR);
+    settings.seed = 3;
+    scene.accumulate_exchange(dense, settings, emitters);
+    settings.seed = 4;
+    scene.accumulate_exchange(dense, settings, emitters);
+    const rad::ExchangeResult reference = dense.result();
+    REQUIRE(reference.factors.nonZeros() > 0);
+    for (const std::uint32_t block_rows : {7U, 256U, 1500U}) {
+        rad::ExchangeAccumulator tiled(
+            scene, rad::Band::IR,
+            rad::AccumConfig{.layout = rad::AccumLayout::Tiled,
+                             .tile_rows = block_rows,
+                             .sparse_threshold = 0.0,
+                             .triangulation = {}});
+        settings.seed = 3;
+        scene.accumulate_exchange(tiled, settings, emitters);
+        settings.seed = 4;
+        scene.accumulate_exchange(tiled, settings, emitters);
+        REQUIRE(csr_bit_identical(tiled.result().factors, reference.factors));
+        REQUIRE(tiled.conservation_error() == 0);
+    }
+}
+
 void require_rejected(rad::Device& device, std::uint32_t limit) {
     REQUIRE_THROWS_AS(rad::detail::lower_max_dispatch_emitters(device, limit),
                       std::invalid_argument);
@@ -204,30 +234,7 @@ TEST_CASE("radiative vulkan: compacted Tiled exchange blocks match Dense",
         const std::span<const std::uint32_t> emitters =
             all_faces ? std::span<const std::uint32_t>{}
                       : std::span<const std::uint32_t>(subset);
-        rad::TraceSettings settings;
-        settings.rays_per_face = 500;
-        rad::ExchangeAccumulator dense(scene, rad::Band::IR);
-        settings.seed = 3;
-        scene.accumulate_exchange(dense, settings, emitters);
-        settings.seed = 4;
-        scene.accumulate_exchange(dense, settings, emitters);
-        const rad::ExchangeResult reference = dense.result();
-        REQUIRE(reference.factors.nonZeros() > 0);
-        for (const std::uint32_t block_rows : {7U, 256U, 1500U}) {
-            rad::ExchangeAccumulator tiled(
-                scene, rad::Band::IR,
-                rad::AccumConfig{.layout = rad::AccumLayout::Tiled,
-                                 .tile_rows = block_rows,
-                                 .sparse_threshold = 0.0,
-                                 .triangulation = {}});
-            settings.seed = 3;
-            scene.accumulate_exchange(tiled, settings, emitters);
-            settings.seed = 4;
-            scene.accumulate_exchange(tiled, settings, emitters);
-            REQUIRE(
-                csr_bit_identical(tiled.result().factors, reference.factors));
-            REQUIRE(tiled.conservation_error() == 0);
-        }
+        require_compacted_tiled_matches_dense(scene, emitters);
     }
 }
 

@@ -1333,7 +1333,8 @@ bool SceneImpl::compact_block(ExchangeAccumImpl& acc,
     vmaInvalidateAllocation(_device.allocator, _compact_counts_io.allocation, 0,
                             VK_WHOLE_SIZE);
     auto* io = static_cast<std::uint32_t*>(checked_mapped(_compact_counts_io));
-    const std::vector<std::uint32_t> counts(io, io + rows);
+    const std::span<const std::uint32_t> counted(io, rows);
+    const std::vector<std::uint32_t> counts(counted.begin(), counted.end());
     std::vector<std::uint32_t> first(rows);
     std::uint64_t total = 0;
     for (std::uint32_t row = 0; row < rows; ++row) {
@@ -1350,7 +1351,7 @@ bool SceneImpl::compact_block(ExchangeAccumImpl& acc,
     const VkDeviceSize entry_bytes = total * 2 * sizeof(std::uint64_t);
     if (_compact_entries.size < entry_bytes) {
         const VkDeviceSize grown = std::max(
-            entry_bytes, _compact_entries.size + _compact_entries.size / 2);
+            entry_bytes, _compact_entries.size + (_compact_entries.size / 2));
         destroy_buffer(_compact_entries);
         destroy_buffer(_compact_entries_rb);
         _compact_entries = create_buffer(grown, storage_and_transfer,
