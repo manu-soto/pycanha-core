@@ -102,8 +102,10 @@ void add_change(const Entity& entity, Index column, double value,
     // a steady state.
 }
 
-ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
-                                           Index nd, Index nb) {
+// The selected derivative parameters, in their order. Each must be read by a
+// formula that reads only parameters, and by none that also reads entities.
+[[nodiscard]] std::vector<std::string> selected_parameter_names(
+    const ThermalMathematicalModel& model) {
     std::unordered_set<std::string> produced;
     // Parameter -> target of the first formula that reads it together with
     // entities. Such a formula has no derivatives, so its share of the
@@ -123,7 +125,7 @@ ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
         produced.insert(dependencies.begin(), dependencies.end());
     }
 
-    ParameterChanges changes;
+    std::vector<std::string> names;
     for (const auto& name :
          model.formulas().parameters_with_derivatives().parameter_names()) {
         if (!produced.contains(name)) {
@@ -138,13 +140,20 @@ ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
                 "' is also read by the formula of " + mixed->second +
                 ", which reads entities and has no derivatives");
         }
-        changes.names.push_back(name);
+        names.push_back(name);
     }
-    if (changes.names.empty()) {
+    if (names.empty()) {
         throw std::invalid_argument(
             "SteadyState::jacobian() requires at least one selected "
             "derivative parameter");
     }
+    return names;
+}
+
+ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
+                                           Index nd, Index nb) {
+    ParameterChanges changes;
+    changes.names = selected_parameter_names(model);
 
     const std::size_t count = changes.names.size();
     changes.conductive.assign(count, SpMatRow(nd, nd));
