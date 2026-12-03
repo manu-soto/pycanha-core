@@ -1231,8 +1231,8 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .ray_index_offset = 0,  // set per chunk below
         .batch_seed = settings.seed,
         .max_bounces = settings.max_bounces,
-        .flags = kernel.flags |
-                 (settings.robust_offset ? flag_robust_offset : 0U),
+        .flags =
+            kernel.flags | (settings.robust_offset ? flag_robust_offset : 0U),
         .num_faces = _num_faces,
         .energy_threshold = settings.energy_threshold,
         .fp_scale = kernel.fp_scale,
