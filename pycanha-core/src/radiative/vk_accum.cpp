@@ -64,8 +64,10 @@ void check_storage_range(const SceneImpl& scene, VkDeviceSize bytes) {
     if (range > 0 && bytes > range) {
         throw std::length_error(
             "pycanha::radiative: the accumulator buffer (" +
-            std::to_string(bytes) + " bytes) exceeds the device's storage "
-            "buffer range (" + std::to_string(range) +
+            std::to_string(bytes) +
+            " bytes) exceeds the device's storage "
+            "buffer range (" +
+            std::to_string(range) +
             " bytes); use AccumLayout::Tiled with fewer tile_rows");
     }
 }
