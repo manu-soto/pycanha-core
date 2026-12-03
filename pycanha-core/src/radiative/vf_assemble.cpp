@@ -314,8 +314,8 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
         .row_sums = std::span<double>(result.row_sums.data(), faces),
         .stats = row_stats,
         .full_rows = full_rows};
-    const std::vector<double> weight = weight_ratios(
-        areas, rays_per_row, config.triangulation.area_weights);
+    const std::vector<double> weight =
+        weight_ratios(areas, rays_per_row, config.triangulation.area_weights);
     const VfEmit emit(areas, ratio, weight, weighting, config.sparse_threshold,
                       rows, residual);
     const unsigned scan_threads = worker_count(tuning, faces, faces * cols);
