@@ -57,6 +57,8 @@ using pycanha::radiative::ScenePart;
 // Stacked plates, each cut by its own cube and next to an uncut panel. Every
 // third cut group goes into the group "wing", the others into the model root.
 void add_cut_plates(GeometryModel& model, int cut_groups) {
+    using pycanha::gmm::Cube;
+    using pycanha::gmm::GeometryGroupCutted;
     std::vector<std::shared_ptr<pycanha::gmm::Geometry>> wing_members;
     for (int index = 0; index < cut_groups; ++index) {
         const auto z = static_cast<double>(index);
