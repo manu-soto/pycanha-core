@@ -640,13 +640,15 @@ void NodeExchangeAccumImpl::fix_weights() {
 void NodeExchangeAccumImpl::check_allocation(
     std::span<const std::uint32_t> emitters,
     std::uint64_t rays_per_face) const {
-    for (const std::uint32_t face : emitters) {
-        if (_allocation[face] != rays_per_face) {
-            throw std::invalid_argument(
-                "pycanha::radiative: face " + std::to_string(face) +
-                " is allocated " + std::to_string(_allocation[face]) +
-                " rays; this batch traces " + std::to_string(rays_per_face));
-        }
+    const auto other = std::ranges::find_if(
+        emitters, [this, rays_per_face](std::uint32_t face) {
+            return _allocation[face] != rays_per_face;
+        });
+    if (other != emitters.end()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: face " + std::to_string(*other) +
+            " is allocated " + std::to_string(_allocation[*other]) +
+            " rays; this batch traces " + std::to_string(rays_per_face));
     }
 }
 
