@@ -683,8 +683,8 @@ TEST_CASE("radiative solar plane: determinism and additivity",
                               make_materials(rows, pair_rows));
     const rad::SolarState sun{.direction = {0.3, -0.2, -1.0},
                               .irradiance = solar_constant};
-    for (const rad::Sampler sampler : {rad::Sampler::Random,
-                                       rad::Sampler::Sobol}) {
+    for (const rad::Sampler sampler :
+         {rad::Sampler::Random, rad::Sampler::Sobol}) {
         rad::TraceSettings settings = sun_plane_settings(1U << 18U, 19);
         settings.sampler = sampler;
         rad::SolarAccumulator first(scene);
