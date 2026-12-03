@@ -436,6 +436,12 @@ if (PYCANHA_OPTION_CLANG_TIDY)
     if (TARGET pycanha_kernel_compact)
       add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_compact)
     endif()
+    # The QMC builds of the kernels (SPIR-V only) have headers of their own.
+    foreach(_kernel IN ITEMS vf exchange solar)
+      if (TARGET pycanha_kernel_${_kernel}_qmc)
+        add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel}_qmc)
+      endif()
+    endforeach()
   endif()
 endif()
 
