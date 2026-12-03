@@ -61,6 +61,38 @@ using pycanha::radiative::ScenePart;
     return ids;
 }
 
+// Stacked plates, each cut by its own cube and next to an uncut panel. Every
+// third cut group goes into the group "wing", the others into the model root.
+void add_cut_plates(GeometryModel& model, int cut_groups) {
+    std::vector<std::shared_ptr<pycanha::gmm::Geometry>> wing_members;
+    for (int index = 0; index < cut_groups; ++index) {
+        const auto z = static_cast<double>(index);
+        ThermalMesh thermal_mesh{{0.0, 0.25, 0.5, 0.75, 1.0},
+                                 {0.0, 0.25, 0.5, 0.75, 1.0}};
+        auto plate = std::make_shared<GeometryItem>(
+            "plate_" + std::to_string(index),
+            Rectangle({0.0, 0.0, z}, {1.0, 0.0, z}, {0.0, 1.0, z}),
+            std::move(thermal_mesh));
+        const double offset = 0.05 * static_cast<double>(index % 7);
+        auto cutter = std::make_shared<GeometryItem>(
+            "cutter_" + std::to_string(index),
+            Cube({0.3 + offset, 0.4, z}, {0.35, 0.3, 0.5}), ThermalMesh{});
+        auto cut = std::make_shared<GeometryGroupCutted>(
+            "cut_" + std::to_string(index),
+            std::vector<std::shared_ptr<pycanha::gmm::Geometry>>{plate},
+            std::vector<std::shared_ptr<GeometryItem>>{cutter});
+        if (index % 3 == 0) {
+            wing_members.push_back(cut);
+        } else {
+            model.add(cut);
+        }
+        model.add(make_panel(
+            "panel_" + std::to_string(index),
+            CoordinateTransformation::from_translation({2.0, 0.0, z})));
+    }
+    model.add(std::make_shared<GeometryGroup>("wing", wing_members));
+}
+
 }  // namespace
 
 TEST_CASE("mesh_parts: single part when no split", "[gmm][parts]") {
@@ -249,37 +281,9 @@ TEST_CASE("mesh_parts: cut items mesh the same as the model mesh",
     // Many cut groups, so their cuts run across workers, between uncut
     // panels, inside and outside a split group: the parts must still hold the
     // model mesh's own triangles, bit for bit, whichever worker made them.
-    using pycanha::gmm::Cube;
-    using pycanha::gmm::GeometryGroupCutted;
     constexpr int cut_groups = 24;
     GeometryModel model("scene");
-    std::vector<std::shared_ptr<pycanha::gmm::Geometry>> wing_members;
-    for (int index = 0; index < cut_groups; ++index) {
-        const double z = static_cast<double>(index);
-        ThermalMesh thermal_mesh{{0.0, 0.25, 0.5, 0.75, 1.0},
-                                 {0.0, 0.25, 0.5, 0.75, 1.0}};
-        auto plate = std::make_shared<GeometryItem>(
-            "plate_" + std::to_string(index),
-            Rectangle({0.0, 0.0, z}, {1.0, 0.0, z}, {0.0, 1.0, z}),
-            std::move(thermal_mesh));
-        const double offset = 0.05 * static_cast<double>(index % 7);
-        auto cutter = std::make_shared<GeometryItem>(
-            "cutter_" + std::to_string(index),
-            Cube({0.3 + offset, 0.4, z}, {0.35, 0.3, 0.5}), ThermalMesh{});
-        auto cut = std::make_shared<GeometryGroupCutted>(
-            "cut_" + std::to_string(index),
-            std::vector<std::shared_ptr<pycanha::gmm::Geometry>>{plate},
-            std::vector<std::shared_ptr<GeometryItem>>{cutter});
-        if (index % 3 == 0) {
-            wing_members.push_back(cut);
-        } else {
-            model.add(cut);
-        }
-        model.add(make_panel(
-            "panel_" + std::to_string(index),
-            CoordinateTransformation::from_translation({2.0, 0.0, z})));
-    }
-    model.add(std::make_shared<GeometryGroup>("wing", wing_members));
+    add_cut_plates(model, cut_groups);
 
     const TriMeshF& full = model.mesh();
     const auto parts = model.mesh_parts();
