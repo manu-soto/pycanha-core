@@ -122,9 +122,12 @@ TEST_CASE("Formulas call tables and refuse unknown functions",
 
     REQUIRE(formulas.create_formula(target, "kappa(T1)")->get_value() ==
             Catch::Approx(1.5));
+    // Two arguments: the mean between them, here the value at T1.
+    REQUIRE(formulas.create_formula(target, "kappa(T1, T1)")->get_value() ==
+            Catch::Approx(1.5));
     REQUIRE_THROWS_AS(formulas.create_formula(target, "kappa"),
                       std::invalid_argument);
-    REQUIRE_THROWS_AS(formulas.create_formula(target, "kappa(T1, T1)"),
+    REQUIRE_THROWS_AS(formulas.create_formula(target, "kappa(T1, T1, T1)"),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(formulas.create_formula(target, "unknown(T1)"),
                       std::invalid_argument);

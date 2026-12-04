@@ -324,8 +324,19 @@ class Solver {
     /// boundary nodes).
     [[nodiscard]] bool has_radiation() const noexcept;
 
+    /// When active formulas that read node temperatures set couplings or
+    /// capacities, which therefore follow the temperatures during a solve:
+    /// how many, naming one; else empty.
+    [[nodiscard]] std::string following_formulas() const;
+    /// Throws std::invalid_argument with following_formulas(), which
+    /// fixed_couplings = true cannot follow.
+    void refuse_following_formulas() const;
+
   private:
     void prepare_formulas_for_execution();
+    /// Warns, by name, about the targets of generated formulas set by hand
+    /// since those formulas last wrote them: the formulas overwrite them.
+    void warn_overwritten_targets();
     void release_formulas_after_execution() noexcept;
     void report_table_ranges();
     void record_nonconverged(int step, double time, int iterations);

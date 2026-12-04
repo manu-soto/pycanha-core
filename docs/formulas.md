@@ -48,7 +48,7 @@ Expressions accept numbers, parameters, entities, table calls and these operatio
 - `sin`, `cos`, `tan`, `cot`, `sec`, `csc`, their inverses (`asin`, ..., `acsc`), the hyperbolic functions and their inverses;
 - the constants `pi` and `E`.
 
-Every other symbol must be a parameter or an entity of the model, and every other call `name(argument)` must call a table (see below). An unknown function, a table call without exactly one argument, or a table named without a call is refused when the formula is added.
+Every other symbol must be a parameter or an entity of the model, and every other call must call a table (see below), `name(argument)` or `name(from, to)`. An unknown function, a table call with another number of arguments, or a table named without a call is refused when the formula is added.
 
 Expressions are lowered to a short sequence of evaluator operations. Integer powers up to 64 are computed by multiplication and `x**1` costs nothing. Functions without an operation of their own (`gamma`, `erf`, `loggamma`, ...) are evaluated by SymEngine's double evaluator; a table call inside such a function is refused.
 
@@ -109,6 +109,14 @@ tm.formulas().add_formula("GL(1,2)", "2.5e-3 * k_al((T1 + T2) / 2)");
 - `set_table_values(name, y)` and `set_table_x(name, x)` overwrite the values in place: the size stays and `x` must stay strictly increasing. They change no structure, so a callback may edit a table during a solve and the next lookup reads the new values.
 - Removing a table that formulas call is allowed. The next validation names those formulas, as for a removed node.
 
+**The mean between two arguments.** Called with two arguments, `name(from, to)` is the mean of the table between them: its integral from `from` to `to` divided by `to - from`, in either order, and `name(from)` when both are equal. The integral is exact, summed over the segments between the two arguments, for every interpolation and extrapolation: outside the range it integrates what the table gives there (`Constant` records the outer argument, `Throw` throws, `Periodic` counts whole periods).
+
+A conductor of conductivity k(T) between two nodes carries, in steady one-dimensional flow, `G0 * k(T1, T2) * (T1 - T2)` exactly, where G0 is its conductance per unit conductivity (the Kirchhoff transform: the flow is G0 times the integral of k between the two temperatures). `G0 * k((T1 + T2) / 2)` is the usual approximation; with linear interpolation both agree while T1 and T2 lie in one segment of the table, and differ by at most |change of slope| · |T1 - T2| / 8 for each breakpoint between them. The mean searches the table once, as a value does, then adds one step per breakpoint between the two arguments.
+
+```cpp
+tm.formulas().add_formula("GL(1,2)", "2.5e-3 * k_al(T1, T2)");   // exact in steady 1-D flow
+```
+
 **Tables evaluated at a parameter.** `add_table(name, data, "time")` looks the table up at the parameter `time` once per callback and publishes the value as a parameter with the table's name. Formulas then read `name` as a parameter: one lookup per callback however many formulas read it, and those formulas keep their derivatives. The same table can still be called with another argument, e.g. `name(time - 60)`. Any parameter that stores a double can serve as the argument.
 
 **Generated tables.** A generator writes its tables with `add_generated_table(origin, name, data)`. A `user` table with that name stays and the call logs a WARN (`kept_user`). A generated table of any origin has its data and origin replaced (`overwritten`), with a WARN when the origin differs. Tables are never removed by a regeneration.
@@ -130,7 +138,17 @@ Sensitivity solves (`JacobianPropagation`) use the derivatives of the `Parameter
 
 `JacobianPropagation::initialize()` refuses a parameter in `parameters_with_derivatives()` that is read by no `Parameters` formula, or that is also read by an `Entities` formula (e.g. `QI1 = k*T1` with `k` selected): an `Entities` formula has no derivatives, so its share of the sensitivity would be missing. The message names the parameter and the target of the formula. Callable formulas list no dependencies and are not checked.
 
+## Formulas of the temperatures and the solvers
+
+A formula that reads node temperatures and sets a coupling or a capacity makes it follow the temperatures during a solve (one that reads only parameters, constants or other couplings does not). While the formulas are `active`:
+
+- `fixed_couplings = true`, the promise that couplings and capacities stay as they are during the solve, is refused at `initialize()` and at the start of `solve()`, naming one such formula;
+- `JacobianPropagation` warns at `initialize()`, naming one: the model solves as before, but the sensitivities do not include how those couplings and capacities change with the temperatures (a retracer, which changes couplings the same way, is refused);
+- a transient with such a capacity and `capacity_scheme = AVERAGE_RATE` (the default) warns at `initialize()`, naming one: averaging the rates dT/dt = Q / C over a step does not keep the energy when C changes, and stores Q·dt·(1 + (C1 − C0)² / (4 C0 C1)) in a step of a lumped node. `AVERAGE_CAPACITY` keeps it exactly while C is linear in T over the step.
+
 A table call is differentiated through the table's slope. For `Linear` interpolation that is the slope of the segment that holds the argument, and of the segment above it at a breakpoint, so a derivative jumps where the argument crosses a breakpoint. The stepped interpolations and `Constant` extrapolation have a slope of zero. A `Periodic` table takes the slope at the wrapped argument, so its last point has the slope of the first segment.
+
+The mean `name(from, to)` has the derivative `(name(from, to) - name(from)) / (to - from)` with respect to `from`, and the same with the arguments swapped with respect to `to`; when both are equal, half the slope at that point for each.
 
 ## Callable formulas
 
@@ -165,6 +183,8 @@ A formula added one at a time is always a `user` formula, also when it is a copy
 - an expression that is refused is skipped (`failed`, with the message), and a formula already on the target stays.
 
 One WARN per call sums up the collisions and failures, with the first few targets; DEBUG lists each one. A generator that writes its formulas again first removes all of its own with `remove_formulas(origin)`, so formulas it no longer produces are gone. `add_formula` still throws on a target that has a formula: remove it first.
+
+A value written by hand (`set_C`, a coupling value) on the target of a generated formula is overwritten by that formula's next apply. A solve says so when it starts: one WARN, also in the report's `warnings`, counts the targets whose value changed since their values were last recorded and names the first few. To keep such a value, remove the formula or replace it with a user formula. `record_generated_targets()` and `generated_targets_changed()` do the bookkeeping: a solve checks when it starts and records when it ends, and a generator records once it has written the targets of its formulas. Nothing is checked for a formula added since the last record, while the formulas are not `active`, or once an `apply_formulas()` ran after the record.
 
 A removed formula of a template leaves a hole that costs one byte until more than half of the formulas stored with it are removed; the next compile then packs them. Adding a formula back on that target makes a new formula at the end of the list.
 

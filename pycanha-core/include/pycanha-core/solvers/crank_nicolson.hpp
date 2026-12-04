@@ -80,6 +80,10 @@ class CrankNicolson : public Solver {
     void compute_output_schedule();
     // Creates the output model in the thermal data.
     void create_output_model();
+    // At initialize(): warns, naming one, when capacities are formulas of
+    // the node temperatures and capacity_scheme = AVERAGE_RATE, which does
+    // not keep their energy.
+    virtual void warn_about_formulas();
     // Bytes of the output model the settings ask for.
     [[nodiscard]] std::int64_t output_bytes() const;
     void save_output_data();

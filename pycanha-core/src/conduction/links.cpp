@@ -1,5 +1,6 @@
 #include "pycanha-core/conduction/links.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <optional>
@@ -21,8 +22,12 @@ namespace {
 
 // Conductivity-thickness product of one side: the only material quantity an
 // in-plane conductance depends on. Zero means "this sheet does not conduct".
+// The thickness alone for a sheet whose conductivity follows a table: its
+// links are then per unit conductivity, and the build multiplies them by the
+// table.
 [[nodiscard]] double side_conductance_thickness(
-    const gmm::ThermalMesh& thermal_mesh, unsigned side) {
+    const gmm::ThermalMesh& thermal_mesh, unsigned side,
+    const TmmBuildOptions& options) {
     if (!thermal_mesh.is_conductive_active(side)) {
         return 0.0;
     }
@@ -33,6 +38,10 @@ namespace {
     }
     const double thickness = side == 1U ? thermal_mesh.get_side1_thick()
                                         : thermal_mesh.get_side2_thick();
+    if ((options.bulk_tables == BulkTables::FORMULAS) &&
+        !material->conductivity_table().empty()) {
+        return std::max(thickness, 0.0);
+    }
     const double conductivity = material->get_conductivity();
     if (thickness <= 0.0 || conductivity <= 0.0) {
         return 0.0;
@@ -280,7 +289,7 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
 
     for (const unsigned side : {1U, 2U}) {
         const double conductance_thickness =
-            side_conductance_thickness(thermal_mesh, side);
+            side_conductance_thickness(thermal_mesh, side, options);
         if (conductance_thickness <= 0.0) {
             continue;
         }
