@@ -23,9 +23,19 @@ struct MemoryEstimate {
     std::uint64_t gpu_bytes_scene = 0;
     // One readback block for the configured layout.
     std::uint64_t host_bytes_block = 0;
+    // Escape-direction tally (EscapeTallyConfig; zero without one): its
+    // device cells, rows x resolution^2 x 8 B with the layout's rows (the
+    // faces Dense, tile_rows Tiled); the host-visible staging buffer of one
+    // read of them, as large, held only while a result (Dense) or a block
+    // (Tiled) is read; and Tiled, at most, the host rows (one dense row of
+    // resolution^2 x 8 B for each face something escapes from).
+    std::uint64_t gpu_bytes_escape = 0;
+    std::uint64_t host_bytes_escape_readback = 0;
+    std::uint64_t host_bytes_escape_rows = 0;
 };
 
-[[nodiscard]] MemoryEstimate estimate_memory(const RadiativeScene& scene,
-                                             const AccumConfig& config = {});
+[[nodiscard]] MemoryEstimate estimate_memory(
+    const RadiativeScene& scene, const AccumConfig& config = {},
+    const EscapeTallyConfig& escape = {});
 
 }  // namespace pycanha::radiative

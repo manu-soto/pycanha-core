@@ -83,7 +83,8 @@ class VfAccumImpl {
 
 class ExchangeAccumImpl {
   public:
-    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config);
+    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config,
+                      const EscapeTallyConfig& escape);
     ~ExchangeAccumImpl();
     ExchangeAccumImpl(const ExchangeAccumImpl&) = delete;
     ExchangeAccumImpl& operator=(const ExchangeAccumImpl&) = delete;
@@ -101,6 +102,14 @@ class ExchangeAccumImpl {
         return _config.tile_rows;
     }
     [[nodiscard]] VkBuffer buffer() const noexcept { return _cells.buffer; }
+    // Escape-direction tally: cells per side of its grid (0 = no tally) and
+    // its device cells, rows * resolution^2 u64 in the matrix's row layout.
+    [[nodiscard]] std::uint32_t escape_resolution() const noexcept {
+        return _escape_resolution;
+    }
+    [[nodiscard]] VkBuffer escape_buffer() const noexcept {
+        return _escape.buffer;
+    }
     // Fixes the fixed-point scale on the first batch (a power of two with
     // headroom for follow-up batches) and guards the cumulative ray budget
     // against cell overflow. Returns the scale for the push constants.
@@ -111,6 +120,11 @@ class ExchangeAccumImpl {
     // maps (block-relative row = face - row_offset).
     void absorb_block(std::span<const std::uint32_t> block_emitters,
                       std::uint32_t row_offset);
+    // Tiled only, after absorb_block: the same for the escape tally's rows
+    // (nothing without a tally). Kept apart so that a block the matrix
+    // reads some other way still drains its tally.
+    void absorb_escape(std::span<const std::uint32_t> block_emitters,
+                       std::uint32_t row_offset);
     void record_batch(std::span<const std::uint32_t> emitters,
                       std::uint64_t rays_per_face);
     [[nodiscard]] SceneImpl& scene() const noexcept { return _scene; }
@@ -120,6 +134,15 @@ class ExchangeAccumImpl {
     // readable on the host first. The assembly itself is backend-agnostic
     // and lives in exchange_assemble.
     [[nodiscard]] ExchangeCellSource cells() const;
+    // Calls use(EscapeCellSource) on the escape tally's cells and returns
+    // what it returns: Dense reads them back through a staging buffer that
+    // lives only for the call.
+    template <typename Use>
+    auto with_escape_cells(const Use& use) const;
+    [[nodiscard]] std::size_t escape_bins() const noexcept {
+        return static_cast<std::size_t>(_escape_resolution) *
+               _escape_resolution;
+    }
 
     SceneImpl& _scene;
     Band _band;
@@ -128,6 +151,11 @@ class ExchangeAccumImpl {
     GpuBuffer _readback;  // host-visible mirror of _cells, filled per read
     // Tiled layout: host-side accumulation (Dense reads the GPU buffer).
     std::vector<HostCountRow> _host_rows;
+    // The escape tally, empty without one: its device cells, and Tiled, one
+    // host row per face, empty until the face has an escape, then dense.
+    std::uint32_t _escape_resolution = 0;
+    GpuBuffer _escape;
+    std::vector<std::vector<std::uint64_t>> _escape_host_rows;
     std::vector<std::uint64_t> _rays_per_row;
     // Power of two chosen on the first batch; 0 = not chosen yet. Kept as
     // double for exact integer arithmetic on the host (f32 in the shader).

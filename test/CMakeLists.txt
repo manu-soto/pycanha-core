@@ -53,6 +53,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_cross_backend_bitdiff.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_device.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_direction_grid.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_escape_tally.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_exchange_assemble.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_exchange_kernels.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_exchange_specular.cpp"
@@ -138,10 +139,12 @@ endif()
 
 # Likewise the Vulkan backend has a per-launch emitter limit (the dispatch's
 # Y workgroup count) that Metal grids do not, and its test reaches the limit
-# through a hook only the Vulkan backend defines.
+# through a hook only the Vulkan backend defines; and only it traces the
+# escape-direction tally (Metal refuses one: test_escape_tally.cpp).
 if(PYCANHA_OPTION_RAYTRACING AND NOT APPLE)
   list(APPEND UNIT_TEST_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_vk_dispatch_batching.cpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_vk_dispatch_batching.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_vk_escape_tally.cpp")
 endif()
 
 set(TEST_SOURCES

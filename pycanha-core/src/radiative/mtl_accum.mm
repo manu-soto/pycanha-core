@@ -126,8 +126,13 @@ VfResult VfAccumImpl::build_result() const {
     return result;
 }
 
-ExchangeAccumImpl::ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config)
+ExchangeAccumImpl::ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config,
+                                     const EscapeTallyConfig& escape)
     : _scene(scene), _band(band), _config(config) {
+    if (escape.resolution != 0) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the escape-direction tally is traced on Vulkan only so far");
+    }
     const std::uint64_t faces = _scene.num_faces();
     std::uint64_t buffer_rows = faces;
     if (_config.layout == AccumLayout::Tiled) {
