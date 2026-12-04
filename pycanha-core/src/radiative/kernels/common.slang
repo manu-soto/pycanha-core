@@ -52,7 +52,10 @@ public struct Push {
     public float plane_len1;
     public float plane_len2;
     public float plane_area;
-    public float _pad1;
+    // Exchange kernel built with the escape tally only: cells per side of
+    // the tally's direction grid (exchange.slang). The Metal host mirror
+    // still calls this word padding and writes zero, the same bytes.
+    public uint escape_resolution;
     public float _pad2;
 };
 

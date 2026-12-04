@@ -295,6 +295,23 @@ if(PYCANHA_OPTION_RAYTRACING)
             )
             add_dependencies(${LIB_NAME} pycanha_kernel_${_kernel}_qmc)
         endforeach()
+        # The exchange kernel once more with the escape-direction tally, for
+        # each sampler: a trace without the tally keeps running the kernels
+        # above, unchanged. The Metal backend refuses a tally.
+        pycanha_add_slang_kernel(exchange_escape
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/exchange.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_ESCAPE_TALLY
+            TARGET spirv
+        )
+        pycanha_add_slang_kernel(exchange_escape_qmc
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/exchange.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_QMC PYCANHA_ESCAPE_TALLY
+            TARGET spirv
+        )
+        add_dependencies(${LIB_NAME} pycanha_kernel_exchange_escape
+            pycanha_kernel_exchange_escape_qmc)
     endif()
     if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
         # Tiled exchange blocks compacted on the device before the readback
@@ -440,15 +457,21 @@ if (PYCANHA_OPTION_CLANG_TIDY)
   if (PYCANHA_OPTION_RAYTRACING AND TARGET ${LIB_NAME}_clangtidy)
     add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_vf
         pycanha_kernel_exchange pycanha_kernel_solar)
-    # The QMC builds of the kernels (SPIR-V only) have headers of their own.
+    if (TARGET pycanha_kernel_compact)
+      add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_compact)
+    endif()
+    # The QMC builds of the kernels (SPIR-V only) have headers of their own,
+    # and so have the escape-tally builds of the exchange kernel.
     foreach(_kernel IN ITEMS vf exchange solar)
       if (TARGET pycanha_kernel_${_kernel}_qmc)
         add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel}_qmc)
       endif()
     endforeach()
-    if (TARGET pycanha_kernel_compact)
-      add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_compact)
-    endif()
+    foreach(_kernel IN ITEMS exchange_escape exchange_escape_qmc)
+      if (TARGET pycanha_kernel_${_kernel})
+        add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel})
+      endif()
+    endforeach()
   endif()
 endif()
 

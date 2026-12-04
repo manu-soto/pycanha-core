@@ -18,6 +18,7 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/ids.hpp"
 #include "pycanha-core/radiative/aggregate.hpp"
+#include "pycanha-core/radiative/direction_grid.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/scene.hpp"
@@ -94,6 +95,93 @@ void check_storage_range(const SceneImpl& scene, VkDeviceSize bytes) {
             "buffer range (" +
             std::to_string(range) +
             " bytes); use AccumLayout::Tiled with fewer tile_rows");
+    }
+}
+
+// Cells of an escape-direction tally over `rows` accumulator rows (0 without
+// a tally), checked before anything is allocated: no planet part, the
+// resolution, the kernel's 32-bit cell index (row * bins + bin) and the
+// storage range.
+[[nodiscard]] std::uint64_t tally_cell_count(const SceneImpl& scene,
+                                             std::uint64_t rows,
+                                             std::uint32_t resolution) {
+    if (resolution == 0) {
+        return 0;
+    }
+    if (scene.has_planet()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: an escape tally on a scene with a planet "
+            "part: the planet absorbs the escapes toward it, so its loads "
+            "would be counted twice; tally the spacecraft alone");
+    }
+    const std::uint64_t cells =
+        std::max<std::uint64_t>(rows, 1) * DirectionGrid(resolution).num_bins();
+    if (cells > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the escape tally needs more cells than a "
+            "32-bit index reaches; use the Tiled layout (fewer tile_rows) or "
+            "a coarser grid");
+    }
+    check_storage_range(scene, cells * sizeof(std::uint64_t));
+    return cells;
+}
+
+// A host-visible copy of a device buffer that exists only while it is read.
+// The escape tally's cells are read once per result (Dense) or per block
+// (Tiled), so no mirror of them is held between reads.
+class ScopedReadback {
+  public:
+    ScopedReadback(SceneImpl& scene, const GpuBuffer& source)
+        : _scene(scene),
+          _staging(scene.create_buffer(source.size, readback_usage,
+                                       BufferMemory::HostReadback)) {
+        try {
+            _scene.read_back(source, _staging);
+        } catch (...) {
+            _scene.destroy_buffer(_staging);
+            throw;
+        }
+    }
+    ~ScopedReadback() { _scene.destroy_buffer(_staging); }
+    ScopedReadback(const ScopedReadback&) = delete;
+    ScopedReadback& operator=(const ScopedReadback&) = delete;
+    ScopedReadback(ScopedReadback&&) = delete;
+    ScopedReadback& operator=(ScopedReadback&&) = delete;
+
+    // The first `count` u64 cells.
+    [[nodiscard]] std::span<const std::uint64_t> cells(
+        std::size_t count) const {
+        return {static_cast<const std::uint64_t*>(checked_mapped(_staging)),
+                count};
+    }
+
+  private:
+    SceneImpl& _scene;
+    GpuBuffer _staging;
+};
+
+// Adds a block's tally rows into the host rows, a dense row allocated the
+// first time its row has an escape (a sky-facing row fills about half its
+// cells, where a sparse row would cost twice the 8 bytes of a cell). Rows
+// are faces, or nodes in node rows.
+void merge_escape_rows(std::span<const std::uint64_t> scratch, std::size_t bins,
+                       std::span<const std::uint32_t> rows,
+                       std::uint32_t row_offset,
+                       std::span<std::vector<std::uint64_t>> host_rows) {
+    for (const std::uint32_t row : rows) {
+        const std::span<const std::uint64_t> line = scratch.subspan(
+            static_cast<std::size_t>(row - row_offset) * bins, bins);
+        if (std::ranges::all_of(
+                line, [](const std::uint64_t cell) { return cell == 0; })) {
+            continue;
+        }
+        std::vector<std::uint64_t>& host = host_rows[row];
+        if (host.empty()) {
+            host.assign(bins, 0);
+        }
+        for (std::size_t bin = 0; bin < bins; ++bin) {
+            host[bin] += line[bin];
+        }
     }
 }
 
@@ -182,8 +270,12 @@ VfResult VfAccumImpl::build_result() const {
 }
 
 ExchangeAccumImpl::ExchangeAccumImpl(SceneImpl& scene, Band band,
-                                     const AccumConfig& config)
-    : _scene(scene), _band(band), _config(config) {
+                                     const AccumConfig& config,
+                                     const EscapeTallyConfig& escape)
+    : _scene(scene),
+      _band(band),
+      _config(config),
+      _escape_resolution(escape.resolution) {
     const std::uint64_t faces = _scene.num_faces();
     std::uint64_t buffer_rows = faces;
     if (_config.layout == AccumLayout::Tiled) {
@@ -199,17 +291,38 @@ ExchangeAccumImpl::ExchangeAccumImpl(SceneImpl& scene, Band band,
     const VkDeviceSize cell_bytes =
         buffer_rows * matrix_columns(faces) * sizeof(std::uint64_t);
     check_storage_range(_scene, cell_bytes);
-    _cells = _scene.create_buffer(cell_bytes, accum_usage,
-                                  BufferMemory::DeviceLocal);
-    _readback = _scene.create_buffer(cell_bytes, readback_usage,
-                                     BufferMemory::HostReadback);
-    _rays_per_row.assign(faces, 0);
-    reset();
+    // The tally's arguments are checked before the first buffer exists.
+    const VkDeviceSize escape_bytes =
+        tally_cell_count(_scene, buffer_rows, _escape_resolution) *
+        sizeof(std::uint64_t);
+    if (escape_bytes != 0 && _config.layout == AccumLayout::Tiled) {
+        _escape_host_rows.resize(faces);
+    }
+    // A throw from a constructor never reaches the destructor, so whatever
+    // was allocated before it is freed here.
+    try {
+        _cells = _scene.create_buffer(cell_bytes, accum_usage,
+                                      BufferMemory::DeviceLocal);
+        _readback = _scene.create_buffer(cell_bytes, readback_usage,
+                                         BufferMemory::HostReadback);
+        if (escape_bytes != 0) {
+            _escape = _scene.create_buffer(escape_bytes, accum_usage,
+                                           BufferMemory::DeviceLocal);
+        }
+        _rays_per_row.assign(faces, 0);
+        reset();
+    } catch (...) {
+        _scene.destroy_buffer(_escape);
+        _scene.destroy_buffer(_readback);
+        _scene.destroy_buffer(_cells);
+        throw;
+    }
 }
 
 ExchangeAccumImpl::~ExchangeAccumImpl() {
     _scene.destroy_buffer(_cells);
     _scene.destroy_buffer(_readback);
+    _scene.destroy_buffer(_escape);
 }
 
 void ExchangeAccumImpl::reset() {
@@ -217,13 +330,33 @@ void ExchangeAccumImpl::reset() {
     for (auto& row : _host_rows) {
         row.clear();
     }
+    for (auto& row : _escape_host_rows) {
+        std::vector<std::uint64_t>().swap(row);
+    }
     std::ranges::fill(_rays_per_row, 0);
     _fp_scale = 0.0;
     _rays_per_face = 0;
     _total_rays = 0;
 }
 
-void ExchangeAccumImpl::clear_block_scratch() { _scene.clear_buffer(_cells); }
+void ExchangeAccumImpl::clear_block_scratch() {
+    _scene.clear_buffer(_cells);
+    if (_escape_resolution != 0) {
+        _scene.clear_buffer(_escape);
+    }
+}
+
+void ExchangeAccumImpl::absorb_escape(
+    std::span<const std::uint32_t> block_emitters, std::uint32_t row_offset) {
+    if (_escape_resolution == 0) {
+        return;
+    }
+    const ScopedReadback staging(_scene, _escape);
+    merge_escape_rows(
+        staging.cells(static_cast<std::size_t>(_config.tile_rows) *
+                      escape_bins()),
+        escape_bins(), block_emitters, row_offset, _escape_host_rows);
+}
 
 void ExchangeAccumImpl::absorb_block(
     std::span<const std::uint32_t> block_emitters, std::uint32_t row_offset) {
@@ -281,6 +414,17 @@ ExchangeCellSource ExchangeAccumImpl::cells() const {
         faces * matrix_columns(faces));
 }
 
+template <typename Use>
+auto ExchangeAccumImpl::with_escape_cells(const Use& use) const {
+    if (_config.layout != AccumLayout::Dense) {
+        return use(EscapeCellSource(
+            std::span<const std::vector<std::uint64_t>>(_escape_host_rows)));
+    }
+    const ScopedReadback staging(_scene, _escape);
+    return use(EscapeCellSource(staging.cells(
+        static_cast<std::size_t>(_scene.num_faces()) * escape_bins())));
+}
+
 ExchangeResult ExchangeAccumImpl::build_result() const {
     const std::vector<double> emissivity =
         band_emissivity(_scene.materials(), _band);
@@ -292,19 +436,49 @@ ExchangeResult ExchangeAccumImpl::build_result() const {
                                          .fp_scale = _fp_scale,
                                          .band = _band},
                           _config);
+    if (_escape_resolution != 0) {
+        SparseMatrix escape =
+            with_escape_cells([&](const EscapeCellSource& source) {
+                return assemble_escape(
+                    EscapeInputs{.cells = source,
+                                 .bins = escape_bins(),
+                                 .areas = _scene.face_areas(),
+                                 .emissivity = emissivity,
+                                 .rays_per_row = _rays_per_row,
+                                 .fp_scale = _fp_scale});
+            });
+        if (_config.triangulation.mode ==
+            TriangulationMode::ConstrainedLeastSquares) {
+            match_stored_space(escape, result.factors);
+        }
+        result.escape = std::move(escape);
+    }
     result.stats.total_rays = _total_rays;
     result.stats.rays_per_face = _rays_per_face;
     return result;
 }
 
 std::uint64_t ExchangeAccumImpl::conservation_error() const {
-    return exchange_conservation_error(cells(), _rays_per_row, _fp_scale);
+    const ExchangeCellSource matrix = cells();
+    std::uint64_t error =
+        exchange_conservation_error(matrix, _rays_per_row, _fp_scale);
+    if (_escape_resolution != 0) {
+        error = std::max(error,
+                         with_escape_cells([&](const EscapeCellSource& source) {
+                             return escape_balance_error(
+                                 matrix, source, escape_bins(), _rays_per_row);
+                         }));
+    }
+    return error;
 }
 
 NodeExchangeAccumImpl::NodeExchangeAccumImpl(
     SceneImpl& scene, Band band, std::span<const NodeNum> node_numbers,
-    const AccumConfig& config)
-    : _scene(scene), _band(band), _config(config) {
+    const AccumConfig& config, const EscapeTallyConfig& escape)
+    : _scene(scene),
+      _band(band),
+      _config(config),
+      _escape_resolution(escape.resolution) {
     const std::size_t faces = _scene.num_faces();
     if (node_numbers.size() != faces) {
         throw std::invalid_argument(
@@ -366,6 +540,9 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
     }
     const VkDeviceSize cell_bytes =
         std::max<std::uint64_t>(buffer_rows, 1) * cols * sizeof(std::uint64_t);
+    // Checked before the first buffer exists, as everything above.
+    const std::uint64_t escape_cell_count =
+        tally_cell_count(_scene, buffer_rows, _escape_resolution);
     _cells = _scene.create_buffer(cell_bytes, accum_usage,
                                   BufferMemory::DeviceLocal);
     // Dense reads its cells back whole; a Tiled block is compacted on the
@@ -384,6 +561,14 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
         std::max<VkDeviceSize>(faces * 4 * sizeof(float), 16), accum_usage,
         BufferMemory::DeviceLocal);
     _scene.clear_buffer(_face_weights_buf);
+    if (escape_cell_count != 0) {
+        _escape =
+            _scene.create_buffer(escape_cell_count * sizeof(std::uint64_t),
+                                 accum_usage, BufferMemory::DeviceLocal);
+        if (_config.layout == AccumLayout::Tiled) {
+            _escape_host_rows.resize(nodes);
+        }
+    }
     reset();
 }
 
@@ -392,12 +577,16 @@ NodeExchangeAccumImpl::~NodeExchangeAccumImpl() {
     _scene.destroy_buffer(_readback);
     _scene.destroy_buffer(_face_columns_buf);
     _scene.destroy_buffer(_face_weights_buf);
+    _scene.destroy_buffer(_escape);
 }
 
 void NodeExchangeAccumImpl::reset() {
     clear_block_scratch();
     for (auto& row : _host_rows) {
         row.clear();
+    }
+    for (auto& row : _escape_host_rows) {
+        std::vector<std::uint64_t>().swap(row);
     }
     _emitters.clear();
     _emitted_area = 0.0;
@@ -408,6 +597,21 @@ void NodeExchangeAccumImpl::reset() {
 
 void NodeExchangeAccumImpl::clear_block_scratch() {
     _scene.clear_buffer(_cells);
+    if (_escape_resolution != 0) {
+        _scene.clear_buffer(_escape);
+    }
+}
+
+void NodeExchangeAccumImpl::absorb_escape(std::span<const std::uint32_t> rows,
+                                          std::uint32_t row_offset) {
+    if (_escape_resolution == 0) {
+        return;
+    }
+    const ScopedReadback staging(_scene, _escape);
+    merge_escape_rows(
+        staging.cells(static_cast<std::size_t>(_config.tile_rows) *
+                      escape_bins()),
+        escape_bins(), rows, row_offset, _escape_host_rows);
 }
 
 std::vector<std::uint32_t> NodeExchangeAccumImpl::prepare_emitters(
@@ -531,21 +735,45 @@ void NodeExchangeAccumImpl::record_batch(
     _total_rays += rays_per_face * emitters.size();
 }
 
+ExchangeCellSource NodeExchangeAccumImpl::cells() const {
+    if (_config.layout != AccumLayout::Dense) {
+        return std::span<const HostCountRow>(_host_rows);
+    }
+    const std::size_t nodes = _nodes.size();
+    if (nodes == 0) {
+        return std::span<const std::uint64_t>();
+    }
+    _scene.read_back(_cells, _readback);
+    return std::span<const std::uint64_t>(
+        static_cast<const std::uint64_t*>(checked_mapped(_readback)),
+        nodes * (columns() + static_cast<std::size_t>(num_virtual_columns)));
+}
+
+template <typename Use>
+auto NodeExchangeAccumImpl::with_escape_cells(const Use& use) const {
+    if (_config.layout != AccumLayout::Dense) {
+        return use(EscapeCellSource(
+            std::span<const std::vector<std::uint64_t>>(_escape_host_rows)));
+    }
+    const ScopedReadback staging(_scene, _escape);
+    return use(EscapeCellSource(staging.cells(_nodes.size() * escape_bins())));
+}
+
+std::uint64_t NodeExchangeAccumImpl::escape_balance_error() const {
+    if (_escape_resolution == 0) {
+        return 0;
+    }
+    const ExchangeCellSource matrix = cells();
+    return with_escape_cells([&](const EscapeCellSource& source) {
+        return node_escape_balance_error(matrix, source, _nodes.size(),
+                                         escape_bins());
+    });
+}
+
 NodeExchangeResult NodeExchangeAccumImpl::build_result() const {
     const std::size_t nodes = _nodes.size();
-    const std::size_t cols =
-        columns() + static_cast<std::size_t>(num_virtual_columns);
-    ExchangeCellSource cells = std::span<const HostCountRow>(_host_rows);
-    if (_config.layout == AccumLayout::Dense && nodes > 0) {
-        _scene.read_back(_cells, _readback);
-        cells = std::span<const std::uint64_t>(
-            static_cast<const std::uint64_t*>(checked_mapped(_readback)),
-            nodes * cols);
-    } else if (_config.layout == AccumLayout::Dense) {
-        cells = std::span<const std::uint64_t>();
-    }
     NodeExchangeResult result = assemble_node_exchange(
-        NodeExchangeInputs{.cells = cells,
+        NodeExchangeInputs{.cells = cells(),
                            .num_nodes = nodes,
                            .node_scale = _node_scale,
                            .node_emissive_area = _node_emissive_area,
@@ -557,6 +785,17 @@ NodeExchangeResult NodeExchangeAccumImpl::build_result() const {
     result.nodes = _nodes;
     result.stats.total_rays = _total_rays;
     result.stats.rays_per_face = _rays_per_face;
+    if (_escape_resolution != 0) {
+        result.escape = with_escape_cells([&](const EscapeCellSource& source) {
+            return assemble_node_escape(
+                NodeEscapeInputs{.cells = source,
+                                 .num_nodes = nodes,
+                                 .bins = escape_bins(),
+                                 .node_scale = _node_scale,
+                                 .rays_per_face = _rays_per_face,
+                                 .fp_scale = _fp_scale});
+        });
+    }
     return result;
 }
 

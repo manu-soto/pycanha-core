@@ -51,10 +51,22 @@ class VfAccumulator {
 // space/lost balances. The band is fixed at construction (mixing bands in
 // one matrix would be meaningless). Same Dense/Tiled layout semantics and
 // bit-determinism guarantees as VfAccumulator.
+//
+// `escape` with a nonzero resolution also tallies the escaping energy by
+// direction (EscapeTallyConfig; ExchangeResult::escape), in the same layout
+// and with the same guarantees. The constructor throws
+// std::invalid_argument for a resolution above
+// DirectionGrid::max_resolution, for a tally whose cell index would not fit
+// the kernel's 32 bits, for a scene with a planet part and on the Metal
+// backend, and std::length_error for a tally buffer beyond the device's
+// storage-buffer range (then use the Tiled layout or a coarser grid);
+// accumulate_exchange throws std::invalid_argument for a normal_emission
+// trace into a tally.
 class ExchangeAccumulator {
   public:
     explicit ExchangeAccumulator(const RadiativeScene& scene, Band band,
-                                 AccumConfig config = {});
+                                 AccumConfig config = {},
+                                 EscapeTallyConfig escape = {});
     ~ExchangeAccumulator();
     ExchangeAccumulator(ExchangeAccumulator&&) noexcept;
     ExchangeAccumulator& operator=(ExchangeAccumulator&&) noexcept;
@@ -67,7 +79,8 @@ class ExchangeAccumulator {
     // units (wrapping u64 arithmetic, virtual bucket columns included).
     // Zero by construction — the kernel flushes every ray's remaining
     // balance into a column — so a nonzero value means a broken kernel,
-    // not Monte-Carlo noise.
+    // not Monte-Carlo noise. With an escape tally, also the max over rows
+    // of |tally row sum - space cell|, zero by construction as well.
     [[nodiscard]] std::uint64_t conservation_error() const;
 
     [[nodiscard]] detail::ExchangeAccumImpl& impl() noexcept;
@@ -97,11 +110,15 @@ class ExchangeAccumulator {
 // matrix); keep_full_matrix off. RayDensity weighs the two directions by
 // each face's A / N, which with the same N for every emitter is the ratio of
 // the faces' areas, known before tracing. Vulkan only.
+//
+// escape (optional): the escape-direction tally in node rows, as for
+// ExchangeAccumulator (NodeExchangeResult::escape), in either layout.
 class NodeExchangeAccumulator {
   public:
     NodeExchangeAccumulator(const RadiativeScene& scene, Band band,
                             std::span<const NodeNum> node_numbers,
-                            AccumConfig config = {});
+                            AccumConfig config = {},
+                            EscapeTallyConfig escape = {});
     ~NodeExchangeAccumulator();
     NodeExchangeAccumulator(NodeExchangeAccumulator&&) noexcept;
     NodeExchangeAccumulator& operator=(NodeExchangeAccumulator&&) noexcept;
@@ -110,6 +127,10 @@ class NodeExchangeAccumulator {
 
     void reset();
     [[nodiscard]] NodeExchangeResult result() const;
+    // With an escape tally, the max over node rows of |tally row sum - space
+    // cell| in raw fixed-point units: zero by construction, so a nonzero
+    // value means a broken kernel. Zero without a tally.
+    [[nodiscard]] std::uint64_t escape_balance_error() const;
 
     [[nodiscard]] detail::NodeExchangeAccumImpl& impl() noexcept;
 
