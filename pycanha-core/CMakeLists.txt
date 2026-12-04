@@ -165,6 +165,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/steady_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/esatan_iteration.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/jacobian_propagation.cpp
 
     # Pure-CPU radiative services, built regardless of the raytracing option.
@@ -183,9 +184,12 @@ add_library(${LIB_NAME} STATIC
 # an FMA, which rounds once instead of twice — a different result from a
 # compiler that does not contract, which would silently cost the reproducibility
 # these files are otherwise written to guarantee. MSVC does not contract under
-# its default /fp:precise, so no equivalent flag is needed there.
+# its default /fp:precise, so no equivalent flag is needed there. The ESATAN
+# iteration is there to reproduce another program's iterates and its
+# convergence test to the last bits, so it does not contract either.
 if(NOT MSVC)
     set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/esatan_iteration.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/closure_projection.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/exchange_assemble.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/pair_walk.cpp

@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "esatan_iteration.hpp"
 #include "factorizer.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
@@ -259,13 +260,16 @@ void CrankNicolson::initialize() {
     } else {
         prepare(/*log_warnings=*/true);
     }
-    _network->allocate();
-    if (const auto hint = _network->hint(_resolved)) {
-        warn(*hint);
+    if (_network) {
+        _network->allocate();
+        if (const auto hint = _network->hint(_resolved)) {
+            warn(*hint);
+        }
     }
     create_output_model();
     SPDLOG_LOGGER_INFO(get_logger(), "{} initializing ({})", name(),
-                       detail::describe(_resolved, _symmetric));
+                       _network ? detail::describe(_resolved, _symmetric)
+                                : std::string("ESATAN's iteration"));
     _prepared = false;
     _initialized = true;
     end_initialize_report(start);
@@ -277,17 +281,21 @@ void CrankNicolson::prepare(bool log_warnings) {
     initialize_common(log_warnings);
     compute_output_schedule();
     _symmetric = _resolved.factorization == Factorization::CHOLESKY;
-    _network =
-        detail::make_network(_resolved,
-                             {.conductive = &KLdd,
-                              .conductive_boundary = &KLdb,
-                              .radiative = &KRdd,
-                              .radiative_boundary = &KRdb},
-                             {.symmetric = _symmetric,
-                              .radiation = has_radiation(),
-                              .skip_unchanged = false,
-                              .keep_matrix = keeps_matrix_after_solve(),
-                              .fixed_couplings = _resolved.fixed_couplings});
+    const detail::NetworkCouplings couplings{.conductive = &KLdd,
+                                             .conductive_boundary = &KLdb,
+                                             .radiative = &KRdd,
+                                             .radiative_boundary = &KRdb};
+    if (iterates_as_esatan()) {
+        _esatan = std::make_unique<detail::EsatanIteration>(couplings, nd);
+    } else {
+        _network = detail::make_network(
+            _resolved, couplings,
+            {.symmetric = _symmetric,
+             .radiation = has_radiation(),
+             .skip_unchanged = false,
+             .keep_matrix = keeps_matrix_after_solve(),
+             .fixed_couplings = _resolved.fixed_couplings});
+    }
 
     _rhs = VectorXd::Zero(nd);
     _capacities_n0 = VectorXd::Zero(nd);
@@ -304,7 +312,7 @@ void CrankNicolson::prepare(bool log_warnings) {
     _t4_domain = VectorXd::Zero(nd);
     _t4_boundary = VectorXd::Zero(nb);
 
-    if (!_network->analyze()) {
+    if (_network && !_network->analyze()) {
         throw std::runtime_error(std::string(name()) + ": analysis failed (" +
                                  _network->error_message() + ")");
     }
@@ -318,6 +326,10 @@ SolverMemory CrankNicolson::memory_now() const {
         memory.factors = _network->factor_bytes();
         memory.exact = _network->factor_bytes_exact();
         memory.matrix = _network->matrix_bytes();
+    }
+    if (_esatan) {
+        memory.exact = true;
+        memory.matrix = _esatan->bytes();
     }
     memory.matrix += bytes_of(_rhs) + bytes_of(_capacities_n0) +
                      bytes_of(_t_n0) + bytes_of(_capacities) +
@@ -484,8 +496,10 @@ void CrankNicolson::solve() {
     const auto start = Clock::now();
     begin_solve_report();
     refresh_live_settings();
-    _network->apply_live_settings(_resolved);
-    _network->begin_solve();
+    if (_network) {
+        _network->apply_live_settings(_resolved);
+        _network->begin_solve();
+    }
     SPDLOG_LOGGER_INFO(get_logger(), "{} solving...", name());
 
     const FormulaExecutionGuard formula_execution(*this);
@@ -505,7 +519,8 @@ void CrankNicolson::solve() {
         tmm.time = time;
         callback_transient_time_change();
 
-        const StepIterations step = iterate_step();
+        const StepIterations step =
+            iterates_as_esatan() ? iterate_step_esatan() : iterate_step();
         record_step_iterations(time_iter, time, step.iterations,
                                step.converged);
         _inside_step = false;
@@ -520,10 +535,21 @@ void CrankNicolson::solve() {
     end_retracer();
 }
 
+bool CrankNicolson::iterates_as_esatan() const noexcept {
+    return _resolved.iteration_method == IterationMethod::ESATAN;
+}
+
 void CrankNicolson::begin_step() {
-    build_conductance_matrix();
-    build_heat_flux();
-    store_heat_flux_at_n0();
+    if (!iterates_as_esatan()) {
+        build_conductance_matrix();
+        build_heat_flux();
+        store_heat_flux_at_n0();
+        return;
+    }
+    // f^n and the forward step, from the start of the step alone.
+    sum_loads();
+    _t_n0 = Td;
+    _esatan->begin_step(Td, Tb, Q.head(nd), Cd, _resolved.time_step);
 }
 
 CrankNicolson::StepIterations CrankNicolson::iterate_step() {
@@ -562,10 +588,33 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
     return {.iterations = iterations, .converged = converged};
 }
 
+// The first iterate is the forward step; a solver_loop callback before each
+// iteration sees the iterate the iteration starts from, and may change it.
+CrankNicolson::StepIterations CrankNicolson::iterate_step_esatan() {
+    PYCANHA_PROFILE_SCOPE("ESATAN iteration");
+    int iterations = 0;
+    bool converged = false;
+    Td = _esatan->first_iterate();
+    for (solver_iter = 0; solver_iter < _resolved.max_iterations;
+         ++solver_iter) {
+        iterations = solver_iter + 1;
+        _iteration = iterations;
+        callback_solver_loop();
+        sum_loads();
+        max_dT = _esatan->iterate(iterations, Td, Tb, Q.head(nd), Cd, dTd);
+        converged = max_dT < _resolved.tolerance && retracer_accepts();
+        if (converged) {
+            break;
+        }
+    }
+    return {.iterations = iterations, .converged = converged};
+}
+
 void CrankNicolson::deinitialize() { release(); }
 
 void CrankNicolson::release() noexcept {
     _network.reset();
+    _esatan.reset();
     _symmetric = false;
     _prepared = false;
     _initialized = false;

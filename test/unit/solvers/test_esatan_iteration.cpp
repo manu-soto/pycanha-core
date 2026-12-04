@@ -1,0 +1,347 @@
+#include <algorithm>
+#include <catch2/catch_message.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "esatan_iteration_reference.hpp"
+#include "pycanha-core/globals.hpp"
+#include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/report.hpp"
+#include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+
+namespace {
+
+using pycanha::BOUNDARY_NODE;
+using pycanha::Node;
+using pycanha::NodeNum;
+using pycanha::ThermalMathematicalModel;
+using pycanha::esatan_reference::Iterate;
+using pycanha::esatan_reference::Network;
+using pycanha::solvers::IterationMethod;
+using pycanha::solvers::Settings;
+using pycanha::solvers::SolverReport;
+using pycanha::solvers::SolveStatus;
+using pycanha::solvers::transient::CrankNicolson;
+
+using Model = std::shared_ptr<ThermalMathematicalModel>;
+
+// Rounding of the temperatures [K], which the extrapolation of the fourth
+// iteration amplifies a few times.
+constexpr double rounding = 1e-10;
+
+Model make_model(const Network& network) {
+    auto model = std::make_shared<ThermalMathematicalModel>("esatan");
+    for (const auto& spec : network.nodes) {
+        Node node(spec.number);
+        node.set_T(spec.t);
+        node.set_C(spec.c);
+        if (spec.boundary) {
+            node.set_type(BOUNDARY_NODE);
+        }
+        model->add_node(node);
+    }
+    for (const auto& spec : network.nodes) {
+        if (spec.q != 0.0) {
+            model->nodes().set_qi(spec.number, spec.q);
+        }
+    }
+    for (const auto& coupling : network.couplings) {
+        if (coupling.radiative) {
+            model->add_radiative_coupling(coupling.node_1, coupling.node_2,
+                                          coupling.value);
+        } else {
+            model->add_conductive_coupling(coupling.node_1, coupling.node_2,
+                                           coupling.value);
+        }
+    }
+    return model;
+}
+
+std::vector<NodeNum> diffusive_numbers(const Network& network) {
+    std::vector<NodeNum> numbers;
+    for (const auto& spec : network.nodes) {
+        if (!spec.boundary) {
+            numbers.push_back(spec.number);
+        }
+    }
+    std::ranges::sort(numbers);
+    return numbers;
+}
+
+Settings transient_settings(const Network& network, IterationMethod method) {
+    Settings settings;
+    settings.iteration_method = method;
+    settings.tolerance = network.tolerance;
+    settings.max_iterations = 1000;
+    settings.start_time = 0.0;
+    settings.end_time = network.end_time;
+    settings.time_step = network.time_step;
+    settings.output_interval = network.time_step;
+    return settings;
+}
+
+// What the callbacks of a run see: the iterate before each iteration of a
+// step's end (solver_loop with iteration() = k >= 1, recorded as x_k) and
+// the step's end (after_timestep after n iterations, recorded as x_{n+1}),
+// as Iterate rows; the ends alone; and every iteration() solver_loop saw.
+struct Trace {
+    std::vector<Iterate> iterates;
+    std::vector<std::vector<double>> ends;
+    std::vector<int> loop_iterations;
+    SolverReport report;
+};
+
+Trace run(const Network& network, const Settings& settings) {
+    const Model model = make_model(network);
+    const std::vector<NodeNum> numbers = diffusive_numbers(network);
+    CrankNicolson solver(model);
+    solver.set_settings(settings);
+    Trace trace;
+    int step = 1;
+    const auto temperatures = [&model, &numbers]() {
+        std::vector<double> t;
+        t.reserve(numbers.size());
+        for (const NodeNum number : numbers) {
+            t.push_back(model->nodes().get_T(number));
+        }
+        return t;
+    };
+    model->python_extern_callback_solver_loop = [&]() {
+        trace.loop_iterations.push_back(solver.iteration());
+        if (solver.iteration() > 0) {
+            trace.iterates.push_back(
+                {.step = step, .k = solver.iteration(), .t = temperatures()});
+        }
+    };
+    model->python_extern_callback_transient_after_timestep = [&]() {
+        trace.iterates.push_back(
+            {.step = step, .k = solver.iteration() + 1, .t = temperatures()});
+        trace.ends.push_back(temperatures());
+        ++step;
+    };
+    model->python_callbacks_active = true;
+    solver.initialize();
+    solver.solve();
+    trace.report = solver.report();
+    return trace;
+}
+
+// The largest difference between two lists of temperatures [K]; infinite
+// when their sizes differ.
+double largest_difference(const std::vector<double>& got,
+                          const std::vector<double>& expected) {
+    if (got.size() != expected.size()) {
+        return std::numeric_limits<double>::infinity();
+    }
+    double largest = 0.0;
+    for (std::size_t node = 0; node < expected.size(); ++node) {
+        largest = std::max(largest, std::abs(got[node] - expected[node]));
+    }
+    return largest;
+}
+
+// The first row of `got` that is not `expected`'s (another step, iterate or
+// temperatures beyond rounding), or the shorter size when one ends first.
+std::size_t first_difference(const std::vector<Iterate>& got,
+                             const std::vector<Iterate>& expected) {
+    const std::size_t rows = std::min(got.size(), expected.size());
+    for (std::size_t row = 0; row < rows; ++row) {
+        const bool same =
+            got[row].step == expected[row].step &&
+            got[row].k == expected[row].k &&
+            largest_difference(got[row].t, expected[row].t) <= rounding;
+        if (!same) {
+            return row;
+        }
+    }
+    return rows;
+}
+
+// The iteration() every solver_loop callback sees, for the steps of the
+// rows of `iterates`: once 0 before the first step, then in each step 0 at
+// its start and 1 .. n before its n iterations.
+std::vector<int> loop_iterations_of(const std::vector<Iterate>& iterates) {
+    std::vector<int> expected{0};
+    int step = 0;
+    for (const Iterate& row : iterates) {
+        if (row.step != step) {
+            step = row.step;
+            expected.push_back(0);
+        } else {
+            expected.push_back(row.k - 1);
+        }
+    }
+    return expected;
+}
+
+// The largest difference between two runs' ends of steps [K].
+double largest_end_difference(const Trace& got, const Trace& expected) {
+    if (got.ends.size() != expected.ends.size()) {
+        return std::numeric_limits<double>::infinity();
+    }
+    double largest = 0.0;
+    for (std::size_t step = 0; step < expected.ends.size(); ++step) {
+        largest = std::max(
+            largest, largest_difference(got.ends[step], expected.ends[step]));
+    }
+    return largest;
+}
+
+Network network_named(const std::string& name) {
+    if (name == "two capacitive nodes") {
+        return pycanha::esatan_reference::two_capacitive_nodes();
+    }
+    if (name == "radiating node") {
+        return pycanha::esatan_reference::radiating_node();
+    }
+    if (name == "node without capacity between") {
+        return pycanha::esatan_reference::node_without_capacity_between();
+    }
+    return pycanha::esatan_reference::radiation_and_node_without_capacity();
+}
+
+}  // namespace
+
+TEST_CASE("ESATAN's iteration reproduces the reference iterates",
+          "[solver][transient][esatan]") {
+    const std::string name = GENERATE(
+        as<std::string>{}, "two capacitive nodes", "radiating node",
+        "node without capacity between", "radiation and node without capacity");
+    INFO(name);
+    const Network network = network_named(name);
+    const Trace trace =
+        run(network, transient_settings(network, IterationMethod::ESATAN));
+    REQUIRE(trace.report.status == SolveStatus::CONVERGED);
+    REQUIRE(trace.iterates.size() == network.iterates.size());
+    // Every row is checked: a difference names its step and iterate.
+    const std::size_t row = first_difference(trace.iterates, network.iterates);
+    CAPTURE(row);
+    REQUIRE(row == network.iterates.size());
+}
+
+TEST_CASE("The callbacks of ESATAN's iteration see the iteration count",
+          "[solver][transient][esatan]") {
+    const Network network =
+        pycanha::esatan_reference::radiation_and_node_without_capacity();
+    const Trace trace =
+        run(network, transient_settings(network, IterationMethod::ESATAN));
+    REQUIRE(trace.loop_iterations == loop_iterations_of(network.iterates));
+    // Iterations per step: 8, 9, 9, 8, 8, 7.
+    REQUIRE(trace.report.steps == 6);
+    REQUIRE(trace.report.iterations == 49);
+    REQUIRE(trace.report.max_step_iterations == 9);
+    // Node by node, without a matrix.
+    REQUIRE(trace.report.factorizations == 0);
+    REQUIRE(trace.report.solves == 0);
+}
+
+TEST_CASE("ESATAN's iteration converges to the Crank-Nicolson step",
+          "[solver][transient][esatan]") {
+    // Without nodes of zero capacity both methods solve the same equations
+    // in every step. (DIRECT integrates such a node with capacity_delta.)
+    const std::string name =
+        GENERATE(as<std::string>{}, "two capacitive nodes", "radiating node");
+    INFO(name);
+    const Network network = network_named(name);
+    const Trace esatan =
+        run(network, transient_settings(network, IterationMethod::ESATAN));
+    Settings direct = transient_settings(network, IterationMethod::DIRECT);
+    direct.tolerance = 1e-12;
+    direct.capacity_delta = 0.0;
+    const Trace reference = run(network, direct);
+    REQUIRE(esatan.ends.size() == reference.ends.size());
+    REQUIRE(largest_end_difference(esatan, reference) < 1e-9);
+}
+
+TEST_CASE("An iteration of ESATAN's starts from what the callback leaves",
+          "[solver][transient][esatan]") {
+    // The first callback of a step may write the first iterate itself (a
+    // forward step computed elsewhere, or anything else): the iteration
+    // takes it, and the step still converges to the same end.
+    const Network network = pycanha::esatan_reference::two_capacitive_nodes();
+    const Model model = make_model(network);
+    CrankNicolson solver(model);
+    solver.set_settings(transient_settings(network, IterationMethod::ESATAN));
+    std::vector<double> seen;
+    int written = 0;
+    model->python_extern_callback_solver_loop = [&]() {
+        if (solver.iteration() == 1 && model->nodes().set_T(2, 300.0)) {
+            ++written;
+        }
+        if (solver.iteration() == 2) {
+            seen.push_back(model->nodes().get_T(1));
+        }
+    };
+    model->python_callbacks_active = true;
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.report().status == SolveStatus::CONVERGED);
+    REQUIRE(written == 5);
+    // The second iterate of the first step is not the reference one, which
+    // started from the forward step.
+    REQUIRE(seen.size() == 5);
+    REQUIRE(std::abs(seen.front() - network.iterates[1].t[0]) > 1e-3);
+    // The end of the run is the reference one.
+    const std::vector<double> end{model->nodes().get_T(1),
+                                  model->nodes().get_T(2)};
+    REQUIRE(largest_difference(end, network.iterates.back().t) < 1e-9);
+}
+
+TEST_CASE("ESATAN's iteration stops at max_iterations",
+          "[solver][transient][esatan]") {
+    const Network network = pycanha::esatan_reference::two_capacitive_nodes();
+    Settings settings = transient_settings(network, IterationMethod::ESATAN);
+    settings.max_iterations = 3;
+    const Trace trace = run(network, settings);
+    REQUIRE(trace.report.status == SolveStatus::NOT_CONVERGED);
+    REQUIRE(trace.report.nonconverged_steps == 5);
+    REQUIRE(trace.report.iterations == 15);
+    // The first step ends at the reference x_4, the iterate its third
+    // iteration gives.
+    const Iterate& x4 = network.iterates[3];
+    REQUIRE(x4.k == 4);
+    REQUIRE(largest_difference(trace.ends.front(), x4.t) <= rounding);
+}
+
+TEST_CASE("ESATAN's iteration needs no factorization",
+          "[solver][transient][esatan]") {
+    const Network network = pycanha::esatan_reference::two_capacitive_nodes();
+    const Model model = make_model(network);
+    CrankNicolson solver(model);
+    solver.set_settings(transient_settings(network, IterationMethod::ESATAN));
+    const auto memory = solver.estimate_memory();
+    REQUIRE(memory.factors == 0);
+    REQUIRE(memory.exact);
+    REQUIRE_FALSE(solver.explain().contains("PARDISO matrix type"));
+}
+
+TEST_CASE("The default iteration is DIRECT and unchanged by the setting",
+          "[solver][transient][esatan]") {
+    const Network network =
+        pycanha::esatan_reference::radiation_and_node_without_capacity();
+    Settings unset = transient_settings(network, IterationMethod::DIRECT);
+    unset.iteration_method.reset();
+    const auto end_temperatures = [&network](const Settings& settings) {
+        const Model model = make_model(network);
+        CrankNicolson solver(model);
+        solver.set_settings(settings);
+        solver.initialize();
+        REQUIRE(solver.resolved_settings().iteration_method ==
+                IterationMethod::DIRECT);
+        solver.solve();
+        return std::vector<double>{model->nodes().get_T(1),
+                                   model->nodes().get_T(2)};
+    };
+    // Bit for bit.
+    REQUIRE(end_temperatures(unset) == end_temperatures(transient_settings(
+                                           network, IterationMethod::DIRECT)));
+}
