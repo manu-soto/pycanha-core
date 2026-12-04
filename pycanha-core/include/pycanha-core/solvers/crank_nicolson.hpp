@@ -65,6 +65,12 @@ class CrankNicolson : public Solver {
     [[nodiscard]] DataModel& output_model();
     [[nodiscard]] const DataModel& output_model() const;
 
+    /// The iteration of the current time step: 0 in the solver_loop
+    /// callback at the start of a step (and before the first step); k in the
+    /// one before iteration k of the step's end; in after_timestep, the
+    /// iterations the step took.
+    [[nodiscard]] int iteration() const noexcept { return _iteration; }
+
   protected:
     CrankNicolson(std::shared_ptr<ThermalMathematicalModel> tmm_shptr,
                   SolverType type);
@@ -104,6 +110,8 @@ class CrankNicolson : public Solver {
 
     double time = 0.0;
     int time_iter = 0;
+    // See iteration().
+    int _iteration = 0;
     int num_time_steps = 0;
     int num_outputs = 0;
     int wait_n_dtimes = 0;

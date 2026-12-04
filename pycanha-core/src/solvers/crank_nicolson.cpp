@@ -472,6 +472,7 @@ void CrankNicolson::restart_solve() {
     tmm.time = time;
 
     time_iter = -1;
+    _iteration = 0;
     idata_out = 0;
 
     SPDLOG_LOGGER_DEBUG(pycanha::get_logger(), "(Re)starting solve...");
@@ -496,6 +497,7 @@ void CrankNicolson::solve() {
     outputs_first_last();
 
     for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
+        _iteration = 0;
         callback_solver_loop();
         build_conductance_matrix();
         build_heat_flux();
@@ -511,6 +513,7 @@ void CrankNicolson::solve() {
         for (solver_iter = 0; solver_iter < _resolved.max_iterations;
              ++solver_iter) {
             iterations = solver_iter + 1;
+            _iteration = iterations;
             callback_solver_loop();
             build_conductance_matrix();
             build_heat_flux();
