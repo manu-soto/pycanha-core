@@ -341,3 +341,23 @@ TEST_CASE("read_tmd_transient imports named constants from a steady file",
     REQUIRE(trim_spaces(constants.char_value(0, 0)) == "0.000");
     REQUIRE(trim_spaces(constants.char_value(0, 1)) == "1.000");
 }
+
+TEST_CASE("The TMD readers take the Stefan-Boltzmann constant of the file",
+          "[tmm][esatan][thermaldata][stefan_boltzmann]") {
+    // The StefanBoltzmann attribute of both reference files: the constant
+    // of their decks, kept in single precision.
+    constexpr double file_sigma = 5.670374392252597e-08;
+    REQUIRE(file_sigma != pycanha::STF_BOLTZ);
+
+    auto model =
+        std::make_shared<pycanha::ThermalMathematicalModel>("esatan-sigma");
+    pycanha::ESATANReader reader(*model);
+    reader.read_tmd(get_steady_tmd_path().string());
+    REQUIRE(model->stefan_boltzmann() == file_sigma);
+
+    pycanha::ThermalData thermal_data;
+    static_cast<void>(pycanha::read_tmd_transient(
+        get_reference_tmd_path().string(), thermal_data, "transient"));
+    REQUIRE(thermal_data.models().get_model("transient").stefan_boltzmann() ==
+            file_sigma);
+}

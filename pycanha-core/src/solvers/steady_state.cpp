@@ -25,6 +25,7 @@
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 
@@ -296,7 +297,8 @@ void SteadyState::assemble_rhs() {
     _b = Q.head(nd);
     _b.noalias() += KLdb * Tb;
     if (_radiation) {
-        _t_fourth_boundary = STF_BOLTZ * Tb.array().square().square();
+        _t_fourth_boundary =
+            tnw.stefan_boltzmann() * Tb.array().square().square();
         _b.noalias() += KRdb * _t_fourth_boundary;
         _b += _radiation_linear_term;
     }
@@ -375,7 +377,8 @@ void SteadyState::solve() {
         iterations_done = solver_iter + 1;
 
         if (_radiation) {
-            _t_cubed_domain = (4.0 * STF_BOLTZ) * Td.array().cube();
+            _t_cubed_domain =
+                (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
         }
         {
             PYCANHA_PROFILE_SCOPE("Steady state linearize");
