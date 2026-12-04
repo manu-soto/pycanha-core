@@ -8,6 +8,27 @@
 
 namespace pycanha::conduction {
 
+/// What the build does with a bulk material that names a conductivity or a
+/// specific-heat table (gmm::BulkMaterial::conductivity_table,
+/// specific_heat_table).
+enum class BulkTables : std::uint8_t {
+    /// The conductances and capacities it feeds follow the temperatures:
+    /// the build writes them as formulas of origin conduction_builder, which
+    /// every solve applies, and gives them their values at
+    /// initial_temperature. An in-plane conductance of one sheet between
+    /// nodes at T1 and T2 is G0 * k((T1 + T2) / 2), with G0 its conductance
+    /// per unit conductivity; a capacity is the sum over its materials of
+    /// mass * cp(T_node); the conductance through the two sides of a face
+    /// pair is A / (t1 / k1(T1) + t2 / k2(T2)), each side's whole thickness
+    /// with its table, at its own node's temperature, or its number. The
+    /// tables must hold their end values outside their range (Constant) or
+    /// throw (Throw), and no value may be negative.
+    FORMULAS,
+    /// The tables are ignored: the material's numbers are written, as for a
+    /// material without tables.
+    NUMBERS,
+};
+
 /// Knobs of the gmm -> tmm conduction build.
 struct TmmBuildOptions {
     /// Temperature written to every generated node.
@@ -20,8 +41,11 @@ struct TmmBuildOptions {
     /// pair of a primitive that spans a full revolution.
     bool close_full_revolution = true;
     /// Generated conductors at or below this value are dropped. The default
-    /// keeps everything except exact zeros.
+    /// keeps everything except exact zeros. A conductor that follows a table
+    /// is judged by its largest value, with each table at its maximum.
     double min_conductance = 0.0;
+    /// What a material with a conductivity or specific-heat table gives.
+    BulkTables bulk_tables = BulkTables::FORMULAS;
 };
 
 enum class DiagnosticCode : std::uint8_t {
@@ -69,6 +93,10 @@ enum class DiagnosticCode : std::uint8_t {
     /// neighbouring angular face pairs vanishes at the axis instead of staying
     /// constant across the band.
     AxisSingularity,
+    /// Conductances or capacities that follow a bulk table but got no
+    /// formula: a user formula on the target, which stays, or a formula the
+    /// collection refused. They keep their value at initial_temperature.
+    TableFormulaSkipped,
 };
 
 [[nodiscard]] std::string_view to_string(DiagnosticCode code) noexcept;
@@ -93,6 +121,10 @@ struct TmmBuildReport {
     std::size_t face_pairs_removed = 0;
     /// In-plane links dropped because they touch a cut face pair.
     std::size_t links_removed = 0;
+    /// Formulas written for the conductances and the capacities that follow
+    /// a bulk table (BulkTables::FORMULAS).
+    std::size_t conductance_formulas = 0;
+    std::size_t capacity_formulas = 0;
     std::vector<BuildDiagnostic> diagnostics;
 };
 

@@ -2,6 +2,7 @@
 set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/dependencies/test_conan_dependencies.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_builder.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_bulk_tables.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_capacitance.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_invariants.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_planar.cpp"

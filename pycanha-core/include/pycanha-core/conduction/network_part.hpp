@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "pycanha-core/conduction/options.hpp"
@@ -18,6 +20,56 @@ class ThermalModel;
 }  // namespace pycanha
 
 namespace pycanha::conduction {
+
+/// How a share of a conductance or of a capacity follows the temperature:
+/// the share is its weight times the law at the temperatures of its nodes.
+/// Only a material that names a table, built with BulkTables::FORMULAS,
+/// gives laws.
+struct BulkLaw {
+    enum class Kind : std::uint8_t {
+        /// 1: the share does not follow the temperature.
+        CONSTANT,
+        /// k(T) of one side's sheet, the conductivity table tables[0]; the
+        /// weight is the in-plane conductance per unit conductivity [m].
+        CONDUCTIVITY,
+        /// 1 / (t1 / k1(T1) + t2 / k2(T2)) through the two sides, layer i
+        /// with its conductivity table tables[i] at the temperature of the
+        /// coupling's node i (the lower node number first) or, when
+        /// tables[i] is empty, its number conductivity[i]; the weight is
+        /// the area [m^2].
+        THROUGH,
+        /// cp(T), the specific-heat table tables[0]; the weight is the mass
+        /// [kg].
+        SPECIFIC_HEAT,
+    };
+
+    Kind kind{Kind::CONSTANT};
+    std::array<std::string, 2> tables;
+    /// THROUGH: each layer's thickness [m] and, for a layer without a table,
+    /// its conductivity [W/(m K)] (zero for a layer with one).
+    std::array<double, 2> thickness{0.0, 0.0};
+    std::array<double, 2> conductivity{0.0, 0.0};
+
+    [[nodiscard]] bool operator==(const BulkLaw&) const = default;
+};
+
+/// Shares of conductances or capacities: the coupling entry or the node
+/// position each belongs to, its law and its weight. Sorted by target, then
+/// law, with one share per (target, law).
+struct BulkShares {
+    std::vector<std::int32_t> target;
+    std::vector<std::int32_t> law;
+    std::vector<double> weight;
+
+    [[nodiscard]] std::size_t size() const noexcept { return target.size(); }
+    [[nodiscard]] bool empty() const noexcept { return target.empty(); }
+    void push_back(std::int32_t share_target, std::int32_t share_law,
+                   double share_weight) {
+        target.push_back(share_target);
+        law.push_back(share_law);
+        weight.push_back(share_weight);
+    }
+};
 
 /**
  * @brief One geometry item's contribution to the conduction network.
@@ -56,6 +108,18 @@ struct NetworkPart {
     /// materials, within the item or across parts.
     std::vector<std::uint8_t> node_sides;
     std::array<const gmm::BulkMaterial*, 2> side_bulk{nullptr, nullptr};
+
+    /// The laws of the shares below, laws[0] the CONSTANT one; empty when
+    /// nothing of the item follows a table, and then so are the shares.
+    std::vector<BulkLaw> laws;
+    /// Every share of each conductance (by coupling entry) and capacity (by
+    /// node position) that follows a table, its constant shares under the
+    /// CONSTANT law: its value is the sum of weight * law over them. For
+    /// these, `conductance` and `thermal_capacity` hold the sum of the
+    /// CONSTANT shares alone until the commit writes their values at
+    /// initial_temperature. The others have no share.
+    BulkShares conductance_shares;
+    BulkShares capacity_shares;
 
     /// This item's share of the build report: whether it was processed,
     /// its diagnostics, the face-pair links computed, and the cut accounting.
@@ -98,8 +162,16 @@ struct NetworkPart {
  * options.min_conductance are dropped. The node area is not set, see
  * assign_node_areas. The parts' diagnostics are logged here, in part order.
  *
+ * The conductances and capacities with shares that follow a table are
+ * written with their values at options.initial_temperature, then as
+ * formulas of origin conduction_builder (see BulkTables), which replace
+ * every formula of that origin the tmm held. Formulas of the same laws
+ * share one template, so a whole model takes a few formula shapes.
+ *
  * @throws std::invalid_argument if the tmm already holds nodes or conductive
- *         couplings.
+ *         couplings, or if a table that a share follows is not in the tmm's
+ *         parameters, extrapolates linearly or periodically, or has a
+ *         negative value; nothing is written then.
  */
 [[nodiscard]] TmmBuildReport commit_network_parts(
     ThermalMathematicalModel& tmm, std::span<const NetworkPart> parts,
