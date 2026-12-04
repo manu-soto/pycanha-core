@@ -49,6 +49,9 @@ namespace {
 
 // The temperature of a face without a node [K].
 constexpr double no_node_temperature = 273.15;
+// retrace_d_emissivity is relative to the emissivity at the last trace, or to
+// this when the emissivity is lower.
+constexpr double relative_emissivity_floor = 0.01;
 // The sum of the IR properties may exceed 1 by this much, as the scene
 // allows for its single-precision rows.
 constexpr double property_sum_slack = 1e-9;
@@ -554,6 +557,8 @@ bool RadiativeRetracer::check_due(std::size_t check, double limit) const {
     // through the recording views, as the next trace would, so a temperature
     // outside a table is reported even when no trace follows. The change is
     // relative: a coupling moves with the emissivities about in proportion.
+    // Near an emissivity of 0 it is taken relative to the floor instead, so
+    // that a tabled emissivity at or near 0 does not trace on every move.
     const double relative = *_retrace_d_emissivity;
     for (std::size_t entry = _check_starts[check];
          entry < _check_starts[check + 1]; ++entry) {
@@ -561,7 +566,8 @@ bool RadiativeRetracer::check_due(std::size_t check, double limit) const {
         const double change =
             pycanha::detail::table_value(_check_tables[entry], temperature) -
             traced;
-        if (std::abs(change) > (relative * traced)) {
+        if (std::abs(change) >
+            (relative * std::max(traced, relative_emissivity_floor))) {
             return true;
         }
     }
