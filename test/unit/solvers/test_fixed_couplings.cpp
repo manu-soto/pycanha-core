@@ -136,21 +136,34 @@ TEST_CASE("fixed_couplings refuses couplings that follow the temperatures",
     settings.fixed_couplings = true;
     SteadyState solver(model);
     solver.set_settings(settings);
-    // A formula of parameters only changes nothing during the solve.
+    const auto refuses = [&solver](bool at_initialize) {
+        try {
+            if (at_initialize) {
+                solver.initialize();
+            } else {
+                solver.solve();
+            }
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what()).contains("GL(1,2)");
+        }
+        return false;
+    };
+    // Formulas of parameters or of other couplings change nothing during
+    // the solve.
     model->parameters().add_parameter("g", 0.5);
     model->formulas().add_formula("GL(1,2)", "g");
-    solver.initialize();
-    REQUIRE(solver.initialized());
+    model->formulas().add_formula("GL(2,3)", "GL(1,2)");
+    REQUIRE_FALSE(refuses(/*at_initialize=*/true));
 
+    // One added after initialize() is refused when the solve starts.
     REQUIRE(model->formulas().remove_formula("GL(1,2)"));
     model->formulas().add_formula("GL(1,2)", "0.5 + (0.001 * T1)");
-    bool refused = false;
-    try {
-        solver.initialize();
-    } catch (const std::invalid_argument& error) {
-        refused = std::string(error.what()).contains("GL(1,2)");
-    }
-    REQUIRE(refused);
+    REQUIRE(refuses(/*at_initialize=*/false));
+    REQUIRE(refuses(/*at_initialize=*/true));
+
+    // Inactive formulas do not run.
+    model->formulas().active = false;
+    REQUIRE_FALSE(refuses(/*at_initialize=*/true));
 }
 
 TEST_CASE("A conduction transient with fixed_couplings factorizes once",

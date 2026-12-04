@@ -453,7 +453,9 @@ void Formulas::append(std::uint32_t batch, const Entity& target,
     stored.alive.push_back(1U);
     ++stored.live;
     if (stored.origin != Origin::user) {
-        stored.left.push_back(target.get_value());
+        // Unknown until recorded: a generator may write the target after
+        // adding its formula.
+        stored.left.push_back(std::numeric_limits<double>::quiet_NaN());
     }
     _order.push_back(formula);
     ++_formulas_version;
@@ -1077,14 +1079,23 @@ FormulaDependencies Formulas::dependencies() const {
     return dependencies;
 }
 
-std::pair<std::size_t, std::optional<Entity>> Formulas::entity_formulas_on(
+std::pair<std::size_t, std::optional<Entity>> Formulas::temperature_formulas_on(
     std::span<const EntityType> types) const {
     std::pair<std::size_t, std::optional<Entity>> found{0U, std::nullopt};
+    if (!active) {
+        return found;
+    }
+    const auto reads_temperature = [](const detail::FormulaShape& shape) {
+        return std::ranges::any_of(shape.entities,
+                                   [](const detail::EntityPattern& entity) {
+                                       return entity.type == EntityType::t;
+                                   });
+    };
     for (const Batch& stored : _batches) {
         if ((stored.shape == nullptr) || (stored.live == 0U) ||
-            (stored.shape->kind != FormulaKind::Entities) ||
             (std::ranges::find(types, stored.shape->text.target.type) ==
-             types.end())) {
+             types.end()) ||
+            !reads_temperature(*stored.shape)) {
             continue;
         }
         found.first += stored.live;
@@ -1124,15 +1135,16 @@ void Formulas::record_generated_targets() {
 std::pair<std::size_t, std::vector<Entity>> Formulas::generated_targets_changed(
     std::size_t limit) const {
     std::pair<std::size_t, std::vector<Entity>> changed{0U, {}};
-    if (!_left_current) {
+    // Inactive formulas overwrite nothing.
+    if (!_left_current || !active) {
         return changed;
     }
     const auto note = [this, &changed, limit](const Batch& stored,
                                               std::uint32_t instance,
                                               double value) {
         const double left = stored.left[instance];
-        // A target without a value (NaN) on both counts has not changed.
-        if ((value == left) || (std::isnan(value) && std::isnan(left))) {
+        // NaN: not recorded since the formula was added.
+        if (std::isnan(left) || (value == left)) {
             return;
         }
         ++changed.first;
