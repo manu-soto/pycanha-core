@@ -28,6 +28,7 @@
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 
@@ -393,6 +394,8 @@ void CrankNicolson::create_output_model() {
 void CrankNicolson::save_output_data() {
     auto& model = output_model();
     const auto& attributes = _resolved.output_attributes;
+    // The stored radiative couplings give their flows with it.
+    model.set_stefan_boltzmann(tnw.stefan_boltzmann());
 
     for (const auto attribute : dense_attributes) {
         if (!attributes.contains(attribute)) {
@@ -578,9 +581,10 @@ void CrankNicolson::build_capacities() {
 void CrankNicolson::build_conductance_matrix() {
     build_capacities();
     PYCANHA_PROFILE_SCOPE("Linearization");
-    _t3_domain = (4.0 * STF_BOLTZ) * Td.array().cube();
-    _t4_domain = STF_BOLTZ * Td.array().square().square();
-    _t4_boundary = STF_BOLTZ * Tb.array().square().square();
+    const double sigma = tnw.stefan_boltzmann();
+    _t3_domain = (4.0 * sigma) * Td.array().cube();
+    _t4_domain = sigma * Td.array().square().square();
+    _t4_boundary = sigma * Tb.array().square().square();
     _network->linearize(_t3_domain, Td, _capacity_diagonal,
                         _radiation_linear_term);
 }

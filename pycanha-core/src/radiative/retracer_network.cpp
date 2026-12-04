@@ -220,7 +220,7 @@ SplitResult split_into_slots(const SparseMatrix& trace,
 }
 
 void overflow_load(const SparseMatrix& overflow, std::span<const double> t,
-                   std::vector<double>& load) {
+                   double sigma, std::vector<double>& load) {
     load.assign(t.size(), 0.0);
     for (Index row = 0; row < overflow.outerSize(); ++row) {
         const double t_row = t[static_cast<std::size_t>(row)];
@@ -228,8 +228,8 @@ void overflow_load(const SparseMatrix& overflow, std::span<const double> t,
         for (SparseMatrix::InnerIterator it(overflow, row); it; ++it) {
             const auto col = static_cast<std::size_t>(it.col());
             const double t_col = t[col];
-            const double flow = STF_BOLTZ * it.value() *
-                                ((t_col * t_col * t_col * t_col) - t4_row);
+            const double flow =
+                sigma * it.value() * ((t_col * t_col * t_col * t_col) - t4_row);
             load[static_cast<std::size_t>(row)] += flow;
             load[col] -= flow;
         }
