@@ -227,6 +227,28 @@ TEST_CASE("builder: a specific-heat table makes capacities formulas",
     REQUIRE(model.tmm().nodes().get_C(7) == Catch::Approx(1000.0));
 }
 
+TEST_CASE("builder: a capacity set by hand on a tabled node is named",
+          "[conduction][builder][tables]") {
+    SolvableModel solvable;
+    ThermalModel& model = solvable.model;
+    add_tables(model);
+    model.gmm().add(make_plate("plate", side1_shell({0.0, 0.5, 1.0}, {0.0, 1.0},
+                                                    tabled_bulk(), 1, 1)));
+    TmmBuildOptions options;
+    options.initial_temperature = 300.0;
+    static_cast<void>(model.build_tmm_from_gmm(options));
+    model.tmm().nodes().set_type(1, pycanha::BOUNDARY_NODE);
+    // Its formula overwrites it: the solve says so.
+    model.tmm().nodes().set_C(2, 5.0);
+    pycanha::solvers::steady::SteadyState solver(solvable.tmm);
+    solver.initialize();
+    solver.solve();
+    const auto& warnings = solver.report().warnings;
+    REQUIRE(std::ranges::any_of(warnings, [](const std::string& warning) {
+        return warning.contains("C2") && warning.contains("by hand");
+    }));
+}
+
 TEST_CASE("builder: through the two sides each layer is at its own node",
           "[conduction][builder][tables]") {
     // Side 1: 0.1 m of k_t; side 2: 0.2 m of k = 5. Side 1's node has the

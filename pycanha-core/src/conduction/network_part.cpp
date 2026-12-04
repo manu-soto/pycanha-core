@@ -281,7 +281,7 @@ void describe_side(const gmm::ThermalMesh& thermal_mesh, unsigned side,
     // Conductivity only ever feeds the conductors, so a side that does not
     // conduct has nothing to say about it. A table makes the number moot.
     if (properties.conductive && material->get_conductivity() <= 0.0 &&
-        !(follows_tables(options) && !material->conductivity_table().empty())) {
+        (!follows_tables(options) || material->conductivity_table().empty())) {
         report_diagnostic(report, DiagnosticCode::ZeroConductivity, item_name,
                           side_name +
                               " has zero conductivity: it carries capacitance "
@@ -613,6 +613,39 @@ void reduce_pair_shares(std::vector<PairShare>& pair_shares,
     }
 }
 
+// The conductor contributions of a part: their sums per node pair and, when
+// the part has laws, every one also as a share (one that follows a table
+// adds zero to the sums, so that its pair still gets its entry; a constant
+// one goes under the CONSTANT law).
+class Contributions {
+  public:
+    Contributions(std::size_t nodes, bool with_laws)
+        : _rows(nodes), _with_laws(with_laws) {}
+
+    // `law` is -1 for a constant contribution.
+    void add(std::int32_t local_a, std::int32_t local_b, std::int32_t law,
+             double value) {
+        const bool follows = law >= 0;
+        _rows.add(local_a, local_b, follows ? 0.0 : value);
+        if (_with_laws) {
+            _shares.push_back({.row = std::min(local_a, local_b),
+                               .col = std::max(local_a, local_b),
+                               .law = follows ? law : 0,
+                               .weight = value});
+        }
+    }
+
+    void reduce_into(NetworkPart& part) {
+        _rows.reduce_into(part);
+        reduce_pair_shares(_shares, part, part.conductance_shares);
+    }
+
+  private:
+    RowCollector _rows;
+    std::vector<PairShare> _shares;
+    bool _with_laws;
+};
+
 // The build of one item's network part, one pass per step.
 class PartBuilder {
   public:
@@ -656,6 +689,8 @@ class PartBuilder {
     void drop_empty_nodes();
     void place_nodes();
     void collect_couplings();
+    // The conductances through the two sides, after the in-plane ones.
+    void collect_through(Contributions& contributions);
     void collect_capacity_shares();
     void report_outcome();
 
@@ -925,20 +960,7 @@ void PartBuilder::place_nodes() {
 // value of zero in the coupling arrays (its pair still gets its entry), a
 // constant one under the CONSTANT law.
 void PartBuilder::collect_couplings() {
-    RowCollector rows(_part.node_numbers.size());
-    const bool with_laws = !_part.laws.empty();
-    std::vector<PairShare> pair_shares;
-    const auto add = [&](std::int32_t local_a, std::int32_t local_b,
-                         std::int32_t law, double value) {
-        const bool follows = law >= 0;
-        rows.add(local_a, local_b, follows ? 0.0 : value);
-        if (with_laws) {
-            pair_shares.push_back({.row = std::min(local_a, local_b),
-                                   .col = std::max(local_a, local_b),
-                                   .law = follows ? law : 0,
-                                   .weight = value});
-        }
-    };
+    Contributions contributions(_part.node_numbers.size(), !_part.laws.empty());
     if (_options->intra_primitive_conductors) {
         TmmBuildReport& report = _part.report;
         for_each_intra_primitive_link(
@@ -963,21 +985,27 @@ void PartBuilder::collect_couplings() {
                     node_a == node_b) {
                     return;  // unassigned, or the same node on both ends
                 }
-                add(_index(node_a), _index(node_b), side.conductivity_law,
-                    link.conductance);
+                contributions.add(_index(node_a), _index(node_b),
+                                  side.conductivity_law, link.conductance);
             });
     }
+    collect_through(contributions);
+    contributions.reduce_into(_part);
+}
+
+void PartBuilder::collect_through(Contributions& contributions) {
     for (std::size_t face_pair = 0; face_pair < _through.size(); ++face_pair) {
-        if (_through[face_pair] > 0.0) {
-            const std::int32_t local_1 = _index(_sides[0].node_of(face_pair));
-            const std::int32_t local_2 = _index(_sides[1].node_of(face_pair));
-            // Local positions follow the node numbers.
-            add(local_1, local_2, _through_laws.at(local_1 < local_2 ? 0U : 1U),
-                _through[face_pair]);
+        if (_through[face_pair] <= 0.0) {
+            continue;
         }
+        const std::int32_t local_1 = _index(_sides[0].node_of(face_pair));
+        const std::int32_t local_2 = _index(_sides[1].node_of(face_pair));
+        // Local positions follow the node numbers: the law whose first layer
+        // is side 1's when its node is the lower.
+        const std::size_t orientation = local_1 < local_2 ? 0U : 1U;
+        contributions.add(local_1, local_2, _through_laws.at(orientation),
+                          _through[face_pair]);
     }
-    rows.reduce_into(_part);
-    reduce_pair_shares(pair_shares, _part, _part.conductance_shares);
 }
 
 // Per node, its CONSTANT capacity and each side's mass under its law, when
@@ -1533,6 +1561,7 @@ class FormulaGroups {
             nodes.push_back({.name = "b", .values = group.second});
         }
         std::vector<NumberSlot> numbers;
+        numbers.reserve(group.weights.size());
         for (std::size_t slot = 0; slot < group.weights.size(); ++slot) {
             numbers.push_back({.name = "w" + std::to_string(slot),
                                .values = group.weights[slot]});
@@ -1580,6 +1609,9 @@ void write_formulas(ThermalMathematicalModel& tmm,
                                              ShareTarget::CONDUCTANCE, report);
     report.capacity_formulas = add_groups(formulas, capacities.groups(),
                                           ShareTarget::CAPACITY, report);
+    // The targets hold their values at the initial temperature: a value set
+    // by hand from here on is named by the next solve.
+    formulas.record_generated_targets();
     if ((report.conductance_formulas + report.capacity_formulas) > 0U) {
         SPDLOG_LOGGER_INFO(
             pycanha::get_logger(),
