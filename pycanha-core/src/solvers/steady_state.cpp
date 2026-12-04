@@ -254,9 +254,12 @@ void SteadyState::prepare(bool log_warnings) {
                              {.conductive = &KLdd,
                               .conductive_boundary = &KLdb,
                               .radiative = &KRdd,
-                              .radiative_boundary = &KRdb},
+                              .radiative_boundary = &KRdb,
+                              .one_way = &_one_way.domain,
+                              .one_way_boundary = &_one_way.boundary},
                              {.symmetric = _symmetric,
                               .radiation = _radiation,
+                              .one_way = has_one_way(),
                               .skip_unchanged = true,
                               .keep_matrix = false,
                               .fixed_couplings = _resolved.fixed_couplings});
@@ -296,6 +299,10 @@ void SteadyState::assemble_rhs() {
 
     _b = Q.head(nd);
     _b.noalias() += KLdb * Tb;
+    if (has_one_way()) {
+        // Heat carried in from boundary upstream nodes.
+        _b.noalias() += _one_way.boundary * Tb;
+    }
     if (_radiation) {
         _t_fourth_boundary =
             tnw.stefan_boltzmann() * Tb.array().square().square();
@@ -380,6 +387,8 @@ void SteadyState::solve() {
             _t_cubed_domain =
                 (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
         }
+        // The values a formula or a callback may have changed.
+        _one_way.refresh();
         {
             PYCANHA_PROFILE_SCOPE("Steady state linearize");
             // No diagonal of its own: the steady state solves -K T = -Qd.

@@ -14,6 +14,7 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
@@ -194,6 +195,12 @@ class Solver {
     SpMatRow& KRdb;
     SpMatRow& KRbb;
 
+    /// The one-way couplings into the diffusive nodes, row = downstream
+    /// node, column = upstream node [W/K]: built by initialize_common(),
+    /// empty without one-way couplings. Their values are copied again by
+    /// refresh() before every linearisation.
+    OneWayMatrices _one_way;
+
     WrappVectorXd T;
     WrappVectorXd Td;
     WrappVectorXd Tb;
@@ -323,6 +330,11 @@ class Solver {
     /// The model has radiative couplings (between diffusive nodes or to
     /// boundary nodes).
     [[nodiscard]] bool has_radiation() const noexcept;
+    /// The model has one-way couplings into diffusive nodes (valid after
+    /// initialize_common()).
+    [[nodiscard]] bool has_one_way() const noexcept {
+        return !_one_way.empty();
+    }
 
     /// When active formulas that read node temperatures set couplings or
     /// capacities, which therefore follow the temperatures during a solve:

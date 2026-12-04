@@ -13,18 +13,20 @@ class Node;
 class Nodes;
 class ConductiveCouplings;
 class RadiativeCouplings;
+class OneWayCouplings;
 class CouplingMatrices;
 class SteadyStateNonSymmetricSolver;
 
-/// Structure versions of the three parts of a network: the nodes (see
-/// Nodes::structure_version) and the conductive and radiative coupling
-/// patterns (see CouplingMatrices::structure_version). Two equal snapshots of
-/// one network mean the same nodes in the same order and the same stored
-/// couplings; values may differ.
+/// Structure versions of the four parts of a network: the nodes (see
+/// Nodes::structure_version) and the conductive, radiative and one-way
+/// coupling patterns (see CouplingMatrices::structure_version). Two equal
+/// snapshots of one network mean the same nodes in the same order and the
+/// same stored couplings; values may differ.
 struct StructureVersions {
     std::uint64_t nodes = 0;
     std::uint64_t conductive = 0;
     std::uint64_t radiative = 0;
+    std::uint64_t one_way = 0;
 
     [[nodiscard]] bool operator==(const StructureVersions&) const = default;
 };
@@ -75,6 +77,9 @@ class ThermalNetwork {
     [[nodiscard]] const RadiativeCouplings& radiative_couplings()
         const noexcept;
 
+    [[nodiscard]] OneWayCouplings& one_way_couplings() noexcept;
+    [[nodiscard]] const OneWayCouplings& one_way_couplings() const noexcept;
+
     [[nodiscard]] double flow_conductive(Index node_num_1, Index node_num_2);
     [[nodiscard]] double flow_conductive(const std::vector<Index>& node_nums_1,
                                          const std::vector<Index>& node_nums_2);
@@ -82,6 +87,11 @@ class ThermalNetwork {
     [[nodiscard]] double flow_radiative(Index node_num_1, Index node_num_2);
     [[nodiscard]] double flow_radiative(const std::vector<Index>& node_nums_1,
                                         const std::vector<Index>& node_nums_2);
+
+    /// Heat the one-way coupling from `upstream` carries into `downstream`,
+    /// G (T_upstream - T_downstream) [W]: advected, so the upstream node
+    /// does not lose it. 0 without the coupling, NaN for an unknown node.
+    [[nodiscard]] double flow_one_way(Index upstream, Index downstream);
 
     [[nodiscard]] std::shared_ptr<Nodes> nodes_ptr() noexcept;
     [[nodiscard]] std::shared_ptr<const Nodes> nodes_ptr() const noexcept;
@@ -101,6 +111,7 @@ class ThermalNetwork {
     std::shared_ptr<Nodes> _nodes;
     std::shared_ptr<ConductiveCouplings> _conductive_couplings;
     std::shared_ptr<RadiativeCouplings> _radiative_couplings;
+    std::shared_ptr<OneWayCouplings> _one_way_couplings;
     double _stefan_boltzmann = STF_BOLTZ;
 };
 
