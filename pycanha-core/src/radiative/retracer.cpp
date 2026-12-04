@@ -12,6 +12,7 @@
 #include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -158,7 +159,7 @@ RadiativeRetracer::RadiativeRetracer(
     std::shared_ptr<ThermalMathematicalModel> tmm, NodeNum space_node,
     TraceSettings trace, AccumConfig accum,
     std::set<PatternState> pattern_states, RetraceThreshold retrace_dT,
-    bool write_back)
+    bool write_back, std::optional<double> retrace_d_emissivity)
     : _tmm(std::move(tmm)),
       _space_node(space_node),
       _trace(trace),
@@ -166,6 +167,7 @@ RadiativeRetracer::RadiativeRetracer(
       _pattern_states(std::move(pattern_states)),
       _retrace_dT(std::move(retrace_dT)),
       _write_back(write_back),
+      _retrace_d_emissivity(retrace_d_emissivity),
       _geometry(read_geometry(gmm)),
       _scene(device, gmm.mesh_parts(), _geometry.rows),
       _accumulator(_scene, Band::IR, _accum) {
@@ -190,6 +192,10 @@ RadiativeRetracer::RadiativeRetracer(
     if (refused) {
         throw std::invalid_argument(
             "RadiativeRetracer: retrace_dT must not be negative");
+    }
+    if (_retrace_d_emissivity.has_value() && negative(*_retrace_d_emissivity)) {
+        throw std::invalid_argument(
+            "RadiativeRetracer: retrace_d_emissivity must not be negative");
     }
 }
 
@@ -295,6 +301,7 @@ void RadiativeRetracer::check_model() {
 
 void RadiativeRetracer::resolve_tables() {
     const Parameters& parameters = _tmm->parameters();
+    _table_changes.clear();
     for (Material& material : _geometry.materials) {
         material.view.reset();
         if (material.emissivity_table.empty()) {
@@ -346,37 +353,101 @@ void RadiativeRetracer::resolve_tables() {
         material.low_temperature = x(low);
         material.high_temperature = x(high);
         material.view = table->view(parameters.time_ptr());
+        // set_table_values() edits a table in place, without a change of
+        // structure: its change counter tells.
+        const std::uint64_t* changed =
+            pycanha::detail::ParameterAccess::changed(*table);
+        if (std::ranges::find(_table_changes, changed) ==
+            _table_changes.end()) {
+            _table_changes.push_back(changed);
+        }
     }
 }
 
-void RadiativeRetracer::build_checks() {
-    const Nodes& nodes = _tmm->nodes();
-    _checked.clear();
-    _thresholds.clear();
-    if (const auto* uniform = std::get_if<double>(&_retrace_dT)) {
-        // Every node owning an active face; a per-node map narrows it.
-        std::set<Index> owners;
-        for (std::size_t face = 0; face < _face_index.size(); ++face) {
-            if (_face_index[face] >= 0 && _geometry.face_active[face]) {
-                owners.insert(_face_index[face]);
+std::map<Index, std::vector<pycanha::detail::TableView>>
+RadiativeRetracer::checkable_nodes() const {
+    // A trace reads the temperatures only through the tabled emissivities
+    // (fill_rows), so the couplings follow the temperatures of the nodes
+    // owning an active face with a table and of no other node: checking
+    // those alone loses nothing. Without the emissivity threshold, every
+    // node owning an active face, with no table to look at.
+    std::map<Index, std::set<std::size_t>> owners;
+    for (std::size_t face = 0; face < _face_index.size(); ++face) {
+        const int material = _geometry.face_materials[face];
+        if (_face_index[face] < 0 || !_geometry.face_active[face]) {
+            continue;
+        }
+        auto& materials = owners[_face_index[face]];
+        if (material >= 0) {
+            materials.insert(static_cast<std::size_t>(material));
+        }
+    }
+    std::map<Index, std::vector<pycanha::detail::TableView>> checkable;
+    for (const auto& [index, materials] : owners) {
+        std::vector<pycanha::detail::TableView> tables;
+        for (const std::size_t row : materials) {
+            const auto& view = _geometry.materials[row].view;
+            if (view.has_value()) {
+                tables.push_back(*view);
             }
         }
-        _checked.assign(owners.begin(), owners.end());
-        _thresholds.assign(_checked.size(), *uniform);
-        return;
-    }
-    for (const auto& [node, threshold] :
-         std::get<std::map<NodeNum, double>>(_retrace_dT)) {
-        const auto index = nodes.get_idx_from_node_num(node);
-        if (!index.has_value()) {
-            throw std::invalid_argument(std::format(
-                "RadiativeRetracer: retrace_dT names node {}, which is not in "
-                "the thermal model",
-                node));
+        if (!_retrace_d_emissivity.has_value() || !tables.empty()) {
+            checkable.emplace(index,
+                              _retrace_d_emissivity.has_value()
+                                  ? std::move(tables)
+                                  : std::vector<pycanha::detail::TableView>{});
         }
-        _checked.push_back(*index);
-        _thresholds.push_back(threshold);
     }
+    return checkable;
+}
+
+void RadiativeRetracer::build_checks() {
+    const auto checkable = checkable_nodes();
+    _checked.clear();
+    _thresholds.clear();
+    _check_starts.assign(1, 0);
+    _check_tables.clear();
+    const auto add_check =
+        [this](Index index, double threshold,
+               const std::vector<pycanha::detail::TableView>& tables) {
+            _checked.push_back(index);
+            _thresholds.push_back(threshold);
+            _check_tables.insert(_check_tables.end(), tables.begin(),
+                                 tables.end());
+            _check_starts.push_back(_check_tables.size());
+        };
+    if (const auto* uniform = std::get_if<double>(&_retrace_dT)) {
+        for (const auto& [index, tables] : checkable) {
+            add_check(index, *uniform, tables);
+        }
+    } else {
+        const Nodes& nodes = _tmm->nodes();
+        for (const auto& [node, threshold] :
+             std::get<std::map<NodeNum, double>>(_retrace_dT)) {
+            const auto index = nodes.get_idx_from_node_num(node);
+            if (!index.has_value()) {
+                throw std::invalid_argument(std::format(
+                    "RadiativeRetracer: retrace_dT names node {}, which is "
+                    "not in the thermal model",
+                    node));
+            }
+            const auto found = checkable.find(*index);
+            if (found != checkable.end()) {
+                add_check(*index, threshold, found->second);
+            } else if (_retrace_d_emissivity.has_value()) {
+                SPDLOG_LOGGER_WARN(
+                    get_logger(),
+                    "RadiativeRetracer: retrace_dT names node {}, which owns "
+                    "no active face with an emissivity table: its "
+                    "temperature changes no coupling and is not checked",
+                    node);
+            } else {
+                // As before the emissivity threshold: checked as listed.
+                add_check(*index, threshold, {});
+            }
+        }
+    }
+    _statistics.checked_nodes = static_cast<std::int64_t>(_checked.size());
 }
 
 double RadiativeRetracer::face_temperature(std::size_t face) const {
@@ -469,13 +540,49 @@ void RadiativeRetracer::retrace() {
                         _statistics.last_trace_time);
 }
 
-bool RadiativeRetracer::retrace_due() const {
-    const auto& temperatures = _tmm->nodes().T_vector;
-    for (std::size_t check = 0; check < _checked.size(); ++check) {
+bool RadiativeRetracer::check_due(std::size_t check, double limit) const {
+    const double temperature =
+        _tmm->nodes().T_vector[static_cast<std::size_t>(_checked[check])];
+    if (!(std::abs(temperature - _trace_temperatures[check]) > limit)) {
+        return false;
+    }
+    if (!_retrace_d_emissivity.has_value()) {
+        return true;
+    }
+    // The temperature test first: it is cheaper and, with a positive
+    // threshold, false on most calls. The emissivities are then looked up
+    // through the recording views, as the next trace would, so a temperature
+    // outside a table is reported even when no trace follows. The change is
+    // relative: a coupling moves with the emissivities about in proportion.
+    const double relative = *_retrace_d_emissivity;
+    for (std::size_t entry = _check_starts[check];
+         entry < _check_starts[check + 1]; ++entry) {
+        const double traced = _trace_emissivities[entry];
         const double change =
-            temperatures[static_cast<std::size_t>(_checked[check])] -
-            _trace_temperatures[check];
-        if (std::abs(change) > _thresholds[check]) {
+            pycanha::detail::table_value(_check_tables[entry], temperature) -
+            traced;
+        if (std::abs(change) > (relative * traced)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RadiativeRetracer::tables_edited() const {
+    for (std::size_t table = 0; table < _table_changes.size(); ++table) {
+        if (*_table_changes[table] != _traced_changes[table]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RadiativeRetracer::retrace_due() const {
+    if (tables_edited()) {
+        return true;
+    }
+    for (std::size_t check = 0; check < _checked.size(); ++check) {
+        if (check_due(check, _thresholds[check])) {
             return true;
         }
     }
@@ -485,10 +592,23 @@ bool RadiativeRetracer::retrace_due() const {
 void RadiativeRetracer::store_trace_temperatures() {
     const auto& temperatures = _tmm->nodes().T_vector;
     _trace_temperatures.resize(_checked.size());
+    _trace_emissivities.resize(_check_tables.size());
     for (std::size_t check = 0; check < _checked.size(); ++check) {
-        _trace_temperatures[check] =
+        const double temperature =
             temperatures[static_cast<std::size_t>(_checked[check])];
+        _trace_temperatures[check] = temperature;
+        // In double precision, as check_due() compares them, rather than
+        // the single-precision rows the trace used.
+        for (std::size_t entry = _check_starts[check];
+             entry < _check_starts[check + 1]; ++entry) {
+            _trace_emissivities[entry] =
+                pycanha::detail::table_value(_check_tables[entry], temperature);
+        }
     }
+    _traced_changes.resize(_table_changes.size());
+    std::ranges::transform(
+        _table_changes, _traced_changes.begin(),
+        [](const std::uint64_t* changed) { return *changed; });
 }
 
 void RadiativeRetracer::refresh_load() {
@@ -528,12 +648,11 @@ void RadiativeRetracer::update() {
 }
 
 bool RadiativeRetracer::accepts_convergence(double tolerance) const {
-    const auto& temperatures = _tmm->nodes().T_vector;
+    if (tables_edited()) {
+        return false;
+    }
     for (std::size_t check = 0; check < _checked.size(); ++check) {
-        const double change =
-            temperatures[static_cast<std::size_t>(_checked[check])] -
-            _trace_temperatures[check];
-        if (std::abs(change) > std::max(_thresholds[check], tolerance)) {
+        if (check_due(check, std::max(_thresholds[check], tolerance))) {
             return false;
         }
     }
