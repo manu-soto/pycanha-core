@@ -1,7 +1,10 @@
 #include "pycanha-core/conduction/links.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <span>
 #include <variant>
@@ -10,6 +13,7 @@
 #include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/conduction/profile.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/gmm/cutting/cut_mesh_ops.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/primitive.hpp"
 #include "pycanha-core/gmm/primitives/quadrilateral.hpp"
@@ -250,6 +254,171 @@ void planar_patch_links(const PointFunction& point_at,
     }
 }
 
+// The two face pairs of a link as grid indices, and which edge it crosses.
+struct LinkCells {
+    std::array<std::size_t, 2> dir1{};
+    std::array<std::size_t, 2> dir2{};
+    /// True for face pairs side by side along direction 1 (the link crosses
+    /// a constant-direction-1 edge), false for a link along direction 2.
+    bool along_dir1 = true;
+};
+
+[[nodiscard]] LinkCells link_cells(const FacePairLink& link,
+                                   std::size_t dir1_face_pairs) {
+    const auto face_pair_a = static_cast<std::size_t>(link.face_pair_a);
+    const auto face_pair_b = static_cast<std::size_t>(link.face_pair_b);
+    LinkCells cells{
+        .dir1 = {face_pair_a % dir1_face_pairs, face_pair_b % dir1_face_pairs},
+        .dir2 = {face_pair_a / dir1_face_pairs, face_pair_b / dir1_face_pairs}};
+    cells.along_dir1 = cells.dir2[0] == cells.dir2[1];
+    return cells;
+}
+
+// A cut fraction brought into [low, high]. A periodic one is first taken from
+// the turn nearest that range, so a point on the seam of a full revolution
+// counts with the face pair it belongs to.
+[[nodiscard]] double fraction_within(double value, double low, double high,
+                                     bool periodic) {
+    if (periodic) {
+        double nearest = value;
+        double nearest_gap = std::numeric_limits<double>::infinity();
+        for (const double turn : {value - 1.0, value, value + 1.0}) {
+            const double gap = std::max({low - turn, turn - high, 0.0});
+            if (gap < nearest_gap) {
+                nearest = turn;
+                nearest_gap = gap;
+            }
+        }
+        value = nearest;
+    }
+    return std::clamp(value, low, high);
+}
+
+// A link of a surface of revolution (or a rectangle) between trimmed face
+// pairs, in the profile's coordinates. "Along" is the direction the link
+// crosses, "across" the direction of its shared edge.
+[[nodiscard]] double profile_cut_link(const gmm::Primitive& primitive,
+                                      const MeridianProfile& profile,
+                                      const gmm::ThermalMesh& thermal_mesh,
+                                      const LinkCells& cells,
+                                      const CutLinkGeometry& cut,
+                                      double conductance_thickness) {
+    const bool along_dir1 = cells.along_dir1;
+    const std::span<const double> along_cuts =
+        along_dir1 ? thermal_mesh.get_dir1_mesh()
+                   : thermal_mesh.get_dir2_mesh();
+    const std::span<const double> across_cuts =
+        along_dir1 ? thermal_mesh.get_dir2_mesh()
+                   : thermal_mesh.get_dir1_mesh();
+    const std::array<std::size_t, 2> along_cell =
+        along_dir1 ? cells.dir1 : cells.dir2;
+    const std::size_t across_cell = along_dir1 ? cells.dir2[0] : cells.dir1[0];
+    const auto coordinate = [&profile, along_dir1](double fraction) {
+        return along_dir1 ? profile.dir1_coordinate(fraction)
+                          : profile.potential(fraction);
+    };
+    // Direction-1 fractions wrap on a full revolution.
+    const auto fractions = [&](const Point3D& point, std::size_t along,
+                               std::size_t across) {
+        const Point2D both =
+            gmm::cutting::normalized_coordinates(primitive, point);
+        const double dir1 = both.x();
+        const double dir2 = both.y();
+        const bool ring = profile.closes_ring();
+        return std::array<double, 2>{
+            fraction_within(along_dir1 ? dir1 : dir2, along_cuts[along],
+                            along_cuts[along + 1U], along_dir1 && ring),
+            fraction_within(along_dir1 ? dir2 : dir1, across_cuts[across],
+                            across_cuts[across + 1U], !along_dir1 && ring)};
+    };
+
+    // Each reference moves as far as the cut moves its face pair's centroid;
+    // a is on the low side of the shared edge, b on the high side.
+    std::array<double, 2> half{};
+    for (std::size_t end = 0; end < 2U; ++end) {
+        const std::size_t cell = along_cell.at(end);
+        const double reference =
+            coordinate(midpoint(along_cuts[cell], along_cuts[cell + 1U])) +
+            coordinate(fractions(cut.centroid.at(end), cell, across_cell)[0]) -
+            coordinate(
+                fractions(cut.whole_centroid.at(end), cell, across_cell)[0]);
+        const double edge =
+            coordinate(end == 0U ? along_cuts[cell + 1U] : along_cuts[cell]);
+        half.at(end) =
+            std::max(end == 0U ? edge - reference : reference - edge, 0.0);
+    }
+
+    // What the shared edge still spans across the link.
+    double extent = 0.0;
+    for (const auto& piece : cut.shared_edge) {
+        const double first = fractions(piece[0], along_cell[0], across_cell)[1];
+        const double second =
+            fractions(piece[1], along_cell[0], across_cell)[1];
+        const double low = std::min(first, second);
+        const double high = std::max(first, second);
+        extent += along_dir1 ? band_transverse_extent(profile, low, high)
+                             : profile.dir1_coordinate(high) -
+                                   profile.dir1_coordinate(low);
+    }
+    return series_conductance(half[0], half[1], conductance_thickness, extent);
+}
+
+// The point of a planar primitive at the given cut fractions.
+[[nodiscard]] Point3D surface_point(const gmm::Primitive& primitive,
+                                    const Point2D& fractions) {
+    return std::visit(
+        [&fractions](const auto& concrete_primitive) {
+            return concrete_primitive.to_cartesian(fractions);
+        },
+        primitive);
+}
+
+// A point of a cut triangulation brought back onto the primitive: the cut
+// surface may stand off it along the normal.
+[[nodiscard]] Point3D on_surface(const gmm::Primitive& primitive,
+                                 const Point3D& point) {
+    return surface_point(
+        primitive, gmm::cutting::normalized_coordinates(primitive, point));
+}
+
+// The discrete shared-edge form between trimmed face pairs: the length of the
+// surviving pieces, from each moved reference point to their midpoint.
+[[nodiscard]] double discrete_cut_link(const gmm::Primitive& primitive,
+                                       const gmm::ThermalMesh& thermal_mesh,
+                                       const LinkCells& cells,
+                                       const CutLinkGeometry& cut,
+                                       double conductance_thickness) {
+    double shared_length = 0.0;
+    Point3D weighted_middle = Point3D::Zero();
+    for (const auto& piece : cut.shared_edge) {
+        const Point3D start = on_surface(primitive, piece[0]);
+        const Point3D end = on_surface(primitive, piece[1]);
+        const double length = (end - start).norm();
+        shared_length += length;
+        weighted_middle += length * 0.5 * (start + end);
+    }
+    if (shared_length <= 0.0) {
+        return 0.0;
+    }
+    const Point3D edge_middle = weighted_middle / shared_length;
+    const std::span<const double> dir1_cuts = thermal_mesh.get_dir1_mesh();
+    const std::span<const double> dir2_cuts = thermal_mesh.get_dir2_mesh();
+    std::array<double, 2> distance{};
+    for (std::size_t end = 0; end < 2U; ++end) {
+        const std::size_t dir1 = cells.dir1.at(end);
+        const std::size_t dir2 = cells.dir2.at(end);
+        const Point2D middle{midpoint(dir1_cuts[dir1], dir1_cuts[dir1 + 1U]),
+                             midpoint(dir2_cuts[dir2], dir2_cuts[dir2 + 1U])};
+        const Point3D reference =
+            surface_point(primitive, middle) +
+            (on_surface(primitive, cut.centroid.at(end)) -
+             on_surface(primitive, cut.whole_centroid.at(end)));
+        distance.at(end) = (reference - edge_middle).norm();
+    }
+    return series_conductance(distance[0], distance[1], conductance_thickness,
+                              shared_length);
+}
+
 }  // namespace
 
 std::vector<FacePairLink> intra_primitive_links(
@@ -304,6 +473,28 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
                 side, conductance_thickness, links);
         }
     }
+}
+
+double cut_link_conductance(const gmm::Primitive& primitive,
+                            const gmm::ThermalMesh& thermal_mesh,
+                            const FacePairLink& link,
+                            const CutLinkGeometry& cut) {
+    const double conductance_thickness =
+        side_conductance_thickness(thermal_mesh, link.side);
+    if (!thermal_mesh.is_valid() || conductance_thickness <= 0.0 ||
+        cut.shared_edge.empty()) {
+        return 0.0;
+    }
+    const LinkCells cells =
+        link_cells(link, thermal_mesh.get_dir1_mesh().size() - 1U);
+    const std::optional<MeridianProfile> profile = profile_of(primitive);
+    const double conductance =
+        profile.has_value()
+            ? profile_cut_link(primitive, *profile, thermal_mesh, cells, cut,
+                               conductance_thickness)
+            : discrete_cut_link(primitive, thermal_mesh, cells, cut,
+                                conductance_thickness);
+    return std::isfinite(conductance) ? conductance : 0.0;
 }
 
 double through_thickness_conductance(const gmm::ThermalMesh& thermal_mesh,
