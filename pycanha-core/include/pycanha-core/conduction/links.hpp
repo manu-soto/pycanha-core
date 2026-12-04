@@ -26,7 +26,8 @@ struct FacePairLink {
     pycanha::MeshIndex face_pair_b = 0;
     /// 1 or 2: which of the two sheets this conductor belongs to.
     unsigned side = 1U;
-    /// W/K.
+    /// W/K; per unit conductivity, W/K per W/(m K), for a sheet whose
+    /// conductivity follows a table (BulkTables::FORMULAS).
     double conductance = 0.0;
 };
 
@@ -35,7 +36,9 @@ struct FacePairLink {
  *
  * Pure geometry and material: no model, no nodes, no node numbers. A side
  * contributes only when it is conductively active and carries both a bulk
- * material with non-zero conductivity and a non-zero thickness. A Triangle and
+ * material with non-zero conductivity and a non-zero thickness; with
+ * options.bulk_tables = FORMULAS, a material that names a conductivity table
+ * gives its links per unit conductivity, whatever its number. A Triangle and
  * a Quadrilateral go through the discrete shared-edge path -- the fan
  * parametrisation is not orthogonal and the bilinear patch's face pairs vary
  * in width, so no closed form applies to either -- while a Cube and a
