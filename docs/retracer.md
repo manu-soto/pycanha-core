@@ -35,7 +35,8 @@ RadiativeRetracer(Device& device, const gmm::GeometryModel& gmm,
                   NodeNum space_node,
                   TraceSettings trace = {}, AccumConfig accum = {},
                   std::set<PatternState> pattern_states = {LOW, MID, HIGH},
-                  RetraceThreshold retrace_dT = 0.0, bool write_back = true);
+                  RetraceThreshold retrace_dT = 0.0, bool write_back = true,
+                  std::optional<double> retrace_d_emissivity = 0.0);
 ```
 
 | Argument | Meaning |
@@ -47,8 +48,9 @@ RadiativeRetracer(Device& device, const gmm::GeometryModel& gmm,
 | `trace` | Rays per face, seed and the other trace settings. The seed is fixed, so two runs of the same model give the same couplings. |
 | `accum` | Accumulator layout (`AccumLayout::Dense` by default, or `Tiled` with its `tile_rows`) and sparse threshold, as for any exchange trace. |
 | `pattern_states` | Optical states traced by `initialize()` to find which node pairs need a coupling (see below). |
-| `retrace_dT` | Temperature change [K] that triggers a new trace: one value for every node owning an active face, or a `std::map<NodeNum, double>` checked on the listed nodes only. `0` traces again on any change. Must not be negative. |
+| `retrace_dT` | Temperature change [K] above which a checked node may trigger a new trace: one value for every checked node, or a `std::map<NodeNum, double>` checked on the listed nodes only. `0` lets any change through. Must not be negative. |
 | `write_back` | Whether the couplings that had no place in the model are inserted into it after the solve. |
+| `retrace_d_emissivity` | Change of the IR emissivity of a face since the last trace, relative to its value then, above which a node that passed `retrace_dT` triggers a new trace: `0.01` traces again when an emissivity moved by 1 %. `0` traces again on any change of an emissivity. `std::nullopt` turns the emissivity test off: every node owning an active face is checked on its temperature alone. Must not be negative. |
 
 A face takes the optical properties of its material, with the IR emissivity read from the table at the temperature of the face's node. An active face without a node is taken at 273.15 K and its couplings are dropped (one WARN). An active face without a material is a black body (one WARN per item). Only the IR band is traced: solar loads are not touched.
 
@@ -94,7 +96,7 @@ The same retracer works with `transient::CrankNicolson`. `JacobianPropagation` r
 - `initialize()` checks the model and the tables, traces at the pattern states and at the current temperatures, inserts the node pairs it found and writes every coupling. It must run before the solver's `initialize()`, since it can add couplings to the model.
 - A solve throws when the model's nodes, couplings or tables changed since `initialize()`: call `initialize()` again, then the solver's `initialize()`.
 - A solve that wrote couplings back (see below) leaves both the retracer and the solver uninitialised: initialise both again before the next solve.
-- `statistics()` returns a `RetracerStatistics`: traces made, couplings of the pattern, faces without a node, the overflow of the last trace, the totals to space, to inactive faces and lost, and the time spent retracing.
+- `statistics()` returns a `RetracerStatistics`: traces made, couplings of the pattern, checked nodes, faces without a node, the overflow of the last trace, the totals to space, to inactive faces and lost, and the time spent retracing.
 
 ## Pattern and overflow
 
@@ -112,9 +114,20 @@ A traced coupling without a place in the model (the *overflow*) is not lost: it 
 
 ## Retrace trigger and convergence
 
-Before each callback the retracer traces again when a checked node moved more than its `retrace_dT` since the last trace. After each linear solve whose own test passed, it accepts convergence only when every checked node is within `max(retrace_dT, tolerance)` of the temperatures of the trace that solve used. With `retrace_dT = 0` the couplings at convergence belong to a trace at the final temperatures.
+A trace reads the temperatures only through the emissivity tables, so the couplings follow the temperatures of the nodes owning an active face whose emissivity is a table, and of no other node. Those are the *checked* nodes (`RetracerStatistics::checked_nodes`); with a per-node map, the listed nodes among them. A model without an emissivity table is traced by `initialize()` and never again.
 
-Tracing has a cost comparable to a solver iteration: with 1000 rays per face, a retrace costs about one Crank–Nicolson iteration above a few hundred nodes, and more than that on smaller models. With `retrace_dT = 0` a transient step needs at least one trace per iteration, and tracing can take most of the run. A positive threshold traces less, at the price of couplings up to the threshold old. Measured on a 32 × 32 plate (1024 nodes) with an emissivity going from 0.15 to 0.75 over 250-350 K, 300 steps of 10 s:
+Before each callback the retracer traces again when an emissivity table was edited (`set_table_values`, `set_table_x`) since the last trace, or when a checked node moved more than its `retrace_dT` since the last trace **and** the emissivity of one of its tabled faces changed, relative to its value at that trace, by more than `retrace_d_emissivity`. With both thresholds at 0 (the defaults) that is any change of an emissivity: a node moving along a flat stretch of its table, or outside a table that holds its end values, traces nothing, since the couplings would come out the same. The emissivities of a checked node are looked up as the next trace would, so a temperature outside a table is reported with the solve's out-of-range tables even when no trace follows. After each linear solve whose own test passed, it accepts convergence only when no table was edited and no checked node passes the same test with its threshold raised to `max(retrace_dT, tolerance)`, against the trace that solve used.
+
+What the couplings at convergence are worth:
+
+- Both thresholds at 0: a trace at the final temperatures.
+- `retrace_d_emissivity = r`, `retrace_dT = 0`: every tabled emissivity within a fraction r of its value at the final temperatures. A face that sees only space has a coupling ε·A, off by the same fraction; a node that loses its heat mostly that way is off by about r/4 of its absolute temperature (r = 0.01 at 300 K: 0.75 K).
+- `retrace_dT = d`, `retrace_d_emissivity = 0`: every checked node within d of its temperature at the trace, so an emissivity within slope × d.
+- Both above 0: a retrace needs both, so the looser governs: an emissivity may be off by the larger of r·ε and slope × d. Set the one that should govern and leave the other at 0.
+
+`retrace_d_emissivity = std::nullopt` gives the behaviour before the emissivity test existed: every node owning an active face is checked, tabled or not, on its temperature alone, and a model without a table traces again whenever a radiating node moves. It is there to compare with earlier runs; the results are the same up to the noise of the rays, with more traces.
+
+Tracing has a cost comparable to a solver iteration: with 1000 rays per face, a retrace costs about one Crank–Nicolson iteration above a few hundred nodes, and more than that on smaller models. With both thresholds at 0 a transient step needs at least one trace per iteration while an emissivity changes, and tracing can take most of the run. A positive threshold traces less, at the price of couplings up to the threshold old. `retrace_d_emissivity` measures the age by what the couplings depend on, the emissivities, relative to their size: a coating that is steep in one range and flat in another traces where it is steep only, and a low emissivity is followed as closely, in relative terms, as a high one. (Between faces that reflect onto each other a coupling also moves with the emissivities of the faces it reflects on.) The table below varies `retrace_dT`. It was measured before the emissivity test existed, when every radiating node was checked on its temperature alone (`retrace_d_emissivity = std::nullopt` today); on this plate every node is tabled, so the default traces about as often. 32 × 32 plate (1024 nodes) with an emissivity going from 0.15 to 0.75 over 250-350 K, 300 steps of 10 s:
 
 | `retrace_dT` | retraces | solve time | max difference from `retrace_dT = 0` |
 |---|---|---|---|
@@ -124,7 +137,7 @@ Tracing has a cost comparable to a solver iteration: with 1000 rays per face, a 
 | 2 K | 6 | 14.8 s | 0.007 K |
 | 5 K | 2 | 14.6 s | 1.36 K |
 
-The error is not monotone in the threshold: it depends on when the retraces fall. Start from 0 for a reference and raise the threshold while the result stays within what the analysis needs. A per-node map limits the checks to the nodes whose emissivity matters.
+The error is not monotone in the threshold: it depends on when the retraces fall. Start from 0 for a reference and raise the threshold while the result stays within what the analysis needs. A per-node map limits the checks to fewer nodes, or gives some of them a threshold of their own.
 
 The traced couplings carry the noise of single-precision sums, about 1e-6 relative. A steep emissivity amplifies it, so a solver `tolerance` far below 1e-4 K may never be met.
 
@@ -134,7 +147,7 @@ With a temperature-dependent emissivity, each iteration uses couplings from the 
 
     λ = -(T / 4) · (dε/dT) / ε · (1 - T_sink⁴ / T⁴)
 
-With |λ| ≥ 1 the plain iteration oscillates and never converges: for the coating above, λ ≈ -1.1 to -1.3 near 280-290 K. Raising `retrace_dT` does not fix this: it freezes the couplings once the swing fits inside the threshold, and the answer is then off by about the threshold.
+With |λ| ≥ 1 the plain iteration oscillates and never converges: for the coating above, λ ≈ -1.1 to -1.3 near 280-290 K. Raising `retrace_dT` or `retrace_d_emissivity` does not fix this: it freezes the couplings once the swing fits inside the threshold, and the answer is then off by about the threshold.
 
 The solver settings `relaxation` and `relaxation_mode` damp the update to `T ← T + ω·ΔT`, which multiplies the error by `1 + ω(λ - 1)`:
 
@@ -163,7 +176,7 @@ All appear in `to_string()` (the relaxation line only when ω went below 1) and 
 ## Restrictions
 
 - IR only: solar optical properties and solar loads are not recomputed.
-- Editing a table's values during a solve does not trigger a retrace.
+- Editing a table's values (`set_table_values`, `set_table_x`) during or between solves triggers a retrace; replacing a table is a change of the model's structure, which needs `initialize()` again.
 - The geometry is read at construction.
 - With `AccumLayout::Tiled`, needed above roughly 16 000 faces where the dense layout passes 2 GB, each retrace is much slower than the first trace.
 - A GPU with ray-tracing support is required (`radiative::is_available()`).
