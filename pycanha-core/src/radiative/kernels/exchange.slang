@@ -145,6 +145,45 @@ uint64_t tail_signed(uint64_t amount, float4 emitter) {
     return amount;
 }
 
+#if defined(PYCANHA_ESCAPE_TALLY)
+// Escape-direction tally (EscapeTallyConfig), built into pipelines of its own
+// so that a trace without it runs the kernel without it. Every escape adds
+// the same fixed-point amount to the row's space column and to the cell of
+// its direction here (row-major, pc.escape_resolution^2 cells per row, the
+// rows those of the accumulator: faces, or nodes in node rows), so a tally
+// row sums to the space cell exactly. Binding 12, past the ones the kernels
+// share: an accumulator's own buffers sit at 9-11.
+[[vk::binding(12, 0)]] FpBuffer escape_acc;
+
+// Cell of a unit direction on the equal-area octahedral grid; the host's
+// DirectionGrid (direction_grid.hpp) holds the same map, its inverse and
+// the reasons for it.
+uint escape_bin(float3 d) {
+    float3 m = abs(d);
+    // sqrt(1 - |z|) for a unit vector, without the cancellation near the
+    // poles.
+    float radius = sqrt((d.x * d.x + d.y * d.y) / (1.0 + m.z));
+    // atan2(0, 0) is undefined on the GPU; that direction is a pole, where
+    // the radius is zero and the azimuth does not matter.
+    float azimuth =
+        (m.x + m.y) > 0.0 ? atan2(m.y, m.x) * 0.636619772367581343 : 0.0;
+    float v = radius * azimuth;
+    float u = radius - v;
+    if (d.z < 0.0) {
+        float folded_u = 1.0 - v;
+        v = 1.0 - u;
+        u = folded_u;
+    }
+    u = d.x < 0.0 ? -u : u;
+    v = d.y < 0.0 ? -v : v;
+    uint n = pc.escape_resolution;
+    float side = float(n);
+    uint i = min(uint(max((u + 1.0) * 0.5 * side, 0.0)), n - 1u);
+    uint j = min(uint(max((v + 1.0) * 0.5 * side, 0.0)), n - 1u);
+    return j * n + i;
+}
+#endif
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csMain(uint3 gid: SV_DispatchThreadID) {
@@ -185,7 +224,13 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
     for (uint bounce = 0u; bounce < pc.max_bounces; ++bounce) {
         Hit hit = trace_ray(origin, dir);
         if (hit.miss) {
-            fp_add_raw(acc, row_base + space_col, tail(fp_remaining, emitter));
+            uint64_t escaped = tail(fp_remaining, emitter);
+            fp_add_raw(acc, row_base + space_col, escaped);
+#if defined(PYCANHA_ESCAPE_TALLY)
+            uint bins = pc.escape_resolution * pc.escape_resolution;
+            fp_add_raw(escape_acc,
+                       (row - pc.row_offset) * bins + escape_bin(dir), escaped);
+#endif
             return;
         }
         // One load per bounce: the flags and the material index live in the

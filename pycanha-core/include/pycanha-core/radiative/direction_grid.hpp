@@ -36,7 +36,8 @@ namespace pycanha::radiative {
 //
 // A kernel that bins in single precision with the same formulas may put a
 // direction within a few float roundings of a cell boundary in the
-// neighbouring cell there.
+// neighbouring cell there; the exchange kernel's escape-direction tally
+// (EscapeTallyConfig) does.
 class DirectionGrid {
   public:
     // 4096^2 = 16.8 M cells of about 0.05 degrees: far below anything a

@@ -16,6 +16,7 @@
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
+#include "pycanha-core/radiative/direction_grid.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/memory.hpp"
 #include "pycanha-core/radiative/results.hpp"
@@ -127,9 +128,10 @@ VfResult VfAccumulator::result() const { return _impl->build_result(); }
 detail::VfAccumImpl& VfAccumulator::impl() noexcept { return *_impl; }
 
 ExchangeAccumulator::ExchangeAccumulator(const RadiativeScene& scene, Band band,
-                                         AccumConfig config)
+                                         AccumConfig config,
+                                         EscapeTallyConfig escape)
     : _impl(std::make_unique<detail::ExchangeAccumImpl>(scene.impl(), band,
-                                                        config)) {}
+                                                        config, escape)) {}
 
 ExchangeAccumulator::~ExchangeAccumulator() = default;
 ExchangeAccumulator::ExchangeAccumulator(ExchangeAccumulator&&) noexcept =
@@ -154,7 +156,8 @@ detail::ExchangeAccumImpl& ExchangeAccumulator::impl() noexcept {
 #ifdef __APPLE__
 NodeExchangeAccumulator::NodeExchangeAccumulator(
     const RadiativeScene& /*scene*/, Band /*band*/,
-    std::span<const NodeNum> /*node_numbers*/, AccumConfig /*config*/) {
+    std::span<const NodeNum> /*node_numbers*/, AccumConfig /*config*/,
+    EscapeTallyConfig /*escape*/) {
     throw_no_metal_nodes();
 }
 
@@ -163,17 +166,26 @@ void NodeExchangeAccumulator::reset() { throw_no_metal_nodes(); }
 NodeExchangeResult NodeExchangeAccumulator::result() const {
     throw_no_metal_nodes();
 }
+
+std::uint64_t NodeExchangeAccumulator::escape_balance_error() const {
+    throw_no_metal_nodes();
+}
 #else
 NodeExchangeAccumulator::NodeExchangeAccumulator(
     const RadiativeScene& scene, Band band,
-    std::span<const NodeNum> node_numbers, AccumConfig config)
+    std::span<const NodeNum> node_numbers, AccumConfig config,
+    EscapeTallyConfig escape)
     : _impl(std::make_unique<detail::NodeExchangeAccumImpl>(
-          scene.impl(), band, node_numbers, config)) {}
+          scene.impl(), band, node_numbers, config, escape)) {}
 
 void NodeExchangeAccumulator::reset() { _impl->reset(); }
 
 NodeExchangeResult NodeExchangeAccumulator::result() const {
     return _impl->build_result();
+}
+
+std::uint64_t NodeExchangeAccumulator::escape_balance_error() const {
+    return _impl->escape_balance_error();
 }
 #endif
 
@@ -201,8 +213,30 @@ SolarResult SolarAccumulator::result() const { return _impl->build_result(); }
 
 detail::SolarAccumImpl& SolarAccumulator::impl() noexcept { return *_impl; }
 
+namespace {
+
+// The escape tally's terms of an estimate over `rows` accumulator rows, of
+// which `block_rows` are on the device at a time.
+void add_escape_memory(MemoryEstimate& out, std::uint64_t rows,
+                       std::uint64_t block_rows, const AccumConfig& config,
+                       const EscapeTallyConfig& escape) {
+    if (escape.resolution == 0) {
+        return;
+    }
+    const std::uint64_t row_bytes =
+        std::uint64_t{DirectionGrid(escape.resolution).num_bins()} *
+        sizeof(std::uint64_t);
+    out.gpu_bytes_escape = row_bytes * block_rows;
+    out.host_bytes_escape_readback = out.gpu_bytes_escape;
+    out.host_bytes_escape_rows =
+        config.layout == AccumLayout::Tiled ? row_bytes * rows : 0;
+}
+
+}  // namespace
+
 MemoryEstimate estimate_memory(const RadiativeScene& scene,
-                               const AccumConfig& config) {
+                               const AccumConfig& config,
+                               const EscapeTallyConfig& escape) {
     const std::uint64_t faces = scene.num_faces();
     const std::uint64_t cols =
         faces + static_cast<std::uint64_t>(num_virtual_columns);
@@ -219,12 +253,14 @@ MemoryEstimate estimate_memory(const RadiativeScene& scene,
                   std::max<std::uint64_t>(config.tile_rows, 1), faces)
             : faces;
     out.host_bytes_block = out.gpu_bytes_per_tile_row * block_rows;
+    add_escape_memory(out, faces, block_rows, config, escape);
     return out;
 }
 
 MemoryEstimate estimate_node_memory(const RadiativeScene& scene,
                                     std::uint64_t num_nodes,
-                                    const AccumConfig& config) {
+                                    const AccumConfig& config,
+                                    const EscapeTallyConfig& escape) {
     // The node columns, the one shared by faces in no node, the buckets.
     const std::uint64_t cols =
         num_nodes + 1 + static_cast<std::uint64_t>(num_virtual_columns);
@@ -240,6 +276,7 @@ MemoryEstimate estimate_node_memory(const RadiativeScene& scene,
                   std::max<std::uint64_t>(config.tile_rows, 1), num_nodes)
             : num_nodes;
     out.host_bytes_block = out.gpu_bytes_per_tile_row * block_rows;
+    add_escape_memory(out, num_nodes, block_rows, config, escape);
     return out;
 }
 

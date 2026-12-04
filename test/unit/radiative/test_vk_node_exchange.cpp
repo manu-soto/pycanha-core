@@ -454,3 +454,92 @@ TEST_CASE(
     REQUIRE(csr_bit_identical(result.factors, reference.factors));
     REQUIRE(result.intra_node_total == reference.intra_node_total);
 }
+
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against the test case.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE(
+    "radiative vulkan: node rows tally the escapes as the face rows summed "
+    "to nodes",
+    "[radiative][gpu][vulkan][nodes][escape]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // The same rays in face rows and in node rows: the node tally is the
+    // face tally summed to nodes, up to the float rounding of the emission
+    // shares; a node row sums to the node's space bucket; and the Dense and
+    // Tiled node layouts hold the same cells.
+    Bench bench;
+    constexpr std::uint32_t resolution = 8;
+    const rad::EscapeTallyConfig tally{.resolution = resolution};
+    rad::ExchangeAccumulator face(bench.scene, rad::Band::IR,
+                                  rad::AccumConfig{}, tally);
+    trace_two_batches(bench.scene, face, {});
+    const rad::ExchangeResult face_result = face.result();
+    REQUIRE(face.conservation_error() == 0);
+    REQUIRE(face_result.escape.has_value());
+
+    rad::NodeExchangeAccumulator dense(bench.scene, rad::Band::IR, bench.nodes,
+                                       rad::AccumConfig{}, tally);
+    trace_two_batches(bench.scene, dense, {});
+    const rad::NodeExchangeResult node = dense.result();
+    // Every escape went to the node's space cell and to one tally cell.
+    REQUIRE(dense.escape_balance_error() == 0);
+    REQUIRE(node.escape.has_value());
+    if (!face_result.escape.has_value() || !node.escape.has_value()) {
+        return;  // the REQUIREs above already failed; do not dereference
+    }
+    const rad::SparseMatrix& face_escape = *face_result.escape;
+    const rad::SparseMatrix& node_escape = *node.escape;
+    const auto nodes = static_cast<Eigen::Index>(node.nodes.size());
+    const auto bins = static_cast<Eigen::Index>(resolution * resolution);
+    REQUIRE(node_escape.rows() == nodes);
+    REQUIRE(node_escape.cols() == bins);
+
+    Eigen::MatrixXd summed = Eigen::MatrixXd::Zero(nodes, bins);
+    for (std::uint32_t row = 0; row < num_faces; ++row) {
+        if (bench.nodes[row] == pycanha::gmm::NO_NODE) {
+            continue;
+        }
+        const auto slot = static_cast<Eigen::Index>(
+            std::ranges::lower_bound(node.nodes, bench.nodes[row]) -
+            node.nodes.begin());
+        for (rad::SparseMatrix::InnerIterator entry(
+                 face_escape, static_cast<Eigen::Index>(row));
+             entry; ++entry) {
+            summed(slot, entry.col()) += entry.value();
+        }
+    }
+    double total = 0.0;
+    for (Eigen::Index row = 0; row < nodes; ++row) {
+        double row_total = 0.0;
+        for (Eigen::Index bin = 0; bin < bins; ++bin) {
+            const double actual = csr_value(node_escape, row, bin);
+            INFO("node " << row << ", cell " << bin << ": " << actual
+                         << " against " << summed(row, bin));
+            REQUIRE(close(actual, summed(row, bin)));
+            row_total += actual;
+        }
+        const double space =
+            csr_value(node.factors, row, nodes + rad::space_column_offset);
+        REQUIRE(std::abs(row_total - space) <= 1e-12 * std::abs(space));
+        total += row_total;
+    }
+    REQUIRE(total > 0.0);
+
+    rad::AccumConfig config;
+    config.layout = rad::AccumLayout::Tiled;
+    config.tile_rows = 50;
+    rad::NodeExchangeAccumulator tiled(bench.scene, rad::Band::IR, bench.nodes,
+                                       config, tally);
+    trace_two_batches(bench.scene, tiled, {});
+    const rad::NodeExchangeResult tiled_result = tiled.result();
+    REQUIRE(tiled.escape_balance_error() == 0);
+    REQUIRE(tiled_result.escape.has_value());
+    if (!tiled_result.escape.has_value()) {
+        return;  // the REQUIRE above already failed; do not dereference
+    }
+    REQUIRE(csr_bit_identical(*tiled_result.escape, node_escape));
+    REQUIRE(csr_bit_identical(tiled_result.factors, node.factors));
+}
