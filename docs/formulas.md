@@ -130,6 +130,15 @@ Sensitivity solves (`JacobianPropagation`) use the derivatives of the `Parameter
 
 `JacobianPropagation::initialize()` refuses a parameter in `parameters_with_derivatives()` that is read by no `Parameters` formula, or that is also read by an `Entities` formula (e.g. `QI1 = k*T1` with `k` selected): an `Entities` formula has no derivatives, so its share of the sensitivity would be missing. The message names the parameter and the target of the formula. Callable formulas list no dependencies and are not checked.
 
+## Formulas of the temperatures and the solvers
+
+An `Entities` formula that sets a coupling or a capacity makes it follow the temperatures during a solve. Two solver modes cannot follow that, and refuse it at `initialize()`, naming one such formula:
+
+- `JacobianPropagation`, as it refuses a retracer: the sensitivities do not include how those couplings and capacities change with the temperatures;
+- `fixed_couplings = true`, the promise that couplings and capacities stay as they are during the solve.
+
+A transient with such a capacity and `capacity_scheme = AVERAGE_RATE` (the default) warns at `initialize()`, naming one: averaging the rates dT/dt = Q / C over a step does not keep the energy when C changes, and stores Q·dt·(1 + (C1 − C0)² / (4 C0 C1)) in a step of a lumped node. `AVERAGE_CAPACITY` keeps it exactly while C is linear in T over the step.
+
 A table call is differentiated through the table's slope. For `Linear` interpolation that is the slope of the segment that holds the argument, and of the segment above it at a breakpoint, so a derivative jumps where the argument crosses a breakpoint. The stepped interpolations and `Constant` extrapolation have a slope of zero. A `Periodic` table takes the slope at the wrapped argument, so its last point has the slope of the first segment.
 
 ## Callable formulas
@@ -165,6 +174,8 @@ A formula added one at a time is always a `user` formula, also when it is a copy
 - an expression that is refused is skipped (`failed`, with the message), and a formula already on the target stays.
 
 One WARN per call sums up the collisions and failures, with the first few targets; DEBUG lists each one. A generator that writes its formulas again first removes all of its own with `remove_formulas(origin)`, so formulas it no longer produces are gone. `add_formula` still throws on a target that has a formula: remove it first.
+
+A value written by hand (`set_C`, a coupling value) on the target of a generated formula is overwritten by that formula's next apply. A solve says so when it starts: one WARN, also in the report's `warnings`, counts the targets whose value changed since their formulas last wrote them (or since the formulas were added) and names the first few. To keep such a value, remove the formula or replace it with a user formula. `record_generated_targets()` and `generated_targets_changed()` do the bookkeeping: a solve checks when it starts and records when it ends, and an `apply_formulas()` in between stops the check until the next record.
 
 A removed formula of a template leaves a hole that costs one byte until more than half of the formulas stored with it are removed; the next compile then packs them. Adding a formula back on that target makes a new formula at the end of the list.
 

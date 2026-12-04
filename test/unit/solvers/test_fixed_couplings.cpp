@@ -4,9 +4,13 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "pycanha-core/config.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
@@ -123,6 +127,30 @@ TEST_CASE("fixed_couplings is off unless set, also after auto_configure()",
     static_cast<void>(solver.auto_configure());
     REQUIRE(solver.resolved_settings().fixed_couplings);
     REQUIRE(solver.explain().contains("fixed_couplings"));
+}
+
+TEST_CASE("fixed_couplings refuses couplings that follow the temperatures",
+          "[solver][fixed]") {
+    const auto model = models::make_plate(plate_size, /*radiation=*/false);
+    Settings settings;
+    settings.fixed_couplings = true;
+    SteadyState solver(model);
+    solver.set_settings(settings);
+    // A formula of parameters only changes nothing during the solve.
+    model->parameters().add_parameter("g", 0.5);
+    model->formulas().add_formula("GL(1,2)", "g");
+    solver.initialize();
+    REQUIRE(solver.initialized());
+
+    REQUIRE(model->formulas().remove_formula("GL(1,2)"));
+    model->formulas().add_formula("GL(1,2)", "0.5 + (0.001 * T1)");
+    bool refused = false;
+    try {
+        solver.initialize();
+    } catch (const std::invalid_argument& error) {
+        refused = std::string(error.what()).contains("GL(1,2)");
+    }
+    REQUIRE(refused);
 }
 
 TEST_CASE("A conduction transient with fixed_couplings factorizes once",

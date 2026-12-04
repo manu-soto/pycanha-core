@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -27,6 +28,7 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
+#include "pycanha-core/parameters/formula_kind.hpp"
 #include "pycanha-core/parameters/formula_program.hpp"
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
@@ -432,7 +434,8 @@ std::uint32_t Formulas::batch_for(
                              .numbers = {},
                              .alive = {},
                              .live = 0U,
-                             .origin = origin});
+                             .origin = origin,
+                             .left = {}});
     const auto batch = to_u32(_batches.size() - 1U);
     _open.emplace(key, batch);
     return batch;
@@ -449,6 +452,9 @@ void Formulas::append(std::uint32_t batch, const Entity& target,
     stored.numbers.insert(stored.numbers.end(), numbers.begin(), numbers.end());
     stored.alive.push_back(1U);
     ++stored.live;
+    if (stored.origin != Origin::user) {
+        stored.left.push_back(target.get_value());
+    }
     _order.push_back(formula);
     ++_formulas_version;
 }
@@ -469,7 +475,8 @@ void Formulas::append_callable(const std::shared_ptr<CallableFormula>& callable,
                              .numbers = {},
                              .alive = {1U},
                              .live = 1U,
-                             .origin = origin});
+                             .origin = origin,
+                             .left = {}});
     const detail::FormulaRef formula{.batch = to_u32(_batches.size() - 1U),
                                      .instance = 0U};
     _positions.emplace(key_of(target), formula);
@@ -981,11 +988,17 @@ void Formulas::pack(std::uint32_t batch, std::vector<std::uint32_t>& moved) {
             std::ranges::copy(
                 numbers, stored.numbers.begin() +
                              static_cast<std::ptrdiff_t>(kept * number_count));
+            if (!stored.left.empty()) {
+                stored.left[kept] = stored.left[instance];
+            }
         }
         ++kept;
     }
     stored.nodes.resize(kept * node_count);
     stored.numbers.resize(kept * number_count);
+    if (!stored.left.empty()) {
+        stored.left.resize(kept);
+    }
     stored.alive.assign(kept, 1U);
     stored.live = kept;
     if (kept > 0U) {
@@ -1062,6 +1075,90 @@ FormulaDependencies Formulas::dependencies() const {
         }
     }
     return dependencies;
+}
+
+std::pair<std::size_t, std::optional<Entity>> Formulas::entity_formulas_on(
+    std::span<const EntityType> types) const {
+    std::pair<std::size_t, std::optional<Entity>> found{0U, std::nullopt};
+    for (const Batch& stored : _batches) {
+        if ((stored.shape == nullptr) || (stored.live == 0U) ||
+            (stored.shape->kind != FormulaKind::Entities) ||
+            (std::ranges::find(types, stored.shape->text.target.type) ==
+             types.end())) {
+            continue;
+        }
+        found.first += stored.live;
+        if (!found.second.has_value()) {
+            const auto alive =
+                std::ranges::find(stored.alive, std::uint8_t{1U});
+            found.second = target_of(
+                stored, static_cast<std::size_t>(alive - stored.alive.begin()));
+        }
+    }
+    return found;
+}
+
+void Formulas::record_generated_targets() {
+    if (is_compiled_current()) {
+        // The program holds every target's pointer: no lookup.
+        for (std::size_t position = 0U; position < _program.formula_count();
+             ++position) {
+            const auto formula = _program.formula_at(position);
+            auto& stored = _batches[formula.batch];
+            if (!stored.left.empty()) {
+                stored.left[formula.instance] = _program.value_at(position);
+            }
+        }
+    } else {
+        for (const auto formula : _order) {
+            auto& stored = _batches[formula.batch];
+            if (!stored.left.empty() && is_alive(formula)) {
+                stored.left[formula.instance] =
+                    target_of(stored, formula.instance).get_value();
+            }
+        }
+    }
+    _left_current = true;
+}
+
+std::pair<std::size_t, std::vector<Entity>> Formulas::generated_targets_changed(
+    std::size_t limit) const {
+    std::pair<std::size_t, std::vector<Entity>> changed{0U, {}};
+    if (!_left_current) {
+        return changed;
+    }
+    const auto note = [this, &changed, limit](const Batch& stored,
+                                              std::uint32_t instance,
+                                              double value) {
+        const double left = stored.left[instance];
+        // A target without a value (NaN) on both counts has not changed.
+        if ((value == left) || (std::isnan(value) && std::isnan(left))) {
+            return;
+        }
+        ++changed.first;
+        if (changed.second.size() < limit) {
+            changed.second.push_back(target_of(stored, instance));
+        }
+    };
+    if (is_compiled_current()) {
+        for (std::size_t position = 0U; position < _program.formula_count();
+             ++position) {
+            const auto formula = _program.formula_at(position);
+            const auto& stored = _batches[formula.batch];
+            if (!stored.left.empty()) {
+                note(stored, formula.instance, _program.value_at(position));
+            }
+        }
+        return changed;
+    }
+    for (const auto formula : _order) {
+        const auto& stored = _batches[formula.batch];
+        if (!stored.left.empty() && is_alive(formula)) {
+            note(stored, formula.instance,
+                 target_of(stored, formula.instance).get_value());
+        }
+    }
+    return changed;
 }
 
 void Formulas::settle_network_storage() {
@@ -1346,6 +1443,8 @@ void Formulas::apply_formulas() {
     if (!is_compiled_current()) {
         compile_formulas();
     }
+    // The targets now hold what the formulas write.
+    _left_current = false;
     if (debug_formulas) {
         run_program_logged();
         return;

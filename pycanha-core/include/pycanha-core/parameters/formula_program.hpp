@@ -325,6 +325,10 @@ class FormulaProgram {
     [[nodiscard]] GroupPlan& plan(std::size_t first_run) {
         return _plans[first_run];
     }
+    // How many formulas were compiled.
+    [[nodiscard]] std::size_t formula_count() const noexcept {
+        return _formulas.size();
+    }
     // The formula compiled at `position` and the value it wrote.
     [[nodiscard]] FormulaRef formula_at(std::size_t position) const {
         return _formulas[position];

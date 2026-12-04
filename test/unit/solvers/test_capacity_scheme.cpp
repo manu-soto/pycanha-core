@@ -1,9 +1,11 @@
 #include <Eigen/Core>
+#include <algorithm>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -168,4 +170,21 @@ TEST_CASE("AVERAGE_RATE is the default capacity scheme",
     solver.set_simulation_time(0.0, 10.0, 1.0, 10.0);
     REQUIRE(solver.resolved_settings().capacity_scheme ==
             CapacityScheme::AVERAGE_RATE);
+}
+
+TEST_CASE("AVERAGE_RATE warns about capacities of the temperatures",
+          "[solver][transient][capacity]") {
+    const auto warned = [](CapacityScheme scheme) {
+        const auto model = make_cooling_node(300.0, 200.0);
+        CrankNicolson solver(model);
+        solver.set_settings(converged_settings(scheme));
+        solver.set_simulation_time(0.0, 10.0, 1.0, 10.0);
+        solver.initialize();
+        const auto& warnings = solver.report().warnings;
+        return std::ranges::any_of(warnings, [](const std::string& warning) {
+            return warning.contains("AVERAGE_RATE") && warning.contains("C1");
+        });
+    };
+    REQUIRE(warned(CapacityScheme::AVERAGE_RATE));
+    REQUIRE_FALSE(warned(CapacityScheme::AVERAGE_CAPACITY));
 }
