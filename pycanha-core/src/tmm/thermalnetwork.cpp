@@ -220,7 +220,7 @@ double ThermalNetwork::flow_radiative(Index node_num_1, Index node_num_2) {
     const double radiative_conductance =
         _radiative_couplings->get_coupling_value(node_num_1, node_num_2);
 
-    return radiative_conductance * STF_BOLTZ *
+    return radiative_conductance * _stefan_boltzmann *
            (std::pow(temperature_2, 4) - std::pow(temperature_1, 4));
 }
 
@@ -236,6 +236,19 @@ std::shared_ptr<Nodes> ThermalNetwork::nodes_ptr() noexcept { return _nodes; }
 
 std::shared_ptr<const Nodes> ThermalNetwork::nodes_ptr() const noexcept {
     return _nodes;
+}
+
+double ThermalNetwork::stefan_boltzmann() const noexcept {
+    return _stefan_boltzmann;
+}
+
+void ThermalNetwork::set_stefan_boltzmann(double value) {
+    if (!std::isfinite(value) || value <= 0.0) {
+        throw std::invalid_argument(
+            "ThermalNetwork: the Stefan-Boltzmann constant must be finite and "
+            "positive");
+    }
+    _stefan_boltzmann = value;
 }
 
 }  // namespace pycanha

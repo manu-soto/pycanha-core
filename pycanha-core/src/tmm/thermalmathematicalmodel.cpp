@@ -283,6 +283,14 @@ double ThermalMathematicalModel::flow_radiative(
     return network().flow_radiative(node_nums_1, node_nums_2);
 }
 
+double ThermalMathematicalModel::stefan_boltzmann() const noexcept {
+    return _network->stefan_boltzmann();
+}
+
+void ThermalMathematicalModel::set_stefan_boltzmann(double value) {
+    _network->set_stefan_boltzmann(value);
+}
+
 void ThermalMathematicalModel::callback_solver_loop() {
     const auto logger = get_logger();
     SPDLOG_LOGGER_DEBUG(logger,
