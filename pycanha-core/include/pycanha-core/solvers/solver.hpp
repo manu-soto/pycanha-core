@@ -324,8 +324,17 @@ class Solver {
     /// boundary nodes).
     [[nodiscard]] bool has_radiation() const noexcept;
 
+    /// Throws std::invalid_argument, naming one of them, when formulas that
+    /// read entities set couplings or capacities, which therefore follow
+    /// the temperatures during a solve and which `cannot` (the end of the
+    /// message) says this solver cannot follow.
+    void refuse_following_formulas(std::string_view cannot) const;
+
   private:
     void prepare_formulas_for_execution();
+    /// Warns, by name, about the targets of generated formulas set by hand
+    /// since those formulas last wrote them: the formulas overwrite them.
+    void warn_overwritten_targets();
     void release_formulas_after_execution() noexcept;
     void report_table_ranges();
     void record_nonconverged(int step, double time, int iterations);

@@ -113,7 +113,8 @@ enum class CapacityScheme : std::uint8_t {
     /// rates of change dT/dt = C^-1 (K T + Q) at the two ends of the step,
     /// each with its own C (the trapezoidal rule on dT/dt). Second order;
     /// when C changes over a step the energy balance has an error that also
-    /// shrinks as dt^2.
+    /// shrinks as dt^2. initialize() warns when capacities are formulas of
+    /// the temperatures.
     AVERAGE_RATE,
     /// The average of the capacities at the two ends of the step times the
     /// temperature change equals the time step times the average heat flow:

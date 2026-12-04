@@ -771,8 +771,9 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "The constant part of the matrix is then built once per "
                 "solve(), and the matrix is factorized again only when the "
                 "temperatures change it (never without radiative couplings). "
-                "Trusted, not checked: a change during the run gives wrong "
-                "results. "
+                "initialize() refuses formulas of the temperatures that set "
+                "couplings or capacities; anything else is trusted, not "
+                "checked: a change during the run gives wrong results. "
                 "Default: false, every iteration reads the couplings and the "
                 "capacities again. auto_configure() never sets it.",
          .mutability = Mutability::INIT,

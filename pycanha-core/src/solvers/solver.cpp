@@ -4,6 +4,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include "memory.hpp"
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/report.hpp"
@@ -226,6 +228,9 @@ void Solver::initialize_common(bool log_warnings) {
             "which fixed_couplings = true forbids",
             name()));
     }
+    if (_resolved.fixed_couplings) {
+        refuse_following_formulas("which fixed_couplings = true forbids");
+    }
     if (log_warnings) {
         if (!_resolved.not_applied.empty()) {
             warn("settings not applied: " +
@@ -343,16 +348,50 @@ void Solver::callback_transient_after_timestep() {
     check_model_unchanged("after time step");
 }
 
+void Solver::refuse_following_formulas(std::string_view cannot) const {
+    static constexpr std::array<EntityType, 3> followed{
+        EntityType::gl, EntityType::gr, EntityType::c};
+    const auto [count, example] = tmm.formulas().entity_formulas_on(followed);
+    if (count == 0U || !example.has_value()) {
+        return;
+    }
+    throw std::invalid_argument(std::format(
+        "{}: {} formulas of the temperatures set couplings or capacities "
+        "(one is {}), {}",
+        name(), count, example->string_representation(), cannot));
+}
+
 void Solver::prepare_formulas_for_execution() {
     tmm.parameters().reset_table_ranges();
     tmm.formulas().validate_for_execution();
     tmm.formulas().compile_formulas();
+    warn_overwritten_targets();
     tmm.formulas().lock_parameters_for_execution();
+}
+
+void Solver::warn_overwritten_targets() {
+    constexpr std::size_t quoted = 5U;
+    const auto [count, targets] =
+        tmm.formulas().generated_targets_changed(quoted);
+    if (count == 0U) {
+        return;
+    }
+    std::string names;
+    for (const auto& target : targets) {
+        names += (names.empty() ? "" : ", ") + target.string_representation();
+    }
+    warn(std::format(
+        "{} values were set by hand on the targets of generated formulas "
+        "since those formulas last wrote them ({}{}); the formulas overwrite "
+        "them. To keep such a value, remove the formula or replace it with a "
+        "user formula",
+        count, names, count > targets.size() ? ", ..." : ""));
 }
 
 void Solver::release_formulas_after_execution() noexcept {
     tmm.formulas().unlock_parameters();
     try {
+        tmm.formulas().record_generated_targets();
         report_table_ranges();
     } catch (const std::exception& exception) {
         log_noexcept(spdlog::level::err,

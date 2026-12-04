@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,8 @@
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
@@ -263,12 +266,32 @@ void CrankNicolson::initialize() {
     if (const auto hint = _network->hint(_resolved)) {
         warn(*hint);
     }
+    warn_capacity_scheme();
     create_output_model();
     SPDLOG_LOGGER_INFO(get_logger(), "{} initializing ({})", name(),
                        detail::describe(_resolved, _symmetric));
     _prepared = false;
     _initialized = true;
     end_initialize_report(start);
+}
+
+void CrankNicolson::warn_capacity_scheme() {
+    if (_resolved.capacity_scheme != CapacityScheme::AVERAGE_RATE) {
+        return;
+    }
+    static constexpr std::array<EntityType, 1> capacities{EntityType::c};
+    const auto [count, example] = tmm.formulas().entity_formulas_on(capacities);
+    if (count == 0U || !example.has_value()) {
+        return;
+    }
+    // The trapezoid of the rates stores Q dt (1 + (C1 - C0)^2 / (4 C0 C1))
+    // in a step of a lumped node: too much as soon as C changes.
+    warn(std::format(
+        "{} capacities are formulas of the temperatures (one is {}); "
+        "capacity_scheme = AVERAGE_RATE does not keep their energy over a "
+        "time step, AVERAGE_CAPACITY does while C is linear in T over the "
+        "step",
+        count, example->string_representation()));
 }
 
 void CrankNicolson::prepare(bool log_warnings) {

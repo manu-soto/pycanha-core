@@ -23,6 +23,9 @@ namespace pycanha::solvers::sensitivity {
  * selected, when a selected parameter is read by no formula that reads only
  * parameters, and when a formula that also reads entities reads it: that
  * formula has no derivatives, so its share of the sensitivity would be lost.
+ * It also throws, as for a retracer, when formulas that read entities set
+ * couplings or capacities: the sensitivities do not include how those
+ * change with the temperatures.
  */
 class JacobianPropagation : public transient::CrankNicolson {
   public:

@@ -55,6 +55,11 @@ JacobianPropagation::JacobianPropagation(
     : CrankNicolson(std::move(tmm_shptr), SolverType::JACOBIAN_PROPAGATION) {}
 
 void JacobianPropagation::prepare(bool log_warnings) {
+    // As a retracer is refused: the sensitivities would miss how those
+    // couplings and capacities change with the temperatures.
+    refuse_following_formulas(
+        "and the sensitivities do not include couplings or capacities that "
+        "change with the temperatures");
     collect_parameter_names();
     CrankNicolson::prepare(log_warnings);
 }

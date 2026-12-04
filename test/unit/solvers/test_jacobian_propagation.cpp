@@ -260,6 +260,23 @@ TEST_CASE("JacobianPropagation needs a derivative parameter",
     REQUIRE_FALSE(solver.initialized());
 }
 
+TEST_CASE("JacobianPropagation refuses capacities that follow the temperatures",
+          "[solver][transient][jacobian]") {
+    // As it refuses a retracer: dC/dT is not in the sensitivities.
+    auto model = make_python_example_model();
+    model->parameters().add_parameter("c_per_kelvin", 0.01);
+    REQUIRE(model->formulas().remove_formula("C1"));
+    model->formulas().add_formula("C1", "C * (1 + c_per_kelvin * T1)");
+    static_cast<void>(
+        model->formulas().parameters_with_derivatives().remove_parameter("C"));
+    pycanha::solvers::sensitivity::JacobianPropagation solver(model);
+    solver.set_simulation_time(0.0, end_time, time_step, output_stride);
+    REQUIRE_THROWS_WITH(solver.initialize(),
+                        Catch::Matchers::ContainsSubstring("C1") &&
+                            Catch::Matchers::ContainsSubstring("temperatures"));
+    REQUIRE_FALSE(solver.initialized());
+}
+
 TEST_CASE("JacobianPropagation refuses a parameter read with entities",
           "[solver][transient][jacobian]") {
     // QI1 reads k together with a temperature, so it has no derivatives and
