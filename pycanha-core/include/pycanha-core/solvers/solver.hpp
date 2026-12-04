@@ -324,11 +324,13 @@ class Solver {
     /// boundary nodes).
     [[nodiscard]] bool has_radiation() const noexcept;
 
-    /// Throws std::invalid_argument, naming one of them, when formulas that
-    /// read entities set couplings or capacities, which therefore follow
-    /// the temperatures during a solve and which `cannot` (the end of the
-    /// message) says this solver cannot follow.
-    void refuse_following_formulas(std::string_view cannot) const;
+    /// When active formulas that read node temperatures set couplings or
+    /// capacities, which therefore follow the temperatures during a solve:
+    /// how many, naming one; else empty.
+    [[nodiscard]] std::string following_formulas() const;
+    /// Throws std::invalid_argument with following_formulas(), which
+    /// fixed_couplings = true cannot follow.
+    void refuse_following_formulas() const;
 
   private:
     void prepare_formulas_for_execution();

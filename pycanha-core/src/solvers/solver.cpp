@@ -229,7 +229,7 @@ void Solver::initialize_common(bool log_warnings) {
             name()));
     }
     if (_resolved.fixed_couplings) {
-        refuse_following_formulas("which fixed_couplings = true forbids");
+        refuse_following_formulas();
     }
     if (log_warnings) {
         if (!_resolved.not_applied.empty()) {
@@ -348,20 +348,32 @@ void Solver::callback_transient_after_timestep() {
     check_model_unchanged("after time step");
 }
 
-void Solver::refuse_following_formulas(std::string_view cannot) const {
+std::string Solver::following_formulas() const {
     static constexpr std::array<EntityType, 3> followed{
         EntityType::gl, EntityType::gr, EntityType::c};
-    const auto [count, example] = tmm.formulas().entity_formulas_on(followed);
+    const auto [count, example] =
+        tmm.formulas().temperature_formulas_on(followed);
     if (count == 0U || !example.has_value()) {
-        return;
+        return {};
     }
-    throw std::invalid_argument(std::format(
-        "{}: {} formulas of the temperatures set couplings or capacities "
-        "(one is {}), {}",
-        name(), count, example->string_representation(), cannot));
+    return std::format(
+        "{} formulas of the node temperatures set couplings or capacities "
+        "(one is {})",
+        count, example->string_representation());
+}
+
+void Solver::refuse_following_formulas() const {
+    if (const std::string found = following_formulas(); !found.empty()) {
+        throw std::invalid_argument(std::format(
+            "{}: {}, which fixed_couplings = true forbids", name(), found));
+    }
 }
 
 void Solver::prepare_formulas_for_execution() {
+    // A formula added since initialize() is checked here.
+    if (_resolved.fixed_couplings) {
+        refuse_following_formulas();
+    }
     tmm.parameters().reset_table_ranges();
     tmm.formulas().validate_for_execution();
     tmm.formulas().compile_formulas();
@@ -392,6 +404,12 @@ void Solver::release_formulas_after_execution() noexcept {
     tmm.formulas().unlock_parameters();
     try {
         tmm.formulas().record_generated_targets();
+    } catch (const std::exception& exception) {
+        log_noexcept(spdlog::level::err,
+                     std::string("Values of generated formulas not kept: ") +
+                         exception.what());
+    }
+    try {
         report_table_ranges();
     } catch (const std::exception& exception) {
         log_noexcept(spdlog::level::err,

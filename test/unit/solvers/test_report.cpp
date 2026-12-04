@@ -356,8 +356,27 @@ TEST_CASE("A value set by hand on a generated formula's target is named",
     static_cast<void>(model->formulas().add_generated_formulas(
         pycanha::Origin::conduction_builder, generated));
     model->formulas().add_formula("C2", "1 + (0.001 * T2)");
+    // A generator may write the target after adding its formula: nothing
+    // is checked until it records.
+    model->nodes().set_C(1, 3.0);
     SteadyState solver(model);
     solver.initialize();
+    solver.solve();
+    REQUIRE(solver.report().warnings.empty());
+
+    // Recorded by the generator, then set by hand.
+    model->formulas().record_generated_targets();
+    model->nodes().set_C(1, 4.0);
+    solver.solve();
+    REQUIRE(solver.report().warnings.size() == 1U);
+    REQUIRE(has_text(solver.report().warnings.front(), "C1"));
+
+    // Inactive formulas overwrite nothing.
+    model->formulas().active = false;
+    model->nodes().set_C(1, 6.0);
+    solver.solve();
+    REQUIRE(solver.report().warnings.empty());
+    model->formulas().active = true;
     solver.solve();
     REQUIRE(solver.report().warnings.empty());
 
