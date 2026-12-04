@@ -21,6 +21,8 @@
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/radiative/kernels/compact_spv.h"
+#include "pycanha-core/radiative/kernels/exchange_escape_qmc_spv.h"
+#include "pycanha-core/radiative/kernels/exchange_escape_spv.h"
 #include "pycanha-core/radiative/kernels/exchange_qmc_spv.h"
 #include "pycanha-core/radiative/kernels/exchange_spv.h"
 #include "pycanha-core/radiative/kernels/solar_qmc_spv.h"
@@ -46,9 +48,10 @@ constexpr std::uint64_t max_rays_per_chunk_total = 1U << 22U;
 
 constexpr std::uint32_t workgroup_size_x = 64;
 
-// Bindings 0-9 are the shared scene tables; 10-12 are the per-kernel
-// accumulator buffers (kernels that use fewer leave the rest on a dummy).
-constexpr std::uint32_t num_bindings = 12;
+// Bindings 0-9 are the shared scene tables; 10-11 are the per-kernel
+// accumulator buffers (kernels that use fewer leave the rest on a dummy);
+// 12 holds the cells of the exchange kernel's escape-direction tally.
+constexpr std::uint32_t num_bindings = 13;
 
 // Host mirrors of the kernel flag bits in common.slang.
 constexpr std::uint32_t flag_normal_emission = 1;
@@ -57,6 +60,17 @@ constexpr std::uint32_t flag_qmc = 4;
 constexpr std::uint32_t flag_sun_plane = 8;
 constexpr std::uint32_t flag_scene_has_planet = 16;
 constexpr std::uint32_t flag_robust_offset = 32;
+
+// The escape tally reads as absorption from distant sources only through
+// reciprocity, which needs the Lambertian emission.
+void refuse_normal_emission_tally(std::uint32_t escape_resolution,
+                                  const TraceSettings& settings) {
+    if (escape_resolution != 0 && settings.normal_emission) {
+        throw std::invalid_argument(
+            "pycanha::radiative: an escape tally needs the cosine-weighted "
+            "emission; normal_emission traces are refused");
+    }
+}
 
 // The per-dispatch flags every kernel takes from the settings: the sampler
 // and the ray-origin offset.
@@ -456,7 +470,8 @@ SceneImpl::~SceneImpl() {
         vkDestroyPipeline(_device.device, _solar_pipeline, nullptr);
     }
     for (VkPipeline pipeline :
-         {_vf_pipeline_qmc, _exchange_pipeline_qmc, _solar_pipeline_qmc}) {
+         {_vf_pipeline_qmc, _exchange_pipeline_qmc, _solar_pipeline_qmc,
+          _exchange_escape_pipeline, _exchange_escape_pipeline_qmc}) {
         if (pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(_device.device, pipeline, nullptr);
         }
@@ -952,6 +967,27 @@ VkPipeline SceneImpl::pipeline_for(VkPipeline random, VkPipeline& sobol,
     return sobol;
 }
 
+VkPipeline SceneImpl::exchange_pipeline(const TraceSettings& settings,
+                                        bool escape) {
+    if (!escape) {
+        return pipeline_for(_exchange_pipeline, _exchange_pipeline_qmc,
+                            kernels::exchange_qmc_spv,
+                            "exchange QMC pipeline creation", settings);
+    }
+    const bool sobol = settings.sampler == Sampler::Sobol;
+    VkPipeline& pipeline =
+        sobol ? _exchange_escape_pipeline_qmc : _exchange_escape_pipeline;
+    if (pipeline == VK_NULL_HANDLE) {
+        pipeline = sobol ? build_compute_pipeline(
+                               kernels::exchange_escape_qmc_spv,
+                               "exchange escape-tally QMC pipeline creation")
+                         : build_compute_pipeline(
+                               kernels::exchange_escape_spv,
+                               "exchange escape-tally pipeline creation");
+    }
+    return pipeline;
+}
+
 void SceneImpl::create_pipelines() {
     std::array<VkDescriptorSetLayoutBinding, num_bindings> bindings{};
     std::uint32_t binding_index = 0;
@@ -1058,6 +1094,7 @@ void SceneImpl::create_pipelines() {
     write_storage_descriptor(9, _dummy_buf.buffer);
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
+    write_storage_descriptor(12, _dummy_buf.buffer);
 }
 
 void SceneImpl::write_storage_descriptor(std::uint32_t binding,
@@ -1154,6 +1191,7 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
 void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
                                     const TraceSettings& settings,
                                     std::span<const std::uint32_t> emitters) {
+    refuse_normal_emission_tally(acc.escape_resolution(), settings);
     const std::vector<std::uint32_t> list =
         resolve_emitters(emitters, settings);
     if (list.empty()) {
@@ -1162,18 +1200,22 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
     const float fp_scale = acc.prepare_batch(settings.rays_per_face);
 
     KernelDispatch kernel;
-    kernel.pipeline = pipeline_for(_exchange_pipeline, _exchange_pipeline_qmc,
-                                   kernels::exchange_qmc_spv,
-                                   "exchange QMC pipeline creation", settings);
+    // The escape tally is a separate build of the same kernel, so a trace
+    // without it runs exactly the kernel it always ran.
+    kernel.pipeline = exchange_pipeline(settings, acc.escape_resolution() != 0);
     kernel.flags = (acc.band() == Band::Solar ? flag_solar_band : 0U) |
                    sampler_flags(settings);
     if (settings.normal_emission) {
         kernel.flags |= flag_normal_emission;
     }
     kernel.fp_scale = fp_scale;
+    kernel.escape_resolution = acc.escape_resolution();
     write_storage_descriptor(9, acc.buffer());
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
+    write_storage_descriptor(12, acc.escape_resolution() != 0
+                                     ? acc.escape_buffer()
+                                     : _dummy_buf.buffer);
 
     if (acc.layout() == AccumLayout::Dense) {
         dispatch_rows(kernel, list, settings);
@@ -1198,15 +1240,40 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
             if (!compact_block(acc, block, row_offset, _num_faces)) {
                 acc.absorb_block(block, row_offset);
             }
+            acc.absorb_escape(block, row_offset);
         }
     }
 
     acc.record_batch(list, settings.rays_per_face);
 }
 
+namespace {
+
+// The end of the run of `list` (ordered by node row) from `first` whose rows
+// fall in the block of `tile_rows` rows from `row_offset`; the block's rows,
+// ascending and once each, are added to `rows`.
+std::size_t block_end(const NodeExchangeAccumImpl& acc,
+                      std::span<const std::uint32_t> list, std::size_t first,
+                      std::uint32_t row_offset, std::uint32_t tile_rows,
+                      std::vector<std::uint32_t>& rows) {
+    std::size_t last = first;
+    while (last < list.size() &&
+           acc.row_of(list[last]) - row_offset < tile_rows) {
+        const std::uint32_t row = acc.row_of(list[last]);
+        if (rows.empty() || rows.back() != row) {
+            rows.push_back(row);
+        }
+        ++last;
+    }
+    return last;
+}
+
+}  // namespace
+
 void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
                                     const TraceSettings& settings,
                                     std::span<const std::uint32_t> emitters) {
+    refuse_normal_emission_tally(acc.escape_resolution(), settings);
     // The emitters that belong to a node, ordered by node so that a block of
     // node rows is one run of the list. The accumulator checks that it is the
     // set every earlier batch traced, and fixes the face weights on the first.
@@ -1218,9 +1285,7 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
     const float fp_scale = acc.prepare_batch(settings.rays_per_face);
 
     KernelDispatch kernel;
-    kernel.pipeline = pipeline_for(_exchange_pipeline, _exchange_pipeline_qmc,
-                                   kernels::exchange_qmc_spv,
-                                   "exchange QMC pipeline creation", settings);
+    kernel.pipeline = exchange_pipeline(settings, acc.escape_resolution() != 0);
     kernel.flags = (acc.band() == Band::Solar ? flag_solar_band : 0U) |
                    sampler_flags(settings) | flag_node_rows |
                    (acc.forward_only() ? flag_node_forward_only : 0U);
@@ -1230,11 +1295,15 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
     kernel.fp_scale = fp_scale;
     kernel.columns = acc.columns();
     kernel.blend_exponent = acc.blend_exponent();
+    kernel.escape_resolution = acc.escape_resolution();
     // compact_block points 9-11 at its own buffers, so every block rebinds.
     const auto bind = [this, &acc] {
         write_storage_descriptor(9, acc.buffer());
         write_storage_descriptor(10, acc.face_columns_buffer());
         write_storage_descriptor(11, acc.face_weights_buffer());
+        write_storage_descriptor(12, acc.escape_resolution() != 0
+                                         ? acc.escape_buffer()
+                                         : _dummy_buf.buffer);
     };
 
     if (acc.layout() == AccumLayout::Dense) {
@@ -1246,16 +1315,9 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
         for (std::uint32_t row_offset = 0;
              row_offset < acc.num_nodes() && first < list.size();
              row_offset += tile_rows) {
-            std::size_t last = first;
             std::vector<std::uint32_t> rows;  // the block's nodes, ascending
-            while (last < list.size() &&
-                   acc.row_of(list[last]) - row_offset < tile_rows) {
-                const std::uint32_t row = acc.row_of(list[last]);
-                if (rows.empty() || rows.back() != row) {
-                    rows.push_back(row);
-                }
-                ++last;
-            }
+            const std::size_t last =
+                block_end(acc, list, first, row_offset, tile_rows, rows);
             if (last == first) {
                 continue;
             }
@@ -1270,6 +1332,7 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
             if (!compact_block(acc, rows, row_offset, kernel.columns)) {
                 acc.absorb_block(rows, row_offset);
             }
+            acc.absorb_escape(rows, row_offset);
         }
     }
 
@@ -1337,10 +1400,10 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     double hi2 = -lo1;
     double lo0 = lo1;
     double hi0 = -lo1;
-    bool has_planet = false;
+    bool any_planet = false;
     for (std::size_t p = 0; p < _part_local_boxes.size(); ++p) {
         if ((_instances_host[p].flags & 1U) != 0U) {
-            has_planet = true;
+            any_planet = true;
             continue;
         }
         const Eigen::AlignedBox3d& box = _part_local_boxes[p];
@@ -1379,7 +1442,7 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
                                    kernels::solar_qmc_spv,
                                    "solar QMC pipeline creation", settings);
     kernel.flags = flag_solar_band | flag_sun_plane | sampler_flags(settings) |
-                   (has_planet ? flag_scene_has_planet : 0U);
+                   (any_planet ? flag_scene_has_planet : 0U);
     kernel.fp_scale = setup.fp_scale;
     kernel.sun_dir = setup.sun_dir;
     kernel.plane_origin = {static_cast<float>(origin.x()),
@@ -1656,7 +1719,8 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .plane_len1 = kernel.plane_len1,
         .plane_len2 = kernel.plane_len2,
         .plane_area = kernel.plane_area,
-        .pad2 = {0.0F, 0.0F}};
+        .escape_resolution = kernel.escape_resolution,
+        .pad2 = 0.0F};
 
     const std::uint64_t rays_per_chunk =
         std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());

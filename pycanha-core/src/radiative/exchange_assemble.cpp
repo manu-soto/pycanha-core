@@ -747,4 +747,209 @@ NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
     return result;
 }
 
+namespace {
+
+// A tally's rows of either layout, size-checked once: row(r) is its bins
+// cells, or empty for a Tiled row nothing escaped from.
+class EscapeRows {
+  public:
+    EscapeRows(EscapeCellSource cells, std::size_t rows, std::size_t bins)
+        : _cells(cells), _bins(bins) {
+        if (const auto* dense =
+                std::get_if<std::span<const std::uint64_t>>(&_cells)) {
+            if (dense->size() != rows * bins) {
+                throw_dense_size_mismatch();
+            }
+            return;
+        }
+        const auto host =
+            std::get<std::span<const std::vector<std::uint64_t>>>(_cells);
+        if (host.size() != rows ||
+            std::ranges::any_of(host, [bins](const auto& row) {
+                return !row.empty() && row.size() != bins;
+            })) {
+            throw std::invalid_argument(
+                "pycanha::radiative: the tiled tally rows do not match the "
+                "row count and the grid");
+        }
+    }
+
+    [[nodiscard]] std::span<const std::uint64_t> row(std::size_t index) const {
+        if (const auto* dense =
+                std::get_if<std::span<const std::uint64_t>>(&_cells)) {
+            return dense->subspan(index * _bins, _bins);
+        }
+        return std::get<std::span<const std::vector<std::uint64_t>>>(
+            _cells)[index];
+    }
+
+  private:
+    EscapeCellSource _cells;
+    std::size_t _bins;
+};
+
+// One cell of a matrix of `rows` rows of `stride` cells, either layout (zero
+// when absent).
+[[nodiscard]] std::uint64_t matrix_cell(const ExchangeCellSource& cells,
+                                        std::size_t rows, std::size_t stride,
+                                        std::size_t row, std::size_t column) {
+    if (const auto* dense =
+            std::get_if<std::span<const std::uint64_t>>(&cells)) {
+        if (dense->size() != rows * stride) {
+            throw_dense_size_mismatch();
+        }
+        return (*dense)[(row * stride) + column];
+    }
+    const auto host = std::get<std::span<const HostCountRow>>(cells);
+    if (host.size() != rows) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the tiled cell rows do not match the row "
+            "count");
+    }
+    const auto found =
+        std::ranges::lower_bound(host[row], static_cast<std::uint32_t>(column),
+                                 {}, &HostCountRow::value_type::first);
+    return found == host[row].end() || found->first != column ? std::uint64_t{0}
+                                                              : found->second;
+}
+
+// Largest |tally row sum - space cell| over the rows `include` accepts.
+template <typename Include>
+[[nodiscard]] std::uint64_t balance_error(const ExchangeCellSource& cells,
+                                          std::size_t stride,
+                                          std::size_t space_column,
+                                          const EscapeRows& tally,
+                                          std::size_t rows,
+                                          const Include& include) {
+    std::uint64_t max_error = 0;
+    for (std::size_t row = 0; row < rows; ++row) {
+        if (!include(row)) {
+            continue;
+        }
+        // Wrapping sums, as everywhere in the fixed-point accounting.
+        const std::span<const std::uint64_t> line = tally.row(row);
+        const std::uint64_t sum =
+            std::accumulate(line.begin(), line.end(), std::uint64_t{0});
+        const std::uint64_t difference =
+            sum - matrix_cell(cells, rows, stride, row, space_column);
+        max_error = std::max(
+            max_error, std::min(difference, std::uint64_t{0} - difference));
+    }
+    return max_error;
+}
+
+}  // namespace
+
+SparseMatrix assemble_escape(const EscapeInputs& in) {
+    const std::size_t faces = in.rays_per_row.size();
+    if (in.areas.size() != faces || in.emissivity.size() != faces) {
+        throw std::invalid_argument(
+            "pycanha::radiative: areas and emissivity must have one entry per "
+            "face");
+    }
+    const EscapeRows cells(in.cells, faces, in.bins);
+    // Only the emission scale is read: the weights are a face pair's.
+    const SlotScales scales =
+        slot_scales(in.areas, in.emissivity, in.rays_per_row,
+                    /*area_weights=*/false);
+    const double inv_scale = in.fp_scale > 0.0 ? 1.0 / in.fp_scale : 0.0;
+    const unsigned threads = worker_count({}, faces, faces * in.bins);
+    std::vector<RowEntries> rows(faces);
+    parallel_for_index(faces, threads, [&](std::size_t row) {
+        // Zero for a row that emitted nothing, for a face without area and
+        // for one without emissivity in this band, as for the buckets.
+        const double emission = scales.emission[row];
+        if (emission == 0.0) {
+            return;
+        }
+        const std::span<const std::uint64_t> line = cells.row(row);
+        for (std::size_t bin = 0; bin < line.size(); ++bin) {
+            if (line[bin] != 0) {
+                // Converted as the space bucket is: the cell to energy
+                // first, then the emission scale.
+                rows[row].push(bin, emission * (static_cast<double>(line[bin]) *
+                                                inv_scale));
+            }
+        }
+    });
+    return pack_rows(rows, static_cast<Eigen::Index>(in.bins), threads);
+}
+
+void match_stored_space(SparseMatrix& escape, const SparseMatrix& factors) {
+    const auto space = static_cast<Eigen::Index>(
+        factors.cols() - num_virtual_columns + space_column_offset);
+    for (Eigen::Index row = 0; row < escape.rows(); ++row) {
+        double traced = 0.0;
+        for (SparseMatrix::InnerIterator entry(escape, row); entry; ++entry) {
+            traced += entry.value();
+        }
+        if (!(traced > 0.0)) {
+            continue;
+        }
+        double stored = 0.0;
+        for (SparseMatrix::InnerIterator entry(factors, row); entry; ++entry) {
+            if (entry.col() == space) {
+                stored = entry.value();
+            }
+        }
+        const double scale = stored / traced;
+        for (SparseMatrix::InnerIterator entry(escape, row); entry; ++entry) {
+            entry.valueRef() *= scale;
+        }
+    }
+}
+
+std::uint64_t escape_balance_error(
+    ExchangeCellSource cells, EscapeCellSource escape, std::size_t bins,
+    std::span<const std::uint64_t> rays_per_row) {
+    const std::size_t faces = rays_per_row.size();
+    const EscapeRows tally(escape, faces, bins);
+    return balance_error(
+        cells, matrix_columns(faces),
+        faces + static_cast<std::size_t>(space_column_offset), tally, faces,
+        [&](std::size_t row) { return rays_per_row[row] != 0; });
+}
+
+SparseMatrix assemble_node_escape(const NodeEscapeInputs& in) {
+    const std::size_t nodes = in.num_nodes;
+    if (nodes == 0 || in.fp_scale <= 0.0 || in.rays_per_face == 0) {
+        SparseMatrix empty(static_cast<Eigen::Index>(nodes),
+                           static_cast<Eigen::Index>(in.bins));
+        return empty;
+    }
+    const EscapeRows cells(in.cells, nodes, in.bins);
+    const unsigned threads = worker_count({}, nodes, nodes * in.bins);
+    std::vector<RowEntries> rows(nodes);
+    parallel_for_index(nodes, threads, [&](std::size_t row) {
+        // The unit of the node's space bucket (assemble_node_exchange, whose
+        // cell multiplier is 1 here), so that a row sums to that bucket.
+        const double unit =
+            in.node_scale[row] /
+            (static_cast<double>(in.rays_per_face) * in.fp_scale);
+        const std::span<const std::uint64_t> line = cells.row(row);
+        for (std::size_t bin = 0; bin < line.size(); ++bin) {
+            const double value = static_cast<double>(line[bin]) * unit;
+            if (value != 0.0) {
+                rows[row].push(bin, value);
+            }
+        }
+    });
+    return pack_rows(rows, static_cast<Eigen::Index>(in.bins), threads);
+}
+
+std::uint64_t node_escape_balance_error(ExchangeCellSource cells,
+                                        EscapeCellSource escape,
+                                        std::size_t num_nodes,
+                                        std::size_t bins) {
+    const EscapeRows tally(escape, num_nodes, bins);
+    // A node row: the node columns, the column of the faces in no node,
+    // then the space / inactive / lost buckets.
+    const std::size_t stride =
+        num_nodes + 1 + static_cast<std::size_t>(num_virtual_columns);
+    return balance_error(
+        cells, stride,
+        num_nodes + 1 + static_cast<std::size_t>(space_column_offset), tally,
+        num_nodes, [](std::size_t /*row*/) { return true; });
+}
+
 }  // namespace pycanha::radiative::detail

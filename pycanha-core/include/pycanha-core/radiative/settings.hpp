@@ -157,4 +157,33 @@ struct AccumConfig {
     TriangulationConfig triangulation;
 };
 
+// Escape-direction tally of an exchange accumulator. Besides adding the
+// energy a path carries out of the scene to its row's space column, the trace
+// bins it by the direction it leaves in (scene frame) on a DirectionGrid
+// (direction_grid.hpp): per emitting row, the share of its emission that
+// leaves through each cell of the sphere. By reciprocity that is what the row
+// absorbs from a distant source in those directions, so the loads of a planet
+// or of any other far-away radiance are a sum over the cells for any number
+// of positions, without tracing again (ExchangeResult::escape, which also
+// says how to fold it and how accurate the fold is; NodeExchangeResult::escape
+// in node rows).
+//
+// Memory (estimate_memory and estimate_node_memory count it): rows x
+// resolution^2 u64 cells on the device (rows = the accumulator's rows in the
+// Dense layout, tile_rows in the Tiled one), the same in host-visible memory
+// only while they are read back, and in the Tiled layout a dense host row for
+// each row something escapes from. Refused: a resolution above
+// DirectionGrid::max_resolution, a buffer beyond a 32-bit cell index or the
+// device's storage-buffer range (use Tiled or a coarser grid), a scene with a
+// planet part, normal_emission traces, and the Metal backend, which does not
+// trace it yet.
+struct EscapeTallyConfig {
+    // Cells per side of the grid: resolution^2 cells of solid angle
+    // 4 pi / resolution^2 each (resolution 64: 4096 cells of about 3.2
+    // degrees). 0, the default, traces no tally: the exchange kernel then
+    // runs without it, at the cost it had before the tally existed. At most
+    // DirectionGrid::max_resolution.
+    std::uint32_t resolution = 0;
+};
+
 }  // namespace pycanha::radiative

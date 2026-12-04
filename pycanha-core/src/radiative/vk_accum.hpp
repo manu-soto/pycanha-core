@@ -83,7 +83,8 @@ class VfAccumImpl {
 
 class ExchangeAccumImpl {
   public:
-    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config);
+    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config,
+                      const EscapeTallyConfig& escape);
     ~ExchangeAccumImpl();
     ExchangeAccumImpl(const ExchangeAccumImpl&) = delete;
     ExchangeAccumImpl& operator=(const ExchangeAccumImpl&) = delete;
@@ -101,6 +102,14 @@ class ExchangeAccumImpl {
         return _config.tile_rows;
     }
     [[nodiscard]] VkBuffer buffer() const noexcept { return _cells.buffer; }
+    // Escape-direction tally: cells per side of its grid (0 = no tally) and
+    // its GPU cells, rows * resolution^2 u64 in the matrix's row layout.
+    [[nodiscard]] std::uint32_t escape_resolution() const noexcept {
+        return _escape_resolution;
+    }
+    [[nodiscard]] VkBuffer escape_buffer() const noexcept {
+        return _escape.buffer;
+    }
     // Fixes the fixed-point scale on the first batch (a power of two with
     // headroom for follow-up batches) and guards the cumulative ray budget
     // against cell overflow. Returns the scale for the push constants.
@@ -118,6 +127,10 @@ class ExchangeAccumImpl {
                         std::span<const std::uint32_t> first,
                         std::span<const std::uint32_t> counts,
                         std::span<const std::uint64_t> entries);
+    // Tiled only, after either of the two above: the block's escape tally
+    // rows into their host rows, read back whole (nothing without a tally).
+    void absorb_escape(std::span<const std::uint32_t> block_emitters,
+                       std::uint32_t row_offset);
     void record_batch(std::span<const std::uint32_t> emitters,
                       std::uint64_t rays_per_face);
     [[nodiscard]] SceneImpl& scene() const noexcept { return _scene; }
@@ -127,6 +140,15 @@ class ExchangeAccumImpl {
     // readable on the host first. The assembly itself is backend-agnostic
     // and lives in exchange_assemble.
     [[nodiscard]] ExchangeCellSource cells() const;
+    // Calls use(EscapeCellSource) on the escape tally's cells and returns
+    // what it returns: Dense reads them back through a staging buffer that
+    // lives only for the call.
+    template <typename Use>
+    auto with_escape_cells(const Use& use) const;
+    [[nodiscard]] std::size_t escape_bins() const noexcept {
+        return static_cast<std::size_t>(_escape_resolution) *
+               _escape_resolution;
+    }
 
     SceneImpl& _scene;
     Band _band;
@@ -135,6 +157,11 @@ class ExchangeAccumImpl {
     GpuBuffer _readback;  // host-visible mirror of _cells, filled per read
     // Tiled layout: host-side accumulation (Dense reads the GPU buffer).
     std::vector<HostCountRow> _host_rows;
+    // The escape tally, empty without one: its device cells, and Tiled, one
+    // host row per face, empty until the face has an escape, then dense.
+    std::uint32_t _escape_resolution = 0;
+    GpuBuffer _escape;
+    std::vector<std::vector<std::uint64_t>> _escape_host_rows;
     std::vector<std::uint64_t> _rays_per_row;
     // Power of two chosen on the first batch; 0 = not chosen yet. Kept as
     // double for exact integer arithmetic on the host (f32 in the shader).
@@ -151,7 +178,8 @@ class NodeExchangeAccumImpl {
   public:
     NodeExchangeAccumImpl(SceneImpl& scene, Band band,
                           std::span<const NodeNum> node_numbers,
-                          const AccumConfig& config);
+                          const AccumConfig& config,
+                          const EscapeTallyConfig& escape = {});
     ~NodeExchangeAccumImpl();
     NodeExchangeAccumImpl(const NodeExchangeAccumImpl&) = delete;
     NodeExchangeAccumImpl& operator=(const NodeExchangeAccumImpl&) = delete;
@@ -160,6 +188,9 @@ class NodeExchangeAccumImpl {
 
     void reset();
     [[nodiscard]] NodeExchangeResult build_result() const;
+    // With an escape tally, max over the node rows of |tally row sum - space
+    // cell| in fixed-point units: 0 by construction. 0 without a tally.
+    [[nodiscard]] std::uint64_t escape_balance_error() const;
 
     // --- called by SceneImpl::accumulate_exchange ---------------------------
     [[nodiscard]] Band band() const noexcept { return _band; }
@@ -187,6 +218,13 @@ class NodeExchangeAccumImpl {
     [[nodiscard]] VkBuffer face_weights_buffer() const noexcept {
         return _face_weights_buf.buffer;
     }
+    // Escape-direction tally (0 = none) and its cells, per node row.
+    [[nodiscard]] std::uint32_t escape_resolution() const noexcept {
+        return _escape_resolution;
+    }
+    [[nodiscard]] VkBuffer escape_buffer() const noexcept {
+        return _escape.buffer;
+    }
     // A face's node row (num_nodes for a face in no node).
     [[nodiscard]] std::uint32_t row_of(std::uint32_t face) const noexcept {
         return _face_column[face];
@@ -208,6 +246,10 @@ class NodeExchangeAccumImpl {
                         std::span<const std::uint32_t> first,
                         std::span<const std::uint32_t> counts,
                         std::span<const std::uint64_t> entries);
+    // Tiled only, after either of the two above: the block's escape tally
+    // rows into their host rows (nothing without a tally).
+    void absorb_escape(std::span<const std::uint32_t> rows,
+                       std::uint32_t row_offset);
     void record_batch(std::span<const std::uint32_t> emitters,
                       std::uint64_t rays_per_face);
 
@@ -216,6 +258,15 @@ class NodeExchangeAccumImpl {
     // emissivity as the materials are then), uploaded for the kernel, and
     // the per-node figures the assembly needs.
     void fix_weights();
+    [[nodiscard]] std::size_t escape_bins() const noexcept {
+        return static_cast<std::size_t>(_escape_resolution) *
+               _escape_resolution;
+    }
+    // The node matrix's cells, read back for Dense (nodes > 0).
+    [[nodiscard]] ExchangeCellSource cells() const;
+    // As ExchangeAccumImpl::with_escape_cells, in node rows.
+    template <typename Use>
+    auto with_escape_cells(const Use& use) const;
 
     SceneImpl& _scene;
     Band _band;
@@ -238,6 +289,11 @@ class NodeExchangeAccumImpl {
     double _fp_scale = 0.0;
     std::uint64_t _rays_per_face = 0;
     std::uint64_t _total_rays = 0;
+    // Escape-direction tally: rows (nodes, or tile_rows) x resolution^2 u64
+    // device cells and, Tiled, one dense host row per node with an escape.
+    std::uint32_t _escape_resolution = 0;
+    GpuBuffer _escape;
+    std::vector<std::vector<std::uint64_t>> _escape_host_rows;
 };
 
 class SolarAccumImpl {

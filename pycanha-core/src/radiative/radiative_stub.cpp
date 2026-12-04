@@ -119,8 +119,8 @@ VfResult VfAccumulator::result() const { throw_unavailable(); }
 detail::VfAccumImpl& VfAccumulator::impl() noexcept { return *_impl; }
 
 ExchangeAccumulator::ExchangeAccumulator(const RadiativeScene& /*scene*/,
-                                         Band /*band*/,
-                                         AccumConfig /*config*/) {
+                                         Band /*band*/, AccumConfig /*config*/,
+                                         EscapeTallyConfig /*escape*/) {
     throw_unavailable();
 }
 ExchangeAccumulator::~ExchangeAccumulator() = default;
@@ -150,7 +150,8 @@ detail::SolarAccumImpl& SolarAccumulator::impl() noexcept { return *_impl; }
 
 NodeExchangeAccumulator::NodeExchangeAccumulator(
     const RadiativeScene& /*scene*/, Band /*band*/,
-    std::span<const NodeNum> /*node_numbers*/, AccumConfig /*config*/) {
+    std::span<const NodeNum> /*node_numbers*/, AccumConfig /*config*/,
+    EscapeTallyConfig /*escape*/) {
     throw_unavailable();
 }
 NodeExchangeAccumulator::~NodeExchangeAccumulator() = default;
@@ -162,18 +163,23 @@ void NodeExchangeAccumulator::reset() { throw_unavailable(); }
 NodeExchangeResult NodeExchangeAccumulator::result() const {
     throw_unavailable();
 }
+std::uint64_t NodeExchangeAccumulator::escape_balance_error() const {
+    throw_unavailable();
+}
 detail::NodeExchangeAccumImpl& NodeExchangeAccumulator::impl() noexcept {
     return *_impl;
 }
 
 MemoryEstimate estimate_memory(const RadiativeScene& /*scene*/,
-                               const AccumConfig& /*config*/) {
+                               const AccumConfig& /*config*/,
+                               const EscapeTallyConfig& /*escape*/) {
     throw_unavailable();
 }
 
 MemoryEstimate estimate_node_memory(const RadiativeScene& /*scene*/,
                                     std::uint64_t /*num_nodes*/,
-                                    const AccumConfig& /*config*/) {
+                                    const AccumConfig& /*config*/,
+                                    const EscapeTallyConfig& /*escape*/) {
     throw_unavailable();
 }
 
