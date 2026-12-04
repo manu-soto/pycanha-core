@@ -23,6 +23,7 @@
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
@@ -449,15 +450,19 @@ std::string factorization_reason(const Settings& settings,
         return {};
     }
     if (resolved.factorization == Factorization::CHOLESKY) {
-        return "AUTO: no radiative couplings, so the matrix is symmetric";
+        return "AUTO: no radiative or one-way couplings, so the matrix is "
+               "symmetric";
     }
     if (resolved.factorization == Factorization::AUTO) {
         return "AUTO: Cholesky or LU once the model is known";
     }
-    if (!context.has_radiation.value_or(false)) {
-        return "AUTO: Eigen's sparse LU is preferred to its Cholesky";
+    if (context.has_radiation.value_or(false)) {
+        return "AUTO: radiative couplings make the matrix unsymmetric";
     }
-    return "AUTO: radiative couplings make the matrix unsymmetric";
+    if (context.has_one_way.value_or(false)) {
+        return "AUTO: one-way couplings make the matrix unsymmetric";
+    }
+    return "AUTO: Eigen's sparse LU is preferred to its Cholesky";
 }
 
 std::string threads_reason(const Settings& settings,
@@ -967,9 +972,10 @@ void resolve_auto_factorization(ResolvedSettings& resolved,
         resolved.storage == Storage::SPARSE) {
         resolved.factorization = Factorization::LU;
     } else if (context.has_radiation.has_value()) {
-        resolved.factorization = *context.has_radiation
-                                     ? Factorization::LU
-                                     : Factorization::CHOLESKY;
+        const bool unsymmetric =
+            *context.has_radiation || context.has_one_way.value_or(false);
+        resolved.factorization =
+            unsymmetric ? Factorization::LU : Factorization::CHOLESKY;
     }
 }
 
@@ -1062,6 +1068,12 @@ void check_combinations(const Settings& settings, const ResolveContext& context,
         contradictions.emplace_back(
             "factorization = CHOLESKY needs a model without radiative "
             "couplings");
+    }
+    if (resolved.factorization == Factorization::CHOLESKY &&
+        context.has_one_way.value_or(false)) {
+        contradictions.emplace_back(
+            "factorization = CHOLESKY needs a model without one-way "
+            "couplings: they make the matrix unsymmetric");
     }
     if (context.solver_type != SolverType::STEADY_STATE) {
         check_transient(settings, resolved, context, contradictions);
@@ -1168,6 +1180,7 @@ std::string print_for_type(const Settings& settings, SolverType type) {
         settings,
         ResolveContext{.solver_type = type,
                        .has_radiation = std::nullopt,
+                       .has_one_way = std::nullopt,
                        .mkl_available = MKL_ENABLED,
                        .accelerate_available = accelerate_available()});
     const ResolvedSettings& resolved = resolution.resolved;
@@ -1337,11 +1350,15 @@ std::string Settings::to_string() const {
 ResolveContext resolve_context(SolverType type,
                                const ThermalMathematicalModel& model) {
     const CouplingMatrices& radiative = model.network().radiative_matrices();
-    return {.solver_type = type,
-            .has_radiation = radiative.get_num_diff_diff_couplings() != 0 ||
-                             radiative.get_num_diff_bound_couplings() != 0,
-            .mkl_available = MKL_ENABLED,
-            .accelerate_available = accelerate_available()};
+    return {
+        .solver_type = type,
+        .has_radiation = radiative.get_num_diff_diff_couplings() != 0 ||
+                         radiative.get_num_diff_bound_couplings() != 0,
+        .has_one_way =
+            model.network().one_way_couplings().get_num_diffusive_couplings() !=
+            0,
+        .mkl_available = MKL_ENABLED,
+        .accelerate_available = accelerate_available()};
 }
 
 bool ResolvedSettings::applies(std::string_view name) const {
