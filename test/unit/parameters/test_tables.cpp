@@ -171,6 +171,30 @@ TEST_CASE("Table values are edited in place", "[tables]") {
     REQUIRE(parameters.table("k").lookup_table().x()(2) == Catch::Approx(2.0));
 }
 
+TEST_CASE("Writing the values a table holds is no change", "[tables]") {
+    Parameters parameters;
+    parameters.add_table("k", linear_table());
+    const std::uint64_t* changed =
+        detail::ParameterAccess::changed(parameters.table("k"));
+    const std::uint64_t before = *changed;
+
+    const std::vector<double> same_y{10.0, 20.0, 30.0};
+    const std::vector<double> same_x{1.0, 2.0, 3.0};
+    parameters.set_table_values("k", same_y);
+    parameters.set_table_x("k", same_x);
+    REQUIRE(*changed == before);
+
+    const std::vector<double> other_y{10.0, 20.0, 31.0};
+    parameters.set_table_values("k", other_y);
+    REQUIRE(*changed != before);
+    const std::uint64_t edited = *changed;
+    const std::vector<double> other_x{1.0, 2.5, 3.0};
+    parameters.set_table_x("k", other_x);
+    // The table writes the counter; cppcheck does not follow the pointer.
+    // cppcheck-suppress knownConditionTrueFalse
+    REQUIRE(*changed != edited);
+}
+
 TEST_CASE("Generated tables never replace a user table", "[tables]") {
     Parameters parameters;
     parameters.add_table("k_user", linear_table());

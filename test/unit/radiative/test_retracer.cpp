@@ -81,6 +81,13 @@ void add_paint_table(pycanha::ThermalMathematicalModel& model) {
                                Eigen::Vector2d(eps_low, eps_high)));
 }
 
+// A solver-loop callback that writes the paint's table again with the values
+// it holds, as one that refreshes its data at every iteration would.
+void rewrite_paint_table(pycanha::ThermalMathematicalModel* model) {
+    static const std::vector<double> values{eps_low, eps_high};
+    model->parameters().set_table_values("eps_paint", values);
+}
+
 std::shared_ptr<OpticalMaterial> paint() {
     auto material = std::make_shared<OpticalMaterial>("paint", 0.5, 0.3);
     material->set_emissivity_ir_table("eps_paint");
@@ -332,6 +339,19 @@ TEST_CASE("A lone plate follows its emissivity table",
             transient_retraces(std::map<pycanha::NodeNum, double>{{1, 5.0}});
         REQUIRE(uniform < every_change);
         REQUIRE(per_node == uniform);
+    }
+
+    SECTION("a callback writing the same table again lets it converge") {
+        // Writing the values a table holds is no edit: no retrace, no veto.
+        model->c_extern_callback_solver_loop = &rewrite_paint_table;
+        model->c_callbacks_active = true;
+        SteadyState solver(model);
+        solver.set_settings(converging(100, 1e-6));
+        solver.set_retracer(retracer);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        REQUIRE(solver.report().retraces <= solver.report().iterations);
     }
 
     SECTION("a formula on a coupling the retracer writes wins") {
