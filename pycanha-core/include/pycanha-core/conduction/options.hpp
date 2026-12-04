@@ -29,6 +29,24 @@ enum class BulkTables : std::uint8_t {
     NUMBERS,
 };
 
+/// Where an in-plane conductance formula reads the conductivity between its
+/// two nodes, at T1 and T2.
+enum class ConductivityMean : std::uint8_t {
+    /// k((T1 + T2) / 2), at the mean temperature, as ESATAN-TMS does. With
+    /// linear interpolation it equals the integral mean while T1 and T2 lie
+    /// in one segment of the table, and is off by at most
+    /// |change of slope| * |T1 - T2| / 8 for each breakpoint between them;
+    /// for a smooth k, by about k'' * (T1 - T2)^2 / 24.
+    ARITHMETIC,
+    /// k(T1, T2), the mean of the table between the two temperatures (its
+    /// integral divided by T1 - T2): the Kirchhoff transform, which makes a
+    /// conductor of one material exact in steady conduction between its two
+    /// nodes, and continuous across the steps of a stepped table. The
+    /// conductance through the two sides keeps each side at its own node's
+    /// temperature.
+    INTEGRAL,
+};
+
 /// Knobs of the gmm -> tmm conduction build.
 struct TmmBuildOptions {
     /// Temperature written to every generated node.
@@ -46,6 +64,8 @@ struct TmmBuildOptions {
     double min_conductance = 0.0;
     /// What a material with a conductivity or specific-heat table gives.
     BulkTables bulk_tables = BulkTables::FORMULAS;
+    /// Where an in-plane conductance formula reads the conductivity.
+    ConductivityMean conductivity_mean = ConductivityMean::ARITHMETIC;
 };
 
 enum class DiagnosticCode : std::uint8_t {

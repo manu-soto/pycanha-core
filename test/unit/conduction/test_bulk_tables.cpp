@@ -41,6 +41,7 @@ using pycanha::LookupTable1D;
 using pycanha::ThermalMathematicalModel;
 using pycanha::ThermalModel;
 using pycanha::conduction::BulkTables;
+using pycanha::conduction::ConductivityMean;
 using pycanha::conduction::DiagnosticCode;
 using pycanha::conduction::TmmBuildOptions;
 using pycanha::conduction::TmmBuildReport;
@@ -442,6 +443,111 @@ TEST_CASE("builder: a step across a cp breakpoint misses part of the energy",
     const double fine = heated_mass(kinked, BulkTables::FORMULAS,
                                     CapacityScheme::AVERAGE_CAPACITY, 2.0);
     REQUIRE(std::abs(fine - expected) < std::abs(coarse - expected));
+}
+
+TEST_CASE("builder: the integral mean reads the table between the nodes",
+          "[conduction][builder][tables]") {
+    ThermalModel model("plate");
+    add_tables(model);
+    model.gmm().add(make_plate("plate", side1_shell({0.0, 0.5, 1.0}, {0.0, 1.0},
+                                                    tabled_bulk(), 100, 1)));
+    TmmBuildOptions options;
+    options.initial_temperature = 250.0;
+    options.conductivity_mean = ConductivityMean::INTEGRAL;
+    const TmmBuildReport report = model.build_tmm_from_gmm(options);
+    REQUIRE(report.conductance_formulas == 1U);
+    // G0 = 2 m. Over [200, 400] the mean of k is (100 * 2 + 100 * 3) / 200,
+    // where k at the mean temperature is 3.
+    set_temperatures(model, {{100, 200.0}, {101, 400.0}});
+    REQUIRE(conductance(model, 100, 101) == Catch::Approx(2.0 * 2.5));
+    // Both temperatures in one segment: the two means agree.
+    set_temperatures(model, {{100, 220.0}, {101, 280.0}});
+    REQUIRE(conductance(model, 100, 101) == Catch::Approx(2.0 * 2.0));
+}
+
+TEST_CASE(
+    "builder: a bar with k(T) is exact at its nodes with the integral "
+    "mean",
+    "[conduction][builder][tables]") {
+    // k(T) with four kinks; U(T) = integral of k from 200 K.
+    Eigen::VectorXd x(5);
+    x << 200.0, 250.0, 300.0, 350.0, 400.0;
+    Eigen::VectorXd y(5);
+    y << 1.0, 4.0, 2.0, 5.0, 3.0;
+    const auto potential = [&x, &y](double temperature) {
+        double sum = 0.0;
+        for (Eigen::Index segment = 0; segment + 1 < x.size(); ++segment) {
+            const double low = x(segment);
+            const double high = std::min(x(segment + 1), temperature);
+            if (high <= low) {
+                break;
+            }
+            const double slope =
+                (y(segment + 1) - y(segment)) / (x(segment + 1) - x(segment));
+            const double at_high = y(segment) + (slope * (high - low));
+            sum += 0.5 * (y(segment) + at_high) * (high - low);
+        }
+        return sum;
+    };
+    // Ten nodes 0.1 m apart, the two ends held at 200 K and 400 K. In steady
+    // conduction U is linear in the position, so node i is at
+    // U^-1(U(400) * (i - 1) / 9).
+    constexpr int nodes = 10;
+    const auto exact = [&](int node) {
+        const double target = potential(400.0) * (node - 1) / (nodes - 1);
+        double low = 200.0;
+        double high = 400.0;
+        for (int step = 0; step < 100; ++step) {
+            const double middle = 0.5 * (low + high);
+            (potential(middle) < target ? low : high) = middle;
+        }
+        return 0.5 * (low + high);
+    };
+
+    const auto solve = [&](ConductivityMean mean) {
+        SolvableModel solvable;
+        ThermalModel& model = solvable.model;
+        model.parameters().add_table("k_t", LookupTable1D(x, y));
+        model.parameters().add_table("cp_t", cp_table());
+        std::vector<double> cuts;
+        for (int cut = 0; cut <= nodes; ++cut) {
+            cuts.push_back(cut / static_cast<double>(nodes));
+        }
+        model.gmm().add(make_plate(
+            "bar", side1_shell(cuts, {0.0, 1.0}, tabled_bulk(), 1, 1)));
+        TmmBuildOptions options;
+        options.initial_temperature = 300.0;
+        options.conductivity_mean = mean;
+        static_cast<void>(model.build_tmm_from_gmm(options));
+        auto& tmm_nodes = model.tmm().nodes();
+        tmm_nodes.set_type(1, pycanha::BOUNDARY_NODE);
+        tmm_nodes.set_type(nodes, pycanha::BOUNDARY_NODE);
+        tmm_nodes.set_T(1, 200.0);
+        tmm_nodes.set_T(nodes, 400.0);
+
+        pycanha::solvers::steady::SteadyState solver(solvable.tmm);
+        pycanha::solvers::Settings settings;
+        settings.tolerance = 1e-10;
+        settings.max_iterations = 500;
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        double largest = 0.0;
+        for (int node = 2; node < nodes; ++node) {
+            largest = std::max(largest,
+                               std::abs(tmm_nodes.get_T(node) - exact(node)));
+        }
+        return largest;
+    };
+
+    const double integral = solve(ConductivityMean::INTEGRAL);
+    const double arithmetic = solve(ConductivityMean::ARITHMETIC);
+    INFO("largest error: " << integral << " K with the integral mean, "
+                           << arithmetic << " K with the arithmetic one");
+    REQUIRE(integral < 1e-6);
+    // The arithmetic mean misses the kinks inside each conductor.
+    REQUIRE(arithmetic > 1e-3);
 }
 
 TEST_CASE("builder: cost of conductances and capacities that follow tables",

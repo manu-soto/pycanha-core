@@ -1434,16 +1434,19 @@ void evaluate_shares(const Parameters& parameters, NetworkPart& part,
 }
 
 // The expression of one share: its weight slot times its law. An in-plane
-// conductivity is read at the mean of the two node temperatures, each layer
-// through the sides at its own node's temperature, a specific heat at the
-// node's.
-[[nodiscard]] std::string share_text(const BulkLaw& law, std::size_t slot) {
+// conductivity is read at the mean of the two node temperatures, or as the
+// table's mean between them, each layer through the sides at its own node's
+// temperature, a specific heat at the node's.
+[[nodiscard]] std::string share_text(const BulkLaw& law, std::size_t slot,
+                                     ConductivityMean mean) {
     std::string weight = "{w" + std::to_string(slot) + "}";
     switch (law.kind) {
         case BulkLaw::Kind::CONSTANT:
             return weight;
         case BulkLaw::Kind::CONDUCTIVITY:
-            return weight + " * " + law.tables[0] + "((T{a} + T{b}) / 2)";
+            return weight + " * " + law.tables[0] +
+                   (mean == ConductivityMean::INTEGRAL ? "(T{a}, T{b})"
+                                                       : "((T{a} + T{b}) / 2)");
         case BulkLaw::Kind::SPECIFIC_HEAT:
             return weight + " * " + law.tables[0] + "(T{a})";
         case BulkLaw::Kind::THROUGH:
@@ -1484,6 +1487,8 @@ struct FormulaGroup {
 // written once per part and set of laws.
 class FormulaGroups {
   public:
+    explicit FormulaGroups(ConductivityMean mean) : _mean(mean) {}
+
     void add_part(const NetworkPart& part, const BulkShares& shares,
                   ShareTarget kind) {
         std::map<std::vector<std::int32_t>, std::size_t> part_groups;
@@ -1532,7 +1537,7 @@ class FormulaGroups {
             expression +=
                 (expression.empty() ? "" : " + ") +
                 share_text(part.laws[static_cast<std::size_t>(laws[slot])],
-                           slot);
+                           slot, _mean);
         }
         const auto [found, added] =
             _by_expression.try_emplace(expression, _groups.size());
@@ -1546,6 +1551,7 @@ class FormulaGroups {
         return found->second;
     }
 
+    ConductivityMean _mean;
     std::vector<FormulaGroup> _groups;
     std::map<std::string, std::size_t> _by_expression;
 };
@@ -1598,11 +1604,11 @@ class FormulaGroups {
 // target, in place of every formula of origin conduction_builder.
 void write_formulas(ThermalMathematicalModel& tmm,
                     std::span<const NetworkPart* const> order,
-                    TmmBuildReport& report) {
+                    const TmmBuildOptions& options, TmmBuildReport& report) {
     Formulas& formulas = tmm.formulas();
     static_cast<void>(formulas.remove_formulas(Origin::conduction_builder));
-    FormulaGroups conductances;
-    FormulaGroups capacities;
+    FormulaGroups conductances(options.conductivity_mean);
+    FormulaGroups capacities(options.conductivity_mean);
     for (const NetworkPart* part : order) {
         conductances.add_part(*part, part->conductance_shares,
                               ShareTarget::CONDUCTANCE);
@@ -1849,7 +1855,7 @@ TmmBuildReport commit_network_parts(ThermalMathematicalModel& tmm,
     if (report.links_removed > 0) {
         report_uncoupled_nodes(order, report);
     }
-    write_formulas(tmm, order, report);
+    write_formulas(tmm, order, options, report);
     log_build(report);
     return report;
 }
