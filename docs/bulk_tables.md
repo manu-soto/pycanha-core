@@ -32,7 +32,11 @@ These are the rules of ESATAN-TMS for temperature-dependent bulk properties of a
 
 - **In-plane.** With U(T) the integral of k, steady conduction through one material carries G0 · (U(T1) − U(T2)) exactly (the Kirchhoff transform); `G0 * k((T1 + T2) / 2)` is exact while T1 and T2 lie in one linear segment of the table, and off by at most |change of slope| · |T1 − T2| / 8 for each breakpoint between them (about k″ · (T1 − T2)² / 24 for a smooth k). The error goes to zero as the mesh is refined.
 - **Through the sides.** Each side reads its own node's temperature, while it spans the temperatures between its node and the interface: its conductivity is off by about its slope times half the temperature drop across it, so the error is first order in T1 − T2, up to about |k′ / k| · |T1 − T2| / 2 when one side holds most of the resistance. Thin sheets have small temperature differences through their thickness.
-- **Stepped tables** (`NearestLower`, `NearestUpper`, `Step`) make a conductance or a capacity jump where the temperature crosses a step, and the solver's iterations can then cycle between the two values. Prefer linear interpolation.
+- **Stepped tables** (`NearestLower`, `NearestUpper`, `Step`) make a conductance or a capacity jump where the temperature crosses a step, and the solver's iterations can then cycle between the two values. Prefer linear interpolation, or the integral mean below for the conductances.
+
+## The integral mean
+
+`TmmBuildOptions::conductivity_mean = ConductivityMean::INTEGRAL` writes the in-plane conductances as `G0 * k(T1, T2)`, the mean of the table between the two node temperatures (see [the mean of a table](formulas.md)). With U(T) the integral of k, steady conduction without sources in a material whose conductivity depends on temperature alone carries G0 · (U(T1) − U(T2)), so a network of such conductors gives the exact nodal temperatures of a steady problem through one material, whatever the mesh, where `ARITHMETIC` (the default, ESATAN's rule) approaches them as the mesh is refined. The mean is continuous across the steps of a stepped table. It costs about the same as a lookup while T1 and T2 lie in one segment, plus a step per breakpoint between them. The conductance through the two sides keeps each side at its own node's temperature.
 
 ## Solvers
 
