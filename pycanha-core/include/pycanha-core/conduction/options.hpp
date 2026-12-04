@@ -22,14 +22,21 @@ struct TmmBuildOptions {
     /// Generated conductors at or below this value are dropped. The default
     /// keeps everything except exact zeros.
     double min_conductance = 0.0;
+    /// Keep the in-plane conductors of face pairs that a cut leaves in part:
+    /// each one is taken over the part of the shared edge that both face
+    /// pairs still border, between references moved as far as the cut moves
+    /// each face pair's centroid (see cut_link_conductance). Off, they are
+    /// removed. Either way a face pair cut away completely has none.
+    bool cut_face_pair_links = false;
 };
 
 enum class DiagnosticCode : std::uint8_t {
     /// Face pairs of an item that other geometry cuts: their capacity and
-    /// through-thickness conductance are scaled by the area that survives,
-    /// and the in-plane conductors touching them are removed, since a cut
-    /// face pair has no parametric neighbour to integrate to. Face pairs cut
-    /// away completely contribute nothing.
+    /// through-thickness conductance are scaled by the area that survives.
+    /// The in-plane conductors touching them are removed, since a cut face
+    /// pair has no parametric neighbour to integrate to, unless
+    /// TmmBuildOptions::cut_face_pair_links keeps them over what survives.
+    /// Face pairs cut away completely contribute nothing.
     CutFacePairs,
     /// Diffusive nodes left with no conductive coupling once the in-plane
     /// conductors of cut face pairs were removed: a steady-state solve is
@@ -91,8 +98,14 @@ struct TmmBuildReport {
     std::size_t face_pairs_cut = 0;
     /// Face pairs cut away completely.
     std::size_t face_pairs_removed = 0;
-    /// In-plane links dropped because they touch a cut face pair.
+    /// In-plane links dropped because they touch a cut face pair: all of
+    /// them, or with TmmBuildOptions::cut_face_pair_links those whose shared
+    /// edge the cut takes away.
     std::size_t links_removed = 0;
+    /// In-plane links touching a cut face pair that were kept over the part
+    /// of their shared edge that survives (TmmBuildOptions::
+    /// cut_face_pair_links).
+    std::size_t links_trimmed = 0;
     std::vector<BuildDiagnostic> diagnostics;
 };
 
