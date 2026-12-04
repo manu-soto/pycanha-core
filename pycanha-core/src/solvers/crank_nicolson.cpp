@@ -282,9 +282,12 @@ void CrankNicolson::prepare(bool log_warnings) {
                              {.conductive = &KLdd,
                               .conductive_boundary = &KLdb,
                               .radiative = &KRdd,
-                              .radiative_boundary = &KRdb},
+                              .radiative_boundary = &KRdb,
+                              .one_way = &_one_way.domain,
+                              .one_way_boundary = &_one_way.boundary},
                              {.symmetric = _symmetric,
                               .radiation = has_radiation(),
+                              .one_way = has_one_way(),
                               .skip_unchanged = false,
                               .keep_matrix = keeps_matrix_after_solve(),
                               .fixed_couplings = _resolved.fixed_couplings});
@@ -578,6 +581,9 @@ void CrankNicolson::build_capacities() {
 void CrankNicolson::build_conductance_matrix() {
     build_capacities();
     PYCANHA_PROFILE_SCOPE("Linearization");
+    // The values a formula or a callback may have changed; build_heat_flux()
+    // reads them too.
+    _one_way.refresh();
     _t3_domain = (4.0 * STF_BOLTZ) * Td.array().cube();
     _t4_domain = STF_BOLTZ * Td.array().square().square();
     _t4_boundary = STF_BOLTZ * Tb.array().square().square();
@@ -590,6 +596,10 @@ void CrankNicolson::build_heat_flux() {
     sum_loads();
     new (&Qd) WrappVectorXd(Q.data(), nd);
     Qd += _radiation_linear_term + KLdb * Tb + KRdb * _t4_boundary;
+    if (has_one_way()) {
+        // Heat carried in from boundary upstream nodes.
+        Qd.noalias() += _one_way.boundary * Tb;
+    }
 }
 
 void CrankNicolson::store_heat_flux_at_n0() {
