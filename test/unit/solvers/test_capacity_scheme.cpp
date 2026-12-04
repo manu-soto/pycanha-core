@@ -12,6 +12,7 @@
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "solver_test_models.hpp"
 
@@ -92,6 +93,55 @@ double cooling_error(CapacityScheme scheme, double dt) {
     solver.solve();
     REQUIRE(solver.converged());
     return model->nodes().get_T(1) - exact_cooling(t0, tb, end);
+}
+
+// How many times the formulas had run when the callback before each
+// iteration saw them, step by step.
+using Applications = std::vector<std::vector<int>>;
+
+// make_cooling_node() with C1 = 27.5 + 0.075 T1 (+ a drift) as a callable
+// formula that counts its calls; 3 steps of at most 5 iterations.
+Applications applications_seen(pycanha::solvers::IterationMethod method,
+                               int formula_iterations) {
+    const auto model = make_cooling_node(300.0, 200.0);
+    if (!model->formulas().remove_formula(model->entity("C1"))) {
+        return {};
+    }
+    int calls = 0;
+    ThermalMathematicalModel* const tmm = model.get();
+    // It drifts with every call, so an iteration whose formulas ran never
+    // repeats the one before: only frozen formulas let a step converge.
+    model->formulas().add_callable_formula("C1", [tmm, &calls]() {
+        ++calls;
+        return capacity(tmm->nodes().get_T(1)) +
+               (1e-3 * static_cast<double>(calls));
+    });
+    CrankNicolson solver(model);
+    Settings settings;
+    settings.iteration_method = method;
+    settings.formula_iterations = formula_iterations;
+    // Met only by an iteration that repeats the one before.
+    settings.tolerance = 1e-15;
+    settings.max_iterations = 5;
+    solver.set_settings(settings);
+    solver.set_simulation_time(0.0, 30.0, 10.0, 10.0);
+    Applications applications;
+    model->python_extern_callback_solver_loop = [&]() {
+        if (solver.iteration() == 1) {
+            applications.emplace_back();
+        }
+        if (solver.iteration() > 0) {
+            applications.back().push_back(calls);
+        }
+    };
+    model->python_callbacks_active = true;
+    solver.initialize();
+    solver.solve();
+    // The switch of the formulas is back.
+    if (!model->formulas().active) {
+        applications.clear();
+    }
+    return applications;
 }
 
 }  // namespace
@@ -187,4 +237,57 @@ TEST_CASE("AVERAGE_RATE warns about capacities of the temperatures",
     };
     REQUIRE(warned(CapacityScheme::AVERAGE_RATE));
     REQUIRE_FALSE(warned(CapacityScheme::AVERAGE_CAPACITY));
+}
+
+TEST_CASE("formula_iterations freezes the formulas after the first iterations",
+          "[solver][transient][capacity]") {
+    // A callable capacity formula counts the applications of the formulas.
+    const auto method = GENERATE(pycanha::solvers::IterationMethod::DIRECT,
+                                 pycanha::solvers::IterationMethod::ESATAN);
+    INFO(pycanha::solvers::to_string(method));
+    const Applications frozen = applications_seen(method, 2);
+    const Applications every = applications_seen(method, 0);
+    REQUIRE(frozen.size() == 3);
+    REQUIRE(every.size() == 3);
+    // Applied before iterations 1 and 2, not after: the third iteration
+    // repeats the second, and the step ends there.
+    REQUIRE(std::ranges::all_of(frozen, [](const std::vector<int>& n) {
+        return n.size() >= 3 && n[1] == n[0] + 1 &&
+               std::ranges::all_of(n.begin() + 2, n.end(),
+                                   [&n](int count) { return count == n[1]; });
+    }));
+    // Applied before every iteration: the drift never lets a step converge.
+    REQUIRE(std::ranges::all_of(every, [](const std::vector<int>& n) {
+        return n.size() == 5 && n[4] == n[0] + 4;
+    }));
+}
+
+TEST_CASE("ESATAN's iteration averages the rates of a changing capacity",
+          "[solver][transient][capacity][esatan]") {
+    // Its steps converge to (T - T^n)/dt = (f^n/C^n + f/C)/2, the equation
+    // of AVERAGE_RATE, not to that of AVERAGE_CAPACITY.
+    const auto run = [](const Settings& settings) {
+        const auto model = make_cooling_node(300.0, 200.0);
+        CrankNicolson solver(model);
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, 100.0, 10.0, 10.0);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        return Eigen::MatrixXd(solver.output_model().T().values());
+    };
+    Settings esatan;
+    esatan.iteration_method = pycanha::solvers::IterationMethod::ESATAN;
+    esatan.tolerance = 1e-12;
+    esatan.max_iterations = 1000;
+    const auto direct = [](CapacityScheme scheme) {
+        Settings settings = converged_settings(scheme);
+        settings.capacity_delta = 0.0;
+        return settings;
+    };
+    const Eigen::MatrixXd iterated = run(esatan);
+    const Eigen::MatrixXd rate = run(direct(CapacityScheme::AVERAGE_RATE));
+    const Eigen::MatrixXd mean = run(direct(CapacityScheme::AVERAGE_CAPACITY));
+    REQUIRE((iterated - rate).cwiseAbs().maxCoeff() < 1e-9);
+    REQUIRE((iterated - mean).cwiseAbs().maxCoeff() > 1e-6);
 }
