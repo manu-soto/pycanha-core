@@ -105,6 +105,8 @@ std::string_view to_string(DiagnosticCode code) noexcept {
             return "ZeroConductivity";
         case DiagnosticCode::MixedBulkOnNode:
             return "MixedBulkOnNode";
+        case DiagnosticCode::TableFormulaSkipped:
+            return "TableFormulaSkipped";
         case DiagnosticCode::DiscreteLinkFallback:
             return "DiscreteLinkFallback";
         case DiagnosticCode::NoNodeNumbers:
