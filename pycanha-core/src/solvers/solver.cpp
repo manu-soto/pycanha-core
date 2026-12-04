@@ -654,7 +654,8 @@ std::string Solver::explain() const {
         }
         text += explain_line(field.name, field.value_text, reason);
     }
-    if (resolved.backend == Backend::PARDISO) {
+    // No factorization with iteration_method = ESATAN.
+    if (resolved.backend == Backend::PARDISO && resolved.applies("backend")) {
         const bool symmetric =
             resolved.factorization == Factorization::CHOLESKY;
         text += std::format("\nPARDISO matrix type {}, iparm (zero-based)",
