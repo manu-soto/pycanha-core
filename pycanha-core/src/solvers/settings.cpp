@@ -62,6 +62,9 @@ constexpr std::array<std::string_view, 2> names_of(AccelerateOrdering /*tag*/) {
 constexpr std::array<std::string_view, 2> names_of(CapacityScheme /*tag*/) {
     return {"AVERAGE_RATE", "AVERAGE_CAPACITY"};
 }
+constexpr std::array<std::string_view, 2> names_of(IterationMethod /*tag*/) {
+    return {"DIRECT", "ESATAN"};
+}
 constexpr std::array<std::string_view, 2> names_of(RelaxationMode /*tag*/) {
     return {"FIXED", "ADAPTIVE"};
 }
@@ -277,6 +280,8 @@ std::string_view iparm_indices(const std::map<int, int>& value) {
 
 constexpr double default_tolerance = 1e-3;
 constexpr int default_max_iterations = 10;
+constexpr IterationMethod default_iteration_method = IterationMethod::DIRECT;
+constexpr int default_formula_iterations = 0;
 constexpr double default_relaxation = 1.0;
 constexpr RelaxationMode default_relaxation_mode = RelaxationMode::ADAPTIVE;
 constexpr bool default_reuse_factors = false;
@@ -402,21 +407,26 @@ PardisoLevel default_pardiso_level(const Settings& settings,
 // Applicability beyond the solver type
 // ---------------------------------------------------------------------------
 
+// Every solver factorizes the network, except a transient with
+// iteration_method = ESATAN, which iterates node by node.
+bool solves_directly(const ResolvedSettings& resolved) {
+    return resolved.iteration_method == IterationMethod::DIRECT;
+}
 bool reuses_factors(const ResolvedSettings& resolved) {
     return resolved.reuse_factors;
 }
 bool uses_pardiso(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::PARDISO;
+    return solves_directly(resolved) && resolved.backend == Backend::PARDISO;
 }
 bool uses_mkl(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::PARDISO ||
-           resolved.backend == Backend::LAPACK;
+    return solves_directly(resolved) && (resolved.backend == Backend::PARDISO ||
+                                         resolved.backend == Backend::LAPACK);
 }
 bool uses_accelerate(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::ACCELERATE;
+    return solves_directly(resolved) && resolved.backend == Backend::ACCELERATE;
 }
 bool uses_eigen_sparse_lu(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::EIGEN &&
+    return solves_directly(resolved) && resolved.backend == Backend::EIGEN &&
            resolved.storage == Storage::SPARSE &&
            resolved.factorization != Factorization::CHOLESKY;
 }
@@ -645,13 +655,14 @@ constexpr auto relaxation_types = reuse_types;
 
 constexpr std::string_view only_pardiso = "only with backend = PARDISO";
 constexpr std::string_view only_mkl = "only with backend = PARDISO or LAPACK";
+constexpr std::string_view only_direct = "only with iteration_method = DIRECT";
 
 using S = Settings;
 using R = ResolvedSettings;
 
 // Resolution walks the table in order: a default or an applicability rule
 // may only read fields above it.
-constexpr std::size_t field_count = 25;
+constexpr std::size_t field_count = 27;
 constexpr std::array<FieldEntry, field_count> field_table{
     field<Path<&S::tolerance>, Path<&R::tolerance>,
           &constant<default_tolerance>, &positive>(
@@ -672,6 +683,45 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "relaxed iteration (relaxation).",
          .mutability = Mutability::LIVE,
          .solver_types = all_types}),
+    field<Path<&S::iteration_method>, Path<&R::iteration_method>,
+          &constant<default_iteration_method>, &any_value<IterationMethod>>(
+        {.name = "iteration_method",
+         .group = "",
+         .doc = "How the iterations of a time step reach its end "
+                "temperatures. DIRECT: each iteration solves the network "
+                "linearised at the last iterate with a factorization. "
+                "ESATAN: ESATAN-TMS's iteration of its Crank-Nicolson "
+                "routine, node by node and without a matrix: a forward step "
+                "from the start of the step, then Gauss-Seidel sweeps (nodes "
+                "with capacity in ascending node number, then those without, "
+                "which are balanced, radiation included), every fourth sweep "
+                "extrapolated with Aitken's formula for the nodes whose "
+                "iterates rise; a node without capacity has C = 0, "
+                "and the step ends on the first sweep that changes no "
+                "temperature by tolerance or more. A callback before each "
+                "iteration then sees the temperatures ESATAN's user logic "
+                "sees at the same iteration (see CrankNicolson::iteration()). "
+                "The settings of the factorization, the relaxation and the "
+                "capacity scheme do not apply to it. Default: DIRECT.",
+         .mutability = Mutability::INIT,
+         .solver_types =
+             static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON))}),
+    field<Path<&S::formula_iterations>, Path<&R::formula_iterations>,
+          &constant<default_formula_iterations>, &non_negative_count>(
+        {.name = "formula_iterations",
+         .group = "",
+         .doc = "The iterations of a time step before which the formulas are "
+                "applied (in the solver_loop callback): 0 before every "
+                "iteration; N > 0 before the first N only, so that later "
+                "iterations keep the values the formulas gave last, the "
+                "temperature-dependent couplings and capacities of the step "
+                "frozen after its N-th iteration. They are always applied at "
+                "the start of a step. ESATAN-TMS refreshes its "
+                "temperature-dependent data this way with N = 2, unless its "
+                "METHOD is 2 (every iteration). Default: 0.",
+         .mutability = Mutability::LIVE,
+         .solver_types =
+             static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON))}),
     field<Path<&S::relaxation>, Path<&R::relaxation>,
           &constant<default_relaxation>, &in_unit_interval>(
         {.name = "relaxation",
@@ -687,7 +737,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "temperature-dependent emissivity, for instance); the "
                 "converged temperatures do not depend on it. Default: 1.",
          .mutability = Mutability::LIVE,
-         .solver_types = relaxation_types}),
+         .solver_types = relaxation_types},
+        &solves_directly, only_direct),
     field<Path<&S::relaxation_mode>, Path<&R::relaxation_mode>,
           &constant<default_relaxation_mode>, &any_value<RelaxationMode>>(
         {.name = "relaxation_mode",
@@ -704,7 +755,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "converge without relaxation gives the same iterations and "
                 "temperatures as FIXED with relaxation = 1.",
          .mutability = Mutability::LIVE,
-         .solver_types = relaxation_types}),
+         .solver_types = relaxation_types},
+        &solves_directly, only_direct),
     field<Path<&S::storage>, Path<&R::storage>, &default_storage,
           &any_value<Storage>>(
         {.name = "storage",
@@ -714,7 +766,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "are coupled to most of the others. Default: SPARSE, or DENSE "
                 "with backend = LAPACK.",
          .mutability = Mutability::INIT,
-         .solver_types = all_types}),
+         .solver_types = all_types},
+        &solves_directly, only_direct),
     field<Path<&S::backend>, Path<&R::backend>, &default_backend,
           &any_value<Backend>>(
         {.name = "backend",
@@ -727,7 +780,7 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "available, EIGEN otherwise.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
-        nullptr, {}, &backend_reason),
+        &solves_directly, only_direct, &backend_reason),
     field<Path<&S::factorization>, Path<&R::factorization>,
           &constant<default_factorization>, &any_value<Factorization>>(
         {.name = "factorization",
@@ -737,7 +790,7 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "PARDISO, ACCELERATE, LAPACK or dense Eigen, LU otherwise.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
-        nullptr, {}, &factorization_reason),
+        &solves_directly, only_direct, &factorization_reason),
     field<Path<&S::reuse_factors>, Path<&R::reuse_factors>,
           &constant<default_reuse_factors>, &any_value<bool>>(
         {.name = "reuse_factors",
@@ -753,7 +806,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "the one-level factorization; LAPACK with FGMRES, on 20 "
                 "iterations at most. Not with EIGEN or ACCELERATE.",
          .mutability = Mutability::INIT,
-         .solver_types = reuse_types}),
+         .solver_types = reuse_types},
+        &solves_directly, only_direct),
     field<Path<&S::reuse_tolerance>, Path<&R::reuse_tolerance>,
           &default_reuse_tolerance, &below_one>(
         {.name = "reuse_tolerance",
@@ -784,7 +838,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "Default: false, every iteration reads the couplings and the "
                 "capacities again. auto_configure() never sets it.",
          .mutability = Mutability::INIT,
-         .solver_types = all_types}),
+         .solver_types = all_types},
+        &solves_directly, only_direct),
     field<Path<&S::threads>, Path<&R::threads>, &constant<default_threads>,
           &non_negative_count>({.name = "threads",
                                 .group = "",
@@ -846,7 +901,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .doc = "Added to every thermal capacity [J/K], so that nodes "
                 "without capacity can be integrated.",
          .mutability = Mutability::INIT,
-         .solver_types = transient_types}),
+         .solver_types = transient_types},
+        &solves_directly, only_direct),
     field<Path<&S::capacity_scheme>, Path<&R::capacity_scheme>,
           &constant<default_capacity_scheme>, &any_value<CapacityScheme>>(
         {.name = "capacity_scheme",
@@ -863,7 +919,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "give the same steps for constant capacities. Default: "
                 "AVERAGE_RATE.",
          .mutability = Mutability::LIVE,
-         .solver_types = transient_types}),
+         .solver_types = transient_types},
+        &solves_directly, only_direct),
     field<Path<&S::pardiso, &PardisoSettings::ordering>,
           Path<&R::pardiso, &ResolvedPardiso::ordering>,
           &default_pardiso_ordering, &any_value<PardisoOrdering>>(
@@ -1259,6 +1316,9 @@ std::string_view to_string(AccelerateOrdering ordering) noexcept {
 }
 std::string_view to_string(CapacityScheme scheme) noexcept {
     return enum_name(scheme);
+}
+std::string_view to_string(IterationMethod method) noexcept {
+    return enum_name(method);
 }
 std::string_view to_string(RelaxationMode mode) noexcept {
     return enum_name(mode);
