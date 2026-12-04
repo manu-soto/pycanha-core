@@ -140,7 +140,8 @@ struct NetworkPart {
  * fraction; a fraction at or below 1e-9 means the face pair is gone and
  * contributes nothing (a node left with nothing is not created). In-plane
  * conductances touching a face pair that is cut at all are dropped and
- * counted: a cut face pair has no parametric neighbour to integrate to.
+ * counted: a cut face pair has no parametric neighbour to integrate to. The
+ * overload taking CutFacePairs can keep them instead.
  *
  * @throws std::invalid_argument if a non-empty fraction or centroid span does
  *         not have one entry per face pair.
@@ -150,6 +151,53 @@ struct NetworkPart {
     const TmmBuildOptions& options = {},
     std::span<const double> surviving_fraction = {},
     std::span<const Vector3D> surviving_centroid = {});
+
+/// One straight piece of an edge two face pairs share that a cut leaves: an
+/// edge of the cut triangulation with a triangle of each face pair on either
+/// side. Its ends are in the root frame.
+struct SharedEdgePiece {
+    MeshIndex face_pair_a = 0;  ///< the lower face pair index
+    MeshIndex face_pair_b = 0;
+    std::array<Vector3D, 2> ends{Vector3D{0.0, 0.0, 0.0},
+                                 Vector3D{0.0, 0.0, 0.0}};
+};
+
+/**
+ * @brief What a cut leaves of each face pair of one item, read from its cut
+ * triangulation; per face pair, direction 1 fastest, points in the root frame.
+ *
+ * The fraction and centroid are what the overload above takes. The rest is
+ * what keeps the in-plane conductors of face pairs a cut leaves in part
+ * (TmmBuildOptions::cut_face_pair_links); without it they are removed as
+ * above.
+ */
+struct CutFacePairs {
+    /// Surviving fraction of each face pair's area.
+    std::vector<double> fraction;
+    /// Area-weighted centroid of what survives of each face pair.
+    std::vector<Vector3D> centroid;
+    /// Area-weighted centroid of each whole face pair, from the item's uncut
+    /// triangulation.
+    std::vector<Vector3D> whole_centroid;
+    /// Every surviving piece of a shared edge, sorted by (face_pair_a,
+    /// face_pair_b).
+    std::vector<SharedEdgePiece> shared_edges{};
+};
+
+/**
+ * @brief The network part of one item cut by other geometry.
+ *
+ * As the overload above, from @p cut. With options.cut_face_pair_links and
+ * the whole centroids of @p cut, an in-plane link touching a face pair that
+ * is cut in part is kept over the surviving pieces of its shared edge, with
+ * the value cut_link_conductance gives; a link with no piece left is removed.
+ *
+ * @throws std::invalid_argument if a non-empty fraction, centroid or whole
+ *         centroid array does not have one entry per face pair.
+ */
+[[nodiscard]] NetworkPart build_network_part(
+    const gmm::GeometryItem& item, const gmm::CoordinateTransformation& to_root,
+    const TmmBuildOptions& options, const CutFacePairs& cut);
 
 /**
  * @brief Merges network parts and writes them into an empty tmm.

@@ -670,6 +670,21 @@ class Contributions {
     bool _with_laws;
 };
 
+// The surviving pieces of the edge face pairs a and b share.
+[[nodiscard]] std::span<const SharedEdgePiece> pieces_between(
+    std::span<const SharedEdgePiece> pieces, MeshIndex face_pair_a,
+    MeshIndex face_pair_b) {
+    const auto key = [](const SharedEdgePiece& piece) {
+        return std::pair{piece.face_pair_a, piece.face_pair_b};
+    };
+    const auto found =
+        std::ranges::equal_range(pieces,
+                                 std::pair{std::min(face_pair_a, face_pair_b),
+                                           std::max(face_pair_a, face_pair_b)},
+                                 {}, key);
+    return {found.begin(), found.end()};
+}
+
 // The build of one item's network part, one pass per step.
 class PartBuilder {
   public:
@@ -677,12 +692,14 @@ class PartBuilder {
                 const gmm::CoordinateTransformation& to_root,
                 const TmmBuildOptions& options,
                 std::span<const double> surviving_fraction,
-                std::span<const Vector3D> surviving_centroid)
+                std::span<const Vector3D> surviving_centroid,
+                const CutFacePairs* cut = nullptr)
         : _item(&item),
           _to_root(&to_root),
           _options(&options),
           _fraction(surviving_fraction),
           _centroid(surviving_centroid),
+          _cut(cut),
           _geometry(item.primitive(), item.thermal_mesh()) {}
 
     [[nodiscard]] NetworkPart build() {
@@ -713,6 +730,7 @@ class PartBuilder {
     void drop_empty_nodes();
     void place_nodes();
     void collect_couplings();
+    [[nodiscard]] double trimmed_link(const FacePairLink& link);
     // The conductances through the two sides, after the in-plane ones.
     void collect_through(Contributions& contributions);
     void collect_capacity_shares();
@@ -722,13 +740,21 @@ class PartBuilder {
     [[nodiscard]] const gmm::ThermalMesh& mesh() const {
         return _item->thermal_mesh();
     }
+    // Whether links touching a cut face pair can be kept.
+    [[nodiscard]] bool keeps_cut_links() const {
+        return _options->cut_face_pair_links && _cut != nullptr &&
+               !_cut->whole_centroid.empty();
+    }
 
     const gmm::GeometryItem* _item;
     const gmm::CoordinateTransformation* _to_root;
     const TmmBuildOptions* _options;
     std::span<const double> _fraction;
     std::span<const Vector3D> _centroid;
+    const CutFacePairs* _cut;
     gmm::FacePairGeometryEvaluator _geometry;
+    // The pieces of one trimmed link's shared edge, in the item's frame.
+    std::vector<std::array<Point3D, 2>> _pieces;
 
     NetworkPart _part;
     std::array<SideProperties, 2> _sides{};
@@ -765,6 +791,11 @@ bool PartBuilder::describe() {
         throw std::invalid_argument(
             "build_network_part: '" + name() +
             "' needs one surviving fraction and one centroid per face pair");
+    }
+    if (_cut != nullptr && !_cut->whole_centroid.empty() &&
+        _cut->whole_centroid.size() != _face_pairs) {
+        throw std::invalid_argument("build_network_part: '" + name() +
+                                    "' needs one whole centroid per face pair");
     }
 
     for (const unsigned side : {1U, 2U}) {
@@ -997,10 +1028,16 @@ void PartBuilder::collect_couplings() {
                     state_b == FacePairState::ABSENT) {
                     return;
                 }
-                if (state_a == FacePairState::CUT ||
-                    state_b == FacePairState::CUT) {
-                    ++report.links_removed;
-                    return;
+                double conductance = link.conductance;
+                const bool trimmed = state_a == FacePairState::CUT ||
+                                     state_b == FacePairState::CUT;
+                if (trimmed) {
+                    conductance = trimmed_link(link);
+                    if (conductance <= 0.0) {
+                        ++report.links_removed;
+                        return;
+                    }
+                    ++report.links_trimmed;
                 }
                 const SideProperties& side = _sides.at(link.side - 1U);
                 const NodeNum node_a = side.node_of(link.face_pair_a);
@@ -1009,8 +1046,11 @@ void PartBuilder::collect_couplings() {
                     node_a == node_b) {
                     return;  // unassigned, or the same node on both ends
                 }
+                // A trimmed link is computed from the material's number, so
+                // it stays constant.
                 contributions.add(_index(node_a), _index(node_b),
-                                  side.conductivity_law, link.conductance);
+                                  trimmed ? -1 : side.conductivity_law,
+                                  conductance);
             });
     }
     collect_through(contributions);
@@ -1067,6 +1107,41 @@ void PartBuilder::collect_capacity_shares() {
     }
 }
 
+// A link touching a cut face pair: its conductance over what the cut leaves,
+// or zero when it is removed.
+double PartBuilder::trimmed_link(const FacePairLink& link) {
+    if (!keeps_cut_links()) {
+        return 0.0;
+    }
+    const gmm::CoordinateTransformation from_root = _to_root->inverse();
+    _pieces.clear();
+    std::ranges::transform(
+        pieces_between(_cut->shared_edges, link.face_pair_a, link.face_pair_b),
+        std::back_inserter(_pieces),
+        [&from_root](const SharedEdgePiece& piece) {
+            return std::array<Point3D, 2>{from_root.apply(piece.ends[0]),
+                                          from_root.apply(piece.ends[1])};
+        });
+    if (_pieces.empty()) {
+        return 0.0;
+    }
+    CutLinkGeometry geometry{.shared_edge = _pieces};
+    const std::array<MeshIndex, 2> face_pairs{link.face_pair_a,
+                                              link.face_pair_b};
+    for (std::size_t end = 0; end < face_pairs.size(); ++end) {
+        const auto face_pair = static_cast<std::size_t>(face_pairs.at(end));
+        const Point3D whole =
+            from_root.apply(_cut->whole_centroid.at(face_pair));
+        geometry.whole_centroid.at(end) = whole;
+        // A face pair the cut leaves whole keeps its reference exactly.
+        geometry.centroid.at(end) =
+            _states.at(face_pair) == FacePairState::CUT
+                ? Point3D{from_root.apply(_centroid[face_pair])}
+                : whole;
+    }
+    return cut_link_conductance(_item->primitive(), mesh(), link, geometry);
+}
+
 void PartBuilder::report_outcome() {
     TmmBuildReport& report = _part.report;
     report.nodes_created = _part.node_numbers.size();
@@ -1078,13 +1153,19 @@ void PartBuilder::report_outcome() {
                               " face pairs of zero area: they carry nothing");
     }
     if (report.face_pairs_cut + report.face_pairs_removed > 0) {
+        const std::string kept =
+            report.links_trimmed > 0
+                ? std::to_string(report.links_trimmed) +
+                      " in-plane links touching cut face pairs are kept "
+                      "over what survives of their shared edge, "
+                : std::string{};
         report_diagnostic(
             report, DiagnosticCode::CutFacePairs, name(),
             "'" + name() +
                 "' is cut: " + std::to_string(report.face_pairs_cut) +
                 " face pairs keep part of their area (capacity scaled), " +
-                std::to_string(report.face_pairs_removed) +
-                " are cut away, and " + std::to_string(report.links_removed) +
+                std::to_string(report.face_pairs_removed) + " are cut away, " +
+                kept + "and " + std::to_string(report.links_removed) +
                 " in-plane links touching cut face pairs are removed");
     }
     if (_mixed.count() > 0) {
@@ -1107,6 +1188,14 @@ NetworkPart build_network_part(const gmm::GeometryItem& item,
                                std::span<const Vector3D> surviving_centroid) {
     return PartBuilder(item, to_root, options, surviving_fraction,
                        surviving_centroid)
+        .build();
+}
+
+NetworkPart build_network_part(const gmm::GeometryItem& item,
+                               const gmm::CoordinateTransformation& to_root,
+                               const TmmBuildOptions& options,
+                               const CutFacePairs& cut) {
+    return PartBuilder(item, to_root, options, cut.fraction, cut.centroid, &cut)
         .build();
 }
 
@@ -1697,6 +1786,7 @@ void add_part_report(TmmBuildReport& report, const TmmBuildReport& part) {
     report.face_pairs_cut += part.face_pairs_cut;
     report.face_pairs_removed += part.face_pairs_removed;
     report.links_removed += part.links_removed;
+    report.links_trimmed += part.links_trimmed;
     report.diagnostics.insert(report.diagnostics.end(),
                               part.diagnostics.begin(), part.diagnostics.end());
 }
