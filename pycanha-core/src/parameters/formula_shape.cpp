@@ -271,13 +271,15 @@ struct CouplingCall {
     return text.substr(begin, end - begin);
 }
 
-// A coupling GL(a, b) / GR(a, b) whose name is text[position, name_end).
+// A coupling GL(a, b) / GR(a, b) / GF(a, b) whose name is
+// text[position, name_end).
 [[nodiscard]] std::optional<CouplingCall> parse_coupling(std::string_view text,
                                                          std::size_t position,
                                                          std::size_t name_end,
                                                          bool named) {
-    const auto name = upper(text.substr(position, name_end - position));
-    if ((name != "GL") && (name != "GR")) {
+    const auto type =
+        lookup_entity_type(upper(text.substr(position, name_end - position)));
+    if (!type.has_value() || (entity_ops(*type).node_count != 2U)) {
         return std::nullopt;
     }
     std::size_t cursor = skip_blanks(text, name_end);
@@ -293,10 +295,8 @@ struct CouplingCall {
     if (!node_2.has_value()) {
         return std::nullopt;
     }
-    return CouplingCall{.type = name == "GL" ? EntityType::gl : EntityType::gr,
-                        .node_1 = *node_1,
-                        .node_2 = *node_2,
-                        .end = cursor};
+    return CouplingCall{
+        .type = *type, .node_1 = *node_1, .node_2 = *node_2, .end = cursor};
 }
 
 // Writes the two texts of a shape as the formula is read.

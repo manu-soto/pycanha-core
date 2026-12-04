@@ -59,17 +59,19 @@ std::span<double> mutable_values_of(SparseMatrix& matrix) {
 
 // Where each coupling and each diagonal entry is in the value array of the
 // pattern. The lower triangle is empty in the Cholesky form, and so are the
-// radiative positions without radiation.
+// radiative positions without radiation and the one-way ones without
+// one-way couplings.
 struct ValuePositions {
     std::vector<int> upper_kl;
     std::vector<int> lower_kl;
     std::vector<int> upper_kr;
     std::vector<int> lower_kr;
+    std::vector<int> one_way;
     std::vector<int> diagonal;
 
     [[nodiscard]] std::int64_t bytes() const noexcept {
         return bytes_of(upper_kl) + bytes_of(lower_kl) + bytes_of(upper_kr) +
-               bytes_of(lower_kr) + bytes_of(diagonal);
+               bytes_of(lower_kr) + bytes_of(one_way) + bytes_of(diagonal);
     }
 };
 
@@ -87,6 +89,10 @@ ValuePositions value_positions(const SparseMatrix& pattern,
                                             /*transposed=*/false);
             positions.lower_kr = map_values(*couplings.radiative, pattern,
                                             /*transposed=*/true);
+        }
+        if (options.one_way) {
+            positions.one_way = map_values(*couplings.one_way, pattern,
+                                           /*transposed=*/false);
         }
     }
     positions.diagonal.resize(to_sizet(pattern.rows()));
@@ -110,6 +116,22 @@ void add_at(std::span<double> values, const std::vector<int>& positions,
     for (std::size_t row = 0; row < positions.size(); ++row) {
         values[to_sizet(positions[row])] += added[to_idx(row)];
     }
+}
+
+// The one-way couplings: -G at (downstream, upstream) and, on the diagonal
+// of the downstream node, the sum of the couplings into it, boundary
+// upstream nodes included. `sums` is work storage.
+void add_one_way(std::span<double> values, const NetworkCouplings& couplings,
+                 const ValuePositions& positions,
+                 const Eigen::VectorXd& ones_domain,
+                 const Eigen::VectorXd& ones_boundary, Eigen::VectorXd& sums) {
+    const auto one_way = values_of(*couplings.one_way);
+    for (std::size_t k = 0; k < one_way.size(); ++k) {
+        values[to_sizet(positions.one_way[k])] -= one_way[k];
+    }
+    sums.noalias() = *couplings.one_way * ones_domain;
+    sums.noalias() += *couplings.one_way_boundary * ones_boundary;
+    add_at(values, positions.diagonal, sums);
 }
 
 // The couplings may change at any time (formulas, callbacks): every
@@ -173,6 +195,10 @@ class VaryingSparseAssembly final : public SparseAssembly {
             _ones_domain;
         _row_sums.noalias() += *_couplings.conductive_boundary * _ones_boundary;
         add_at(values, _positions.diagonal, _row_sums);
+        if (_options.one_way) {
+            add_one_way(values, _couplings, _positions, _ones_domain,
+                        _ones_boundary, _row_sums);
+        }
         if (diagonal.size() != 0) {
             add_at(values, _positions.diagonal, diagonal);
         }
@@ -195,9 +221,9 @@ class VaryingSparseAssembly final : public SparseAssembly {
 
 // fixed_couplings: the couplings and the diagonal are trusted to stay as they
 // are at the first assemble() of a solve(). The values are then
-// base + g * t3[col], with base (conduction and diagonal) and g (radiation)
-// built once in the order of the value array. Without radiation the matrix
-// is written once per solve().
+// base + g * t3[col], with base (conduction, one-way couplings and diagonal)
+// and g (radiation) built once in the order of the value array. Without
+// radiation the matrix is written once per solve().
 class FixedSparseAssembly final : public SparseAssembly {
   public:
     FixedSparseAssembly(const SparseMatrix& pattern,
@@ -275,6 +301,15 @@ class FixedSparseAssembly final : public SparseAssembly {
         add_at(
             base, _positions.diagonal,
             row_sums(*_couplings.conductive, *_couplings.conductive_boundary));
+        if (_options.one_way) {
+            const SparseMatrix& one_way = *_couplings.one_way;
+            Eigen::VectorXd sums(one_way.rows());
+            add_one_way(
+                base, _couplings, _positions,
+                Eigen::VectorXd::Ones(one_way.cols()),
+                Eigen::VectorXd::Ones(_couplings.one_way_boundary->cols()),
+                sums);
+        }
         if (diagonal.size() != 0) {
             add_at(base, _positions.diagonal, diagonal);
         }
@@ -316,6 +351,8 @@ class FixedSparseAssembly final : public SparseAssembly {
 SparseMatrix sparse_pattern(const NetworkCouplings& couplings,
                             const NetworkOptions& options) {
     const SparseMatrix& conductive = *couplings.conductive;
+    PYCANHA_ASSERT(!(options.symmetric && options.one_way),
+                   "One-way couplings need the unsymmetric form");
     SparseMatrix pattern;
     if (options.symmetric) {
         // Upper triangle with the diagonal: the conductive couplings are
@@ -325,6 +362,12 @@ SparseMatrix sparse_pattern(const NetworkCouplings& couplings,
         pattern = conductive.selfadjointView<Eigen::Upper>();
         if (options.radiation) {
             pattern += couplings.radiative->selfadjointView<Eigen::Upper>();
+        }
+        if (options.one_way) {
+            // With the transposed positions too: the pattern stays
+            // structurally symmetric, as PARDISO's matrix type 1 needs.
+            pattern += *couplings.one_way;
+            pattern += SparseMatrix(couplings.one_way->transpose());
         }
     }
     sparse_utils::add_zero_diag_square(pattern);
