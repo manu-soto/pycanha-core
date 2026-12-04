@@ -378,4 +378,15 @@ pycanha::MeshIndex classify_triangle_by_centroid(
     return static_cast<pycanha::MeshIndex>(2U * linear_index);
 }
 
+Point2D normalized_coordinates(const Primitive& primitive,
+                               const Point3D& point) {
+    const auto [dir1, dir2] = std::visit(
+        [&point](const auto& concrete_primitive) {
+            return normalized_uv(concrete_primitive,
+                                 concrete_primitive.to_uv(point));
+        },
+        primitive);
+    return Point2D{dir1, dir2};
+}
+
 }  // namespace pycanha::gmm::cutting
