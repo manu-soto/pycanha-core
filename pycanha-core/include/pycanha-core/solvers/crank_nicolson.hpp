@@ -105,6 +105,16 @@ class CrankNicolson : public Solver {
     void solve_step();
     void release() noexcept;
 
+    // The iterations of a step's end, and whether the last one met the
+    // tolerance.
+    struct StepIterations {
+        int iterations = 0;
+        bool converged = false;
+    };
+    // What a step needs from its start, before the time moves on.
+    void begin_step();
+    [[nodiscard]] StepIterations iterate_step();
+
     // Two times closer than this are the same output time [s].
     static constexpr double eps_time = 1.0e-6;
 

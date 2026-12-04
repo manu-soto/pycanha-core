@@ -499,47 +499,15 @@ void CrankNicolson::solve() {
     for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
         _iteration = 0;
         callback_solver_loop();
-        build_conductance_matrix();
-        build_heat_flux();
-        store_heat_flux_at_n0();
+        begin_step();
 
         time += _resolved.time_step;
         tmm.time = time;
         callback_transient_time_change();
 
-        int iterations = 0;
-        bool converged = false;
-        begin_relaxation_loop();
-        for (solver_iter = 0; solver_iter < _resolved.max_iterations;
-             ++solver_iter) {
-            iterations = solver_iter + 1;
-            _iteration = iterations;
-            callback_solver_loop();
-            build_conductance_matrix();
-            build_heat_flux();
-            solve_step();
-
-            // On the whole change dTd, whatever the relaxation.
-            converged = temperature_convergence_check();
-
-            {
-                PYCANHA_PROFILE_SCOPE("Write Td in TMM");
-                const double factor = relaxation_factor(converged);
-                if (factor < 1.0) {
-                    Td += factor * dTd;
-                } else {
-                    Td = Td_solver;
-                }
-            }
-            // The retracer judges the temperatures this solve produced
-            // against the trace whose couplings it used.
-            converged = converged && retracer_accepts();
-
-            if (converged) {
-                break;
-            }
-        }
-        record_step_iterations(time_iter, time, iterations, converged);
+        const StepIterations step = iterate_step();
+        record_step_iterations(time_iter, time, step.iterations,
+                               step.converged);
         _inside_step = false;
 
         callback_transient_after_timestep();
@@ -550,6 +518,48 @@ void CrankNicolson::solve() {
     record_retracer();
     finish_solve_report(start);
     end_retracer();
+}
+
+void CrankNicolson::begin_step() {
+    build_conductance_matrix();
+    build_heat_flux();
+    store_heat_flux_at_n0();
+}
+
+CrankNicolson::StepIterations CrankNicolson::iterate_step() {
+    int iterations = 0;
+    bool converged = false;
+    begin_relaxation_loop();
+    for (solver_iter = 0; solver_iter < _resolved.max_iterations;
+         ++solver_iter) {
+        iterations = solver_iter + 1;
+        _iteration = iterations;
+        callback_solver_loop();
+        build_conductance_matrix();
+        build_heat_flux();
+        solve_step();
+
+        // On the whole change dTd, whatever the relaxation.
+        converged = temperature_convergence_check();
+
+        {
+            PYCANHA_PROFILE_SCOPE("Write Td in TMM");
+            const double factor = relaxation_factor(converged);
+            if (factor < 1.0) {
+                Td += factor * dTd;
+            } else {
+                Td = Td_solver;
+            }
+        }
+        // The retracer judges the temperatures this solve produced
+        // against the trace whose couplings it used.
+        converged = converged && retracer_accepts();
+
+        if (converged) {
+            break;
+        }
+    }
+    return {.iterations = iterations, .converged = converged};
 }
 
 void CrankNicolson::deinitialize() { release(); }
