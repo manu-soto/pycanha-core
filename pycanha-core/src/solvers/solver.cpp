@@ -76,6 +76,9 @@ std::string describe_changes(const StructureVersions& before,
     if (before.radiative != now.radiative) {
         parts.emplace_back("radiative couplings");
     }
+    if (before.one_way != now.one_way) {
+        parts.emplace_back("one-way couplings");
+    }
     std::string text;
     for (std::size_t part = 0; part < parts.size(); ++part) {
         if (part > 0) {
