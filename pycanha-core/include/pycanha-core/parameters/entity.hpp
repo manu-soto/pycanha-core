@@ -17,6 +17,7 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
@@ -32,6 +33,7 @@ enum class EntityType : std::uint8_t {
     qr,
     gl,
     gr,
+    gf,
 };
 
 namespace detail {
@@ -49,6 +51,10 @@ struct EntityOps {
     GetValueRefFn get_value_ref;
     SetValueFn set_value;
     ExistsFn exists;
+    /// The two nodes are kept in the order given (a one-way coupling goes
+    /// from the first to the second); otherwise the lower number comes
+    /// first.
+    bool ordered = false;
 };
 
 [[nodiscard]] inline bool node_exists(ThermalNetwork& network, NodeNum node_1,
@@ -70,9 +76,16 @@ struct EntityOps {
                node_1, node_2) != nullptr;
 }
 
+[[nodiscard]] inline bool one_way_coupling_exists(ThermalNetwork& network,
+                                                  NodeNum upstream,
+                                                  NodeNum downstream) {
+    return network.one_way_couplings().get_coupling_value_ref(
+               upstream, downstream) != nullptr;
+}
+
 using std::literals::string_view_literals::operator""sv;
 
-constexpr std::array<EntityOps, 9> entity_ops_table{{
+constexpr std::array<EntityOps, 10> entity_ops_table{{
     {.token = "T"sv,
      .node_count = 1U,
      .writable = true,
@@ -228,6 +241,32 @@ constexpr std::array<EntityOps, 9> entity_ops_table{{
              return true;
          },
      .exists = radiative_coupling_exists},
+    {.token = "GF"sv,
+     .node_count = 2U,
+     .writable = true,
+     .get_value =
+         [](ThermalNetwork& network, NodeNum upstream, NodeNum downstream) {
+             return network.one_way_couplings().get_coupling_value(upstream,
+                                                                   downstream);
+         },
+     .get_value_ref =
+         [](ThermalNetwork& network, NodeNum upstream, NodeNum downstream) {
+             return network.one_way_couplings().get_coupling_value_ref(
+                 upstream, downstream);
+         },
+     .set_value =
+         [](ThermalNetwork& network, NodeNum upstream, NodeNum downstream,
+            double value) {
+             if (network.one_way_couplings().get_coupling_value_ref(
+                     upstream, downstream) == nullptr) {
+                 return false;
+             }
+             network.one_way_couplings().set_coupling_value(upstream,
+                                                            downstream, value);
+             return true;
+         },
+     .exists = one_way_coupling_exists,
+     .ordered = true},
 }};
 
 [[nodiscard]] constexpr const EntityOps& entity_ops(EntityType type) {
@@ -289,7 +328,8 @@ parse_internal_coupling_symbol(std::string_view input, std::size_t position) {
         std::toupper(static_cast<unsigned char>(input[position])));
     const char second = static_cast<char>(
         std::toupper(static_cast<unsigned char>(input[position + 1U])));
-    if (first != 'G' || ((second != 'L') && (second != 'R'))) {
+    if (first != 'G' ||
+        ((second != 'L') && (second != 'R') && (second != 'F'))) {
         return std::nullopt;
     }
 
@@ -409,7 +449,8 @@ class Entity {
         entity._type = type;
         entity._ops = &detail::entity_ops(type);
 
-        if (entity._ops->node_count == 2U && node_1 > node_2) {
+        if (entity._ops->node_count == 2U && !entity._ops->ordered &&
+            node_1 > node_2) {
             std::swap(node_1, node_2);
         }
 
@@ -533,6 +574,12 @@ class Entity {
         return make(network, EntityType::gr, node_1, node_2);
     }
 
+    /// The one-way coupling from `upstream` to `downstream`.
+    [[nodiscard]] static Entity gf(ThermalNetwork& network, NodeNum upstream,
+                                   NodeNum downstream) {
+        return make(network, EntityType::gf, upstream, downstream);
+    }
+
     [[nodiscard]] static Entity temperature(ThermalNetwork& network,
                                             NodeNum node) {
         return t(network, node);
@@ -576,6 +623,11 @@ class Entity {
     [[nodiscard]] static Entity radiative(ThermalNetwork& network,
                                           NodeNum node_1, NodeNum node_2) {
         return gr(network, node_1, node_2);
+    }
+
+    [[nodiscard]] static Entity one_way(ThermalNetwork& network,
+                                        NodeNum upstream, NodeNum downstream) {
+        return gf(network, upstream, downstream);
     }
 
     [[nodiscard]] EntityType type() const noexcept { return _type; }
@@ -663,7 +715,8 @@ class Entity {
         ThermalNetwork& network, const std::string& symbol_name) {
         if ((symbol_name.size() > 4U) &&
             ((symbol_name.rfind("GL_", 0U) == 0U) ||
-             (symbol_name.rfind("GR_", 0U) == 0U)) &&
+             (symbol_name.rfind("GR_", 0U) == 0U) ||
+             (symbol_name.rfind("GF_", 0U) == 0U)) &&
             (symbol_name.back() == '_')) {
             const auto middle = symbol_name.substr(3U, symbol_name.size() - 4U);
             const auto separator = middle.find('_');
@@ -679,9 +732,12 @@ class Entity {
                 return std::nullopt;
             }
 
-            const auto parsed_type =
-                symbol_name[1] == 'L' ? EntityType::gl : EntityType::gr;
-            return make(network, parsed_type, *parsed_node_1, *parsed_node_2);
+            const auto parsed_type = detail::lookup_entity_type(
+                std::string_view(symbol_name).substr(0U, 2U));
+            if (!parsed_type.has_value()) {
+                return std::nullopt;
+            }
+            return make(network, *parsed_type, *parsed_node_1, *parsed_node_2);
         }
 
         return from_string(network, symbol_name);
