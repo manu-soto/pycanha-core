@@ -77,6 +77,7 @@ class SparseNetwork final : public LinearizedNetwork {
         } else if (_has_factors && factorizer.reuses_factors()) {
             factorizer.factorize_and_solve(_matrix, b, x);
             outcome.factorized = factorizer.factors_recomputed();
+            outcome.iterated = !outcome.factorized;
         } else {
             factorizer.factorize(_matrix);
             if (factorizer.succeeded()) {

@@ -92,6 +92,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_solver_threads.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_dense_storage.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_fixed_couplings.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_reuse_default.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_retracer_hooks.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_stefan_boltzmann.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_one_way.cpp"

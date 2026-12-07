@@ -1,0 +1,343 @@
+#include <Eigen/Core>
+#include <algorithm>
+#include <catch2/catch_test_macros.hpp>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "pycanha-core/config.hpp"
+#include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/report.hpp"
+#include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "solver_test_models.hpp"
+
+namespace {
+
+using pycanha::Node;
+using pycanha::ThermalMathematicalModel;
+using pycanha::solvers::Backend;
+using pycanha::solvers::Origin;
+using pycanha::solvers::PardisoLevel;
+using pycanha::solvers::PardisoOrdering;
+using pycanha::solvers::ResolveContext;
+using pycanha::solvers::ResolvedSettings;
+using pycanha::solvers::Settings;
+using pycanha::solvers::SolverReport;
+using pycanha::solvers::SolverType;
+using pycanha::solvers::Storage;
+using pycanha::solvers::transient::CrankNicolson;
+namespace models = pycanha::test_models;
+
+// A context that does not depend on the build: PARDISO and LAPACK are
+// available, Accelerate is not.
+ResolveContext context(SolverType type, std::optional<bool> radiation) {
+    return {.solver_type = type,
+            .has_radiation = radiation,
+            .mkl_available = true,
+            .accelerate_available = false};
+}
+
+ResolvedSettings resolve_with(const Settings& settings, SolverType type,
+                              std::optional<bool> radiation) {
+    Settings with_step = settings;
+    with_step.time_step = 1.0;
+    return pycanha::solvers::resolve(with_step, context(type, radiation));
+}
+
+ResolvedSettings transient_with(const Settings& settings) {
+    return resolve_with(settings, SolverType::CRANK_NICOLSON, true);
+}
+
+// The reason explain_settings() gives for the default of reuse_factors.
+std::string reuse_reason(const Settings& settings,
+                         std::optional<bool> radiation) {
+    Settings with_step = settings;
+    with_step.time_step = 1.0;
+    const auto explanation = pycanha::solvers::explain_settings(
+        with_step, context(SolverType::CRANK_NICOLSON, radiation));
+    const auto found =
+        std::ranges::find(explanation.fields, std::string{"reuse_factors"},
+                          &pycanha::solvers::FieldExplanation::name);
+    return found == explanation.fields.end() ? std::string{} : found->reason;
+}
+
+// Two nodes radiating to space, one of them heated, conductively coupled:
+// from 100 K they warm up to about 284 K, so the cube of node 1 grows about
+// 23-fold.
+std::shared_ptr<ThermalMathematicalModel> make_warming_pair() {
+    auto model = std::make_shared<ThermalMathematicalModel>("warming");
+    for (const int num : {1, 2}) {
+        Node node(num);
+        node.set_T(100.0);
+        node.set_C(100.0);
+        model->add_node(node);
+    }
+    Node space(9);
+    space.set_type(pycanha::BOUNDARY_NODE);
+    space.set_T(3.0);
+    model->add_node(space);
+    model->nodes().set_qi(1, 400.0);
+    model->add_conductive_coupling(1, 2, 5.0);
+    model->add_radiative_coupling(1, 9, 1.0);
+    model->add_radiative_coupling(2, 9, 0.1);
+    return model;
+}
+
+struct Run {
+    SolverReport report;
+    Eigen::VectorXd temperatures;
+    bool reused = false;
+};
+
+Run solve_transient(const models::Model& model, const Settings& settings,
+                    double end, double step) {
+    CrankNicolson solver(model);
+    solver.set_settings(settings);
+    solver.set_simulation_time(0.0, end, step, end);
+    solver.initialize();
+    const bool reused = solver.resolved_settings().reuse_factors;
+    solver.solve();
+    return {.report = solver.report(),
+            .temperatures = models::temperatures(model),
+            .reused = reused};
+}
+
+// 300 steps of 1 s of the warming pair.
+Run warm_up(Backend backend, std::optional<bool> reuse) {
+    Settings settings;
+    settings.backend = backend;
+    settings.reuse_factors = reuse;
+    settings.tolerance = 1e-8;
+    return solve_transient(make_warming_pair(), settings, 300.0, 1.0);
+}
+
+// 20 steps of 5 s of an 8 x 8 radiative plate.
+Run plate_run(std::optional<bool> reuse) {
+    Settings settings;
+    settings.reuse_factors = reuse;
+    settings.tolerance = 1e-10;
+    return solve_transient(models::make_plate(8, /*radiation=*/true), settings,
+                           100.0, 5.0);
+}
+
+// A load that falls steeply as node 1 warms (as a heater that a
+// controller turns down), applied at every iteration: the iteration then
+// converges linearly, at a rate the factors cannot change (the gain over
+// 2C/dt plus the couplings of node 1, about 80 / 208).
+void steep_load(ThermalMathematicalModel* model) {
+    constexpr double gain = 80.0;
+    constexpr double set_point = 250.0;
+    const double temperature = model->nodes().get_T(1);
+    model->nodes().set_qi(1, std::max(0.0, gain * (set_point - temperature)));
+}
+
+// 10 steps of 1 s of the warming pair held near 240 K by its load, with or
+// without the steep load.
+Run near_balance(bool steep) {
+    auto model = make_warming_pair();
+    model->nodes().set_T(1, 240.0);
+    model->nodes().set_T(2, 240.0);
+    // About what both nodes radiate at 240 K: they stay within a few
+    // kelvin of it.
+    model->nodes().set_qi(1, 207.0);
+    if (steep) {
+        model->c_extern_callback_solver_loop = &steep_load;
+        model->c_callbacks_active = true;
+    }
+    Settings settings;
+    settings.tolerance = 1e-8;
+    settings.max_iterations = 100;
+    settings.relaxation_mode = pycanha::solvers::RelaxationMode::FIXED;
+    return solve_transient(model, settings, 10.0, 1.0);
+}
+
+void require_warm_up_refactorized(Backend backend) {
+    const Run reference = warm_up(backend, false);
+    const Run warmed = warm_up(backend, std::nullopt);
+    REQUIRE((warmed.reused && warmed.report.converged()));
+    REQUIRE(warmed.temperatures(0) > 270.0);
+    REQUIRE(models::max_difference(warmed.temperatures,
+                                   reference.temperatures) < 1e-6);
+    // From 100 K to about 284 K the cube of node 1 grows past 1.15 times its
+    // value at the last factorization at least 12 times (a step moves it by
+    // up to 12 %). A 2 x 2 matrix is solved exactly on any factors, so only
+    // the rule computes them again.
+    REQUIRE(warmed.report.factorizations >= 12);
+    REQUIRE(warmed.report.factorizations < reference.report.factorizations / 4);
+}
+
+}  // namespace
+
+TEST_CASE("reuse_factors is true by default for a radiative transient",
+          "[solver][settings][reuse]") {
+    const ResolvedSettings resolved = transient_with(Settings{});
+    REQUIRE(resolved.backend == Backend::PARDISO);
+    REQUIRE(resolved.reuse_factors);
+    REQUIRE(resolved.origin("reuse_factors") == Origin::DEFAULT);
+    // The one-level factorization reuse needs, with the ordering that does
+    // not livelock.
+    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    REQUIRE(resolved.warnings.empty());
+}
+
+TEST_CASE("Reuse by default iterates to a tighter residual",
+          "[solver][settings][reuse]") {
+    // The default promises the direct solve's answer within the tolerance,
+    // also on weakly coupled nodes without capacity.
+    REQUIRE(transient_with(Settings{}).reuse_tolerance == 1e-4);
+    REQUIRE(transient_with(Settings{}).origin("reuse_tolerance") ==
+            Origin::DEFAULT);
+    Settings chosen;
+    chosen.reuse_factors = true;
+    REQUIRE(transient_with(chosen).reuse_tolerance == 1e-2);
+}
+
+TEST_CASE("reuse_factors is true by default with LAPACK",
+          "[solver][settings][reuse]") {
+    Settings dense;
+    dense.backend = Backend::LAPACK;
+    REQUIRE(transient_with(dense).storage == Storage::DENSE);
+    REQUIRE(transient_with(dense).reuse_factors);
+}
+
+TEST_CASE("reuse_factors stays false without radiative couplings",
+          "[solver][settings][reuse]") {
+    const auto transient = SolverType::CRANK_NICOLSON;
+    REQUIRE_FALSE(resolve_with(Settings{}, transient, false).reuse_factors);
+    REQUIRE(resolve_with(Settings{}, transient, false).pardiso.level ==
+            PardisoLevel::TWO_LEVEL);
+    // No model to tell.
+    REQUIRE_FALSE(
+        resolve_with(Settings{}, transient, std::nullopt).reuse_factors);
+}
+
+TEST_CASE(
+    "reuse_factors stays false for the steady state and the "
+    "sensitivities",
+    "[solver][settings][reuse]") {
+    const auto steady = SolverType::STEADY_STATE;
+    REQUIRE_FALSE(resolve_with(Settings{}, steady, true).reuse_factors);
+    REQUIRE(resolve_with(Settings{}, steady, true).pardiso.level ==
+            PardisoLevel::TWO_LEVEL);
+    Settings dense;
+    dense.backend = Backend::LAPACK;
+    REQUIRE_FALSE(resolve_with(dense, steady, true).reuse_factors);
+    // The sensitivities need the factors of the current matrix.
+    REQUIRE_FALSE(
+        resolve_with(Settings{}, SolverType::JACOBIAN_PROPAGATION, true)
+            .reuse_factors);
+}
+
+TEST_CASE("reuse_factors stays false with a library that cannot reuse",
+          "[solver][settings][reuse]") {
+    Settings eigen;
+    eigen.backend = Backend::EIGEN;
+    REQUIRE_FALSE(transient_with(eigen).reuse_factors);
+    ResolveContext without_mkl = context(SolverType::CRANK_NICOLSON, true);
+    without_mkl.mkl_available = false;
+    Settings with_step;
+    with_step.time_step = 1.0;
+    REQUIRE_FALSE(
+        pycanha::solvers::resolve(with_step, without_mkl).reuse_factors);
+}
+
+TEST_CASE("reuse_factors gives way to a pinned PARDISO factorization",
+          "[solver][settings][reuse]") {
+    // Each of these resolves without a contradiction and without reuse.
+    Settings two_level;
+    two_level.pardiso.level = PardisoLevel::TWO_LEVEL;
+    Settings nested;
+    nested.pardiso.ordering = PardisoOrdering::NESTED_DISSECTION;
+    Settings iterative_step;
+    iterative_step.pardiso.iparm = std::map<int, int>{{3, 0}};
+    Settings level_step;
+    level_step.pardiso.iparm = std::map<int, int>{{23, 1}};
+    for (const Settings& settings :
+         {two_level, nested, iterative_step, level_step}) {
+        REQUIRE_FALSE(transient_with(settings).reuse_factors);
+    }
+    // Minimum degree alone is the ordering reuse takes anyway.
+    Settings min_degree;
+    min_degree.pardiso.ordering = PardisoOrdering::MIN_DEGREE;
+    REQUIRE(transient_with(min_degree).reuse_factors);
+}
+
+TEST_CASE("reuse_factors set to false stays false",
+          "[solver][settings][reuse]") {
+    Settings user_false;
+    user_false.reuse_factors = false;
+    const ResolvedSettings resolved = transient_with(user_false);
+    REQUIRE_FALSE(resolved.reuse_factors);
+    REQUIRE(resolved.origin("reuse_factors") == Origin::USER);
+}
+
+TEST_CASE("explain() says why reuse_factors has its default",
+          "[solver][settings][reuse]") {
+    REQUIRE(reuse_reason(Settings{}, true)
+                .contains("radiative couplings change the matrix"));
+    REQUIRE(reuse_reason(Settings{}, false).contains("no radiative couplings"));
+    REQUIRE(
+        reuse_reason(Settings{}, std::nullopt).contains("once the model is"));
+    Settings set;
+    set.reuse_factors = true;
+    REQUIRE(reuse_reason(set, true).empty());
+}
+
+TEST_CASE(
+    "A radiative transient reusing factors by default matches the "
+    "direct solve",
+    "[solver][transient][reuse]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    const Run reference = plate_run(false);
+    const Run by_default = plate_run(std::nullopt);
+    REQUIRE((by_default.reused && by_default.report.converged()));
+    REQUIRE(models::max_difference(by_default.temperatures,
+                                   reference.temperatures) < 1e-8);
+    REQUIRE(reference.report.factorizations == reference.report.solves);
+    REQUIRE(by_default.report.factorizations < by_default.report.solves);
+}
+
+TEST_CASE(
+    "PARDISO factors are computed again when the temperatures moved "
+    "far",
+    "[solver][transient][reuse]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    require_warm_up_refactorized(Backend::PARDISO);
+}
+
+TEST_CASE(
+    "LAPACK factors are computed again when the temperatures moved "
+    "far",
+    "[solver][transient][reuse]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    require_warm_up_refactorized(Backend::LAPACK);
+}
+
+TEST_CASE("Factors are computed again when an iteration on them is slow",
+          "[solver][transient][reuse]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    const Run smooth = near_balance(/*steep=*/false);
+    const Run steep = near_balance(/*steep=*/true);
+    REQUIRE((smooth.report.converged() && steep.report.converged()));
+    // Without the steep load the temperatures move little and every step
+    // iterates on the first factors.
+    REQUIRE(smooth.report.factorizations == 1);
+    // With it each iteration shrinks the change by about 0.38 whatever the
+    // factors, so the rule computes them again after every iteration that
+    // used old ones: about every other solve.
+    REQUIRE(steep.report.iterations > 3 * steep.report.steps);
+    REQUIRE(steep.report.factorizations > steep.report.steps);
+}

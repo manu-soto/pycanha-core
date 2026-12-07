@@ -60,6 +60,9 @@ struct SolveOutcome {
     bool succeeded = false;
     /// The factors were computed in this call (not reused).
     bool factorized = false;
+    /// Solved by iterating on the factors of an earlier matrix
+    /// (reuse_factors), not with factors of the current one.
+    bool iterated = false;
 };
 
 /// The linearized matrix of the diffusive nodes and its factorization.

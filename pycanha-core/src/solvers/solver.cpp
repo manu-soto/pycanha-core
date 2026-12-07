@@ -25,6 +25,7 @@
 
 #include "auto_configure.hpp"
 #include "factorizer.hpp"
+#include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
@@ -270,6 +271,11 @@ void Solver::initialize_common(bool log_warnings) {
     Q = VectorXd::Zero(N);
     // Here, so that estimate_memory() counts them.
     size_relaxation();
+    // A new network has no factors yet.
+    _reuse_cubes.resize(_resolved.reuse_factors ? nd : 0);
+    _reuse_has_cubes = false;
+    _reuse_iterated = false;
+    _reuse_previous_change = 0.0;
 
     new (&T) WrappVectorXd(nodes.T_vector.data(), N);
     new (&Td) WrappVectorXd(nodes.T_vector.data(), nd);
@@ -451,7 +457,8 @@ std::int64_t Solver::common_bytes() const noexcept {
     std::int64_t bytes = detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
                          detail::bytes_of(Q) +
                          detail::bytes_of(_relaxation_previous) +
-                         detail::bytes_of(_relaxation_difference);
+                         detail::bytes_of(_relaxation_difference) +
+                         detail::bytes_of(_reuse_cubes);
     if (has_one_way()) {
         // The matrices and a pointer to the stored value of each entry.
         const auto entries = static_cast<std::int64_t>(
@@ -837,6 +844,50 @@ void Solver::warn_if_cpus_busy(int threads) const {
         "CPU can make each factorization many times slower: set threads to "
         "the CPUs left free, or to 1.",
         name(), threads, *busy, logical);
+}
+
+void Solver::begin_reuse_loop() noexcept { _reuse_previous_change = 0.0; }
+
+void Solver::discard_drifted_factors(detail::LinearizedNetwork& network) {
+    if (!_resolved.reuse_factors || !_reuse_has_cubes || !has_radiation()) {
+        return;
+    }
+    // |T^3 - Tf^3| > drift Tf^3 on some node with capacity: written without
+    // a division, so a node factorized at 0 K counts as moved. A node
+    // without capacity follows its neighbours within each step, and in a
+    // Crank-Nicolson step it may swing far between steps: watched, it would
+    // renew the factors at every step for no gain in the iterations.
+    const bool drifted = ((Cd.array() > 0.0) &&
+                          ((Td.array().cube() - _reuse_cubes.array()).abs() >
+                           reuse_drift * _reuse_cubes.array()))
+                             .any();
+    if (drifted) {
+        network.discard_factors();
+        _reuse_has_cubes = false;
+    }
+}
+
+void Solver::record_reuse_solve(bool factorized, bool iterated) {
+    if (!_resolved.reuse_factors) {
+        return;
+    }
+    _reuse_iterated = iterated;
+    if (factorized) {
+        _reuse_cubes = Td.array().cube();
+        _reuse_has_cubes = true;
+    }
+}
+
+void Solver::discard_slow_factors(detail::LinearizedNetwork& network) {
+    if (!_resolved.reuse_factors) {
+        return;
+    }
+    if (_reuse_iterated && _reuse_previous_change > 0.0 &&
+        max_dT > reuse_contraction * _reuse_previous_change) {
+        network.discard_factors();
+        _reuse_has_cubes = false;
+    }
+    _reuse_previous_change = max_dT;
 }
 
 bool Solver::temperature_convergence_check() {
