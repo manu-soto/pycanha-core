@@ -15,3 +15,4 @@
 #include "pycanha-core/radiative/scene.hpp"           // IWYU pragma: export
 #include "pycanha-core/radiative/scene_part.hpp"      // IWYU pragma: export
 #include "pycanha-core/radiative/settings.hpp"        // IWYU pragma: export
+#include "pycanha-core/radiative/sphere_fold.hpp"     // IWYU pragma: export
