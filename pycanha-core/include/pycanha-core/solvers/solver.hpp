@@ -18,6 +18,10 @@
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
+namespace pycanha::solvers::detail {
+class LinearizedNetwork;
+}  // namespace pycanha::solvers::detail
+
 namespace pycanha::solvers {
 
 using SpMatRow = Eigen::SparseMatrix<double, Eigen::RowMajor>;
@@ -350,6 +354,33 @@ class Solver {
     /// to measure). Nothing for one thread.
     void warn_if_cpus_busy(int threads) const;
 
+    /// The refactorization rule of reuse_factors, for the linear solves of
+    /// an iteration loop (one time step of a transient). Nothing happens
+    /// without reuse_factors.
+    /// Starts a loop.
+    void begin_reuse_loop() noexcept;
+    /// Before a linear solve at the temperatures Td: discards the factors
+    /// when, with radiative couplings, the temperature of a node with
+    /// capacity has moved since their factorization by enough to change its
+    /// cube by more than reuse_drift.
+    void discard_drifted_factors(detail::LinearizedNetwork& network);
+    /// After a linear solve at the temperatures Td: `factorized` when it
+    /// computed the factors, `iterated` when it iterated on the factors of
+    /// an earlier matrix.
+    void record_reuse_solve(bool factorized, bool iterated);
+    /// Once the change max_dT of the iteration is known: discards the
+    /// factors when its solve iterated on earlier factors and the change is
+    /// larger than reuse_contraction times the change of the previous
+    /// iteration of the loop.
+    void discard_slow_factors(detail::LinearizedNetwork& network);
+
+    /// The largest change of a cube T^3 since the factorization, relative to
+    /// it, that keeps the factors.
+    static constexpr double reuse_drift = 0.15;
+    /// The largest ratio of an iteration's change to the previous one that
+    /// keeps the factors it iterated on.
+    static constexpr double reuse_contraction = 0.25;
+
   private:
     void prepare_formulas_for_execution();
     /// Warns, by name, about the targets of generated formulas set by hand
@@ -383,6 +414,15 @@ class Solver {
     VectorXd _relaxation_difference;
     double _relaxation_applied = 1.0;
     bool _relaxation_has_previous = false;
+
+    // The refactorization rule of reuse_factors: the cubes of the
+    // temperatures at which the factors in use were computed (when
+    // _reuse_has_cubes), how the last solve was made, and the change of the
+    // previous iteration of the loop (0 at its start).
+    VectorXd _reuse_cubes;
+    bool _reuse_has_cubes = false;
+    bool _reuse_iterated = false;
+    double _reuse_previous_change = 0.0;
 };
 
 }  // namespace pycanha::solvers

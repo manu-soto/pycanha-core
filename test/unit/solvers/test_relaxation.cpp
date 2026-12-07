@@ -126,14 +126,21 @@ SolverReport solve_steady(const Model& model, const Settings& settings) {
 }
 
 // Three time steps of `dt` seconds of a coated node; the report and the final
-// temperature.
+// temperature. The error factors above are those of exact linear solves, so
+// the steps factorize directly unless `reuse` leaves reuse_factors at its
+// default (true with radiation in builds with MKL), where each solve stops at
+// a relative residual and two loops agree only to it.
 std::pair<SolverReport, double> coated_transient(double capacity, double dt,
-                                                 RelaxationMode mode) {
+                                                 RelaxationMode mode,
+                                                 bool reuse = false) {
     constexpr int steps = 3;
     auto model = make_coated_node(capacity);
     CrankNicolson solver(model);
     Settings settings = relaxed(mode, 1.0, 50, 1e-6);
     settings.output_name = "relaxation_run";
+    if (!reuse) {
+        settings.reuse_factors = false;
+    }
     solver.set_settings(settings);
     const double end = dt * steps;
     solver.set_simulation_time(0.0, end, dt, end);
@@ -318,6 +325,21 @@ TEST_CASE("Relaxation converges the time steps of a node without capacity",
     REQUIRE(adaptive_t == Catch::Approx(steady_root()).margin(1e-4));
     const double alternate = temperature_at(-net_heat(300.0));
     REQUIRE(std::abs(alternate - steady_root()) > 1.0);
+}
+
+TEST_CASE(
+    "Relaxation converges the steps of a node without capacity on "
+    "reused factors",
+    "[solver][transient][relaxation][reuse]") {
+    // The default with radiation: each step converged, to where the direct
+    // solves take the node (whatever the scheme does with a node without
+    // capacity between steps).
+    const auto [reused, reused_t] =
+        coated_transient(0.0, 10.0, RelaxationMode::ADAPTIVE, /*reuse=*/true);
+    const auto [direct, direct_t] =
+        coated_transient(0.0, 10.0, RelaxationMode::ADAPTIVE);
+    REQUIRE((reused.converged() && direct.converged()));
+    REQUIRE(reused_t == Catch::Approx(direct_t).margin(1e-4));
 }
 
 TEST_CASE("Relaxation converges long time steps",
