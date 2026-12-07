@@ -452,7 +452,7 @@ class DenseNetwork final : public LinearizedNetwork {
             return {.succeeded = true, .factorized = false};
         }
         if (_has_factors && _reuse && iterate(b, x)) {
-            return {.succeeded = true, .factorized = false};
+            return {.succeeded = true, .factorized = false, .iterated = true};
         }
         if (_compare) {
             _factorized = _matrix;

@@ -668,6 +668,7 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
     int iterations = 0;
     bool converged = false;
     begin_relaxation_loop();
+    begin_reuse_loop();
     for (solver_iter = 0; solver_iter < _resolved.max_iterations;
          ++solver_iter) {
         iterations = solver_iter + 1;
@@ -679,6 +680,9 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
 
         // On the whole change dTd, whatever the relaxation.
         converged = temperature_convergence_check();
+        if (!converged) {
+            discard_slow_factors(*_network);
+        }
 
         {
             PYCANHA_PROFILE_SCOPE("Write Td in TMM");
@@ -848,12 +852,22 @@ void CrankNicolson::solve_step() {
     }
 
     // The network holds -K + 2C/dt, with a positive diagonal.
+    discard_drifted_factors(*_network);
     const auto start = Clock::now();
-    const detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
+    detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
+    if (!outcome.succeeded && _resolved.reuse_factors) {
+        // A solve on reused factors that fails (PARDISO reports a failed
+        // iteration on old factors as error -4 at times) is tried once
+        // more on fresh factors of the current matrix.
+        _network->discard_factors();
+        Td_solver.setZero();
+        outcome = _network->solve(_rhs, Td_solver);
+    }
     if (!outcome.succeeded) {
         throw std::runtime_error(std::string(name()) + ": solve failed (" +
                                  _network->error_message() + ")");
     }
+    record_reuse_solve(outcome.factorized, outcome.iterated);
     if (_resolved.reuse_factors) {
         Td_solver += Td;
     }

@@ -139,7 +139,11 @@ TEST_CASE("A converged transient counts steps, iterations and solves",
           "[solver][report]") {
     constexpr int steps = 5;
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
-    auto solver = plate_transient(model, Settings{}, steps);
+    // Without reuse_factors (its default with radiation and MKL) every solve
+    // factorizes.
+    Settings direct;
+    direct.reuse_factors = false;
+    auto solver = plate_transient(model, direct, steps);
     solver->initialize();
     solver->solve();
     const SolverReport& report = solver->report();
