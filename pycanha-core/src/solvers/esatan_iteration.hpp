@@ -28,8 +28,10 @@ namespace pycanha::solvers::detail {
  * Iteration k = 1, 2, ... is a Gauss-Seidel sweep, the nodes with capacity
  * in ascending node number and then those without, with the current loads,
  * capacities and boundary temperatures:
- *   C_i/dt (T_i - T^n_i) = (f^n_i + f_i) / 2  and  0 = f_k,
- * with the radiation of f_i linearised at the node's current temperature t
+ *   (T_i - T^n_i) / dt = (f^n_i / C^n_i + f_i / C_i) / 2  and  0 = f_k,
+ * the rates of change at both ends of the step, each with its own capacity
+ * (C_i the current one), with the radiation of f_i linearised at the node's
+ * current temperature t
  * against the cube S it stored at its last update:
  *   sigma GR (T_j^4 - T_i^4) ~ sigma GR (T_j^4 + 3 t S - 4 S T_i).
  * After its update a node stores S = T_i^3, so that S = t^3 and this is the
@@ -126,11 +128,12 @@ class EsatanIteration {
     // The nodes with capacity at the start of the step, then those without.
     std::vector<Index> _order;
     std::vector<bool> _has_capacity;
-    // T^n, the boundary temperatures at the start of the step, f^n and the
-    // forward step.
+    // T^n, the boundary temperatures at the start of the step, f^n, C^n and
+    // the forward step.
     Vector _t_start;
     Vector _tb_start;
     Vector _f_start;
+    Vector _c_start;
     Vector _first;
     // The cube each node stored at its last update.
     Vector _cube;
