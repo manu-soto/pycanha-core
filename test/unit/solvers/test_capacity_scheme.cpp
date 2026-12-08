@@ -98,8 +98,8 @@ double cooling_error(CapacityScheme scheme, double dt) {
 // iteration saw them, step by step.
 using Applications = std::vector<std::vector<int>>;
 
-// make_cooling_node() with C1 = 27.5 + 0.075 T1 as a callable formula that
-// counts its calls; 3 steps of 5 iterations each.
+// make_cooling_node() with C1 = 27.5 + 0.075 T1 (+ a drift) as a callable
+// formula that counts its calls; 3 steps of at most 5 iterations.
 Applications applications_seen(pycanha::solvers::IterationMethod method,
                                int formula_iterations) {
     const auto model = make_cooling_node(300.0, 200.0);
@@ -108,15 +108,19 @@ Applications applications_seen(pycanha::solvers::IterationMethod method,
     }
     int calls = 0;
     ThermalMathematicalModel* const tmm = model.get();
+    // It drifts with every call, so an iteration whose formulas ran never
+    // repeats the one before: only frozen formulas let a step converge.
     model->formulas().add_callable_formula("C1", [tmm, &calls]() {
         ++calls;
-        return capacity(tmm->nodes().get_T(1));
+        return capacity(tmm->nodes().get_T(1)) +
+               (1e-3 * static_cast<double>(calls));
     });
     CrankNicolson solver(model);
     Settings settings;
     settings.iteration_method = method;
     settings.formula_iterations = formula_iterations;
-    settings.tolerance = 1e-15;  // never met
+    // Met only by an iteration that repeats the one before.
+    settings.tolerance = 1e-15;
     settings.max_iterations = 5;
     solver.set_settings(settings);
     solver.set_simulation_time(0.0, 30.0, 10.0, 10.0);
@@ -225,13 +229,16 @@ TEST_CASE("formula_iterations freezes the formulas after the first iterations",
     INFO(pycanha::solvers::to_string(method));
     const Applications frozen = applications_seen(method, 2);
     const Applications every = applications_seen(method, 0);
-    // 3 steps of 5 iterations each.
     REQUIRE(frozen.size() == 3);
     REQUIRE(every.size() == 3);
-    // Applied before iterations 1 and 2, not after.
+    // Applied before iterations 1 and 2, not after: the third iteration
+    // repeats the second, and the step ends there.
     REQUIRE(std::ranges::all_of(frozen, [](const std::vector<int>& n) {
-        return n.size() == 5 && n[1] == n[0] + 1 && n[4] == n[1];
+        return n.size() >= 3 && n[1] == n[0] + 1 &&
+               std::ranges::all_of(n.begin() + 2, n.end(),
+                                   [&n](int count) { return count == n[1]; });
     }));
+    // Applied before every iteration: the drift never lets a step converge.
     REQUIRE(std::ranges::all_of(every, [](const std::vector<int>& n) {
         return n.size() == 5 && n[4] == n[0] + 4;
     }));
