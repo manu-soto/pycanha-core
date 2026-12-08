@@ -37,7 +37,10 @@ public struct Push {
     public float sun_dir_x;
     public float sun_dir_y;
     public float sun_dir_z;
-    public float _pad;
+    // Exchange kernel built with the escape tally only: cells per side of
+    // the tally's direction grid (exchange.slang). The Metal host mirror
+    // still calls this word `pad` and writes zero, the same bytes.
+    public uint escape_resolution;
 };
 
 [[vk::push_constant]]

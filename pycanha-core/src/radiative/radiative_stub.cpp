@@ -112,8 +112,8 @@ VfResult VfAccumulator::result() const { throw_unavailable(); }
 detail::VfAccumImpl& VfAccumulator::impl() noexcept { return *_impl; }
 
 ExchangeAccumulator::ExchangeAccumulator(const RadiativeScene& /*scene*/,
-                                         Band /*band*/,
-                                         AccumConfig /*config*/) {
+                                         Band /*band*/, AccumConfig /*config*/,
+                                         EscapeTallyConfig /*escape*/) {
     throw_unavailable();
 }
 ExchangeAccumulator::~ExchangeAccumulator() = default;
@@ -142,7 +142,8 @@ SolarResult SolarAccumulator::result() const { throw_unavailable(); }
 detail::SolarAccumImpl& SolarAccumulator::impl() noexcept { return *_impl; }
 
 MemoryEstimate estimate_memory(const RadiativeScene& /*scene*/,
-                               const AccumConfig& /*config*/) {
+                               const AccumConfig& /*config*/,
+                               const EscapeTallyConfig& /*escape*/) {
     throw_unavailable();
 }
 

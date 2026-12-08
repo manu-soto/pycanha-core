@@ -48,10 +48,22 @@ class VfAccumulator {
 // space/lost balances. The band is fixed at construction (mixing bands in
 // one matrix would be meaningless). Same Dense/Tiled layout semantics and
 // bit-determinism guarantees as VfAccumulator.
+//
+// `escape` with a nonzero resolution also tallies the escaping energy by
+// direction (EscapeTallyConfig; ExchangeResult::escape), in the same layout
+// and with the same guarantees. The constructor throws
+// std::invalid_argument for a resolution above
+// DirectionGrid::max_resolution, for a tally whose cell index would not fit
+// the kernel's 32 bits, for a scene with a planet part and on the Metal
+// backend, and std::length_error for a tally buffer beyond the device's
+// storage-buffer range (then use the Tiled layout or a coarser grid);
+// accumulate_exchange throws std::invalid_argument for a normal_emission
+// trace into a tally.
 class ExchangeAccumulator {
   public:
     explicit ExchangeAccumulator(const RadiativeScene& scene, Band band,
-                                 AccumConfig config = {});
+                                 AccumConfig config = {},
+                                 EscapeTallyConfig escape = {});
     ~ExchangeAccumulator();
     ExchangeAccumulator(ExchangeAccumulator&&) noexcept;
     ExchangeAccumulator& operator=(ExchangeAccumulator&&) noexcept;
@@ -64,7 +76,8 @@ class ExchangeAccumulator {
     // units (wrapping u64 arithmetic, virtual bucket columns included).
     // Zero by construction — the kernel flushes every ray's remaining
     // balance into a column — so a nonzero value means a broken kernel,
-    // not Monte-Carlo noise.
+    // not Monte-Carlo noise. With an escape tally, also the max over rows
+    // of |tally row sum - space cell|, zero by construction as well.
     [[nodiscard]] std::uint64_t conservation_error() const;
 
     [[nodiscard]] detail::ExchangeAccumImpl& impl() noexcept;

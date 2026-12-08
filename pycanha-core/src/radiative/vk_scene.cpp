@@ -20,6 +20,7 @@
 #include "pycanha-core/gmm/mesh/ops/compute_areas.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
+#include "pycanha-core/radiative/kernels/exchange_escape_spv.h"
 #include "pycanha-core/radiative/kernels/exchange_spv.h"
 #include "pycanha-core/radiative/kernels/solar_spv.h"
 #include "pycanha-core/radiative/kernels/vf_spv.h"
@@ -42,8 +43,9 @@ constexpr std::uint64_t max_rays_per_chunk_total = 1U << 22U;
 
 constexpr std::uint32_t workgroup_size_x = 64;
 // Bindings 0-9 are the shared scene tables; 10-12 are the per-kernel
-// accumulator buffers (kernels that use fewer leave the rest on a dummy).
-constexpr std::uint32_t num_bindings = 12;
+// accumulator buffers (kernels that use fewer leave the rest on a dummy);
+// 12 holds the cells of the exchange kernel's escape-direction tally.
+constexpr std::uint32_t num_bindings = 13;
 
 // Host mirrors of the kernel flag bits in common.slang.
 constexpr std::uint32_t flag_normal_emission = 1;
@@ -414,6 +416,9 @@ SceneImpl::~SceneImpl() {
     if (_exchange_pipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(_device.device, _exchange_pipeline, nullptr);
     }
+    if (_exchange_escape_pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(_device.device, _exchange_escape_pipeline, nullptr);
+    }
     if (_solar_pipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(_device.device, _solar_pipeline, nullptr);
     }
@@ -523,7 +528,8 @@ void SceneImpl::upload_part(const ScenePart& part, std::size_t index,
 
     InstanceDataGpu& instance = _instances_host[index];
     instance.part_id = part.part_id;
-    instance.flags = part.kind == PartKind::CelestialBody ? 1U : 0U;
+    instance.flags =
+        part.kind == PartKind::CelestialBody ? instance_flag_planet : 0U;
     write_transform_rows(part.transform, instance.tf_rows);
 
     if (part.kind != PartKind::CelestialBody) {
@@ -885,6 +891,18 @@ VkPipeline SceneImpl::build_compute_pipeline(
     return pipeline;
 }
 
+VkPipeline SceneImpl::exchange_pipeline(bool escape) {
+    if (!escape) {
+        return _exchange_pipeline;
+    }
+    if (_exchange_escape_pipeline == VK_NULL_HANDLE) {
+        _exchange_escape_pipeline =
+            build_compute_pipeline(kernels::exchange_escape_spv,
+                                   "exchange escape-tally pipeline creation");
+    }
+    return _exchange_escape_pipeline;
+}
+
 void SceneImpl::create_pipelines() {
     std::array<VkDescriptorSetLayoutBinding, num_bindings> bindings{};
     std::uint32_t binding_index = 0;
@@ -989,6 +1007,7 @@ void SceneImpl::create_pipelines() {
     write_storage_descriptor(9, _dummy_buf.buffer);
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
+    write_storage_descriptor(12, _dummy_buf.buffer);
 }
 
 void SceneImpl::write_storage_descriptor(std::uint32_t binding,
@@ -1082,6 +1101,14 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
 void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
                                     const TraceSettings& settings,
                                     std::span<const std::uint32_t> emitters) {
+    const bool escape = acc.escape_resolution() != 0;
+    if (escape && settings.normal_emission) {
+        // The tally reads as absorption from distant sources only through
+        // reciprocity, which needs the Lambertian emission.
+        throw std::invalid_argument(
+            "pycanha::radiative: an escape tally needs the cosine-weighted "
+            "emission; normal_emission traces are refused");
+    }
     const std::vector<std::uint32_t> list =
         resolve_emitters(emitters, settings);
     if (list.empty()) {
@@ -1090,15 +1117,20 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
     const float fp_scale = acc.prepare_batch(settings.rays_per_face);
 
     KernelDispatch kernel;
-    kernel.pipeline = _exchange_pipeline;
+    // The escape tally is a separate build of the same kernel, so a trace
+    // without it runs exactly the kernel it always ran.
+    kernel.pipeline = exchange_pipeline(escape);
     kernel.flags = acc.band() == Band::Solar ? flag_solar_band : 0U;
     if (settings.normal_emission) {
         kernel.flags |= flag_normal_emission;
     }
     kernel.fp_scale = fp_scale;
+    kernel.escape_resolution = acc.escape_resolution();
     write_storage_descriptor(9, acc.buffer());
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
+    write_storage_descriptor(12,
+                             escape ? acc.escape_buffer() : _dummy_buf.buffer);
 
     if (acc.layout() == AccumLayout::Dense) {
         dispatch_rows(kernel, list, settings);
@@ -1119,6 +1151,7 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
             kernel.row_offset = row_offset;
             dispatch_rows(kernel, block, settings);
             acc.absorb_block(block, row_offset);
+            acc.absorb_escape(block, row_offset);
         }
     }
 
@@ -1235,7 +1268,7 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .inv_fp_scale = 1.0F / kernel.fp_scale,
         .ray_tmin_scale = _ray_tmin_scale,
         .sun_dir = kernel.sun_dir,
-        .pad = 0.0F};
+        .escape_resolution = kernel.escape_resolution};
 
     const std::uint64_t rays_per_chunk =
         std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());

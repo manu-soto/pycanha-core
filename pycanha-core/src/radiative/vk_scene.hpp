@@ -5,6 +5,7 @@
 // solar) and their chunked dispatch.
 
 #include <Eigen/Geometry>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +73,8 @@ struct InstanceDataGpu {
     std::array<std::array<float, 4>, 3> tf_rows;
 };
 static_assert(sizeof(InstanceDataGpu) == 80);
+// InstanceDataGpu::flags bit of a celestial-body part (INSTANCE_FLAG_PLANET).
+inline constexpr std::uint32_t instance_flag_planet = 1;
 
 // C++ mirror of the Push struct in kernels/common.slang (scalar layout,
 // 64 bytes).
@@ -89,7 +92,8 @@ struct PushConstants {
     float inv_fp_scale;
     float ray_tmin_scale;
     std::array<float, 3> sun_dir;
-    float pad;
+    // Exchange kernel with the escape tally: cells per side of its grid.
+    std::uint32_t escape_resolution;
 };
 static_assert(sizeof(PushConstants) == 64);
 
@@ -126,6 +130,13 @@ class SceneImpl {
         return _face_areas;
     }
     [[nodiscard]] DeviceImpl& device() const noexcept { return _device; }
+    // Whether a part of the scene is a celestial body (PartKind).
+    [[nodiscard]] bool has_planet() const noexcept {
+        return std::ranges::any_of(
+            _instances_host, [](const InstanceDataGpu& instance) {
+                return (instance.flags & instance_flag_planet) != 0U;
+            });
+    }
     // GPU bytes resident after construction (geometry, acceleration
     // structures, tables) — the fixed cost of the scene for the memory
     // estimate; accumulators come on top.
@@ -199,7 +210,12 @@ class SceneImpl {
         std::uint32_t flags = 0;
         float fp_scale = 1.0F;
         std::array<float, 3> sun_dir = {0.0F, 0.0F, 0.0F};
+        std::uint32_t escape_resolution = 0;
     };
+    // The exchange pipeline of a trace, with or without the escape tally;
+    // the tally's build is created on first use, so a scene that never
+    // tallies never compiles it.
+    [[nodiscard]] VkPipeline exchange_pipeline(bool escape);
     // Traces settings.rays_per_face rays for `emitters` (all within
     // [row_offset, row_offset + accumulator rows)), in batches of at most
     // the device's max_dispatch_emitters.
@@ -253,6 +269,7 @@ class SceneImpl {
     VkPipelineLayout _pipeline_layout = VK_NULL_HANDLE;
     VkPipeline _vf_pipeline = VK_NULL_HANDLE;
     VkPipeline _exchange_pipeline = VK_NULL_HANDLE;
+    VkPipeline _exchange_escape_pipeline = VK_NULL_HANDLE;
     VkPipeline _solar_pipeline = VK_NULL_HANDLE;
     VkDescriptorPool _descriptor_pool = VK_NULL_HANDLE;
     VkDescriptorSet _descriptor_set = VK_NULL_HANDLE;

@@ -16,6 +16,7 @@
 // assembly and lives in pair_walk.hpp. What stays here is only what knows
 // that a cell is fixed-point deposited energy.
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <variant>
@@ -74,5 +75,40 @@ struct ExchangeInputs {
 [[nodiscard]] std::uint64_t exchange_conservation_error(
     ExchangeCellSource cells, std::span<const std::uint64_t> rays_per_row,
     double fp_scale);
+
+// The escape-direction tally's fixed-point cells, in the two layouts:
+//  - Dense: rows * bins u64 cells in row-major order (read back).
+//  - Tiled: one host row per accumulator row, empty while nothing escaped
+//    from it, else its bins cells.
+using EscapeCellSource =
+    std::variant<std::span<const std::uint64_t>,
+                 std::span<const std::vector<std::uint64_t>>>;
+
+struct EscapeInputs {
+    EscapeCellSource cells;
+    std::size_t bins = 0;
+    // Per face, as in ExchangeInputs.
+    std::span<const double> areas;
+    std::span<const double> emissivity;
+    std::span<const std::uint64_t> rays_per_row;
+    double fp_scale = 0.0;
+};
+
+// ExchangeResult::escape: rows x bins, each cell's energy over the row's
+// rays times A_i eps_i — the scaling of the space column.
+[[nodiscard]] SparseMatrix assemble_escape(const EscapeInputs& in);
+
+// Scales each row of a tally so that it sums to the space column `factors`
+// stores, where that is not the traced one (ConstrainedLeastSquares
+// projects the buckets too). A row with nothing in it stays empty.
+void match_stored_space(SparseMatrix& escape, const SparseMatrix& factors);
+
+// Largest |tally row sum - space cell| over the rows that emitted, in
+// fixed-point units and wrapping u64 arithmetic: the kernel adds every
+// escape to both, so a correct trace returns exactly 0. `cells` is the
+// exchange matrix, `escape` the tally.
+[[nodiscard]] std::uint64_t escape_balance_error(
+    ExchangeCellSource cells, EscapeCellSource escape, std::size_t bins,
+    std::span<const std::uint64_t> rays_per_row);
 
 }  // namespace pycanha::radiative::detail

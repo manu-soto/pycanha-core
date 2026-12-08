@@ -15,6 +15,7 @@
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
+#include "pycanha-core/radiative/direction_grid.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/memory.hpp"
 #include "pycanha-core/radiative/results.hpp"
@@ -96,9 +97,10 @@ VfResult VfAccumulator::result() const { return _impl->build_result(); }
 detail::VfAccumImpl& VfAccumulator::impl() noexcept { return *_impl; }
 
 ExchangeAccumulator::ExchangeAccumulator(const RadiativeScene& scene, Band band,
-                                         AccumConfig config)
+                                         AccumConfig config,
+                                         EscapeTallyConfig escape)
     : _impl(std::make_unique<detail::ExchangeAccumImpl>(scene.impl(), band,
-                                                        config)) {}
+                                                        config, escape)) {}
 
 ExchangeAccumulator::~ExchangeAccumulator() = default;
 ExchangeAccumulator::ExchangeAccumulator(ExchangeAccumulator&&) noexcept =
@@ -135,7 +137,8 @@ SolarResult SolarAccumulator::result() const { return _impl->build_result(); }
 detail::SolarAccumImpl& SolarAccumulator::impl() noexcept { return *_impl; }
 
 MemoryEstimate estimate_memory(const RadiativeScene& scene,
-                               const AccumConfig& config) {
+                               const AccumConfig& config,
+                               const EscapeTallyConfig& escape) {
     const std::uint64_t faces = scene.num_faces();
     const std::uint64_t cols =
         faces + static_cast<std::uint64_t>(num_virtual_columns);
@@ -152,6 +155,15 @@ MemoryEstimate estimate_memory(const RadiativeScene& scene,
                   std::max<std::uint64_t>(config.tile_rows, 1), faces)
             : faces;
     out.host_bytes_block = out.gpu_bytes_per_tile_row * block_rows;
+    if (escape.resolution != 0) {
+        const std::uint64_t row_bytes =
+            std::uint64_t{DirectionGrid(escape.resolution).num_bins()} *
+            cell_bytes;
+        out.gpu_bytes_escape = row_bytes * block_rows;
+        out.host_bytes_escape_readback = out.gpu_bytes_escape;
+        out.host_bytes_escape_rows =
+            config.layout == AccumLayout::Tiled ? row_bytes * faces : 0;
+    }
     return out;
 }
 

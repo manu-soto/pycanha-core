@@ -118,6 +118,48 @@ struct ExchangeResult {
     // exchange it is not, so the debugging matrix carries the form that
     // cannot be reconstructed.
     std::optional<SparseMatrix> full_factors;
+    // The escape-direction tally, present only when the accumulator traced
+    // one (EscapeTallyConfig). Rows are the faces, columns the cells of the
+    // DirectionGrid of its resolution (resolution^2 columns), and entry (i, b)
+    // is A_i eps_i times the share of face i's emission that left the scene
+    // through cell b, eps the traced band's absorptivity (alpha_sol in the
+    // solar band): the space column's scaling, so a row sums to the space
+    // column. Under ConstrainedLeastSquares, whose projection moves the
+    // stored space column, each row is scaled to sum to the stored one.
+    //
+    // Directions are the ones the paths leave in, in the scene frame (the
+    // frame the parts are placed in): omega points from the spacecraft toward
+    // what lies that way. By reciprocity, a distant radiance L(omega) in the
+    // traced band (W m^-2 sr^-1: a planet's emission, its albedo) reaching
+    // the spacecraft from direction omega is absorbed by face i at
+    //
+    //     Q_i = pi * sum_b escape(i, b) * Lbar_b,
+    //
+    // Lbar_b the mean of L over the whole of cell b: where a planet's limb
+    // crosses the cell, the fraction of the cell the disc covers times the
+    // radiance there, not a test of the cell's centre (which measured 5 to 20
+    // times the error); across a terminator, the cell mean of the radiance.
+    //
+    // The fold takes a cell's escapes as spread evenly over it. The error
+    // that leaves comes from the cells a limb or a terminator crosses, with a
+    // sign set by how the escape density changes across them. It is second
+    // order in the cell size while the disc spans many cells (resolution 64,
+    // 3.2 degree cells: about 0.1 % or less on a face that sees an Earth-size
+    // disc from low orbit, a few tenths of a percent on one that sees only a
+    // sliver over its horizon), and first order once the disc is a few cells
+    // wide: a small disc seen at a grazing angle may need resolution 256 to
+    // 512.
+    //
+    // Monte-Carlo noise does not shrink with the resolution: only the rays
+    // that leave toward the source count, so a black face with view factor F
+    // to it has a relative error of about sqrt((1 - F) / (F rays)). One tally
+    // serves every position of an orbit, so that error is common to all of
+    // them and does not average out over the orbit: choose the rays for the
+    // accuracy wanted of the orbit mean.
+    //
+    // A planet part in the scene would absorb the escapes toward it, so a
+    // tally is refused on such a scene; the planet is folded in instead.
+    std::optional<SparseMatrix> escape;
     TraceStats stats;
 };
 

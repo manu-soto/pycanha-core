@@ -286,6 +286,18 @@ if(PYCANHA_OPTION_RAYTRACING)
     )
     add_dependencies(${LIB_NAME} pycanha_kernel_vf pycanha_kernel_exchange
         pycanha_kernel_solar)
+    # The exchange kernel once more with the escape-direction tally: a trace
+    # without the tally keeps running the kernel above, unchanged. Vulkan
+    # only; the Metal backend refuses a tally.
+    if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
+        pycanha_add_slang_kernel(exchange_escape
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/exchange.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_ESCAPE_TALLY
+            TARGET spirv
+        )
+        add_dependencies(${LIB_NAME} pycanha_kernel_exchange_escape)
+    endif()
     target_include_directories(${LIB_NAME} PRIVATE ${PYCANHA_KERNEL_EMBED_DIR})
 endif()
 
@@ -420,6 +432,9 @@ if (PYCANHA_OPTION_CLANG_TIDY)
   if (PYCANHA_OPTION_RAYTRACING AND TARGET ${LIB_NAME}_clangtidy)
     add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_vf
         pycanha_kernel_exchange pycanha_kernel_solar)
+    if (TARGET pycanha_kernel_exchange_escape)
+      add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_exchange_escape)
+    endif()
   endif()
 endif()
 
