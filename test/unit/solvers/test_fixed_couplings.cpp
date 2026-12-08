@@ -166,6 +166,36 @@ TEST_CASE("fixed_couplings refuses couplings that follow the temperatures",
     REQUIRE_FALSE(refuses(/*at_initialize=*/true));
 }
 
+TEST_CASE(
+    "fixed_couplings refuses one-way couplings that follow the "
+    "temperatures",
+    "[solver][fixed][one_way]") {
+    const auto model = models::make_plate(plate_size, /*radiation=*/false);
+    model->add_one_way_coupling(1, 2, 0.25);
+    Settings settings;
+    settings.fixed_couplings = true;
+    SteadyState solver(model);
+    solver.set_settings(settings);
+    const auto refuses = [&solver]() {
+        try {
+            solver.initialize();
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what()).contains("GF(1,2)");
+        }
+        return false;
+    };
+    // A one-way coupling set from a parameter stays as it is during a solve.
+    model->parameters().add_parameter("flow", 0.25);
+    model->formulas().add_formula("GF(1,2)", "flow");
+    REQUIRE_FALSE(refuses());
+
+    // One that follows a node temperature is built once per solve under
+    // fixed_couplings, as a conductive coupling is, so it is refused alike.
+    REQUIRE(model->formulas().remove_formula("GF(1,2)"));
+    model->formulas().add_formula("GF(1,2)", "0.25 + (0.001 * T1)");
+    REQUIRE(refuses());
+}
+
 TEST_CASE("A conduction transient with fixed_couplings factorizes once",
           "[solver][fixed][transient]") {
     const auto made = GENERATE(from_range(every_storing()));

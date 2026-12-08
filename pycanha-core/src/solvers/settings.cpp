@@ -770,9 +770,10 @@ constexpr std::array<FieldEntry, field_count> field_table{
           &constant<default_fixed_couplings>, &any_value<bool>>(
         {.name = "fixed_couplings",
          .group = "",
-         .doc = "The user's promise that the conductive and radiative "
-                "couplings and the capacities stay as they are when solve() "
-                "starts: no formula or callback changes them during the run. "
+         .doc = "The user's promise that the conductive, radiative and "
+                "one-way couplings and the capacities stay as they are when "
+                "solve() starts: no formula or callback changes them during "
+                "the run. "
                 "The constant part of the matrix is then built once per "
                 "solve(), and the matrix is factorized again only when the "
                 "temperatures change it (never without radiative couplings). "
