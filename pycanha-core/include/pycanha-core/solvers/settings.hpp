@@ -140,8 +140,8 @@ enum class IterationMethod : std::uint8_t {
     /// linearised at its current temperature against the cube it stored at
     /// its last update; a node without capacity is in balance, its radiation
     /// included exactly. The fourth sweep is extrapolated with Aitken's
-    /// formula from the last three iterates, node by node where the ratio of
-    /// its changes has settled, without updating the cubes. The step ends
+    /// formula from the last three iterates, node by node where they rise by
+    /// shrinking steps, without updating the cubes. The step ends
     /// after the first sweep that changes no temperature by tolerance or
     /// more.
     ESATAN,
