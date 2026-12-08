@@ -622,7 +622,8 @@ void RadiativeRetracer::refresh_load() {
         _load.clear();
         return;
     }
-    detail::overflow_load(_overflow, _tmm->nodes().T_vector, _load);
+    detail::overflow_load(_overflow, _tmm->nodes().T_vector,
+                          _tmm->network().stefan_boltzmann(), _load);
 }
 
 void RadiativeRetracer::begin_solve() {

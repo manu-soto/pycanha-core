@@ -86,10 +86,22 @@ class ThermalNetwork {
     [[nodiscard]] std::shared_ptr<Nodes> nodes_ptr() noexcept;
     [[nodiscard]] std::shared_ptr<const Nodes> nodes_ptr() const noexcept;
 
+    /// The Stefan-Boltzmann constant [W m^-2 K^-4] of this network: the
+    /// radiative coupling GR_ij carries sigma GR_ij (T_j^4 - T_i^4) from node
+    /// j to node i, in the solvers and in flow_radiative() alike. STF_BOLTZ
+    /// unless set.
+    [[nodiscard]] double stefan_boltzmann() const noexcept;
+    /// Sets the constant, for a network whose radiative couplings come with
+    /// another value (a model read from another tool keeps that tool's
+    /// value). Read at every linearization: it may change between solves.
+    /// Throws std::invalid_argument unless the value is finite and positive.
+    void set_stefan_boltzmann(double value);
+
   private:
     std::shared_ptr<Nodes> _nodes;
     std::shared_ptr<ConductiveCouplings> _conductive_couplings;
     std::shared_ptr<RadiativeCouplings> _radiative_couplings;
+    double _stefan_boltzmann = STF_BOLTZ;
 };
 
 }  // namespace pycanha

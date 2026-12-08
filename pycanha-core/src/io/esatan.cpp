@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -96,6 +97,19 @@ double read_tabs(const H5::Group& analysis_group) {
     double tabs = 0.0;
     tabs_attribute.read(H5::PredType::NATIVE_DOUBLE, &tabs);
     return tabs;
+}
+
+// The Stefan-Boltzmann constant the analysis used, when the file has it.
+std::optional<double> read_stefan_boltzmann(const H5::Group& analysis_group) {
+    if (!analysis_group.attrExists("StefanBoltzmann")) {
+        return std::nullopt;
+    }
+
+    const H5::Attribute attribute =
+        analysis_group.openAttribute("StefanBoltzmann");
+    double value = 0.0;
+    attribute.read(H5::PredType::NATIVE_DOUBLE, &value);
+    return value;
 }
 
 void validate_transient_model_request(
@@ -522,6 +536,9 @@ std::vector<Index> read_tmd_transient(
         [](const auto node_number) { return to_idx(node_number); });
 
     DataModel model(std::move(model_node_numbers));
+    if (const auto sigma = read_stefan_boltzmann(analysis_group)) {
+        model.set_stefan_boltzmann(*sigma);
+    }
 
     for (const auto attribute : attributes) {
         const auto info = get_tmd_node_attribute_info(attribute);
@@ -572,6 +589,9 @@ void ESATANReader::read_tmd(const std::string& filepath) {
     H5::DataSet gl_data_dataset = data_group.openDataSet("conductorDataGL");
     H5::DataSet gr_data_dataset = data_group.openDataSet("conductorDataGR");
     const double tabs = read_tabs(analysis_group);
+    if (const auto sigma = read_stefan_boltzmann(analysis_group)) {
+        _model.set_stefan_boltzmann(*sigma);
+    }
 
     const std::vector<int> node_numbers =
         read_int_column_2d(nodes_dataset, 0, "thermalNodes");
