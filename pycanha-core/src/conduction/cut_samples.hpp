@@ -1,0 +1,50 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "pycanha-core/globals.hpp"
+#include "pycanha-core/gmm/primitives/primitive.hpp"
+#include "pycanha-core/gmm/scene/resolve.hpp"
+
+namespace pycanha::conduction::detail {
+
+/// At or below this surviving fraction a face pair is gone; below one minus
+/// it the face pair is cut.
+inline constexpr double removed_fraction = 1e-9;
+
+/// Whether a point lies in a cutter's solid, its boundary included: the
+/// exact solid (a round cutter is not the polygon the cut backend builds).
+/// False for a primitive that is not a closed solid.
+[[nodiscard]] bool inside_solid(const gmm::Primitive& solid,
+                                const Point3D& point);
+
+/**
+ * @brief Which points of a samples x samples grid over each face pair's own
+ * parameter square the cuts of @p target keep.
+ *
+ * The points are the centres of the grid's cells, placed on the primitive;
+ * one is kept when it lies inside every cutter that keeps what it encloses
+ * and outside every other, each cutter taken as its exact solid. Only the
+ * face pairs @p wanted names are sampled; the flags of each run in direction
+ * 1 first, and a face pair not sampled has none.
+ */
+[[nodiscard]] std::vector<std::vector<std::uint8_t>> kept_samples(
+    const gmm::detail::ResolvedTarget& target, std::size_t samples,
+    std::span<const std::uint8_t> wanted);
+
+/**
+ * @brief Replaces the surviving fraction of every face pair a cut leaves in
+ * part by the share of a samples x samples grid of its points that the cuts
+ * keep (see kept_samples). Face pairs that are whole or gone keep theirs.
+ */
+void sample_cut_fractions(const gmm::detail::ResolvedTarget& target,
+                          std::size_t samples, std::span<double> fraction);
+
+/// The face pairs a cut leaves in part, by their surviving fraction.
+[[nodiscard]] std::vector<std::uint8_t> partly_cut(
+    std::span<const double> fraction);
+
+}  // namespace pycanha::conduction::detail

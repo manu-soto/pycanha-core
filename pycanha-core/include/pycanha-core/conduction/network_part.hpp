@@ -242,4 +242,12 @@ struct CutFacePairs {
  */
 BulkReport assign_node_areas(ThermalModel& model);
 
+/**
+ * @brief The same, measuring the face pairs a cut leaves in part as
+ * options.cut_area_samples says (see TmmBuildOptions), so that the areas
+ * agree with the capacities of a build with the same options.
+ */
+BulkReport assign_node_areas(ThermalModel& model,
+                             const TmmBuildOptions& options);
+
 }  // namespace pycanha::conduction
