@@ -25,9 +25,12 @@ enum class PeriodicMethod : std::uint8_t {
     /// PeriodicSettings::anderson_depth).
     ANDERSON,
     /// A Newton step on the change over the last period with the
-    /// linearised network (Newton-Picard), optionally followed by Anderson
-    /// acceleration (anderson_depth > 0).
+    /// linearised network (Newton-Picard). The default.
     NEWTON_PICARD,
+    /// The Newton-Picard step followed by Anderson acceleration, which also
+    /// corrects what the passive network misses: for models whose
+    /// controllers make the Newton step alone oscillate.
+    NEWTON_PICARD_ANDERSON,
 };
 
 [[nodiscard]] std::string_view to_string(PeriodicMethod method) noexcept;
@@ -42,8 +45,8 @@ struct PeriodicSettings {
     /// start by at most this, and the estimated distance to the periodic
     /// state is at most this [K].
     double tolerance = 1.0e-3;
-    /// Earlier periods Anderson acceleration combines; 0 turns it off with
-    /// NEWTON_PICARD. ANDERSON needs at least 1.
+    /// Earlier periods Anderson acceleration combines (ANDERSON and
+    /// NEWTON_PICARD_ANDERSON), at least 1.
     int anderson_depth = 5;
     /// Periods repeated plainly before the acceleration starts.
     int plain_periods = 1;
@@ -102,7 +105,10 @@ struct PeriodicReport {
 /// to themselves.
 /**
  * The period is the transient's time span, end_time - start_time, which
- * must be one period of the loads (an orbit; a periodic table spans it).
+ * must be one period of the loads (an orbit; a periodic table spans it) and
+ * a whole number of time steps: the transient does not shorten its last
+ * step, so another span would not end where the next period starts
+ * (solve() throws std::invalid_argument).
  * Every other setting is the Crank-Nicolson one: one run of solve() repeats
  * the transient from start_time, each time from temperatures chosen by the
  * method (PeriodicSettings), until a period ends where it started. The model
@@ -175,9 +181,9 @@ class PeriodicState : public CrankNicolson {
     [[nodiscard]] const PeriodicSettings& periodic_settings() const noexcept {
         return _periodic;
     }
-    /// Throws std::invalid_argument for max_periods < 1, a tolerance or a
-    /// max_correction that is not positive, a negative anderson_depth or
-    /// plain_periods, ANDERSON with anderson_depth 0, or growth_limit <= 1.
+    /// Throws std::invalid_argument for max_periods or anderson_depth < 1, a
+    /// tolerance or a max_correction that is not positive, a negative
+    /// plain_periods, or growth_limit <= 1.
     /// May change at any time, also between solves.
     void set_periodic_settings(const PeriodicSettings& settings);
 
