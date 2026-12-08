@@ -115,6 +115,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/materials/color.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/builder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/cut_samples.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/links.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/network_part.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/profile.cpp

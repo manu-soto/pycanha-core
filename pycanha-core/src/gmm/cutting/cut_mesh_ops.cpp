@@ -214,6 +214,87 @@ void compact_referenced_vertices(TriMeshD& mesh) {
             height_fraction};
 }
 
+// The inverse of normalized_uv: a primitive's own uv at the given cut
+// fractions.
+[[nodiscard]] double angle_at(double start, double end, double fraction) {
+    return start + (fraction * (end - start));
+}
+
+[[nodiscard]] Point2D native_uv(const Triangle& /*triangle*/,
+                                const Point2D& fractions) {
+    return fractions;
+}
+
+[[nodiscard]] Point2D native_uv(const Rectangle& /*rectangle*/,
+                                const Point2D& fractions) {
+    return fractions;
+}
+
+[[nodiscard]] Point2D native_uv(const Quadrilateral& /*quadrilateral*/,
+                                const Point2D& fractions) {
+    return fractions;
+}
+
+[[nodiscard]] Point2D native_uv(const Disc& disc, const Point2D& fractions) {
+    const double radius =
+        disc.inner_radius() +
+        (fractions.y() * (disc.outer_radius() - disc.inner_radius()));
+    return Point2D{
+        angle_at(disc.start_angle(), disc.end_angle(), fractions.x()) * radius,
+        radius};
+}
+
+[[nodiscard]] Point2D native_uv(const Cylinder& cylinder,
+                                const Point2D& fractions) {
+    return Point2D{
+        angle_at(cylinder.start_angle(), cylinder.end_angle(), fractions.x()) *
+            cylinder.radius(),
+        fractions.y() * (cylinder.p2() - cylinder.p1()).norm()};
+}
+
+[[nodiscard]] Point2D native_uv(const Cone& cone, const Point2D& fractions) {
+    const double radius =
+        cone.radius1() + ((cone.radius2() - cone.radius1()) * fractions.y());
+    return Point2D{
+        angle_at(cone.start_angle(), cone.end_angle(), fractions.x()) * radius,
+        fractions.y() * (cone.p2() - cone.p1()).norm()};
+}
+
+[[nodiscard]] Point2D native_uv(const Sphere& sphere,
+                                const Point2D& fractions) {
+    const double min_latitude =
+        std::asin(sphere.base_truncation() / sphere.radius());
+    const double max_latitude =
+        std::asin(sphere.apex_truncation() / sphere.radius());
+    const double latitude =
+        min_latitude + (fractions.y() * (max_latitude - min_latitude));
+    return Point2D{
+        angle_at(sphere.start_angle(), sphere.end_angle(), fractions.x()) *
+            sphere.radius() * std::cos(latitude),
+        latitude * sphere.radius()};
+}
+
+[[nodiscard]] Point2D native_uv(const Paraboloid& paraboloid,
+                                const Point2D& fractions) {
+    const double radius =
+        paraboloid.radius() * std::sqrt(std::max(fractions.y(), 0.0));
+    return Point2D{angle_at(paraboloid.start_angle(), paraboloid.end_angle(),
+                            fractions.x()) *
+                       radius,
+                   fractions.y() * (paraboloid.p2() - paraboloid.p1()).norm()};
+}
+
+[[nodiscard]] Point2D native_uv([[maybe_unused]] const Cube& cube,
+                                [[maybe_unused]] const Point2D& fractions) {
+    throw std::logic_error(
+        "Cube face classification requires a face topology definition");
+}
+
+[[nodiscard]] Point2D native_uv([[maybe_unused]] const TriangularPrism& prism,
+                                [[maybe_unused]] const Point2D& fractions) {
+    throw std::logic_error("TriangularPrism is cutter-only: it has no faces");
+}
+
 [[nodiscard]] std::pair<double, double> normalized_uv(
     [[maybe_unused]] const Cube& cube, [[maybe_unused]] const Point2D& uv) {
     throw std::logic_error(
@@ -387,6 +468,20 @@ Point2D normalized_coordinates(const Primitive& primitive,
         },
         primitive);
     return Point2D{dir1, dir2};
+}
+
+Point3D point_at_fractions(const Primitive& primitive,
+                           const Point2D& fractions) {
+    const Point2D uv = std::visit(
+        [&fractions](const auto& concrete_primitive) {
+            return native_uv(concrete_primitive, fractions);
+        },
+        primitive);
+    return std::visit(
+        [&uv](const auto& concrete_primitive) {
+            return concrete_primitive.to_cartesian(uv);
+        },
+        primitive);
 }
 
 }  // namespace pycanha::gmm::cutting

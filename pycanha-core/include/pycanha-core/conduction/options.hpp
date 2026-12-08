@@ -72,6 +72,16 @@ struct TmmBuildOptions {
     /// each face pair's centroid (see cut_link_conductance). Off, they are
     /// removed. Either way a face pair cut away completely has none.
     bool cut_face_pair_links = false;
+    /// How the area of a face pair that a cut leaves in part is measured.
+    /// 0, the default: from the cut triangulation, exact for straight cuts.
+    /// N > 0: as its whole area times the share of an N x N grid of points
+    /// over its own parameter square (the centres of the grid's cells) that
+    /// the cuts keep, each cutter taken as its exact solid. A parity setting,
+    /// not a more accurate one: it follows the sampled measure of cut cells
+    /// of ESATAN-TMS, which takes N = 128.
+    /// Capacities follow it, and so does assign_node_areas when given these
+    /// options.
+    std::size_t cut_area_samples = 0;
 };
 
 enum class DiagnosticCode : std::uint8_t {
