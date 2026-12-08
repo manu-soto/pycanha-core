@@ -326,13 +326,16 @@ void CrankNicolson::prepare(bool log_warnings) {
     initialize_common(log_warnings);
     compute_output_schedule();
     _symmetric = _resolved.factorization == Factorization::CHOLESKY;
+    // The one-way couplings only when there are some: the iteration reads
+    // them whenever they are given.
+    const bool one_way = has_one_way();
     const detail::NetworkCouplings couplings{
         .conductive = &KLdd,
         .conductive_boundary = &KLdb,
         .radiative = &KRdd,
         .radiative_boundary = &KRdb,
-        .one_way = &_one_way.domain,
-        .one_way_boundary = &_one_way.boundary};
+        .one_way = one_way ? &_one_way.domain : nullptr,
+        .one_way_boundary = one_way ? &_one_way.boundary : nullptr};
     if (iterates_as_esatan()) {
         _esatan = std::make_unique<detail::EsatanIteration>(couplings, nd);
     } else {
@@ -340,7 +343,7 @@ void CrankNicolson::prepare(bool log_warnings) {
             _resolved, couplings,
             {.symmetric = _symmetric,
              .radiation = has_radiation(),
-             .one_way = has_one_way(),
+             .one_way = one_way,
              .skip_unchanged = false,
              .keep_matrix = keeps_matrix_after_solve(),
              .fixed_couplings = _resolved.fixed_couplings});
@@ -649,6 +652,7 @@ void CrankNicolson::begin_step() {
     }
     // f^n and the forward step, from the start of the step alone.
     sum_loads();
+    refresh_esatan_couplings();
     _t_n0 = Td;
     _esatan->begin_step(Td, Tb, Q.head(nd), Cd, _resolved.time_step);
 }
@@ -702,6 +706,7 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step_esatan() {
         _iteration = iterations;
         callback_iteration(iterations);
         sum_loads();
+        refresh_esatan_couplings();
         max_dT = _esatan->iterate(iterations, Td, Tb, Q.head(nd), Cd, dTd);
         converged = max_dT < _resolved.tolerance && retracer_accepts();
         if (converged) {
@@ -709,6 +714,14 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step_esatan() {
         }
     }
     return {.iterations = iterations, .converged = converged};
+}
+
+// What the iteration reads besides the matrices' own values: the one-way
+// values a formula or a callback may have changed, and the network's
+// Stefan-Boltzmann constant.
+void CrankNicolson::refresh_esatan_couplings() {
+    _one_way.refresh();
+    _esatan->set_stefan_boltzmann(tnw.stefan_boltzmann());
 }
 
 void CrankNicolson::callback_iteration(int iteration) {

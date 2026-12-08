@@ -151,6 +151,7 @@ class CrankNicolson : public Solver {
     void begin_step();
     [[nodiscard]] StepIterations iterate_step();
     [[nodiscard]] StepIterations iterate_step_esatan();
+    void refresh_esatan_couplings();
     // The solver_loop callback before iteration `iteration` of a step, the
     // formulas paused after formula_iterations.
     void callback_iteration(int iteration);
