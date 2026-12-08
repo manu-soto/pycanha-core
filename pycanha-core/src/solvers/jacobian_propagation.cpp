@@ -388,6 +388,7 @@ void JacobianPropagation::solve() {
     save_jacobian_data();
 
     for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
+        _iteration = 0;
         callback_solver_loop();
         build_conductance_matrix();
         build_heat_flux();
@@ -407,6 +408,7 @@ void JacobianPropagation::solve() {
         for (solver_iter = 0; solver_iter < _resolved.max_iterations;
              ++solver_iter) {
             iterations = solver_iter + 1;
+            _iteration = iterations;
             callback_solver_loop();
             build_conductance_matrix();
             build_heat_flux();

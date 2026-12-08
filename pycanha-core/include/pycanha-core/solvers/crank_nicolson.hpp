@@ -13,6 +13,7 @@ class DataModel;
 }  // namespace pycanha
 
 namespace pycanha::solvers::detail {
+class EsatanIteration;
 class LinearizedNetwork;
 }  // namespace pycanha::solvers::detail
 
@@ -36,6 +37,13 @@ namespace pycanha::solvers::transient {
  * iterations do not converge within max_iterations keeps its last iteration
  * and the run goes on: the first such step logs a WARN, the end of the run
  * one summary WARN, and report() lists them.
+ *
+ * With iteration_method = ESATAN the steps iterate as ESATAN-TMS does, node
+ * by node and without a matrix (see IterationMethod). The callbacks are the
+ * same: solver_loop runs at the start of each step and before each
+ * iteration, where it sees the iterate that iteration starts from (the
+ * first one is the forward step), time_change between the two, and
+ * after_timestep once the step has converged; iteration() says which.
  */
 class CrankNicolson : public Solver {
   public:
@@ -64,6 +72,12 @@ class CrankNicolson : public Solver {
     /// The output model of the last initialize().
     [[nodiscard]] DataModel& output_model();
     [[nodiscard]] const DataModel& output_model() const;
+
+    /// The iteration of the current time step: 0 in the solver_loop
+    /// callback at the start of a step (and before the first step); k in the
+    /// one before iteration k of the step's end; in after_timestep, the
+    /// iterations the step took.
+    [[nodiscard]] int iteration() const noexcept { return _iteration; }
 
   protected:
     CrankNicolson(std::shared_ptr<ThermalMathematicalModel> tmm_shptr,
@@ -103,18 +117,35 @@ class CrankNicolson : public Solver {
     void solve_step();
     void release() noexcept;
 
+    // The iterations of a step's end, and whether the last one met the
+    // tolerance.
+    struct StepIterations {
+        int iterations = 0;
+        bool converged = false;
+    };
+    [[nodiscard]] bool iterates_as_esatan() const noexcept;
+    // What a step needs from its start, before the time moves on.
+    void begin_step();
+    [[nodiscard]] StepIterations iterate_step();
+    [[nodiscard]] StepIterations iterate_step_esatan();
+    void refresh_esatan_couplings();
+
     // Two times closer than this are the same output time [s].
     static constexpr double eps_time = 1.0e-6;
 
     double time = 0.0;
     int time_iter = 0;
+    // See iteration().
+    int _iteration = 0;
     int num_time_steps = 0;
     int num_outputs = 0;
     int wait_n_dtimes = 0;
     int idata_out = 0;
 
-    // -K + 2C/dt and its factors.
+    // -K + 2C/dt and its factors; null with iteration_method = ESATAN,
+    // which iterates with _esatan instead.
     std::unique_ptr<detail::LinearizedNetwork> _network;
+    std::unique_ptr<detail::EsatanIteration> _esatan;
     bool _symmetric = false;
     VectorXd _rhs;
 
