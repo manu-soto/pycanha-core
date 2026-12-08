@@ -50,6 +50,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/test_mesh_parts.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/test_primitive_variant.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_aggregate.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_coupling_cutoff.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_cross_backend_bitdiff.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_device.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_direction_grid.cpp"

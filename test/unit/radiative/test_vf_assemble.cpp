@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "pycanha-core/radiative/cutoff.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #include "radiative/pair_walk.hpp"
@@ -661,3 +662,68 @@ TEST_CASE("radiative assemble: least squares is layout and thread invariant",
         REQUIRE(same_entries(counts.tiled(config, tuning).vf, serial.vf));
     }
 }
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+TEST_CASE("radiative assemble: the coupling cut-off is off by default",
+          "[radiative][vf][assemble][cutoff]") {
+    const Counts counts = make_scene();
+    const rad::VfResult plain = counts.dense(ray_density());
+    // Every switch moved, the fraction left at 0: nothing may change.
+    rad::AccumConfig idle = ray_density();
+    idle.cutoff.limit = rad::CutoffLimit::AtLeast;
+    idle.cutoff.pair_rule = rad::CutoffPairRule::BothFaces;
+    idle.cutoff.remainder = rad::CutoffRemainder::Space;
+    const rad::VfResult result = counts.dense(idle);
+    REQUIRE(same_entries(result.vf, plain.vf));
+    REQUIRE(result.stats.cutoff_removed == 0);
+    REQUIRE(result.stats.cutoff_removed_total == 0.0);
+}
+
+TEST_CASE("radiative assemble: an after-combining cut-off is last",
+          "[radiative][vf][assemble][cutoff]") {
+    const Counts counts = make_scene();
+    for (const rad::AccumConfig& base : {ray_density(), least_squares()}) {
+        rad::AccumConfig config = base;
+        config.cutoff.fraction = 0.1;
+        config.cutoff.stage = rad::CutoffStage::AfterCombining;
+        rad::SparseMatrix expected = counts.dense(base).vf;
+        const rad::CutoffSummary summary =
+            rad::cut_couplings(expected, config.cutoff);
+        REQUIRE(summary.removed > 0);
+        for (const rad::VfResult& result :
+             {counts.dense(config), counts.tiled(config),
+              counts.dense(config, detail::AssemblyTuning{.threads = 3})}) {
+            REQUIRE(same_entries(result.vf, expected));
+            REQUIRE(result.stats.cutoff_removed == summary.removed);
+            REQUIRE(result.stats.cutoff_removed_total == summary.removed_total);
+        }
+    }
+}
+
+TEST_CASE("radiative assemble: before combining only lowers or removes",
+          "[radiative][vf][assemble][cutoff]") {
+    // Each face gives up its own smallest estimates; the combination then
+    // weighs what is left, so no stored value can grow, and the layouts and
+    // the worker count still cannot change a bit.
+    const Counts counts = make_scene();
+    const rad::VfResult plain = counts.dense(ray_density());
+    rad::AccumConfig config = ray_density();
+    config.cutoff.fraction = 0.2;
+    const rad::VfResult cut = counts.dense(config);
+    REQUIRE(cut.stats.cutoff_removed > 0);
+    REQUIRE(cut.stats.cutoff_removed_total > 0.0);
+    REQUIRE_FALSE(same_entries(cut.vf, plain.vf));
+    for (Eigen::Index row = 0; row < cut.vf.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(cut.vf, row); entry;
+             ++entry) {
+            REQUIRE(entry.value() <= value_at(plain.vf, row, entry.col()));
+        }
+    }
+    REQUIRE(same_entries(counts.tiled(config).vf, cut.vf));
+    for (const unsigned threads : {1U, 3U}) {
+        REQUIRE(same_entries(
+            counts.dense(config, detail::AssemblyTuning{.threads = threads}).vf,
+            cut.vf));
+    }
+}
+// NOLINTEND(readability-function-cognitive-complexity)
