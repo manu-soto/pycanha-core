@@ -22,7 +22,9 @@
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver_registry.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
+#include "pycanha-core/thermaldata/data_model_store.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
@@ -271,7 +273,7 @@ bool refused(PeriodicState& solver, const PeriodicSettings& settings) {
 }
 
 std::vector<PeriodicSettings> invalid_periodic_settings() {
-    std::vector<PeriodicSettings> invalid(7);
+    std::vector<PeriodicSettings> invalid(13);
     invalid[0].max_periods = 0;
     invalid[1].tolerance = 0.0;
     invalid[2].anderson_depth = -1;
@@ -280,7 +282,37 @@ std::vector<PeriodicSettings> invalid_periodic_settings() {
     invalid[4].plain_periods = -1;
     invalid[5].max_correction = 0.0;
     invalid[6].growth_limit = 1.0;
+    invalid[7].settling_time_step = -1.0;
+    invalid[8].mass_scaling = 0.5;
+    invalid[9].slow_multiplier = 1.0;
+    invalid[10].slow_multiplier = 0.0;
+    invalid[11].settling_tolerance = 0.0;
+    invalid[12].max_settling_periods = 0;
     return invalid;
+}
+
+// Converged after settling; coarse periods cost less than a period each;
+// with mass scaling the slow equipment chain (multiplier about 0.94) is
+// found and scaled.
+bool settled_as_asked(const pycanha::solvers::transient::PeriodicReport& report,
+                      double coarse, double scaling) {
+    const bool cheaper =
+        coarse == 0.0 || report.equivalent_periods < report.periods;
+    const bool scaled = scaling == 1.0 || (!report.slow_multipliers.empty() &&
+                                           report.scaled_nodes > 0);
+    return report.status == SolveStatus::CONVERGED &&
+           report.settling_periods >= 1 &&
+           report.periods > report.settling_periods && cheaper && scaled;
+}
+
+// Settling options: coarse periods of 300 s (20 steps), capacities of the
+// slow nodes divided by 10, or both.
+PeriodicSettings settling_settings(double settling_step, double scaling) {
+    PeriodicSettings settings =
+        periodic_settings(PeriodicMethod::NEWTON_PICARD, 1.0e-6, 60);
+    settings.settling_time_step = settling_step;
+    settings.mass_scaling = scaling;
+    return settings;
 }
 
 }  // namespace
@@ -290,13 +322,17 @@ TEST_CASE("PeriodicState reaches the state of a long plain repetition",
     const auto method = GENERATE(PeriodicMethod::NEWTON_PICARD,
                                  PeriodicMethod::NEWTON_PICARD_ANDERSON,
                                  PeriodicMethod::ANDERSON);
-    CAPTURE(pycanha::solvers::transient::to_string(method));
+    // Without capacity, or with one negligible for the step (its periodic
+    // state differs from the reference by about 1e-7 K).
+    const double joint_capacity = GENERATE(0.0, 1.0e-4);
+    CAPTURE(pycanha::solvers::transient::to_string(method), joint_capacity);
     const Eigen::VectorXd& reference = reference_state();
 
     auto model = make_orbit_model();
-    // The node without capacity starts far out of balance: the solver
-    // balances it, or the transients would keep the imbalance.
+    // The joint starts far out of balance: the solver balances it, or the
+    // transients would keep the imbalance.
     REQUIRE(model->nodes().set_T(arithmetic_node, 350.0));
+    REQUIRE(model->nodes().set_C(arithmetic_node, joint_capacity));
     PeriodicState solver(model);
     solver.set_settings(orbit_settings());
     solver.set_periodic_settings(periodic_settings(method, 1.0e-6, 60));
@@ -533,6 +569,39 @@ TEST_CASE("PeriodicState refuses a period that is not whole time steps",
     solver.set_settings(settings);
     solver.initialize();
     REQUIRE_THROWS_AS(solver.solve(), std::invalid_argument);
+
+    // The same for the settling time step.
+    solver.deinitialize();
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(settling_settings(700.0, 1.0));
+    solver.initialize();
+    REQUIRE_THROWS_AS(solver.solve(), std::invalid_argument);
+}
+
+TEST_CASE("PeriodicState settles on coarse periods and scaled capacities",
+          "[solver][transient][periodic]") {
+    const auto [coarse, scaling] = GENERATE(
+        std::pair{300.0, 1.0}, std::pair{0.0, 10.0}, std::pair{300.0, 10.0});
+    CAPTURE(coarse, scaling);
+    const Eigen::VectorXd& reference = reference_state();
+    auto model = make_orbit_model();
+    const std::vector<double> capacities = model->nodes().C_vector;
+    PeriodicState solver(model);
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(settling_settings(coarse, scaling));
+    solver.initialize();
+    solver.solve();
+
+    INFO(solver.periodic_report().to_string());
+    REQUIRE(settled_as_asked(solver.periodic_report(), coarse, scaling));
+    // The reported state is the model's own, at its time step and
+    // capacities, which are back as they were.
+    REQUIRE((diffusive_temperatures(*model) - reference).cwiseAbs().maxCoeff() <
+            1.0e-5);
+    REQUIRE(model->nodes().C_vector == capacities);
+    REQUIRE_FALSE(model->thermal_data().models().has_model(
+        solver.resolved_settings().output_name + "_settling"));
+    check_reported_period(solver, *model);
 }
 
 TEST_CASE("PeriodicState checks its settings",
