@@ -4,6 +4,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -100,8 +101,12 @@ struct Trace {
     SolverReport report;
 };
 
-Trace run(const Network& network, const Settings& settings) {
+Trace run(const Network& network, const Settings& settings,
+          const std::function<void(ThermalMathematicalModel&)>& adjust = {}) {
     const Model model = make_model(network);
+    if (adjust) {
+        adjust(*model);
+    }
     const std::vector<NodeNum> numbers = diffusive_numbers(network);
     CrankNicolson solver(model);
     solver.set_settings(settings);
@@ -268,9 +273,21 @@ TEST_CASE("A node without capacity that radiates is balanced exactly",
     // sweep it gains no heat, to rounding. The only exception is the fourth
     // sweep's extrapolation, node by node, which applies to rising iterates:
     // not in the first step here, where they fall, in every later one.
-    const Network network = radiating_node_without_capacity();
+    // With the network's constant doubled and every GR halved, the same
+    // balance and the same iterates.
+    const double factor = GENERATE(1.0, 2.0);
+    INFO("sigma / STF_BOLTZ = " << factor);
+    Network network = radiating_node_without_capacity();
+    for (auto& coupling : network.couplings) {
+        if (coupling.radiative) {
+            coupling.value /= factor;
+        }
+    }
     const Trace trace =
-        run(network, transient_settings(network, IterationMethod::ESATAN));
+        run(network, transient_settings(network, IterationMethod::ESATAN),
+            [factor](ThermalMathematicalModel& model) {
+                model.set_stefan_boltzmann(factor * pycanha::STF_BOLTZ);
+            });
     REQUIRE(trace.report.status == SolveStatus::CONVERGED);
     constexpr double rounding_heat = 1e-12;      // [W]
     constexpr double extrapolated_heat = 1e-11;  // [W]
@@ -412,6 +429,40 @@ TEST_CASE("ESATAN's iteration converges to the Crank-Nicolson step",
     const Trace reference = run(network, direct);
     REQUIRE(esatan.ends.size() == reference.ends.size());
     REQUIRE(largest_end_difference(esatan, reference) < 1e-9);
+}
+
+TEST_CASE(
+    "ESATAN's iteration takes one-way couplings and the network's "
+    "Stefan-Boltzmann constant",
+    "[solver][transient][esatan][one_way]") {
+    // Two capacitive nodes fed by a flow from the sink, which then runs from
+    // node 1 to node 2; and a radiating node with twice the default constant
+    // and a flow from its boundary node.
+    const std::string name =
+        GENERATE(as<std::string>{}, "two capacitive nodes", "radiating node");
+    INFO(name);
+    const Network network = network_named(name);
+    const auto adjust = [&name](ThermalMathematicalModel& model) {
+        if (name == "two capacitive nodes") {
+            model.add_one_way_coupling(9, 1, 0.5);
+            model.add_one_way_coupling(1, 2, 0.5);
+        } else {
+            model.set_stefan_boltzmann(2.0 * pycanha::STF_BOLTZ);
+            model.add_one_way_coupling(2, 1, 0.05);
+        }
+    };
+    const Trace esatan = run(
+        network, transient_settings(network, IterationMethod::ESATAN), adjust);
+    Settings direct = transient_settings(network, IterationMethod::DIRECT);
+    direct.tolerance = 1e-12;
+    direct.capacity_delta = 0.0;
+    const Trace reference = run(network, direct, adjust);
+    REQUIRE(esatan.report.status == SolveStatus::CONVERGED);
+    REQUIRE(esatan.ends.size() == reference.ends.size());
+    REQUIRE(largest_end_difference(esatan, reference) < 1e-9);
+    // The check can fail: the same model without the changes ends elsewhere.
+    const Trace unchanged = run(network, direct);
+    REQUIRE(largest_end_difference(unchanged, reference) > 1e-3);
 }
 
 TEST_CASE("An iteration of ESATAN's starts from what the callback leaves",
