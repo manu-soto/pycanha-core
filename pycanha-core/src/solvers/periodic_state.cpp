@@ -105,6 +105,11 @@ class AndersonMixer {
     std::deque<Eigen::VectorXd> _residuals;
 };
 
+constexpr bool newton(PeriodicMethod method) noexcept {
+    return method == PeriodicMethod::NEWTON_PICARD ||
+           method == PeriodicMethod::NEWTON_PICARD_ANDERSON;
+}
+
 double largest_magnitude(const Eigen::VectorXd& values) {
     return values.size() > 0 ? values.cwiseAbs().maxCoeff() : 0.0;
 }
@@ -158,10 +163,10 @@ class Accelerator {
             if (plain) {
                 next = end;
             }
-        } else if (_settings.method == PeriodicMethod::NEWTON_PICARD &&
-                   !plain && correction != nullptr) {
+        } else if (newton(_settings.method) && !plain &&
+                   correction != nullptr) {
             next = end + *correction;
-            if (_settings.anderson_depth > 0) {
+            if (_settings.method == PeriodicMethod::NEWTON_PICARD_ANDERSON) {
                 next = _mixer.step(start, next);
             }
         }
@@ -221,12 +226,8 @@ void validate(const PeriodicSettings& settings) {
     if (!(settings.tolerance > 0.0)) {
         throw std::invalid_argument("tolerance must be positive");
     }
-    if (settings.anderson_depth < 0) {
-        throw std::invalid_argument("anderson_depth must not be negative");
-    }
-    if (settings.method == PeriodicMethod::ANDERSON &&
-        settings.anderson_depth < 1) {
-        throw std::invalid_argument("ANDERSON needs anderson_depth >= 1");
+    if (settings.anderson_depth < 1) {
+        throw std::invalid_argument("anderson_depth must be at least 1");
     }
     if (settings.plain_periods < 0) {
         throw std::invalid_argument("plain_periods must not be negative");
@@ -256,6 +257,8 @@ std::string_view to_string(PeriodicMethod method) noexcept {
             return "ANDERSON";
         case PeriodicMethod::NEWTON_PICARD:
             return "NEWTON_PICARD";
+        case PeriodicMethod::NEWTON_PICARD_ANDERSON:
+            return "NEWTON_PICARD_ANDERSON";
     }
     return "UNKNOWN";
 }
@@ -610,6 +613,13 @@ void PeriodicState::solve() {
     const auto start = Clock::now();
     const PeriodicSettings options = _periodic;
     validate(options);
+    const double span = _resolved.end_time - _resolved.start_time;
+    if (std::abs((num_time_steps * _resolved.time_step) - span) > eps_time) {
+        throw std::invalid_argument(std::format(
+            "{}: the period, end_time - start_time = {} s, is not a whole "
+            "number of time steps of {} s: the last step would end past it",
+            name(), span, _resolved.time_step));
+    }
     _operator_failed_warned = false;
     _periodic_report = PeriodicReport{};
     _periodic_report.method = options.method;
