@@ -358,8 +358,8 @@ void Solver::callback_transient_after_timestep() {
 }
 
 std::string Solver::following_formulas() const {
-    static constexpr std::array<EntityType, 3> followed{
-        EntityType::gl, EntityType::gr, EntityType::c};
+    static constexpr std::array<EntityType, 4> followed{
+        EntityType::gl, EntityType::gr, EntityType::gf, EntityType::c};
     const auto [count, example] =
         tmm.formulas().temperature_formulas_on(followed);
     if (count == 0U || !example.has_value()) {
