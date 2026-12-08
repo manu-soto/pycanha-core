@@ -24,6 +24,9 @@ namespace {
 // The sum of a band's properties may exceed 1 by this much, as the scene
 // allows for its single-precision rows.
 constexpr double property_sum_slack = 1e-9;
+// The same for a single-precision row of a material table, as the scene's
+// own check of its rows allows.
+constexpr double row_sum_slack = 1e-6;
 // The row of a face without a material; never read by the kernels, valid
 // for the scene's checks.
 constexpr std::array<float, 6> black_row{1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
@@ -137,6 +140,20 @@ std::array<double, 3> band_row(const MaterialTable& materials,
         static_cast<double>(materials.properties(row, columns.transmissivity))};
 }
 
+// The scene's own check of a row: an absorptance in [0, 1] that adds up to
+// at most 1 with the band's specular reflectance and transmissivity.
+void check_band_row(Eigen::Index face, std::string_view which,
+                    double absorptance, double others) {
+    const bool in_range = absorptance >= 0.0 && absorptance <= 1.0;
+    if (!in_range || absorptance + others > 1.0 + row_sum_slack) {
+        throw std::invalid_argument(std::format(
+            "rescale_absorption: face {} has absorptance {} ({}), which must "
+            "be in [0, 1] and add up to at most 1 with the band's specular "
+            "reflectance and transmissivity ({})",
+            face, absorptance, which, others));
+    }
+}
+
 }  // namespace
 
 void check_optical_tables(const MaterialTable& materials,
@@ -223,6 +240,8 @@ RescaledAbsorption rescale_absorption(std::span<const double> absorbed,
         }
         const auto [a0, s0, t0] = band_row(traced, face, columns);
         const auto [a1, s1, t1] = band_row(current, face, columns);
+        check_band_row(face, "trace", a0, s0 + t0);
+        check_band_row(face, "now", a1, s1 + t1);
         if (s1 != s0 || t1 != t0) {
             throw std::invalid_argument(std::format(
                 "rescale_absorption: face {} has specular reflectance {} and "

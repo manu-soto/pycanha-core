@@ -49,10 +49,14 @@ The bound is what a caller compares with its tolerance to decide when to trace a
 
 ## At solve time
 
-Loads written as formulas follow the temperatures during a solve. With `I = P / a_ref` the power arriving at a node's tabled faces and `P_0` its whole traced load:
+Loads written as formulas follow the temperatures during a solve. With `P_0` a node's whole traced load and `I = P / a_ref` the power arriving at its tabled faces, which absorbed `P` in the trace at `a_ref`:
 
 ```cpp
-tmm->formulas().add_formula("QS12", "2.5 + 1.2 * (alpha_paint(T12) / 0.3 - 1)");
+tmm->formulas().add_formula("QS12", "2.5 + 4.0 * (alpha_paint(T12) - 0.3)");
 ```
 
-`P_0 = 2.5` W, of which `1.2` W was absorbed by faces painted with `alpha_paint` (traced at 0.3). The same form, with tables against time instead of numbers, carries the loads of an orbit. Writing the factor as `a(T) / a_ref - 1` keeps the load bit-identical to the traced one when the table gives `a_ref`.
+`P_0 = 2.5` W, of which `1.2` W was absorbed by faces painted with `alpha_paint` traced at 0.3, so `I = 4.0` W. The same form, with tables against time instead of numbers, carries the loads of an orbit. Write the factor as the difference `a(T) - a_ref`: it is exactly zero when the table gives `a_ref`, so the load stays bit-identical to the traced one. The ratio `a(T) / a_ref - 1` is not exactly zero for every `a_ref` (a compiled division may multiply by the reciprocal).
+
+## Tracing again
+
+`update_materials` keeps a scene's face mapping, so a scene that is to take the properties at other temperatures must be built from per-face rows: build it from `materials_at_temperatures(table, ...)` (NaN temperatures give the numbers) and update it with later results of the same function.
