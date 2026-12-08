@@ -344,6 +344,12 @@ class Solver {
     /// fixed_couplings = true cannot follow.
     void refuse_following_formulas() const;
 
+    /// Logs a WARN when the factorizations will run on more threads than
+    /// the logical CPUs other processes leave free (see
+    /// pycanha::other_busy_cpus(); the first check of a process waits 0.1 s
+    /// to measure). Nothing for one thread.
+    void warn_if_cpus_busy(int threads) const;
+
   private:
     void prepare_formulas_for_execution();
     /// Warns, by name, about the targets of generated formulas set by hand

@@ -119,6 +119,9 @@ class LinearizedNetwork {
 
     /// Threads and verbosity, which may change between runs.
     virtual void apply_live_settings(const ResolvedSettings& settings) = 0;
+    /// The threads of its factorizations and solves, once analyze() and
+    /// apply_live_settings() ran (1 for a single-threaded library).
+    [[nodiscard]] virtual int threads() const noexcept { return 1; }
 
     /// The last failure was a singular matrix (a zero or tiny pivot).
     [[nodiscard]] virtual bool zero_pivot() const noexcept = 0;
