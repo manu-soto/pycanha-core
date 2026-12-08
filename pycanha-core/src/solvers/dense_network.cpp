@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "dense_assembly.hpp"
+#include "factorizer.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
@@ -69,6 +70,8 @@ class DenseFactors {
     virtual void solve(ConstVectorRef b, VectorRef x) const = 0;
     virtual void solve(const DenseMatrix& b, DenseMatrix& x) const = 0;
     virtual void set_threads([[maybe_unused]] int threads) noexcept {}
+    // Whether its calls run on the threads of set_threads().
+    [[nodiscard]] virtual bool multithreaded() const noexcept { return false; }
     [[nodiscard]] virtual std::int64_t bytes(Index size) const noexcept = 0;
     // "LAPACK dgetrf"
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
@@ -153,6 +156,9 @@ class LapackFactors : public DenseFactors {
 
     DenseMatrix _factors;
     int _threads = 0;
+
+  public:
+    [[nodiscard]] bool multithreaded() const noexcept override { return true; }
 };
 
 class LapackLu final : public LapackFactors {
@@ -474,8 +480,14 @@ class DenseNetwork final : public LinearizedNetwork {
     void discard_factors() noexcept override { _has_factors = false; }
 
     void apply_live_settings(const ResolvedSettings& settings) override {
-        _threads = settings.threads;
-        _factors->set_threads(settings.threads);
+        // A factor of n^2 entries.
+        const auto size = static_cast<double>(_size);
+        _threads = factor_threads(settings.threads, size * size);
+        _factors->set_threads(_threads);
+    }
+
+    [[nodiscard]] int threads() const noexcept override {
+        return _factors->multithreaded() ? _threads : 1;
     }
 
     // The only failure is a singular matrix.

@@ -20,6 +20,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/utils/threads.hpp"
 
 #if PYCANHA_USE_MKL
 #include "pardiso.hpp"
@@ -319,6 +320,16 @@ std::string describe_factorization(const ResolvedSettings& settings,
 std::string describe(const ResolvedSettings& settings, bool symmetric) {
     return describe_factorization(settings, symmetric) +
            (settings.fixed_couplings ? ", fixed couplings" : "");
+}
+
+int factor_threads(int requested, double entries) noexcept {
+    if (requested > 0) {
+        return requested;
+    }
+    if (entries >= 0.0 && entries < one_thread_factor_entries) {
+        return 1;
+    }
+    return pycanha::solver_threads();
 }
 
 int pardiso_matrix_type(bool symmetric) noexcept { return symmetric ? 2 : 1; }

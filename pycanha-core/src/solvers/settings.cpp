@@ -479,8 +479,9 @@ std::string threads_reason(const Settings& settings,
                            const ResolvedSettings& /*resolved*/,
                            const ResolveContext& /*context*/) {
     return settings.threads.value_or(0) == 0
-               ? "0: the global setting, pycanha::solver_threads() (by "
-                 "default MKL_NUM_THREADS or the physical cores)"
+               ? "0: one thread for factors below a million entries, "
+                 "otherwise the global setting, pycanha::solver_threads() "
+                 "(by default MKL_NUM_THREADS or the physical cores)"
                : std::string{};
 }
 
@@ -841,14 +842,21 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .solver_types = all_types},
         &solves_directly, only_direct),
     field<Path<&S::threads>, Path<&R::threads>, &constant<default_threads>,
-          &non_negative_count>({.name = "threads",
-                                .group = "",
-                                .doc = "Threads of the PARDISO and LAPACK "
-                                       "calls; 0 uses the global setting, "
-                                       "pycanha::solver_threads().",
-                                .mutability = Mutability::LIVE,
-                                .solver_types = all_types},
-                               &uses_mkl, only_mkl, &threads_reason),
+          &non_negative_count>(
+        {.name = "threads",
+         .group = "",
+         .doc = "Threads of the PARDISO and LAPACK calls. 0: one thread when "
+                "the factors hold fewer than a million entries (PARDISO's "
+                "count at the analysis, n^2 for LAPACK), where more threads "
+                "cost more than they save; the global setting, "
+                "pycanha::solver_threads(), otherwise. With more than one "
+                "thread they sleep as soon as a parallel region ends, so "
+                "that they do not take the CPUs of other processes, and "
+                "initialize() logs a warning when other processes leave "
+                "fewer CPUs free.",
+         .mutability = Mutability::LIVE,
+         .solver_types = all_types},
+        &uses_mkl, only_mkl, &threads_reason),
     field<Path<&S::start_time>, Path<&R::start_time>, &constant<default_time>,
           &finite>({.name = "start_time",
                     .group = "",
