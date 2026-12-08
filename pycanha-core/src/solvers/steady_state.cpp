@@ -188,6 +188,13 @@ ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
              ++dependency) {
             const auto found = columns.find(dependencies[dependency]);
             if (found != columns.end()) {
+                if (formula->entity().type() == EntityType::gf) {
+                    throw std::invalid_argument(
+                        "Derivative parameter '" + dependencies[dependency] +
+                        "' is read by the formula of " +
+                        formula->entity().string_representation() +
+                        ": a one-way coupling has no derivatives here");
+                }
                 add_change(formula->entity(), found->second,
                            derivatives->at(dependency), model.nodes(), nd,
                            changes);
@@ -471,12 +478,19 @@ void SteadyState::factorize_tangent() {
         return;
     }
     PYCANHA_PROFILE_SCOPE("Steady state tangent");
+    if (const std::string found = following_formulas(); !found.empty()) {
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "{}: {}; the tangent of jacobian() and "
+                           "linear_response() leaves out how they change "
+                           "with the temperatures",
+                           name(), found);
+    }
     // The last iteration linearized the network at the temperatures before
     // its change: linearize again at the converged ones, which gives the
     // exact tangent A = -dR/dT, and factorize it (no iteration on older
     // factors).
     if (_radiation) {
-        _t_cubed_domain = (4.0 * STF_BOLTZ) * Td.array().cube();
+        _t_cubed_domain = (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
     }
     _network->linearize(_t_cubed_domain, Td, VectorXd{},
                         _radiation_linear_term);
@@ -498,9 +512,10 @@ Eigen::MatrixXd SteadyState::jacobian() {
     ParameterChanges changes = collect_parameter_changes(tmm, nd, nb);
     const auto count = to_idx(changes.names.size());
 
-    const VectorXd t4_domain = STF_BOLTZ * Td.array().square().square();
-    const VectorXd t4_boundary = STF_BOLTZ * Tb.array().square().square();
-    const VectorXd t3_boundary = (4.0 * STF_BOLTZ) * Tb.array().cube();
+    const double sigma = tnw.stefan_boltzmann();
+    const VectorXd t4_domain = sigma * Td.array().square().square();
+    const VectorXd t4_boundary = sigma * Tb.array().square().square();
+    const VectorXd t3_boundary = (4.0 * sigma) * Tb.array().cube();
 
     // dR/dp: the couplings' change with x = T (conductive) or sigma T^4
     // (radiative), the heat loads, and (GL_ib + 4 sigma GR_ib T_b^3) dT_b for

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "pycanha-core/config.hpp"
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
@@ -404,4 +405,40 @@ TEST_CASE("SteadyState jacobian and linear response take zero columns",
         REQUIRE((response.col(1) - jacobian.col(3)).cwiseAbs().maxCoeff() <
                 1e-9 * jacobian.col(3).cwiseAbs().maxCoeff());
     }
+}
+
+TEST_CASE(
+    "SteadyState jacobian follows the network's Stefan-Boltzmann "
+    "constant",
+    "[solver][steady][jacobian][stefan_boltzmann]") {
+    // The same check as with the default constant: a tangent or a radiative
+    // change taken with another constant than the solves' would miss the
+    // central differences by far more than their truncation.
+    const auto model = make_parametric_radiative_model();
+    model->set_stefan_boltzmann(2.0 * pycanha::STF_BOLTZ);
+    const Eigen::MatrixXd reference = central_differences(model);
+
+    SteadyState solver(model);
+    configure(solver, {});
+    solver.initialize();
+    solve(solver, model, 250.0);
+    const Eigen::MatrixXd jacobian = solver.jacobian();
+    CAPTURE(jacobian, reference);
+    REQUIRE(max_relative_difference(jacobian, reference) < 1e-6);
+}
+
+TEST_CASE(
+    "SteadyState jacobian refuses a one-way coupling of a derivative "
+    "parameter",
+    "[solver][steady][jacobian][one_way]") {
+    const auto model = models::make_small_radiative_model();
+    model->add_one_way_coupling(10, 15, 0.1);
+    model->parameters().add_parameter("flow", 0.1);
+    model->formulas().add_formula("GF(10,15)", "flow");
+    model->formulas().parameters_with_derivatives().add_parameter("flow");
+    SteadyState solver(model);
+    configure(solver, {});
+    solver.initialize();
+    solve(solver, model, 250.0);
+    REQUIRE_THROWS_AS(solver.jacobian(), std::invalid_argument);
 }
