@@ -137,12 +137,14 @@ enum class IterationMethod : std::uint8_t {
     /// temperatures; then each node without capacity in balance with them.
     /// Each iteration is then a Gauss-Seidel sweep (the nodes with capacity
     /// in ascending node number, then those without) of
-    /// C/dt (T - T^n) = (f^n + f)/2, a node without capacity in balance,
-    /// with the radiation of each node linearised at its current temperature
-    /// against the cube it stored at its last update. The fourth sweep is
-    /// extrapolated node by node with Aitken's formula from the last three
-    /// iterates, without updating the cubes. The step ends after the first
-    /// sweep that changes no temperature by tolerance or more.
+    /// C/dt (T - T^n) = (f^n + f)/2, with the radiation of each node
+    /// linearised at its current temperature against the cube it stored at
+    /// its last update; a node without capacity is in balance, its radiation
+    /// included exactly. The fourth sweep is extrapolated with Aitken's
+    /// formula from the last three iterates, node by node where the ratio of
+    /// its changes has settled, without updating the cubes. The step ends
+    /// after the first sweep that changes no temperature by tolerance or
+    /// more.
     ESATAN,
 };
 

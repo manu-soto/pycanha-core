@@ -214,6 +214,40 @@ Network network_named(const std::string& name) {
     return pycanha::esatan_reference::radiation_and_node_without_capacity();
 }
 
+// Node 1 with capacity, node 2 without, both radiating to a cold boundary
+// and conducting to each other; a large first step.
+constexpr double sink = 173.15;
+constexpr double contact = 1.0;
+constexpr double emission = 0.5e-7 / pycanha::STF_BOLTZ;
+
+Network radiating_node_without_capacity() {
+    return {.nodes = {{.number = 1, .t = 373.15, .c = 100.0},
+                      {.number = 2, .t = 323.15},
+                      {.number = 9, .t = sink, .boundary = true}},
+            .couplings = {{.node_1 = 1, .node_2 = 2, .value = contact},
+                          {.node_1 = 2,
+                           .node_2 = 9,
+                           .value = emission,
+                           .radiative = true},
+                          {.node_1 = 1,
+                           .node_2 = 9,
+                           .value = 0.2e-7 / pycanha::STF_BOLTZ,
+                           .radiative = true}},
+            .time_step = 100.0,
+            .end_time = 500.0,
+            .tolerance = 1e-9,
+            .iterates = {}};
+}
+
+// The heat that node 2 of radiating_node_without_capacity() gains [W].
+double net_heat_of_node_2(const Iterate& row) {
+    const double t1 = row.t[0];
+    const double t2 = row.t[1];
+    return (contact * (t1 - t2)) +
+           (pycanha::STF_BOLTZ * emission *
+            ((sink * sink * sink * sink) - (t2 * t2 * t2 * t2)));
+}
+
 }  // namespace
 
 TEST_CASE("ESATAN's iteration reproduces the reference iterates",
@@ -231,6 +265,44 @@ TEST_CASE("ESATAN's iteration reproduces the reference iterates",
     const std::size_t row = first_difference(trace.iterates, network.iterates);
     CAPTURE(row);
     REQUIRE(row == network.iterates.size());
+}
+
+TEST_CASE("A node without capacity that radiates is balanced exactly",
+          "[solver][transient][esatan]") {
+    // Its radiation is not linearised: in the forward step and after every
+    // sweep it gains no heat, to rounding. The only exception is the fourth
+    // sweep's extrapolation, node by node, which applies once the ratio of
+    // the changes has settled: not in the first, large step here, in every
+    // later one.
+    // With the network's constant doubled and every GR halved, the same
+    // balance and the same iterates.
+    const double factor = GENERATE(1.0, 2.0);
+    INFO("sigma / STF_BOLTZ = " << factor);
+    Network network = radiating_node_without_capacity();
+    for (auto& coupling : network.couplings) {
+        if (coupling.radiative) {
+            coupling.value /= factor;
+        }
+    }
+    const Trace trace =
+        run(network, transient_settings(network, IterationMethod::ESATAN),
+            [factor](ThermalMathematicalModel& model) {
+                model.set_stefan_boltzmann(factor * pycanha::STF_BOLTZ);
+            });
+    REQUIRE(trace.report.status == SolveStatus::CONVERGED);
+    constexpr double rounding_heat = 1e-12;      // [W]
+    constexpr double extrapolated_heat = 1e-11;  // [W]
+    std::vector<std::string> wrong;
+    for (const Iterate& row : trace.iterates) {
+        const bool extrapolated = row.k == 5 && row.step > 1;
+        const double heat = std::abs(net_heat_of_node_2(row));
+        if (extrapolated ? heat <= extrapolated_heat : heat > rounding_heat) {
+            wrong.push_back(std::to_string(row.step) + "/" +
+                            std::to_string(row.k));
+        }
+    }
+    CAPTURE(wrong);
+    REQUIRE(wrong.empty());
 }
 
 TEST_CASE("The callbacks of ESATAN's iteration see the iteration count",
