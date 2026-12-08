@@ -289,6 +289,9 @@ void CrankNicolson::initialize() {
         if (const auto hint = _network->hint(_resolved)) {
             warn(*hint);
         }
+        // A solver that builds no network (an iteration without a matrix)
+        // has no factorization threads to check.
+        warn_if_cpus_busy(_network->threads());
     }
     warn_about_formulas();
     create_output_model();

@@ -98,7 +98,10 @@ void PardisoSolver::run_phase(MKL_INT phase, const SparseMatrix& matrix,
         phase == phase_analysis || matrix.nonZeros() == _analyzed_non_zeros,
         "The matrix pattern changed after analyze_pattern()");
 
-    const ThreadScope thread_scope(_threads);
+    // The analysis tells the size of the factors, which sets the threads of
+    // the later phases.
+    const ThreadScope thread_scope(phase == phase_analysis ? _threads
+                                                           : threads());
     auto mtype = static_cast<MKL_INT>(_type);
     _last_phase = phase;
     pardiso(static_cast<void*>(_pt.data()), &one, &one, &mtype, &phase, &_size,
@@ -111,8 +114,16 @@ void PardisoSolver::analyze_pattern(const SparseMatrix& matrix) {
     _size = static_cast<MKL_INT>(matrix.rows());
     _perm.assign(to_sizet(matrix.rows()), 0);
     _analyzed_non_zeros = matrix.nonZeros();
+    _factor_entries = -1.0;
+    // PARDISO reports the factor's non-zeros in iparm[17] only when it is
+    // negative on entry, and the report overwrites it: ask again at every
+    // analysis.
+    _iparm.at(iparm_factor_nnz) = report_on;
     run_phase(phase_analysis, matrix, one, nullptr, nullptr);
     _analyzed = _error == 0;
+    if (_analyzed) {
+        _factor_entries = static_cast<double>(_iparm[iparm_factor_nnz]);
+    }
 }
 
 void PardisoSolver::factorize(const SparseMatrix& matrix) {
@@ -157,6 +168,7 @@ void PardisoSolver::release() noexcept {
             &release_error);
     _analyzed = false;
     _analyzed_non_zeros = 0;
+    _factor_entries = -1.0;
     _last_phase = 0;
     _has_factors = false;
     _recomputed = true;

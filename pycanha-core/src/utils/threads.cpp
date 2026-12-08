@@ -1,8 +1,13 @@
 #include "pycanha-core/utils/threads.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <exception>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -17,17 +22,21 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <cstdint>
 #endif
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 
-#include <cstddef>
+#include <cstdlib>
 #endif
 
 #ifdef __linux__
 #include <sched.h>
+#include <unistd.h>
 
+#include <ctime>
 #include <fstream>
 #include <set>
 #endif
@@ -54,11 +63,89 @@ void store_threads(std::atomic<int>& chosen, int threads) {
     chosen.store(threads, std::memory_order_relaxed);
 }
 
-// The default application threads, and the fallback when the system does not
-// tell the physical cores.
-[[nodiscard]] int logical_cpus() noexcept {
-    return std::max(static_cast<int>(std::thread::hardware_concurrency()), 1);
+#if defined(_WIN32) || defined(__linux__)
+// CPU seconds of every logical CPU outside its idle time, of this process, and
+// the time of the reading.
+struct CpuTimes {
+    double busy = 0.0;
+    double own = 0.0;
+    double wall = 0.0;
+};
+
+[[nodiscard]] double steady_seconds() {
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
+#endif
+
+#ifdef _WIN32
+[[nodiscard]] double filetime_seconds(const FILETIME& time) {
+    constexpr double tick = 1e-7;  // 100 ns
+    constexpr unsigned shift = 32;
+    return tick *
+           static_cast<double>(
+               (static_cast<std::uint64_t>(time.dwHighDateTime) << shift) |
+               time.dwLowDateTime);
+}
+
+[[nodiscard]] std::optional<CpuTimes> read_cpu_times() {
+    FILETIME idle{};
+    FILETIME kernel{};
+    FILETIME user{};
+    FILETIME created{};
+    FILETIME exited{};
+    FILETIME own_kernel{};
+    FILETIME own_user{};
+    if (GetSystemTimes(&idle, &kernel, &user) == FALSE ||
+        GetProcessTimes(GetCurrentProcess(), &created, &exited, &own_kernel,
+                        &own_user) == FALSE) {
+        return std::nullopt;
+    }
+    // The kernel time of the system includes its idle time.
+    return CpuTimes{
+        .busy = filetime_seconds(kernel) + filetime_seconds(user) -
+                filetime_seconds(idle),
+        .own = filetime_seconds(own_kernel) + filetime_seconds(own_user),
+        .wall = steady_seconds()};
+}
+#endif
+
+#ifdef __linux__
+[[nodiscard]] std::optional<CpuTimes> read_cpu_times() {
+    // First line of /proc/stat: cpu user nice system idle iowait irq softirq
+    // steal ..., in clock ticks over every logical CPU.
+    std::ifstream stat("/proc/stat");
+    std::string label;
+    std::array<double, 8> ticks{};
+    if (!(stat >> label) || label != "cpu") {
+        return std::nullopt;
+    }
+    for (double& value : ticks) {
+        if (!(stat >> value)) {
+            return std::nullopt;
+        }
+    }
+    constexpr std::size_t idle = 3;
+    constexpr std::size_t iowait = 4;
+    double busy = 0.0;
+    for (std::size_t field = 0; field < ticks.size(); ++field) {
+        if (field != idle && field != iowait) {
+            busy += ticks.at(field);
+        }
+    }
+    const auto per_second = sysconf(_SC_CLK_TCK);
+    // The user and system time of every thread of the process.
+    const std::clock_t own = std::clock();
+    if (per_second <= 0 || own == static_cast<std::clock_t>(-1)) {
+        return std::nullopt;
+    }
+    return CpuTimes{
+        .busy = busy / static_cast<double>(per_second),
+        .own = static_cast<double>(own) / static_cast<double>(CLOCKS_PER_SEC),
+        .wall = steady_seconds()};
+}
+#endif
 
 #ifdef _WIN32
 // The physical cores with at least one logical CPU in the process's affinity
@@ -148,6 +235,47 @@ void store_threads(std::atomic<int>& chosen, int threads) {
 #endif
 
 }  // namespace
+
+int logical_cpus() noexcept {
+    return std::max(static_cast<int>(std::thread::hardware_concurrency()), 1);
+}
+
+std::optional<double> other_busy_cpus() {
+#if defined(_WIN32) || defined(__linux__)
+    static std::mutex mutex;
+    static std::optional<CpuTimes> last;
+    const std::scoped_lock lock(mutex);
+    constexpr double shortest = 0.1;  // [s]
+    std::optional<CpuTimes> now = read_cpu_times();
+    if (!now.has_value()) {
+        return std::nullopt;
+    }
+    if (!last.has_value()) {
+        last = now;
+    }
+    if (const double waited = now->wall - last->wall; waited < shortest) {
+        std::this_thread::sleep_for(
+            std::chrono::duration<double>(shortest - waited));
+        now = read_cpu_times();
+        if (!now.has_value()) {
+            return std::nullopt;
+        }
+    }
+    const double wall = now->wall - last->wall;
+    const double other =
+        ((now->busy - last->busy) - (now->own - last->own)) / wall;
+    last = now;
+    return std::max(other, 0.0);
+#elifdef __APPLE__
+    std::array<double, 1> load{};
+    if (getloadavg(load.data(), 1) != 1) {
+        return std::nullopt;
+    }
+    return load[0];
+#else
+    return std::nullopt;
+#endif
+}
 
 int physical_cores() noexcept {
     static const int cores = [] {
