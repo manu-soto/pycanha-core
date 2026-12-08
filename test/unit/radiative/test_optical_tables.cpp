@@ -342,6 +342,29 @@ TEST_CASE("optical tables: rescaled absorption and its bound",
             std::invalid_argument);
         REQUIRE_NOTHROW(
             rad::rescale_absorption(absorbed, traced, rows, rad::Band::IR));
+        // Absorptances the scene would refuse: above 1, or above 1 with the
+        // floor's specular share of 0.6.
+        for (const float value : {1.2F, -0.1F}) {
+            rows = traced;
+            rows.properties(4, 3) = value;
+            REQUIRE_THROWS_AS(rad::rescale_absorption(absorbed, traced, rows,
+                                                      rad::Band::Solar),
+                              std::invalid_argument);
+            // The same row refused in the table of the trace.
+            const rad::MaterialTable& invalid = rows;
+            const rad::MaterialTable& valid = traced;
+            REQUIRE_THROWS_AS(rad::rescale_absorption(absorbed, invalid, valid,
+                                                      rad::Band::Solar),
+                              std::invalid_argument);
+        }
+        rows = traced;
+        rows.properties(0, 3) = 0.5F;
+        REQUIRE_THROWS_AS(
+            rad::rescale_absorption(absorbed, traced, rows, rad::Band::Solar),
+            std::invalid_argument);
+        rows.properties(0, 3) = 0.4F;
+        REQUIRE_NOTHROW(
+            rad::rescale_absorption(absorbed, traced, rows, rad::Band::Solar));
         REQUIRE_THROWS_AS(
             rad::rescale_absorption(std::vector<double>(9, 0.0), traced, traced,
                                     rad::Band::Solar),

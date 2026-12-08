@@ -78,8 +78,10 @@ struct RescaledAbsorption {
  *
  * Throws std::invalid_argument when the sizes differ from the number of
  * faces, when a face's specular reflectance or transmissivity differs
- * between the two tables, or when `absorbed` is not finite. A face without
- * a material counts as black in both.
+ * between the two tables, when an absorptance of either table leaves
+ * [0, 1] or adds up to more than 1 with the band's specular reflectance and
+ * transmissivity, or when `absorbed` is not finite. A face without a
+ * material counts as black in both.
  */
 [[nodiscard]] RescaledAbsorption rescale_absorption(
     std::span<const double> absorbed, const MaterialTable& traced,
