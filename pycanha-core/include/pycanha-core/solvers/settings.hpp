@@ -140,9 +140,9 @@ enum class IterationMethod : std::uint8_t {
     /// (T - T^n)/dt = (f^n/C^n + f/C)/2, with the radiation of each node
     /// linearised at its current temperature against the cube it stored at
     /// its last update; a node without capacity is in balance, its radiation
-    /// included exactly. The fourth sweep is extrapolated with Aitken's
-    /// formula from the last three iterates, node by node where they rise by
-    /// shrinking steps, without updating the cubes. The step ends
+    /// included exactly. Every fourth sweep is extrapolated with Aitken's
+    /// formula from the last three iterates, node by node where they rise
+    /// (its factor at most 11), without updating the cubes. The step ends
     /// after the first sweep that changes no temperature by tolerance or
     /// more.
     ESATAN,

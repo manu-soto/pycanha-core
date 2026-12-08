@@ -304,7 +304,7 @@ TEST_CASE("A node without capacity that radiates is balanced exactly",
     REQUIRE(wrong.empty());
 }
 
-TEST_CASE("The fourth sweep is extrapolated for rising iterates only",
+TEST_CASE("The extrapolation applies to rising iterates only",
           "[solver][transient][esatan]") {
     // two_capacitive_nodes() and its mirror about the sink, whose iterates
     // fall by the same steps. A plain sweep shrinks the change by the ratio
@@ -329,6 +329,72 @@ TEST_CASE("The fourth sweep is extrapolated for rising iterates only",
     const double extrapolated = fifth_ratio(rising);
     REQUIRE(plain < 0.5);
     REQUIRE(std::abs(extrapolated - (plain / (1.0 - plain))) < 1e-6);
+}
+
+TEST_CASE("The extrapolation of a growing rising change is capped",
+          "[solver][transient][esatan]") {
+    // A chain loaded at its far end: node 1 starts to move at the third
+    // sweep and its fourth change is larger than the third (d1/d0 > 1).
+    // Aitken's factor 1/(1 - d1/d0) would then be negative and send it back;
+    // capped at 11, the fifth iterate moves forward by 11 d1 > 11 d0.
+    Network chain{.nodes = {{.number = 1, .t = 273.15, .c = 100.0},
+                            {.number = 2, .t = 273.15, .c = 100.0},
+                            {.number = 3, .t = 273.15, .c = 100.0},
+                            {.number = 4, .t = 273.15, .c = 100.0, .q = 5.0},
+                            {.number = 9, .t = 273.15, .boundary = true}},
+                  .couplings = {{.node_1 = 1, .node_2 = 2, .value = 3.4},
+                                {.node_1 = 2, .node_2 = 3, .value = 3.4},
+                                {.node_1 = 3, .node_2 = 4, .value = 3.4},
+                                {.node_1 = 1, .node_2 = 9, .value = 0.1}},
+                  .time_step = 100.0,
+                  .end_time = 100.0,
+                  .tolerance = 1e-9,
+                  .iterates = {}};
+    const Trace trace =
+        run(chain, transient_settings(chain, IterationMethod::ESATAN));
+    REQUIRE(trace.report.status == SolveStatus::CONVERGED);
+    // Node 1 in the first step: x3, x4, x5.
+    const double x3 = trace.iterates[2].t[0];
+    const double x4 = trace.iterates[3].t[0];
+    const double x5 = trace.iterates[4].t[0];
+    REQUIRE(x4 > x3);
+    REQUIRE((x5 - x4) / (x4 - x3) > 11.0);
+}
+
+TEST_CASE("Every fourth sweep is extrapolated", "[solver][transient][esatan]") {
+    // A slowly converging network whose first two nodes keep rising: their
+    // change shrinks by l ~ 0.95 a sweep, except at sweeps 4, 8, 12, ...,
+    // whose extrapolation (capped at 11) makes it grow.
+    Network slow{.nodes = {{.number = 1, .t = 253.15, .c = 10.0},
+                           {.number = 2, .t = 273.15, .c = 50.0},
+                           {.number = 3, .t = 253.15, .c = 10.0},
+                           {.number = 4, .t = 273.15, .c = 10.0, .q = 5.0},
+                           {.number = 9, .t = 273.15, .boundary = true}},
+                 .couplings = {{.node_1 = 1, .node_2 = 2, .value = 3.4},
+                               {.node_1 = 2, .node_2 = 3, .value = 20.0},
+                               {.node_1 = 3, .node_2 = 4, .value = 6.8},
+                               {.node_1 = 1, .node_2 = 9, .value = 0.1}},
+                 .time_step = 100.0,
+                 .end_time = 100.0,
+                 .tolerance = 1e-9,
+                 .iterates = {}};
+    const Trace trace =
+        run(slow, transient_settings(slow, IterationMethod::ESATAN));
+    REQUIRE(trace.report.status == SolveStatus::CONVERGED);
+    REQUIRE(trace.iterates.size() > 14);
+    // Node 1: the change of sweep k over that of sweep k - 1.
+    const auto ratio = [&trace](int k) {
+        const auto x = [&trace](int j) {
+            return trace.iterates[static_cast<std::size_t>(j - 1)].t[0];
+        };
+        return (x(k + 1) - x(k)) / (x(k) - x(k - 1));
+    };
+    const std::vector<double> plain{ratio(6), ratio(7), ratio(10), ratio(11)};
+    CAPTURE(plain);
+    REQUIRE(std::ranges::all_of(plain,
+                                [](double r) { return r > 0.5 && r < 1.0; }));
+    REQUIRE(ratio(8) > 5.0);
+    REQUIRE(ratio(12) > 5.0);
 }
 
 TEST_CASE("The callbacks of ESATAN's iteration see the iteration count",
