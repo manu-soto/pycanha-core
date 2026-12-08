@@ -74,7 +74,6 @@ EsatanIteration::EsatanIteration(const NetworkCouplings& couplings, Index nd)
       _c_start(Vector::Zero(nd)),
       _first(Vector::Zero(nd)),
       _cube(Vector::Zero(nd)),
-      _earlier(Vector::Zero(nd)),
       _previous(Vector::Zero(nd)),
       _current(Vector::Zero(nd)) {
     _order.reserve(to_sizet(nd));
@@ -309,20 +308,14 @@ void EsatanIteration::update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
     _cube(i) = t(i) * t(i) * t(i);
 }
 
-// x5 = x4 + d1 / (1 - d1/d0), node by node, where the ratio of the node's
-// changes has settled; the cubes stay.
+// x5 = x4 + d1 / (1 - d1/d0), node by node, for a node whose iterates rise
+// by shrinking steps; the cubes stay.
 void EsatanIteration::extrapolate(Eigen::Ref<Vector> t) const {
     for (Index i = 0; i < _nd; ++i) {
         const double d1 = t(i) - _current(i);
         const double d0 = _current(i) - _previous(i);
-        const double before = _previous(i) - _earlier(i);
-        if (d0 == 0.0 || d1 == d0 || before == 0.0) {
-            continue;
-        }
-        const double ratio = d1 / d0;
-        if (std::abs(ratio - (d0 / before)) <=
-            settled_ratio * std::abs(ratio)) {
-            t(i) = _current(i) + (d1 / (1.0 - ratio));
+        if (d0 > d1 && d1 > 0.0) {
+            t(i) = _current(i) + (d1 / (1.0 - (d1 / d0)));
         }
     }
 }
@@ -333,8 +326,7 @@ double EsatanIteration::iterate(int k, Eigen::Ref<Vector> t, const ConstRef& tb,
     if (k == 1) {
         _cube = t.array().cube();
     }
-    // x_{k-2}, x_{k-1} and x_k: the extrapolation reads all three.
-    std::swap(_earlier, _previous);
+    // x_{k-1} and x_k: the extrapolation reads both.
     std::swap(_previous, _current);
     _current = t;
     for (const Index i : _order) {
@@ -355,7 +347,7 @@ std::int64_t EsatanIteration::bytes() const noexcept {
            static_cast<std::int64_t>(_has_capacity.size() / 8) +
            bytes_of(_t_start) + bytes_of(_tb_start) + bytes_of(_f_start) +
            bytes_of(_c_start) + bytes_of(_first) + bytes_of(_cube) +
-           bytes_of(_earlier) + bytes_of(_previous) + bytes_of(_current);
+           bytes_of(_previous) + bytes_of(_current);
 }
 
 }  // namespace pycanha::solvers::detail
