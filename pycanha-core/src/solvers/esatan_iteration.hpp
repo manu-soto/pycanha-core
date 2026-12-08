@@ -44,11 +44,10 @@ namespace pycanha::solvers::detail {
  *
  * The fourth iteration is extrapolated node by node with Aitken's formula
  * from the last three iterates, x5 = x4 + d1 / (1 - d1/d0) with d1 = g - x4
- * and d0 = x4 - x3, where g is the sweep's result, when the ratio of the
- * node's changes has settled: |d1/d0 - d0/d| <= settled_ratio |d1/d0|,
- * d = x3 - x2. Otherwise (or when d0 = 0 or d1 = d0) the node keeps g. The
- * cubes keep the sweep's values. A node without capacity and without
- * couplings keeps its temperature.
+ * and d0 = x4 - x3, where g is the sweep's result, for a node whose iterates
+ * rise by shrinking steps, d0 > d1 > 0. A node whose iterates fall, or rise
+ * by growing steps, keeps g. The cubes keep the sweep's values. A node
+ * without capacity and without couplings keeps its temperature.
  *
  * A one-way coupling G from node u to node d enters the balance of d alone,
  * as a conductance G to u does: in f^n, in the forward step and in every
@@ -64,9 +63,6 @@ class EsatanIteration {
 
     /// The iteration that is extrapolated.
     static constexpr int extrapolated_iteration = 4;
-    /// How far the ratio of a node's successive changes may still move, as
-    /// a fraction of it, for its extrapolation.
-    static constexpr double settled_ratio = 1e-2;
 
     /// Index tables of the couplings of the nd diffusive nodes. The
     /// matrices must keep their pattern (the solver is initialised again
@@ -147,8 +143,7 @@ class EsatanIteration {
     Vector _first;
     // The cube each node stored at its last update.
     Vector _cube;
-    // x_{k-2}, x_{k-1} and x_k of the current iteration.
-    Vector _earlier;
+    // x_{k-1} and x_k of the current iteration.
     Vector _previous;
     Vector _current;
 };

@@ -271,9 +271,8 @@ TEST_CASE("A node without capacity that radiates is balanced exactly",
           "[solver][transient][esatan]") {
     // Its radiation is not linearised: in the forward step and after every
     // sweep it gains no heat, to rounding. The only exception is the fourth
-    // sweep's extrapolation, node by node, which applies once the ratio of
-    // the changes has settled: not in the first, large step here, in every
-    // later one.
+    // sweep's extrapolation, node by node, which applies to rising iterates:
+    // not in the first step here, where they fall, in every later one.
     // With the network's constant doubled and every GR halved, the same
     // balance and the same iterates.
     const double factor = GENERATE(1.0, 2.0);
@@ -303,6 +302,33 @@ TEST_CASE("A node without capacity that radiates is balanced exactly",
     }
     CAPTURE(wrong);
     REQUIRE(wrong.empty());
+}
+
+TEST_CASE("The fourth sweep is extrapolated for rising iterates only",
+          "[solver][transient][esatan]") {
+    // two_capacitive_nodes() and its mirror about the sink, whose iterates
+    // fall by the same steps. A plain sweep shrinks the change by the ratio
+    // l; the extrapolation makes the fifth change l / (1 - l) times the
+    // fourth.
+    const Network rising = pycanha::esatan_reference::two_capacitive_nodes();
+    Network falling = rising;
+    for (auto& node : falling.nodes) {
+        node.t = (2.0 * 273.15) - node.t;
+        node.q = -node.q;
+    }
+    const auto fifth_ratio = [](const Network& network) {
+        const Trace trace =
+            run(network, transient_settings(network, IterationMethod::ESATAN));
+        // Node 1 in the first step: x3, x4, x5.
+        const double x3 = trace.iterates[2].t[0];
+        const double x4 = trace.iterates[3].t[0];
+        const double x5 = trace.iterates[4].t[0];
+        return (x5 - x4) / (x4 - x3);
+    };
+    const double plain = fifth_ratio(falling);
+    const double extrapolated = fifth_ratio(rising);
+    REQUIRE(plain < 0.5);
+    REQUIRE(std::abs(extrapolated - (plain / (1.0 - plain))) < 1e-6);
 }
 
 TEST_CASE("The callbacks of ESATAN's iteration see the iteration count",
