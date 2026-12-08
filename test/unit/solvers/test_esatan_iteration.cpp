@@ -465,6 +465,27 @@ TEST_CASE(
     REQUIRE(largest_end_difference(unchanged, reference) > 1e-3);
 }
 
+TEST_CASE("ESATAN's iteration takes the shortened steps at the end of a run",
+          "[solver][transient][esatan]") {
+    // 550 s in steps of 100 s: four full steps, then the last 150 s in two
+    // equal steps. Each end matches the direct step of the same length.
+    const Network network =
+        pycanha::iteration_reference::two_capacitive_nodes();
+    Settings esatan_settings =
+        transient_settings(network, IterationMethod::ESATAN);
+    esatan_settings.end_time = 550.0;
+    const Trace esatan = run(network, esatan_settings);
+    Settings direct = transient_settings(network, IterationMethod::DIRECT);
+    direct.end_time = 550.0;
+    direct.tolerance = 1e-12;
+    direct.capacity_delta = 0.0;
+    const Trace reference = run(network, direct);
+    REQUIRE(esatan.report.status == SolveStatus::CONVERGED);
+    REQUIRE(esatan.ends.size() == 6U);
+    REQUIRE(esatan.ends.size() == reference.ends.size());
+    REQUIRE(largest_end_difference(esatan, reference) < 1e-9);
+}
+
 TEST_CASE("An iteration of ESATAN's starts from what the callback leaves",
           "[solver][transient][esatan]") {
     // The first callback of a step may write the first iterate itself (a
