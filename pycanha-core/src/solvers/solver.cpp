@@ -35,6 +35,7 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -77,6 +78,9 @@ std::string describe_changes(const StructureVersions& before,
     }
     if (before.radiative != now.radiative) {
         parts.emplace_back("radiative couplings");
+    }
+    if (before.one_way != now.one_way) {
+        parts.emplace_back("one-way couplings");
     }
     std::string text;
     for (std::size_t part = 0; part < parts.size(); ++part) {
@@ -249,6 +253,11 @@ void Solver::initialize_common(bool log_warnings) {
     KRdd.makeCompressed();
     KRdb.makeCompressed();
     KRbb.makeCompressed();
+
+    OneWayCouplings& one_way = tnw.one_way_couplings();
+    _one_way = one_way.get_num_diffusive_couplings() != 0
+                   ? one_way.solver_matrices()
+                   : OneWayMatrices{};
 
     auto& nodes = tmm.nodes();
     N = nodes.num_nodes();
@@ -438,9 +447,19 @@ void Solver::report_table_ranges() {
 }
 
 std::int64_t Solver::common_bytes() const noexcept {
-    return detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
-           detail::bytes_of(Q) + detail::bytes_of(_relaxation_previous) +
-           detail::bytes_of(_relaxation_difference);
+    std::int64_t bytes = detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
+                         detail::bytes_of(Q) +
+                         detail::bytes_of(_relaxation_previous) +
+                         detail::bytes_of(_relaxation_difference);
+    if (has_one_way()) {
+        // The matrices and a pointer to the stored value of each entry.
+        const auto entries = static_cast<std::int64_t>(
+            _one_way.domain.nonZeros() + _one_way.boundary.nonZeros());
+        bytes += detail::bytes_of(_one_way.domain) +
+                 detail::bytes_of(_one_way.boundary) +
+                 (entries * static_cast<std::int64_t>(sizeof(double*)));
+    }
+    return bytes;
 }
 
 void Solver::sum_loads() {

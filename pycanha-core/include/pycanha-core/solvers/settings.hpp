@@ -56,14 +56,14 @@ enum class Backend : std::uint8_t {
 
 /// Factorisation of the matrix.
 enum class Factorization : std::uint8_t {
-    /// Cholesky when the matrix is symmetric (no radiative couplings) and the
-    /// backend has a Cholesky factorisation it prefers: PARDISO, ACCELERATE,
-    /// LAPACK and dense Eigen. LU otherwise.
+    /// Cholesky when the matrix is symmetric (no radiative and no one-way
+    /// couplings) and the backend has a Cholesky factorisation it prefers:
+    /// PARDISO, ACCELERATE, LAPACK and dense Eigen. LU otherwise.
     AUTO,
     /// LU, for any matrix.
     LU,
     /// Cholesky: faster and smaller than LU, only for symmetric matrices
-    /// (models without radiative couplings).
+    /// (models without radiative and one-way couplings).
     CHOLESKY,
 };
 
@@ -307,6 +307,9 @@ struct ResolveContext {
     /// known (factorization AUTO then stays AUTO and the Cholesky check is
     /// skipped).
     std::optional<bool> has_radiation;
+    /// Whether the model has one-way couplings, which make the matrix
+    /// unsymmetric like radiation does; unset is read as none.
+    std::optional<bool> has_one_way;
     /// Whether this build has MKL (PARDISO and LAPACK).
     bool mkl_available = MKL_ENABLED;
     /// Whether ACCELERATE can be used (see accelerate_available()).
@@ -396,7 +399,8 @@ struct ResolvedSettings {
  * Eigen or ACCELERATE, minimum degree with the two-level factorisation,
  * PARDISO or ACCELERATE with dense storage), or one the build or the model
  * cannot (PARDISO or LAPACK without MKL, ACCELERATE when
- * accelerate_available() is false, Cholesky with radiation). The set
+ * accelerate_available() is false, Cholesky with radiation or one-way
+ * couplings). The set
  * fields that do not apply are listed in not_applied, for the solver to warn
  * about.
  */
