@@ -274,9 +274,21 @@ TEST_CASE("A node without capacity that radiates is balanced exactly",
     // sweep's extrapolation, node by node, which applies once the ratio of
     // the changes has settled: not in the first, large step here, in every
     // later one.
-    const Network network = radiating_node_without_capacity();
+    // With the network's constant doubled and every GR halved, the same
+    // balance and the same iterates.
+    const double factor = GENERATE(1.0, 2.0);
+    INFO("sigma / STF_BOLTZ = " << factor);
+    Network network = radiating_node_without_capacity();
+    for (auto& coupling : network.couplings) {
+        if (coupling.radiative) {
+            coupling.value /= factor;
+        }
+    }
     const Trace trace =
-        run(network, transient_settings(network, IterationMethod::ESATAN));
+        run(network, transient_settings(network, IterationMethod::ESATAN),
+            [factor](ThermalMathematicalModel& model) {
+                model.set_stefan_boltzmann(factor * pycanha::STF_BOLTZ);
+            });
     REQUIRE(trace.report.status == SolveStatus::CONVERGED);
     constexpr double rounding_heat = 1e-12;      // [W]
     constexpr double extrapolated_heat = 1e-11;  // [W]

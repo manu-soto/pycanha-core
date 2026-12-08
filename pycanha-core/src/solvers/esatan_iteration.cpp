@@ -294,9 +294,9 @@ void EsatanIteration::forward_step(const ConstRef& q, const ConstRef& c) {
             const double capacity_rate = c(i) / _dt;
             _first(i) = ((capacity_rate * ti) + q(i) + flow) /
                         (capacity_rate + conductance);
-        } else if (const double load = radiating_load(q(i), balance, STF_BOLTZ);
+        } else if (const double load = radiating_load(q(i), balance, _sigma);
                    load > 0.0) {
-            _first(i) = balanced_temperature(STF_BOLTZ * balance.radiative,
+            _first(i) = balanced_temperature(_sigma * balance.radiative,
                                              balance.conductance, load, ti);
         } else if (conductance > 0.0) {
             _first(i) = (q(i) + flow) / conductance;
@@ -329,10 +329,10 @@ void EsatanIteration::update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
         t(i) = ((capacity_rate * _t_start(i)) + (0.5 * _f_start(i)) +
                 (0.5 * (q(i) + flow))) /
                (capacity_rate + (0.5 * conductance));
-    } else if (const double load = radiating_load(q(i), sums, STF_BOLTZ);
+    } else if (const double load = radiating_load(q(i), sums, _sigma);
                load > 0.0) {
-        t(i) = balanced_temperature(STF_BOLTZ * sums.radiative,
-                                    sums.conductance, load, ti);
+        t(i) = balanced_temperature(_sigma * sums.radiative, sums.conductance,
+                                    load, ti);
     } else if (conductance > 0.0) {
         t(i) = (q(i) + flow) / conductance;
     }
