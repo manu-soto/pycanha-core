@@ -1029,9 +1029,8 @@ void PartBuilder::collect_couplings() {
                     return;
                 }
                 double conductance = link.conductance;
-                const bool trimmed = state_a == FacePairState::CUT ||
-                                     state_b == FacePairState::CUT;
-                if (trimmed) {
+                if (state_a == FacePairState::CUT ||
+                    state_b == FacePairState::CUT) {
                     conductance = trimmed_link(link);
                     if (conductance <= 0.0) {
                         ++report.links_removed;
@@ -1046,11 +1045,8 @@ void PartBuilder::collect_couplings() {
                     node_a == node_b) {
                     return;  // unassigned, or the same node on both ends
                 }
-                // A trimmed link is computed from the material's number, so
-                // it stays constant.
                 contributions.add(_index(node_a), _index(node_b),
-                                  trimmed ? -1 : side.conductivity_law,
-                                  conductance);
+                                  side.conductivity_law, conductance);
             });
     }
     collect_through(contributions);
@@ -1137,7 +1133,8 @@ double PartBuilder::trimmed_link(const FacePairLink& link) {
                 ? Point3D{from_root.apply(_centroid[face_pair])}
                 : whole;
     }
-    return cut_link_conductance(_item->primitive(), mesh(), link, geometry);
+    return cut_link_conductance(_item->primitive(), mesh(), *_options, link,
+                                geometry);
 }
 
 void PartBuilder::report_outcome() {
