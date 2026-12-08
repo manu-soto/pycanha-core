@@ -319,6 +319,11 @@ class Solver {
     /// takes the whole change (the factor is then 1). Records the factors
     /// used in the report.
     [[nodiscard]] double relaxation_factor(bool whole);
+    /// The previous iteration of the loop took its whole change (factor 1),
+    /// or the loop has just started.
+    [[nodiscard]] bool relaxation_undamped() const noexcept {
+        return _relaxation_applied >= 1.0;
+    }
 
     /// The retracer's begin_solve(), when there is one.
     void begin_retracer();
