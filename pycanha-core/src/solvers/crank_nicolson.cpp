@@ -20,6 +20,7 @@
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
@@ -211,6 +212,26 @@ void append_or_replace_sparse_sample(SparseTimeSeries& series, double time,
 
     series.push_back(time, std::move(matrix));
 }
+
+// Switches the formulas off for its lifetime, then puts their switch back as
+// it was, whatever happens in between.
+class FormulaPause {
+  public:
+    explicit FormulaPause(Formulas& formulas) noexcept
+        : _formulas(&formulas), _active(formulas.active) {
+        _formulas->active = false;
+    }
+    ~FormulaPause() { _formulas->active = _active; }
+
+    FormulaPause(const FormulaPause&) = delete;
+    FormulaPause& operator=(const FormulaPause&) = delete;
+    FormulaPause(FormulaPause&&) = delete;
+    FormulaPause& operator=(FormulaPause&&) = delete;
+
+  private:
+    Formulas* _formulas;
+    bool _active;
+};
 
 }  // namespace
 
@@ -571,7 +592,7 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
          ++solver_iter) {
         iterations = solver_iter + 1;
         _iteration = iterations;
-        callback_solver_loop();
+        callback_iteration(iterations);
         build_conductance_matrix();
         build_heat_flux();
         solve_step();
@@ -610,7 +631,7 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step_esatan() {
          ++solver_iter) {
         iterations = solver_iter + 1;
         _iteration = iterations;
-        callback_solver_loop();
+        callback_iteration(iterations);
         sum_loads();
         refresh_esatan_couplings();
         max_dT = _esatan->iterate(iterations, Td, Tb, Q.head(nd), Cd, dTd);
@@ -628,6 +649,16 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step_esatan() {
 void CrankNicolson::refresh_esatan_couplings() {
     _one_way.refresh();
     _esatan->set_stefan_boltzmann(tnw.stefan_boltzmann());
+}
+
+void CrankNicolson::callback_iteration(int iteration) {
+    const int last = _resolved.formula_iterations;
+    if (last == 0 || iteration <= last) {
+        callback_solver_loop();
+        return;
+    }
+    const FormulaPause pause(tmm.formulas());
+    callback_solver_loop();
 }
 
 void CrankNicolson::deinitialize() { release(); }

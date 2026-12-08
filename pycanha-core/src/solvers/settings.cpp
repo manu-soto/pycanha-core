@@ -281,6 +281,7 @@ std::string_view iparm_indices(const std::map<int, int>& value) {
 constexpr double default_tolerance = 1e-3;
 constexpr int default_max_iterations = 10;
 constexpr IterationMethod default_iteration_method = IterationMethod::DIRECT;
+constexpr int default_formula_iterations = 0;
 constexpr double default_relaxation = 1.0;
 constexpr RelaxationMode default_relaxation_mode = RelaxationMode::ADAPTIVE;
 constexpr bool default_reuse_factors = false;
@@ -661,7 +662,7 @@ using R = ResolvedSettings;
 
 // Resolution walks the table in order: a default or an applicability rule
 // may only read fields above it.
-constexpr std::size_t field_count = 26;
+constexpr std::size_t field_count = 27;
 constexpr std::array<FieldEntry, field_count> field_table{
     field<Path<&S::tolerance>, Path<&R::tolerance>,
           &constant<default_tolerance>, &positive>(
@@ -703,6 +704,22 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "The settings of the factorization, the relaxation and the "
                 "capacity scheme do not apply to it. Default: DIRECT.",
          .mutability = Mutability::INIT,
+         .solver_types =
+             static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON))}),
+    field<Path<&S::formula_iterations>, Path<&R::formula_iterations>,
+          &constant<default_formula_iterations>, &non_negative_count>(
+        {.name = "formula_iterations",
+         .group = "",
+         .doc = "The iterations of a time step before which the formulas are "
+                "applied (in the solver_loop callback): 0 before every "
+                "iteration; N > 0 before the first N only, so that later "
+                "iterations keep the values the formulas gave last, the "
+                "temperature-dependent couplings and capacities of the step "
+                "frozen after its N-th iteration. They are always applied at "
+                "the start of a step. ESATAN-TMS refreshes its "
+                "temperature-dependent data this way with N = 2, unless its "
+                "METHOD is 2 (every iteration). Default: 0.",
+         .mutability = Mutability::LIVE,
          .solver_types =
              static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON))}),
     field<Path<&S::relaxation>, Path<&R::relaxation>,
