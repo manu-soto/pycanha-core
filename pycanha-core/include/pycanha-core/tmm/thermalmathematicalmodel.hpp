@@ -136,6 +136,11 @@ class ThermalMathematicalModel {
     [[nodiscard]] double flow_radiative(Index node_num_1, Index node_num_2);
     [[nodiscard]] double flow_radiative(const std::vector<Index>& node_nums_1,
                                         const std::vector<Index>& node_nums_2);
+    /// The Stefan-Boltzmann constant of the network, see
+    /// ThermalNetwork::stefan_boltzmann.
+    [[nodiscard]] double stefan_boltzmann() const noexcept;
+    /// See ThermalNetwork::set_stefan_boltzmann.
+    void set_stefan_boltzmann(double value);
     // Turns the user callbacks (C and Python) on or off. The model time and
     // the formulas are updated in every callback regardless; the formulas
     // have their own switch, Formulas::active.
