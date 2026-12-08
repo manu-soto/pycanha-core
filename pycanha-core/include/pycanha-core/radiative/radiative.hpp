@@ -4,6 +4,7 @@
 
 #include "pycanha-core/radiative/accumulators.hpp"    // IWYU pragma: export
 #include "pycanha-core/radiative/aggregate.hpp"       // IWYU pragma: export
+#include "pycanha-core/radiative/cutoff.hpp"          // IWYU pragma: export
 #include "pycanha-core/radiative/device.hpp"          // IWYU pragma: export
 #include "pycanha-core/radiative/direction_grid.hpp"  // IWYU pragma: export
 #include "pycanha-core/radiative/gebhart.hpp"         // IWYU pragma: export

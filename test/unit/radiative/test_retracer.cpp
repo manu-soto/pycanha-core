@@ -732,6 +732,106 @@ TEST_CASE("An emissivity threshold traces less and bounds the couplings' age",
             std::max(d_emissivity * both_coupling, slope * 1.0) + 1e-5);
 }
 
+TEST_CASE("The retracer cuts node couplings, not face couplings",
+          "[radiative][gpu][retracer][cutoff]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    rad::Device device = rad::Device::create();
+    // A closed black 1 x 1 x 3 box, every wall one node of 3 x 3 faces: the
+    // ends are nodes 1 and 2, the long sides 3 to 6. The two ends exchange
+    // A F = 0.033, about 3 % of what an end exchanges; every other node pair
+    // more than 8 % of what either node exchanges. A cut of 5 % therefore
+    // removes the end pair and nothing else at node level. At face level it
+    // would instead trim the weakest face pairs of many node pairs, which
+    // shows as changed values on the pairs that remain.
+    const std::array<Rectangle, 6> walls{
+        Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+        Rectangle({0.0, 0.0, 3.0}, {0.0, 1.0, 3.0}, {1.0, 0.0, 3.0}),
+        Rectangle({0.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 3.0}),
+        Rectangle({1.0, 0.0, 0.0}, {1.0, 0.0, 3.0}, {1.0, 1.0, 0.0}),
+        Rectangle({0.0, 0.0, 0.0}, {0.0, 0.0, 3.0}, {1.0, 0.0, 0.0}),
+        Rectangle({0.0, 1.0, 0.0}, {1.0, 1.0, 0.0}, {0.0, 1.0, 3.0})};
+    const std::vector<double> grid{0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0};
+    auto gmm = std::make_unique<GeometryModel>("long_box");
+    const auto black = std::make_shared<OpticalMaterial>("black", 1.0, 1.0);
+    for (std::size_t wall = 0; wall < walls.size(); ++wall) {
+        ThermalMesh mesh(grid, grid);
+        mesh.set_side1_optical(black);
+        mesh.set_node1_start(static_cast<pycanha::NodeNum>(wall + 1));
+        mesh.set_radiative_active_side(ActiveSide::Side1);
+        gmm->add(std::make_shared<GeometryItem>(
+            "wall_" + std::to_string(wall), walls.at(wall), std::move(mesh)));
+    }
+    const std::array<std::pair<int, double>, 6> nodes{{{1, 300.0},
+                                                       {2, 300.0},
+                                                       {3, 300.0},
+                                                       {4, 300.0},
+                                                       {5, 300.0},
+                                                       {6, 300.0}}};
+    rad::TraceSettings trace;
+    trace.rays_per_face = 20'000;
+    trace.seed = 5;
+    const auto traced = [&](const rad::CouplingCutoff& cutoff) {
+        auto model = make_tmm(nodes);
+        rad::AccumConfig accum;
+        accum.cutoff = cutoff;
+        auto retracer = std::make_shared<rad::RadiativeRetracer>(
+            device, *gmm, model, space_node, trace, accum,
+            std::set<rad::PatternState>{});
+        retracer->initialize();
+        return std::make_pair(model, retracer);
+    };
+
+    const auto [plain, plain_retracer] = traced(rad::CouplingCutoff{});
+    REQUIRE(plain_retracer->statistics().last_trace.cutoff_removed == 0);
+    const double ends = plain->radiative_couplings().get_coupling_value(1, 2);
+    REQUIRE(ends == Catch::Approx(0.0331).margin(0.004));
+
+    for (const rad::CutoffRemainder remainder :
+         {rad::CutoffRemainder::Lost, rad::CutoffRemainder::Space}) {
+        const auto [cut, cut_retracer] = traced(
+            rad::CouplingCutoff{.fraction = 0.05,
+                                .limit = rad::CutoffLimit::AtMost,
+                                .pair_rule = rad::CutoffPairRule::EitherFace,
+                                .remainder = remainder});
+        const rad::TraceStats& stats = cut_retracer->statistics().last_trace;
+        REQUIRE(stats.cutoff_removed == 1);
+        REQUIRE(stats.cutoff_removed_total == ends);
+        // Not in the pattern: no slot in the model at all.
+        REQUIRE(cut->radiative_couplings().get_coupling_value_ref(1, 2) ==
+                nullptr);
+        for (int first = 1; first <= 6; ++first) {
+            for (int second = first + 1; second <= 6; ++second) {
+                if (first != 1 || second != 2) {
+                    REQUIRE(cut->radiative_couplings().get_coupling_value(
+                                first, second) ==
+                            plain->radiative_couplings().get_coupling_value(
+                                first, second));
+                }
+            }
+            // What the ends no longer exchange with each other they
+            // exchange with space under the Space remainder.
+            const bool end = first <= 2;
+            const double space =
+                plain->radiative_couplings().get_coupling_value(first,
+                                                                space_node);
+            const double expected =
+                end && remainder == rad::CutoffRemainder::Space
+                    ? (std::isnan(space) ? 0.0 : space) + ends
+                    : space;
+            const double value = cut->radiative_couplings().get_coupling_value(
+                first, space_node);
+            if (std::isnan(expected)) {
+                REQUIRE(std::isnan(value));
+            } else {
+                REQUIRE(value == expected);
+            }
+        }
+    }
+}
+
 TEST_CASE("The retracer checks the model and the tables",
           "[radiative][gpu][retracer]") {
     if (!rad::is_available()) {

@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "cutoff_impl.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
@@ -114,8 +115,20 @@ std::span<const double> RadiativeScene::face_areas() const noexcept {
 
 detail::SceneImpl& RadiativeScene::impl() const noexcept { return *_impl; }
 
+namespace {
+
+// A configuration that cannot be applied fails here, before anything is
+// traced, rather than when the result is assembled.
+const AccumConfig& checked(const AccumConfig& config) {
+    detail::validate_cutoff(config.cutoff);
+    return config;
+}
+
+}  // namespace
+
 VfAccumulator::VfAccumulator(const RadiativeScene& scene, AccumConfig config)
-    : _impl(std::make_unique<detail::VfAccumImpl>(scene.impl(), config)) {}
+    : _impl(std::make_unique<detail::VfAccumImpl>(scene.impl(),
+                                                  checked(config))) {}
 
 VfAccumulator::~VfAccumulator() = default;
 VfAccumulator::VfAccumulator(VfAccumulator&&) noexcept = default;
@@ -130,8 +143,8 @@ detail::VfAccumImpl& VfAccumulator::impl() noexcept { return *_impl; }
 ExchangeAccumulator::ExchangeAccumulator(const RadiativeScene& scene, Band band,
                                          AccumConfig config,
                                          EscapeTallyConfig escape)
-    : _impl(std::make_unique<detail::ExchangeAccumImpl>(scene.impl(), band,
-                                                        config, escape)) {}
+    : _impl(std::make_unique<detail::ExchangeAccumImpl>(
+          scene.impl(), band, checked(config), escape)) {}
 
 ExchangeAccumulator::~ExchangeAccumulator() = default;
 ExchangeAccumulator::ExchangeAccumulator(ExchangeAccumulator&&) noexcept =

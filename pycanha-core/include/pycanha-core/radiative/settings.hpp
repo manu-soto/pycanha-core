@@ -137,6 +137,107 @@ struct TriangulationConfig {
     bool area_weights = false;
 };
 
+// Removal of the weakest face couplings, to shrink the radiative network a
+// solver has to carry. It trades accuracy for size: every removed coupling is
+// heat that two faces no longer exchange, so it is off unless a fraction is
+// set, and with the fraction at 0 the result is bit-identical to a build
+// without it.
+//
+// Each face ranks its couplings by magnitude and gives them up from the
+// smallest, against a budget of `fraction` times their sum. The space,
+// inactive and lost columns are never counted or removed. Ties are broken by
+// the partner's face index, and every face decides on the values as they
+// were before anything was removed, so the outcome does not depend on the
+// order the faces are visited in. Where the ranking happens is `stage`:
+//
+//  - BeforeCombining (the default) ranks each face's OWN estimates, one row
+//    of the traced matrix, before the two estimates of a pair are combined:
+//    the face's couplings to the other faces and to itself (energy it
+//    reabsorbs after reflections). An estimate a face gives up counts as 0
+//    in the combination that follows, so a pair only one face gave up is
+//    lowered to what the other face's estimate contributes, and a pair both
+//    gave up is removed. Nothing is redistributed: the removed exchange
+//    simply leaves the matrix, and a face's stored total falls by it.
+//    `pair_rule` and `remainder` do not apply.
+//
+//    Measured against ESATAN-TMS's ray total cut-off, with RayDensity at
+//    its default exponent, on a closed and an open enclosure (cut-offs from
+//    1e-6 to 1e-1, two seeds and two ray counts, equal and unequal ray
+//    counts at equal ray density, a node made of two faces): this stage
+//    gives the same pairs removed and lowered, and the same lowered values,
+//    with AtMost. It is the measured behaviour that a face's sum leaves
+//    space out and space is never given up, that the face's self estimate
+//    counts in its sum and can be given up, that faces are ranked one by
+//    one even when a node spans several of them, and that the combination
+//    after the cut weighs the two estimates by ray density as RayDensity
+//    does. A pair at the very edge of a face's budget goes one way or the
+//    other with the rays, in either program. Not measured: the share of
+//    inactive faces in the sum (no face saw one) and ConstrainedLeastSquares,
+//    which has no counterpart there.
+//  - AfterCombining ranks the combined, symmetric couplings between
+//    different faces (the diagonal is not ranked), with `pair_rule` deciding
+//    which faces' marks remove a coupling and `remainder` where its value is
+//    booked; every face's total is then unchanged.
+//
+// An accumulator ranks the rows it holds, which are faces, through
+// AccumConfig, as ESATAN-TMS does whatever the nodes. cut_couplings()
+// (cutoff.hpp, always AfterCombining) ranks the couplings of any matrix, a
+// node matrix included: on nodes of several faces that removes whole node
+// couplings, which ESATAN-TMS does not do. RadiativeRetracer works that way.
+//
+// Energy: either stage removes a coupling for both faces at once, or lowers
+// it for both, so the network that remains is still reciprocal and conserves
+// energy. TraceStats reports what was removed. The raw matrix of
+// TriangulationConfig::keep_full_matrix is never cut. With
+// ConstrainedLeastSquares the projection closes the rows on what is left of
+// the estimates, which moves part of the removed exchange onto the kept
+// couplings. For view factors the geometric kernel scores inactive faces at
+// their own columns, so couplings to them are ranked like any other.
+enum class CutoffStage : std::uint8_t {
+    BeforeCombining,
+    AfterCombining,
+};
+
+enum class CutoffLimit : std::uint8_t {
+    // Mark while the running total of marked magnitudes stays within the
+    // budget; the coupling that would cross it is kept.
+    AtMost,
+    // Mark until the running total reaches the budget, the coupling that
+    // crosses it included. With any fraction above 0 this always removes at
+    // least each face's smallest coupling.
+    AtLeast,
+};
+
+// AfterCombining only.
+enum class CutoffPairRule : std::uint8_t {
+    // A coupling goes when either of its two faces marked it. A face can then
+    // lose more than its own budget, through couplings its partners marked.
+    EitherFace,
+    // A coupling goes only when both faces marked it; no face ever loses more
+    // than its budget.
+    BothFaces,
+};
+
+// AfterCombining only.
+enum class CutoffRemainder : std::uint8_t {
+    // Book the removed value in the lost column of both faces: the network
+    // simply no longer carries it.
+    Lost,
+    // Book it in the space column of both faces instead, so what the two
+    // faces no longer exchange with each other they exchange with space.
+    Space,
+};
+
+struct CouplingCutoff {
+    // Share of each face's coupling sum that may be removed, in [0, 1).
+    // 0 turns the cut-off off.
+    double fraction = 0.0;
+    CutoffLimit limit = CutoffLimit::AtMost;
+    CutoffPairRule pair_rule = CutoffPairRule::EitherFace;
+    CutoffRemainder remainder = CutoffRemainder::Lost;
+    CutoffStage stage = CutoffStage::BeforeCombining;
+};
+
 struct AccumConfig {
     AccumLayout layout = AccumLayout::Dense;
     // Tiled only; 0 = invalid, must be set (the Python policy derives it).
@@ -155,6 +256,8 @@ struct AccumConfig {
     double sparse_threshold = 0.0;
     // Applies to the VF and the exchange accumulator alike.
     TriangulationConfig triangulation;
+    // Applies to the VF and the exchange accumulator alike. Off by default.
+    CouplingCutoff cutoff;
 };
 
 // Escape-direction tally of an exchange accumulator. Besides adding the
