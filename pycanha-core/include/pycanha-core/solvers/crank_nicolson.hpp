@@ -124,6 +124,7 @@ class CrankNicolson : public Solver {
     void begin_step();
     [[nodiscard]] StepIterations iterate_step();
     [[nodiscard]] StepIterations iterate_step_esatan();
+    void refresh_esatan_couplings();
 
     // Two times closer than this are the same output time [s].
     static constexpr double eps_time = 1.0e-6;

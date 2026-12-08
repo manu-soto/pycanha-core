@@ -23,8 +23,9 @@ double fourth(double t) {
 
 // sigma GR (Ti^2 + Tj^2)(Ti + Tj): the radiative exchange written as a
 // conductance between two absolute temperatures.
-double radiative_conductance(double coupling, double ti, double tj) {
-    return STF_BOLTZ * coupling * ((ti * ti) + (tj * tj)) * (ti + tj);
+double radiative_conductance(double sigma, double coupling, double ti,
+                             double tj) {
+    return sigma * coupling * ((ti * ti) + (tj * tj)) * (ti + tj);
 }
 
 std::span<const double> values_of(const SparseMatrix& matrix) {
@@ -107,6 +108,17 @@ EsatanIteration::Sums EsatanIteration::sums_at(Index i, const ConstRef& t,
         sums.conductance += it.value();
         sums.conductive += it.value() * tb(it.col());
     }
+    if (_couplings.one_way != nullptr) {
+        for (SparseMatrix::InnerIterator it(*_couplings.one_way, i); it; ++it) {
+            sums.conductance += it.value();
+            sums.conductive += it.value() * t(it.col());
+        }
+        for (SparseMatrix::InnerIterator it(*_couplings.one_way_boundary, i);
+             it; ++it) {
+            sums.conductance += it.value();
+            sums.conductive += it.value() * tb(it.col());
+        }
+    }
     const std::span<const double> radiative = values_of(*_couplings.radiative);
     for (std::size_t p = _radiative.start[row]; p < _radiative.start[row + 1];
          ++p) {
@@ -163,15 +175,24 @@ double EsatanIteration::start_flux(Index i, const ConstRef& q) const {
          ++it) {
         flux += it.value() * (_tb_start(it.col()) - ti);
     }
+    if (_couplings.one_way != nullptr) {
+        for (SparseMatrix::InnerIterator it(*_couplings.one_way, i); it; ++it) {
+            flux += it.value() * (_t_start(it.col()) - ti);
+        }
+        for (SparseMatrix::InnerIterator it(*_couplings.one_way_boundary, i);
+             it; ++it) {
+            flux += it.value() * (_tb_start(it.col()) - ti);
+        }
+    }
     const std::span<const double> radiative = values_of(*_couplings.radiative);
     for (std::size_t p = _radiative.start[row]; p < _radiative.start[row + 1];
          ++p) {
-        flux += STF_BOLTZ * radiative[_radiative.slot[p]] *
+        flux += _sigma * radiative[_radiative.slot[p]] *
                 (fourth(_t_start(_radiative.node[p])) - ti4);
     }
     for (SparseMatrix::InnerIterator it(*_couplings.radiative_boundary, i); it;
          ++it) {
-        flux += STF_BOLTZ * it.value() * (fourth(_tb_start(it.col())) - ti4);
+        flux += _sigma * it.value() * (fourth(_tb_start(it.col())) - ti4);
     }
     return flux;
 }
@@ -202,18 +223,31 @@ void EsatanIteration::forward_step(const ConstRef& q, const ConstRef& c) {
             conductance += it.value();
             flow += it.value() * _tb_start(it.col());
         }
+        if (_couplings.one_way != nullptr) {
+            for (SparseMatrix::InnerIterator it(*_couplings.one_way, i); it;
+                 ++it) {
+                conductance += it.value();
+                flow += it.value() * neighbour(it.col());
+            }
+            for (SparseMatrix::InnerIterator it(*_couplings.one_way_boundary,
+                                                i);
+                 it; ++it) {
+                conductance += it.value();
+                flow += it.value() * _tb_start(it.col());
+            }
+        }
         for (std::size_t p = _radiative.start[row];
              p < _radiative.start[row + 1]; ++p) {
             const Index j = _radiative.node[p];
             const double g = radiative_conductance(
-                radiative[_radiative.slot[p]], ti, _t_start(j));
+                _sigma, radiative[_radiative.slot[p]], ti, _t_start(j));
             conductance += g;
             flow += g * neighbour(j);
         }
         for (SparseMatrix::InnerIterator it(*_couplings.radiative_boundary, i);
              it; ++it) {
             const double tj = _tb_start(it.col());
-            const double g = radiative_conductance(it.value(), ti, tj);
+            const double g = radiative_conductance(_sigma, it.value(), ti, tj);
             conductance += g;
             flow += g * tj;
         }
@@ -233,10 +267,10 @@ void EsatanIteration::update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
     const double ti = t(i);
     const double cube = _cube(i);
     const double conductance =
-        sums.conductance + (4.0 * STF_BOLTZ * cube * sums.radiative);
+        sums.conductance + (4.0 * _sigma * cube * sums.radiative);
     const double flow =
         sums.conductive +
-        (STF_BOLTZ * (sums.radiative_t4 + (3.0 * ti * cube * sums.radiative)));
+        (_sigma * (sums.radiative_t4 + (3.0 * ti * cube * sums.radiative)));
     if (_has_capacity[to_sizet(i)]) {
         const double capacity_rate = c(i) / _dt;
         t(i) = ((capacity_rate * _t_start(i)) + (0.5 * _f_start(i)) +

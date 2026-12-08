@@ -40,7 +40,12 @@ namespace pycanha::solvers::detail {
  * d1 = d0); the cubes keep the sweep's values. A node without capacity and
  * without couplings keeps its temperature.
  *
- * Temperatures are absolute [K]; sigma is STF_BOLTZ.
+ * A one-way coupling G from node u to node d enters the balance of d alone,
+ * as a conductance G to u does: in f^n, in the forward step and in every
+ * sweep. The balance of u does not see it.
+ *
+ * Temperatures are absolute [K]; sigma is the value of the last
+ * set_stefan_boltzmann() (STF_BOLTZ until then).
  */
 class EsatanIteration {
   public:
@@ -52,8 +57,12 @@ class EsatanIteration {
 
     /// Index tables of the couplings of the nd diffusive nodes. The
     /// matrices must keep their pattern (the solver is initialised again
-    /// when it changes); their values are read at every use.
+    /// when it changes); their values are read at every use. The one-way
+    /// couplings are read when they are given (not null).
     EsatanIteration(const NetworkCouplings& couplings, Index nd);
+
+    /// The Stefan-Boltzmann constant of the next begin_step() and iterate().
+    void set_stefan_boltzmann(double sigma) noexcept { _sigma = sigma; }
 
     /// The start of a step of dt [s]: f^n and the forward step from the
     /// temperatures `t`, boundary temperatures `tb`, loads `q` (diffusive
@@ -109,6 +118,7 @@ class EsatanIteration {
     Neighbours _radiative;
     Index _nd = 0;
     double _dt = 0.0;
+    double _sigma = STF_BOLTZ;
 
     // The nodes with capacity at the start of the step, then those without.
     std::vector<Index> _order;
