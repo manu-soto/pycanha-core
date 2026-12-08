@@ -468,9 +468,10 @@ bool CrankNicolson::output_due() const noexcept {
 
 void CrankNicolson::set_step_length() {
     const double step = step_length(time_iter);
-    if (step != _step) {
+    if (step != _step && _network) {
         // 2C/dt changes with the step: a network with fixed_couplings reads
-        // its couplings and diagonal again at the next linearize().
+        // its couplings and diagonal again at the next linearize(). The
+        // ESATAN iteration has no network; it takes the step at each start.
         _network->begin_solve();
     }
     _step = step;
@@ -657,7 +658,7 @@ void CrankNicolson::begin_step() {
     sum_loads();
     refresh_esatan_couplings();
     _t_n0 = Td;
-    _esatan->begin_step(Td, Tb, Q.head(nd), Cd, _resolved.time_step);
+    _esatan->begin_step(Td, Tb, Q.head(nd), Cd, _step);
 }
 
 CrankNicolson::StepIterations CrankNicolson::iterate_step() {
