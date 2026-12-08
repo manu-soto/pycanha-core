@@ -694,7 +694,7 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "routine, node by node and without a matrix: a forward step "
                 "from the start of the step, then Gauss-Seidel sweeps (nodes "
                 "with capacity in ascending node number, then those without, "
-                "which are balanced, radiation included), the fourth sweep "
+                "which are balanced, radiation included), every fourth sweep "
                 "extrapolated with Aitken's formula for the nodes whose "
                 "iterates rise; a node without capacity has C = 0, "
                 "and the step ends on the first sweep that changes no "

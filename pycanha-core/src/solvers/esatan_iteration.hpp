@@ -35,19 +35,22 @@ namespace pycanha::solvers::detail {
  * against the cube S it stored at its last update:
  *   sigma GR (T_j^4 - T_i^4) ~ sigma GR (T_j^4 + 3 t S - 4 S T_i).
  * After its update a node stores S = T_i^3, so that S = t^3 and this is the
- * tangent of the radiation, except after the fourth iteration. The cubes
+ * tangent of the radiation, except after an extrapolated iteration. The cubes
  * start from the first iterate as the first iteration finds it. A node
  * without capacity that radiates is not linearised: its balance
  *   Q_k + sum_j GL_kj (T_j - T_k) + sigma sum_j GR_kj (T_j^4 - T_k^4) = 0
  * is solved for T_k (Newton's method to rounding), in the forward step and
  * in every sweep.
  *
- * The fourth iteration is extrapolated node by node with Aitken's formula
- * from the last three iterates, x5 = x4 + d1 / (1 - d1/d0) with d1 = g - x4
- * and d0 = x4 - x3, where g is the sweep's result, for a node whose iterates
- * rise by shrinking steps, d0 > d1 > 0. A node whose iterates fall, or rise
- * by growing steps, keeps g. The cubes keep the sweep's values. A node
- * without capacity and without couplings keeps its temperature.
+ * Every fourth iteration (k = 4, 8, 12, ...) is extrapolated node by node
+ * with Aitken's formula from the last three iterates, x_{k+1} = x_k + d1 /
+ * (1 - d1/d0) with d1 = g - x_k and d0 = x_k - x_{k-1}, where g is the
+ * sweep's result, for a node whose iterates
+ * rise, d0 > 0 and d1 > 0, whether its changes shrink or grow. The factor
+ * 1 / (1 - d1/d0) is capped at largest_factor (from d1/d0 = 10/11 on, a
+ * growing change included). A node whose iterates fall, or change direction,
+ * keeps g. The cubes keep the sweep's values. A node without capacity and
+ * without couplings keeps its temperature.
  *
  * A one-way coupling G from node u to node d enters the balance of d alone,
  * as a conductance G to u does: in f^n, in the forward step and in every
@@ -61,8 +64,10 @@ class EsatanIteration {
     using Vector = Eigen::VectorXd;
     using ConstRef = Eigen::Ref<const Vector>;
 
-    /// The iteration that is extrapolated.
-    static constexpr int extrapolated_iteration = 4;
+    /// Every extrapolation_interval-th iteration is extrapolated (4, 8, ...).
+    static constexpr int extrapolation_interval = 4;
+    /// The largest factor of the extrapolation, 1 / (1 - d1/d0).
+    static constexpr double largest_factor = 11.0;
 
     /// Index tables of the couplings of the nd diffusive nodes. The
     /// matrices must keep their pattern (the solver is initialised again
