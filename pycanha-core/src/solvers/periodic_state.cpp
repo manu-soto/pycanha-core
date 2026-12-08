@@ -13,6 +13,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,6 +27,8 @@
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
+#include "pycanha-core/thermaldata/data_model_store.hpp"
+#include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -108,6 +111,20 @@ class AndersonMixer {
 constexpr bool newton(PeriodicMethod method) noexcept {
     return method == PeriodicMethod::NEWTON_PICARD ||
            method == PeriodicMethod::NEWTON_PICARD_ANDERSON;
+}
+
+// The swing of a node's temperatures over a period (one value per output,
+// first and last at its ends) once the drift from start to end, a start
+// away from the periodic state, is taken out linearly.
+double orbital_swing(const Eigen::Ref<const Eigen::VectorXd>& values) {
+    const Index last = values.size() - 1;
+    if (last < 1) {
+        return 0.0;
+    }
+    const Eigen::VectorXd drift =
+        Eigen::VectorXd::LinSpaced(last + 1, values(0), values(last));
+    const Eigen::VectorXd periodic = values - drift;
+    return periodic.maxCoeff() - periodic.minCoeff();
 }
 
 double largest_magnitude(const Eigen::VectorXd& values) {
@@ -229,6 +246,26 @@ void validate(const PeriodicSettings& settings) {
     if (settings.anderson_depth < 1) {
         throw std::invalid_argument("anderson_depth must be at least 1");
     }
+    if (!(settings.settling_time_step >= 0.0) ||
+        !std::isfinite(settings.settling_time_step)) {
+        throw std::invalid_argument(
+            "settling_time_step must be finite and not negative");
+    }
+    if (!(settings.mass_scaling >= 1.0) ||
+        !std::isfinite(settings.mass_scaling)) {
+        throw std::invalid_argument("mass_scaling must be at least 1");
+    }
+    const bool between =
+        settings.slow_multiplier > 0.0 && settings.slow_multiplier < 1.0;
+    if (!between) {
+        throw std::invalid_argument("slow_multiplier must be in (0, 1)");
+    }
+    if (!(settings.settling_tolerance > 0.0)) {
+        throw std::invalid_argument("settling_tolerance must be positive");
+    }
+    if (settings.max_settling_periods < 1) {
+        throw std::invalid_argument("max_settling_periods must be at least 1");
+    }
     if (settings.plain_periods < 0) {
         throw std::invalid_argument("plain_periods must not be negative");
     }
@@ -275,17 +312,22 @@ double PeriodicReport::load_change() const noexcept {
 
 std::string PeriodicReport::to_string() const {
     std::string text = std::format(
-        "PeriodicState: {} with {} after {} periods ({} accelerated, {} "
-        "restarts)\n",
+        "PeriodicState: {} with {} after {} periods ({} settling, {} "
+        "accelerated, {} restarts; {:.2f} periods at the time step)\n",
         solvers::to_string(status), transient::to_string(method), periods,
-        accelerated_periods, restarts);
+        settling_periods, accelerated_periods, restarts, equivalent_periods);
     text += std::format(
         "  last period: change {} K (node {}), predicted error {} K, load "
         "change {} K\n",
         format_value(change()), change_node, format_value(predicted_error()),
         format_value(load_change()));
-    text += std::format("  time: solve {:.3f} s, operator {:.3f} s\n",
-                        solve_time, operator_time);
+    text += std::format(
+        "  time: solve {:.3f} s, settling {:.3f} s, operator {:.3f} s\n",
+        solve_time, settling_time, operator_time);
+    if (!slow_multipliers.empty() || scaled_nodes > 0) {
+        text += std::format("  mass scaling: {} slow modes, {} nodes scaled\n",
+                            slow_multipliers.size(), scaled_nodes);
+    }
     for (std::size_t index = 0; index < changes.size(); ++index) {
         text += std::format(
             "  period {:3d}: change {}, predicted {}, loads {}\n", index + 1,
@@ -300,6 +342,12 @@ ReportDict PeriodicReport::to_dict() const {
     dict.emplace("status", std::string(solvers::to_string(status)));
     dict.emplace("method", std::string(transient::to_string(method)));
     dict.emplace("periods", static_cast<std::int64_t>(periods));
+    dict.emplace("settling_periods",
+                 static_cast<std::int64_t>(settling_periods));
+    dict.emplace("equivalent_periods", equivalent_periods);
+    dict.emplace("slow_multipliers", slow_multipliers);
+    dict.emplace("scaled_nodes", scaled_nodes);
+    dict.emplace("settling_time", settling_time);
     dict.emplace("accelerated_periods",
                  static_cast<std::int64_t>(accelerated_periods));
     dict.emplace("restarts", static_cast<std::int64_t>(restarts));
@@ -335,6 +383,7 @@ void PeriodicState::initialize() {
 }
 
 void PeriodicState::deinitialize() {
+    end_settling();
     release_operator();
     CrankNicolson::deinitialize();
 }
@@ -507,18 +556,17 @@ bool PeriodicState::newton_picard_correction(const VectorXd& change,
 // period (the imbalance would shrink by less than a factor e over the
 // period), and those nodes are brought to f(T) = 0 by Newton (chord)
 // iterations, the other nodes held by a large diagonal.
-void PeriodicState::balance_arithmetic_nodes() {
+void PeriodicState::balance_arithmetic_nodes(double time_step, int steps) {
     if (_operator == nullptr || nd == 0) {
         return;
     }
     VectorXd capacities = Cd;
     capacities.array() += _resolved.capacity_delta;
     const VectorXd conductance = node_conductances();
-    const double stiff = 4.0 * std::max(num_time_steps, 1);
+    const double stiff = 4.0 * std::max(steps, 1);
     std::vector<Index> arithmetic;
     for (Index node = 0; node < nd; ++node) {
-        if (capacities(node) * stiff <
-            conductance(node) * _resolved.time_step) {
+        if (capacities(node) * stiff < conductance(node) * time_step) {
             arithmetic.push_back(node);
         }
     }
@@ -620,14 +668,272 @@ void PeriodicState::record_period(const PeriodFigures& figures) {
                        format_value(figures.load_change));
 }
 
-void PeriodicState::restart_period(const VectorXd& start_state) {
+void PeriodicState::restart_period(const VectorXd& start_state, bool settling) {
     Td = start_state;
     const auto& outputs = _resolved.output_attributes;
-    if (outputs.contains(DataModelAttribute::KL) ||
-        outputs.contains(DataModelAttribute::KR)) {
+    if (!settling && (outputs.contains(DataModelAttribute::KL) ||
+                      outputs.contains(DataModelAttribute::KR))) {
         // The sparse outputs are appended: start them again.
         create_output_model();
     }
+}
+
+bool PeriodicState::run_phase(const Phase& phase,
+                              const PeriodicSettings& options,
+                              SolverReport& total) {
+    Accelerator accelerator(options);
+    VectorXd start_state = Td;
+    VectorXd loads_before = diffusive_loads();
+    VectorXd correction;
+    bool converged = false;
+    auto& report = _periodic_report;
+    const int restarts_before = report.restarts;
+    const double equivalent =
+        static_cast<double>(phase.steps) / std::max(num_time_steps, 1);
+    for (int period = 0; period < phase.max_periods; ++period) {
+        if (period > 0) {
+            restart_period(start_state, phase.runner != nullptr);
+        }
+        balance_arithmetic_nodes(phase.time_step, phase.steps);
+        start_state = Td;
+        if (phase.runner != nullptr) {
+            phase.runner->solve();
+        } else {
+            CrankNicolson::solve();
+        }
+        const PeriodFigures figures =
+            measure_period(start_state, loads_before, correction);
+        // After the correction, whose warning goes into this period's
+        // report (the settling transient warns in its own).
+        add_period(total,
+                   phase.runner != nullptr ? phase.runner->report() : _report);
+        record_period(figures);
+        report.equivalent_periods += equivalent;
+        if (phase.runner != nullptr) {
+            ++report.settling_periods;
+        }
+        converged = accepted(figures, phase.tolerance);
+        report.restarts = restarts_before + accelerator.restarts();
+        if (converged || period + 1 == phase.max_periods) {
+            break;
+        }
+        const VectorXd end_state = Td;
+        VectorXd next = accelerator.next(
+            start_state, end_state, figures.corrected ? &correction : nullptr);
+        if (next != end_state) {
+            ++report.accelerated_periods;
+        }
+        start_state = std::move(next);
+    }
+    return converged;
+}
+
+// The settling transient: the same settings with the settling time step, an
+// output of the temperatures at every step (their swing selects the nodes
+// whose capacities may be scaled) under a name of its own.
+void PeriodicState::begin_settling(const PeriodicSettings& options) {
+    Settings settling = settings();
+    settling.time_step = options.settling_time_step > 0.0
+                             ? options.settling_time_step
+                             : _resolved.time_step;
+    settling.output_interval = settling.time_step;
+    settling.output_attributes = {DataModelAttribute::T};
+    settling.output_name = _resolved.output_name + "_settling";
+    _settling = std::make_unique<CrankNicolson>(_tmm_shptr);
+    _settling->set_settings(settling);
+    if (_retracer != nullptr) {
+        _settling->set_retracer(_retracer);
+    }
+    _settling->initialize();
+}
+
+void PeriodicState::end_settling() noexcept {
+    for (const auto& [node, capacity] : _scaled_capacities) {
+        Cd(node) = capacity;
+    }
+    _scaled_capacities.clear();
+    if (_settling == nullptr) {
+        return;
+    }
+    try {
+        const std::string output = _settling->resolved_settings().output_name;
+        _settling->deinitialize();
+        _settling.reset();
+        tmm.thermal_data().models().remove_model(output);
+    } catch (const std::exception& error) {
+        log_noexcept(spdlog::level::warn,
+                     std::string("PeriodicState: settling transient not "
+                                 "released: ") +
+                         error.what());
+        _settling.reset();
+    }
+}
+
+// Subspace iteration on A^-1 C (the slowest modes of C dT/dt = -A T are its
+// largest eigenvalues 1 / lambda), then Rayleigh-Ritz. Returns the modes whose
+// multiplier exp(-lambda P) exceeds `slow`, as columns, and the multipliers.
+std::pair<Eigen::MatrixXd, std::vector<double>> PeriodicState::slow_modes(
+    double slow) {
+    constexpr Index basis = 8;
+    constexpr int iterations = 30;
+    const Index size = std::min<Index>(basis, nd);
+    const double period = _resolved.end_time - _resolved.start_time;
+    const VectorXd capacities = Cd.array() + _resolved.capacity_delta;
+    const VectorXd temperatures = Td;
+    // The operator as the Newton-Picard step builds it: the network's
+    // constant and the current one-way values.
+    _one_way.refresh();
+    const VectorXd t3 =
+        (4.0 * tnw.stefan_boltzmann()) * temperatures.array().cube();
+    VectorXd radiation = VectorXd::Zero(nd);
+    _operator->begin_solve();
+    _operator->linearize(t3, temperatures, VectorXd(), radiation);
+
+    const auto apply = [this, &capacities](const Eigen::MatrixXd& block) {
+        Eigen::MatrixXd image(block.rows(), block.cols());
+        VectorXd rhs(block.rows());
+        VectorXd column = VectorXd::Zero(block.rows());
+        for (Index col = 0; col < block.cols(); ++col) {
+            rhs = capacities.cwiseProduct(block.col(col));
+            column.setZero();
+            if (!_operator->solve(rhs, column).succeeded) {
+                throw std::runtime_error(
+                    "slow-mode analysis: singular network");
+            }
+            image.col(col) = column;
+        }
+        return image;
+    };
+    // A fixed, varied start: the result does not depend on chance.
+    Eigen::MatrixXd basis_vectors(nd, size);
+    for (Index row = 0; row < nd; ++row) {
+        for (Index col = 0; col < size; ++col) {
+            basis_vectors(row, col) =
+                1.0 + (0.5 * std::sin(1.3 * static_cast<double>((row + 1) *
+                                                                (col + 1))));
+        }
+    }
+    const Eigen::MatrixXd identity = Eigen::MatrixXd::Identity(nd, size);
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+        const Eigen::HouseholderQR<Eigen::MatrixXd> qr(apply(basis_vectors));
+        basis_vectors = qr.householderQ() * identity;
+    }
+    const Eigen::MatrixXd projected =
+        basis_vectors.transpose() * apply(basis_vectors);
+    const Eigen::EigenSolver<Eigen::MatrixXd> ritz(projected);
+    std::vector<double> multipliers;
+    std::vector<VectorXd> modes;
+    for (Index index = 0; index < size; ++index) {
+        const double inverse = ritz.eigenvalues()(index).real();
+        if (!(inverse > 0.0)) {
+            continue;
+        }
+        const double multiplier = std::exp(-period / inverse);
+        if (multiplier > slow) {
+            multipliers.push_back(multiplier);
+            modes.emplace_back(
+                (basis_vectors * ritz.eigenvectors().col(index)).real());
+        }
+    }
+    Eigen::MatrixXd columns(nd, static_cast<Index>(modes.size()));
+    for (std::size_t index = 0; index < modes.size(); ++index) {
+        columns.col(static_cast<Index>(index)) = modes[index];
+    }
+    return {columns, multipliers};
+}
+
+// The nodes that carry `energy_share` of the energy (C v^2) of the slow
+// modes, without those whose temperature swings by more than `max_swing` over
+// the first settling period, its drift from start to end removed (a scaled
+// capacity there would change their mean through T^4), and those without
+// capacity.
+void PeriodicState::scale_slow_nodes(const PeriodicSettings& options) {
+    constexpr double energy_share = 0.9;
+    constexpr double max_swing = 1.0;
+    Eigen::MatrixXd modes;
+    try {
+        auto [found, multipliers] = slow_modes(options.slow_multiplier);
+        modes = std::move(found);
+        _periodic_report.slow_multipliers = std::move(multipliers);
+    } catch (const std::exception& error) {
+        warn(std::string("no mass scaling: the slow-mode analysis failed (") +
+             error.what() + ")");
+        return;
+    }
+    if (modes.cols() == 0) {
+        return;
+    }
+    const auto& series =
+        _settling->output_model().get_dense_attribute(DataModelAttribute::T);
+    const auto& values = series.values();
+    const VectorXd capacities = Cd;
+    VectorXd share = VectorXd::Zero(nd);
+    for (Index mode = 0; mode < modes.cols(); ++mode) {
+        const VectorXd energy =
+            capacities.cwiseProduct(modes.col(mode).cwiseAbs2());
+        if (energy.sum() > 0.0) {
+            share += energy / energy.sum();
+        }
+    }
+    share /= static_cast<double>(modes.cols());
+    std::vector<Index> order(static_cast<std::size_t>(nd));
+    std::ranges::iota(order, Index{0});
+    std::ranges::sort(order, [&share](Index lhs, Index rhs) {
+        return share(lhs) > share(rhs);
+    });
+    double cumulative = 0.0;
+    for (const Index node : order) {
+        if (cumulative >= energy_share) {
+            break;
+        }
+        cumulative += share(node);
+        if (capacities(node) > 0.0 &&
+            orbital_swing(values.col(node)) <= max_swing) {
+            _scaled_capacities.emplace_back(node, capacities(node));
+            Cd(node) = capacities(node) / options.mass_scaling;
+        }
+    }
+    _periodic_report.scaled_nodes =
+        static_cast<std::int64_t>(_scaled_capacities.size());
+}
+
+// Settling periods with the settling time step and, after the first, the
+// slow nodes' capacities divided by mass_scaling, until a period meets the
+// settling tolerance; the capacities are restored and the settling transient
+// released before the reported periods.
+void PeriodicState::settle(const PeriodicSettings& options,
+                           SolverReport& total) {
+    const auto start = Clock::now();
+    begin_settling(options);
+    try {
+        const auto& resolved = _settling->resolved_settings();
+        const int steps = static_cast<int>(std::lround(
+            (resolved.end_time - resolved.start_time) / resolved.time_step));
+        Phase phase{.runner = _settling.get(),
+                    .time_step = resolved.time_step,
+                    .steps = std::max(steps, 1),
+                    .tolerance = options.settling_tolerance,
+                    .max_periods = 1};
+        bool settled = run_phase(phase, options, total);
+        if (!settled && options.max_settling_periods > 1) {
+            if (options.mass_scaling > 1.0) {
+                scale_slow_nodes(options);
+            }
+            phase.max_periods = options.max_settling_periods - 1;
+            settled = run_phase(phase, options, total);
+        }
+        if (!settled) {
+            SPDLOG_LOGGER_INFO(get_logger(),
+                               "{}: settling stopped after {} periods", name(),
+                               _periodic_report.settling_periods);
+        }
+    } catch (...) {
+        end_settling();
+        _periodic_report.settling_time = seconds_since(start);
+        throw;
+    }
+    end_settling();
+    _periodic_report.settling_time = seconds_since(start);
 }
 
 void PeriodicState::solve() {
@@ -640,12 +946,11 @@ void PeriodicState::solve() {
     const PeriodicSettings options = _periodic;
     validate(options);
     const double span = _resolved.end_time - _resolved.start_time;
-    if (std::abs((num_time_steps * _resolved.time_step) - span) > eps_time) {
-        throw std::invalid_argument(std::format(
-            "{}: the period, end_time - start_time = {} s, is not a whole "
-            "number of time steps of {} s: the periodic state takes equal "
-            "steps over its period",
-            name(), span, _resolved.time_step));
+    check_whole_steps(span, _resolved.time_step);
+    const bool settling =
+        options.settling_time_step > 0.0 || options.mass_scaling > 1.0;
+    if (options.settling_time_step > 0.0) {
+        check_whole_steps(span, options.settling_time_step);
     }
     _operator_failed_warned = false;
     _periodic_report = PeriodicReport{};
@@ -657,45 +962,22 @@ void PeriodicState::solve() {
 
     SolverReport total;
     total.solver = std::string(name());
-    Accelerator accelerator(options);
-    VectorXd start_state = Td;
-    VectorXd loads_before = diffusive_loads();
-    VectorXd correction;
-    bool converged = false;
     auto& report = _periodic_report;
+    bool converged = false;
     try {
-        for (int period = 0; period < options.max_periods; ++period) {
-            if (period > 0) {
-                restart_period(start_state);
-            }
-            balance_arithmetic_nodes();
-            start_state = Td;
-            CrankNicolson::solve();
-            const PeriodFigures figures =
-                measure_period(start_state, loads_before, correction);
-            // After the correction, whose warning goes into this period's
-            // report.
-            add_period(total, _report);
-            record_period(figures);
-            converged = accepted(figures, options.tolerance);
-            if (converged || period + 1 == options.max_periods) {
-                break;
-            }
-            const VectorXd end_state = Td;
-            VectorXd next =
-                accelerator.next(start_state, end_state,
-                                 figures.corrected ? &correction : nullptr);
-            if (next != end_state) {
-                ++report.accelerated_periods;
-            }
-            start_state = std::move(next);
+        if (settling) {
+            settle(options, total);
         }
+        const Phase reported{.runner = nullptr,
+                             .time_step = _resolved.time_step,
+                             .steps = num_time_steps,
+                             .tolerance = options.tolerance,
+                             .max_periods = options.max_periods};
+        converged = run_phase(reported, options, total);
     } catch (...) {
-        report.restarts = accelerator.restarts();
         report.solve_time = seconds_since(start);
         throw;
     }
-    report.restarts = accelerator.restarts();
     report.status =
         converged ? SolveStatus::CONVERGED : SolveStatus::NOT_CONVERGED;
     report.solve_time = seconds_since(start);
@@ -715,6 +997,18 @@ void PeriodicState::solve() {
             report.periods, format_value(report.change()), report.change_node,
             format_value(report.predicted_error()),
             format_value(report.load_change())));
+    }
+}
+
+void PeriodicState::check_whole_steps(double span, double time_step) const {
+    const double steps =
+        std::max(std::ceil((span - eps_time) / time_step), 1.0);
+    if (std::abs((steps * time_step) - span) > eps_time) {
+        throw std::invalid_argument(std::format(
+            "{}: the period, end_time - start_time = {} s, is not a whole "
+            "number of time steps of {} s: the periodic state takes equal "
+            "steps over its period",
+            name(), span, time_step));
     }
 }
 
