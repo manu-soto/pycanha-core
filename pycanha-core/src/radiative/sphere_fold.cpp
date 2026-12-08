@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/utils/parallel_for.hpp"
 
 namespace pycanha::radiative {
@@ -34,6 +33,8 @@ constexpr std::size_t shared_view = 8;
 constexpr std::size_t positions_per_task = 64;
 // Floor of the squared distance to a limb point (a sample passing by).
 constexpr double tiny = 1e-300;
+// How far from 1 the length of a unit direction may be.
+constexpr double unit_tolerance = 1e-6;
 
 // The runs of samples of each cell, with what the cell tests need.
 struct Cells {
@@ -293,10 +294,13 @@ struct CellSums {
     return sums;
 }
 
-void check(const DirectionSamples& samples, const RowPoints& centres,
-           const RowPoints& sun, double radius,
-           const std::optional<SparseMatrix>& emitted_map,
-           const std::optional<SparseMatrix>& reflected_map) {
+// Every row a unit vector, within unit_tolerance.
+[[nodiscard]] bool unit_rows(const RowPoints& points) {
+    return ((points.rowwise().norm().array() - 1.0).abs() <= unit_tolerance)
+        .all();
+}
+
+void check_samples(const DirectionSamples& samples) {
     const Eigen::Index count = samples.directions.rows();
     if (samples.share.size() != count || samples.radius.size() != count ||
         samples.cell.size() != count) {
@@ -304,14 +308,15 @@ void check(const DirectionSamples& samples, const RowPoints& centres,
             "pycanha::radiative: fold_distant_sphere needs one share, radius "
             "and cell per sample direction");
     }
-    if (centres.rows() != sun.rows()) {
+    if (!samples.directions.allFinite() || !samples.share.allFinite() ||
+        !samples.radius.allFinite()) {
         throw std::invalid_argument(
-            "pycanha::radiative: fold_distant_sphere needs one Sun direction "
-            "per position");
+            "pycanha::radiative: sample directions, shares and radii must be "
+            "finite");
     }
-    if (!(radius > 0.0) || !std::isfinite(radius)) {
+    if (!unit_rows(samples.directions)) {
         throw std::invalid_argument(
-            "pycanha::radiative: the sphere's radius must be positive");
+            "pycanha::radiative: sample directions must be unit vectors");
     }
     if ((samples.share.array() < 0.0).any() ||
         (samples.radius.array() < 0.0).any()) {
@@ -326,22 +331,46 @@ void check(const DirectionSamples& samples, const RowPoints& centres,
                 "ascending order");
         }
     }
+}
+
+// Also what the ordering of the positions needs: no NaN in a centre.
+void check_positions(const RowPoints& centres, const RowPoints& sun,
+                     double radius) {
+    if (centres.rows() != sun.rows()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: fold_distant_sphere needs one Sun direction "
+            "per position");
+    }
+    if (!(radius > 0.0) || !std::isfinite(radius)) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the sphere's radius must be positive");
+    }
+    if (!centres.allFinite() || !sun.allFinite()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: centres and Sun directions must be finite");
+    }
+    if (!unit_rows(sun)) {
+        throw std::invalid_argument(
+            "pycanha::radiative: Sun directions must be unit vectors");
+    }
+    if ((centres.rowwise().norm().array() <= radius).any()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: every centre must be farther than the "
+            "sphere's radius (the spacecraft outside the sphere)");
+    }
+}
+
+void check_maps(const DirectionSamples& samples,
+                const std::optional<SparseMatrixRef>& emitted_map,
+                const std::optional<SparseMatrixRef>& reflected_map) {
+    const Eigen::Index count = samples.cell.size();
     const Eigen::Index columns = count == 0 ? 0 : samples.cell(count - 1) + 1;
-    Eigen::Index rows = -1;
     for (const auto* map : {&emitted_map, &reflected_map}) {
-        if (!map->has_value()) {
-            continue;
-        }
-        if ((*map)->cols() < columns) {
+        if (map->has_value() && (*map)->cols() < columns) {
             throw std::invalid_argument(
                 "pycanha::radiative: a map has fewer columns than the samples "
                 "have cells");
         }
-        if (rows >= 0 && (*map)->rows() != rows) {
-            throw std::invalid_argument(
-                "pycanha::radiative: the two maps need the same rows");
-        }
-        rows = (*map)->rows();
     }
 }
 
@@ -397,7 +426,6 @@ struct Fold {
     double radius = 0.0;
     std::optional<ColumnMap> emitted;
     std::optional<ColumnMap> reflected;
-    Eigen::Index rows = 0;
     SphereFold* out = nullptr;
 };
 
@@ -428,9 +456,9 @@ void fold_task(const Fold& fold, const Task& task) {
     const auto column = [&](std::size_t k) {
         return fold.cells->column[static_cast<std::size_t>(view.cells[k])];
     };
-    Eigen::VectorXd q(fold.rows);
+    Eigen::VectorXd q;
     if (fold.emitted.has_value()) {
-        q.setZero();
+        q.setZero(fold.out->emitted.cols());
         for (std::size_t k = 0; k < view.cells.size(); ++k) {
             add_column(*fold.emitted, column(k), view.covered[k], q);
         }
@@ -448,7 +476,7 @@ void fold_task(const Fold& fold, const Task& task) {
     for (const Eigen::Index p : task.positions) {
         const Eigen::Vector3d s = fold.sun->row(p).transpose();
         const double c_sun = view.centre.dot(s);
-        q.setZero();
+        q.setZero(fold.out->reflected.cols());
         for (std::size_t k = 0; k < view.cells.size(); ++k) {
             add_column(*fold.reflected, column(k),
                        reflected_value(fold, view, sums, k, s, c_sun), q);
@@ -462,9 +490,11 @@ void fold_task(const Fold& fold, const Task& task) {
 SphereFold fold_distant_sphere(
     const DirectionSamples& samples, const RowPoints& centres,
     const RowPoints& sun, double radius,
-    const std::optional<SparseMatrix>& emitted_map,
-    const std::optional<SparseMatrix>& reflected_map) {
-    check(samples, centres, sun, radius, emitted_map, reflected_map);
+    const std::optional<SparseMatrixRef>& emitted_map,
+    const std::optional<SparseMatrixRef>& reflected_map) {
+    check_samples(samples);
+    check_positions(centres, sun, radius);
+    check_maps(samples, emitted_map, reflected_map);
     const Eigen::Index positions = centres.rows();
     const Cells cells = cells_of(samples);
     SphereFold out;
@@ -475,19 +505,17 @@ SphereFold fold_distant_sphere(
               .radius = radius,
               .emitted = std::nullopt,
               .reflected = std::nullopt,
-              .rows = 0,
               .out = &out};
     if (emitted_map.has_value()) {
         fold.emitted = ColumnMap(*emitted_map);
-        fold.rows = emitted_map->rows();
-        out.emitted = Output::Zero(positions, fold.rows);
+        out.emitted = Output::Zero(positions, emitted_map->rows());
     }
     if (reflected_map.has_value()) {
         fold.reflected = ColumnMap(*reflected_map);
-        fold.rows = reflected_map->rows();
-        out.reflected = Output::Zero(positions, fold.rows);
+        out.reflected = Output::Zero(positions, reflected_map->rows());
     }
-    if (positions == 0 || cells.first.empty() || fold.rows == 0) {
+    if (positions == 0 || cells.first.empty() ||
+        (!fold.emitted.has_value() && !fold.reflected.has_value())) {
         return out;
     }
     const std::vector<Task> tasks = tasks_of(centres);

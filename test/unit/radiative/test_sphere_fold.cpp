@@ -5,6 +5,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstddef>
+#include <initializer_list>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <stdexcept>
@@ -264,8 +266,136 @@ TEST_CASE("A band left out and wrong arguments", "[radiative][sphere_fold]") {
     CHECK_THROWS_AS(rad::fold_distant_sphere(samples, centres, sun, planet,
                                              narrow, std::nullopt),
                     std::invalid_argument);
-    rad::SparseMatrix two_rows(2, 72);
-    CHECK_THROWS_AS(
-        rad::fold_distant_sphere(samples, centres, sun, planet, map, two_rows),
-        std::invalid_argument);
+}
+
+TEST_CASE("Each band has the rows of its own map", "[radiative][sphere_fold]") {
+    const auto samples = lat_long(36, 18, 2);
+    const auto map = plate_map(samples, 36 * 18,
+                               Eigen::Vector3d(0.3, 0.0, -1.0).normalized());
+    // the plate's row, then the same row doubled
+    std::vector<Eigen::Triplet<double>> entries;
+    for (rad::SparseMatrix::InnerIterator it(map, 0); it; ++it) {
+        entries.emplace_back(0, static_cast<int>(it.col()), it.value());
+        entries.emplace_back(1, static_cast<int>(it.col()), 2.0 * it.value());
+    }
+    rad::SparseMatrix two_rows(2, map.cols());
+    two_rows.setFromTriplets(entries.begin(), entries.end());
+    RowPoints centres(2, 3);
+    centres << 0.0, 0.0, -distance, 1.0e6, 0.0, -distance;
+    RowPoints sun(2, 3);
+    sun << 0.6, 0.0, 0.8, 0.0, 0.6, 0.8;
+    const auto one =
+        rad::fold_distant_sphere(samples, centres, sun, planet, map, map);
+    const auto two =
+        rad::fold_distant_sphere(samples, centres, sun, planet, map, two_rows);
+    CHECK(two.emitted.cols() == 1);
+    CHECK(two.reflected.cols() == 2);
+    CHECK(two.emitted == one.emitted);
+    CHECK(two.reflected.col(0) == one.reflected.col(0));
+    CHECK(two.reflected.col(1) == 2.0 * one.reflected.col(0));
+    CHECK(one.reflected.minCoeff() > 0.0);
+}
+
+TEST_CASE("A map read in place gives what the matrix gives",
+          "[radiative][sphere_fold]") {
+    const auto samples = lat_long(36, 18, 2);
+    rad::SparseMatrix map = plate_map(
+        samples, 36 * 18, Eigen::Vector3d(0.0, 0.3, -1.0).normalized());
+    map.makeCompressed();
+    const Eigen::Map<const rad::SparseMatrix> arrays(
+        map.rows(), map.cols(), map.nonZeros(), map.outerIndexPtr(),
+        map.innerIndexPtr(), map.valuePtr());
+    const rad::SparseMatrixRef read(arrays);
+    CHECK(read.valuePtr() == map.valuePtr());  // not a copy
+    RowPoints centres(1, 3);
+    centres << 2.0e5, 0.0, -distance;
+    RowPoints sun(1, 3);
+    sun << 0.0, 0.6, 0.8;
+    const auto in_place =
+        rad::fold_distant_sphere(samples, centres, sun, planet, arrays, arrays);
+    const auto from_matrix =
+        rad::fold_distant_sphere(samples, centres, sun, planet, map, map);
+    CHECK(in_place.emitted == from_matrix.emitted);
+    CHECK(in_place.reflected == from_matrix.reflected);
+}
+
+namespace {
+
+// Three positions the fold accepts, to spoil one value at a time.
+struct Arguments {
+    rad::DirectionSamples samples;
+    RowPoints centres;
+    RowPoints sun;
+};
+
+[[nodiscard]] Arguments three_positions() {
+    Arguments good{.samples = lat_long(12, 6, 1),
+                   .centres = RowPoints(3, 3),
+                   .sun = RowPoints(3, 3)};
+    good.centres << 0.0, 0.0, -distance, 1.0e5, 0.0, -distance, 0.0, 2.0e5,
+        -distance;
+    good.sun << 0.0, 0.0, 1.0, 0.0, 0.6, 0.8, 0.6, 0.0, 0.8;
+    return good;
+}
+
+// True when the fold refuses the arguments with std::invalid_argument.
+[[nodiscard]] bool refused(const Arguments& arguments) {
+    const auto map =
+        plate_map(arguments.samples, 72, Eigen::Vector3d(0.0, 0.0, -1.0));
+    try {
+        static_cast<void>(
+            rad::fold_distant_sphere(arguments.samples, arguments.centres,
+                                     arguments.sun, planet, map, map));
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("Values that are not finite are refused",
+          "[radiative][sphere_fold]") {
+    const Arguments good = three_positions();
+    CHECK_FALSE(refused(good));
+    std::vector<Arguments> bad;
+    for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+        bad.push_back(good);
+        bad.back().centres(1, 0) = value;
+        bad.push_back(good);
+        bad.back().sun(2, 1) = value;
+        bad.push_back(good);
+        bad.back().samples.directions(3, 2) = value;
+        bad.push_back(good);
+        bad.back().samples.share(4) = value;
+        bad.push_back(good);
+        bad.back().samples.radius(5) = value;
+    }
+    for (const Arguments& arguments : bad) {
+        CHECK(refused(arguments));
+    }
+}
+
+TEST_CASE("A spacecraft not outside the sphere is refused",
+          "[radiative][sphere_fold]") {
+    // inside the sphere, on it, at its centre
+    for (const double depth : {0.5 * planet, planet, 0.0}) {
+        Arguments arguments = three_positions();
+        arguments.centres.row(1) << 0.0, 0.0, -depth;
+        CHECK(refused(arguments));
+    }
+}
+
+TEST_CASE("Directions that are not unit vectors are refused",
+          "[radiative][sphere_fold]") {
+    Arguments longer_sun = three_positions();
+    longer_sun.sun.row(0) *= 2.0;
+    CHECK(refused(longer_sun));
+    Arguments no_sun = three_positions();
+    no_sun.sun.row(0).setZero();
+    CHECK(refused(no_sun));
+    Arguments longer_sample = three_positions();
+    longer_sample.samples.directions.row(7) *= 1.01;
+    CHECK(refused(longer_sample));
 }
