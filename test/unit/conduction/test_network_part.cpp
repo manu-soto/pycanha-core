@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <numbers>
@@ -92,6 +93,18 @@ constexpr double pi = std::numbers::pi;
     mesh.set_node1_step(1);
     mesh.set_node2_start(start);
     mesh.set_node2_step(1);
+    return mesh;
+}
+
+// As shared_shell, numbered start + i * dir1_step + j * dir2_step.
+[[nodiscard]] ThermalMesh stepped_shell(int dir1, int dir2, NodeNum start,
+                                        std::int32_t dir1_step,
+                                        std::int32_t dir2_step) {
+    ThermalMesh mesh = shared_shell(dir1, dir2, start);
+    mesh.set_node1_step(dir1_step);
+    mesh.set_node1_dir2_step(dir2_step);
+    mesh.set_node2_step(dir1_step);
+    mesh.set_node2_dir2_step(dir2_step);
     return mesh;
 }
 
@@ -300,6 +313,85 @@ TEST_CASE("network part: widely spread node numbers keep their own nodes",
     REQUIRE(report.conductors_created == 20U);
     REQUIRE(apart.tmm().nodes().get_C(1000005) ==
             Catch::Approx(apart.tmm().nodes().get_C(6)));
+}
+
+TEST_CASE("network part: per-direction node steps only rename the nodes",
+          "[conduction][network_part]") {
+    // A 3 x 2 plate numbered consecutively from 0, against the same plate
+    // numbered start + i * d1 + j * d2: the same network under the new names.
+    // The last numbering spreads the nodes too far for the dense node index.
+    ThermalModel consecutive("consecutive");
+    consecutive.gmm().add(unit_plate("plate", shared_shell(3, 2, 0)));
+    static_cast<void>(consecutive.build_tmm_from_gmm());
+    const PairValues reference = couplings(consecutive.tmm());
+    REQUIRE(reference.size() == 7U);
+
+    struct Numbering {
+        NodeNum start = 0;
+        std::int32_t dir1_step = 0;
+        std::int32_t dir2_step = 0;
+    };
+    const std::vector<Numbering> numberings{
+        {.start = 100, .dir1_step = 1, .dir2_step = 10},
+        {.start = 500, .dir1_step = -1, .dir2_step = -10},
+        {.start = 7, .dir1_step = 2, .dir2_step = -1},
+        {.start = 1, .dir1_step = 1, .dir2_step = 100000}};
+    for (const Numbering& numbering : numberings) {
+        INFO("start " << numbering.start << ", steps " << numbering.dir1_step
+                      << ", " << numbering.dir2_step);
+        const auto renamed = [&numbering](NodeNum face_pair) {
+            return numbering.start + ((face_pair % 3) * numbering.dir1_step) +
+                   ((face_pair / 3) * numbering.dir2_step);
+        };
+        ThermalModel stepped("stepped");
+        stepped.gmm().add(unit_plate(
+            "plate", stepped_shell(3, 2, numbering.start, numbering.dir1_step,
+                                   numbering.dir2_step)));
+        const TmmBuildReport report = stepped.build_tmm_from_gmm();
+        REQUIRE(report.nodes_created == 6U);
+
+        PairValues expected;
+        for (const auto& [pair, value] : reference) {
+            const NodeNum first = renamed(pair.first);
+            const NodeNum second = renamed(pair.second);
+            expected[{std::min(first, second), std::max(first, second)}] =
+                value;
+        }
+        const PairValues built = couplings(stepped.tmm());
+        REQUIRE(built.size() == expected.size());
+        for (const auto& [pair, value] : expected) {
+            REQUIRE(built.contains(pair));
+            REQUIRE(built.at(pair) == Catch::Approx(value).epsilon(1e-14));
+        }
+        for (NodeNum face_pair = 0; face_pair < 6; ++face_pair) {
+            REQUIRE(stepped.tmm().nodes().get_C(renamed(face_pair)) ==
+                    consecutive.tmm().nodes().get_C(face_pair));
+        }
+    }
+}
+
+TEST_CASE("network part: a zero node step lumps a row of face pairs",
+          "[conduction][network_part]") {
+    // A 3 x 2 plate with one node per row (zero step along direction 1): two
+    // nodes with half the capacity each, and one conductor, the three
+    // parallel links between the rows on both sides.
+    ThermalModel model("rows");
+    const auto plate = unit_plate("plate", stepped_shell(3, 2, 100, 0, 1));
+    model.gmm().add(plate);
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.nodes_created == 2U);
+    REQUIRE(model.tmm().nodes().node_numbers() ==
+            std::vector<NodeNum>{100, 101});
+    const double half = 2700.0 * 900.0 * 0.002 * 0.5;
+    REQUIRE(model.tmm().nodes().get_C(100) == Catch::Approx(half));
+    REQUIRE(model.tmm().nodes().get_C(101) == Catch::Approx(half));
+
+    const PairValues built = couplings(model.tmm());
+    REQUIRE(built.size() == 1U);
+    REQUIRE(built.at({100, 101}) ==
+            Catch::Approx(2.0 * 3.0 * 160.0 * 0.001 * (1.0 / 3.0) * 2.0));
+    REQUIRE(built.at({100, 101}) ==
+            Catch::Approx(reference_links(*plate).at({100, 101})));
 }
 
 TEST_CASE("cut items: whole face pairs cut away leave the rest untouched",

@@ -133,7 +133,12 @@ struct SideProperties {
     double capacitance_per_area = 0.0;
     const gmm::BulkMaterial* bulk = nullptr;
     std::int64_t node_start = NO_NODE;
-    std::int64_t node_step = 0;
+    // Node-number steps along direction 1 and direction 2 (ThermalMesh's
+    // node_step()), and the face pairs along each.
+    std::int64_t dir1_step = 0;
+    std::int64_t dir2_step = 0;
+    std::size_t dir1_face_pairs = 1;
+    std::size_t dir2_face_pairs = 1;
     /// The laws (into NetworkPart::laws) of the side's in-plane conductances
     /// and of its capacity when they follow a table, else -1. A capacity
     /// that follows a table is mass_per_area * cp(T), and then
@@ -146,8 +151,23 @@ struct SideProperties {
         return active && has_nodes;
     }
     [[nodiscard]] NodeNum node_of(std::size_t face_pair) const noexcept {
-        return static_cast<NodeNum>(
-            node_start + (static_cast<std::int64_t>(face_pair) * node_step));
+        const auto i = static_cast<std::int64_t>(face_pair % dir1_face_pairs);
+        const auto j = static_cast<std::int64_t>(face_pair / dir1_face_pairs);
+        return static_cast<NodeNum>(node_start + (i * dir1_step) +
+                                    (j * dir2_step));
+    }
+    // Lowest and highest number the steps reach. The number is linear in
+    // (i, j), so both extremes sit at corners of the face-pair grid.
+    [[nodiscard]] std::pair<std::int64_t, std::int64_t> node_range()
+        const noexcept {
+        const std::int64_t along_dir1 =
+            static_cast<std::int64_t>(dir1_face_pairs - 1U) * dir1_step;
+        const std::int64_t along_dir2 =
+            static_cast<std::int64_t>(dir2_face_pairs - 1U) * dir2_step;
+        return {node_start + std::min<std::int64_t>(along_dir1, 0) +
+                    std::min<std::int64_t>(along_dir2, 0),
+                node_start + std::max<std::int64_t>(along_dir1, 0) +
+                    std::max<std::int64_t>(along_dir2, 0)};
     }
 };
 
@@ -226,14 +246,16 @@ void describe_side(const gmm::ThermalMesh& thermal_mesh, unsigned side,
     properties.conductive = thermal_mesh.is_conductive_active(side);
     properties.node_start = side == 1U ? thermal_mesh.get_node1_start()
                                        : thermal_mesh.get_node2_start();
-    properties.node_step = side == 1U ? thermal_mesh.get_node1_step()
-                                      : thermal_mesh.get_node2_step();
-    // Some face pair carries a node number: every one when the numbers step,
-    // unless the single face pair is the unassigned one.
+    properties.dir1_step = thermal_mesh.node_step(1U, side);
+    properties.dir2_step = thermal_mesh.node_step(2U, side);
+    properties.dir1_face_pairs = thermal_mesh.get_dir1_mesh().size() - 1U;
+    properties.dir2_face_pairs = face_pairs / properties.dir1_face_pairs;
+    // Some face pair carries a node number: the first one unless it is the
+    // unassigned one, and every other one a non-zero step reaches.
     properties.has_nodes =
-        properties.node_step == 0
-            ? properties.node_start != NO_NODE
-            : face_pairs > 1U || properties.node_start != NO_NODE;
+        properties.node_start != NO_NODE ||
+        (properties.dir1_step != 0 && properties.dir1_face_pairs > 1U) ||
+        (properties.dir2_step != 0 && properties.dir2_face_pairs > 1U);
 
     // Only a side that carries node numbers can contribute, so has_nodes gates
     // every diagnostic below: a shell that is simply single-sided must not fill
@@ -348,11 +370,9 @@ class NodeIndex {
         std::int64_t lowest = std::numeric_limits<std::int64_t>::max();
         std::int64_t highest = std::numeric_limits<std::int64_t>::min();
         for (const SideProperties* side : sides) {
-            const std::int64_t last =
-                side->node_start +
-                (static_cast<std::int64_t>(face_pairs - 1U) * side->node_step);
-            lowest = std::min({lowest, side->node_start, last});
-            highest = std::max({highest, side->node_start, last});
+            const auto [low, high] = side->node_range();
+            lowest = std::min(lowest, low);
+            highest = std::max(highest, high);
         }
         _base = lowest;
         _dense = highest - lowest + 1 <=
