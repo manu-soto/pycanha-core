@@ -266,6 +266,7 @@ struct Settings {
     std::optional<double> tolerance;
     std::optional<int> max_iterations;
     std::optional<IterationMethod> iteration_method;
+    std::optional<int> formula_iterations;
     std::optional<double> relaxation;
     std::optional<RelaxationMode> relaxation_mode;
     std::optional<Storage> storage;
@@ -374,6 +375,7 @@ struct ResolvedSettings {
     double tolerance = 0.0;
     int max_iterations = 0;
     IterationMethod iteration_method = IterationMethod::DIRECT;
+    int formula_iterations = 0;
     double relaxation = 1.0;
     RelaxationMode relaxation_mode = RelaxationMode::ADAPTIVE;
     Storage storage = Storage::SPARSE;
