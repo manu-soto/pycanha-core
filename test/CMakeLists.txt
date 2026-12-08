@@ -85,6 +85,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_crank_nicolson_arithmetic.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_crank_nicolson_end_time.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_jacobian_propagation.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_periodic_state.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_callback_registry.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_model_changed.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_settings.cpp"
