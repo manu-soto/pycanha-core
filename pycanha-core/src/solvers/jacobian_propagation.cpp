@@ -59,6 +59,18 @@ void JacobianPropagation::prepare(bool log_warnings) {
     CrankNicolson::prepare(log_warnings);
 }
 
+void JacobianPropagation::warn_about_formulas() {
+    CrankNicolson::warn_about_formulas();
+    // The model solves as before, but its sensitivities miss how those
+    // couplings and capacities change with the temperatures (a retracer,
+    // which changes couplings the same way, is refused).
+    if (const std::string found = following_formulas(); !found.empty()) {
+        warn(found +
+             ": the sensitivities do not include how they change with the "
+             "temperatures");
+    }
+}
+
 SolverMemory JacobianPropagation::memory_now() const {
     using detail::bytes_of;
     SolverMemory memory = CrankNicolson::memory_now();
