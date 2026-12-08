@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -156,6 +158,27 @@ class ThermalMesh {
         _side2_optical = std::move(optical);
     }
 
+    // --- Per-face-pair optical materials ---
+    // One side of one face pair (k, as below) can take an optical material of
+    // its own, as a geometry format may give one to a single face; every other
+    // face keeps its side's. Changing the cuts afterwards leaves the entries
+    // as they are, by index.
+    /// The optical material of @p side (1 or 2) on face pair @p face_pair:
+    /// its own if one was set, else the side's.
+    /// Throws std::invalid_argument if side is not 1/2.
+    [[nodiscard]] const std::shared_ptr<OpticalMaterial>& get_face_optical(
+        MeshIndex face_pair, unsigned side) const;
+    /// Give @p side of face pair @p face_pair its own optical material;
+    /// nullptr returns it to the side's.
+    /// Throws std::invalid_argument if side is not 1/2 or the face pair is
+    /// outside the face-pair grid.
+    void set_face_optical(MeshIndex face_pair, unsigned side,
+                          std::shared_ptr<OpticalMaterial> optical);
+    /// How many face sides have an optical material of their own.
+    [[nodiscard]] std::size_t num_face_opticals() const noexcept {
+        return _face_opticals.size();
+    }
+
     // --- Per-side tmm-node assignment ---
     // Index k of the face pair (i in dir1, j in dir2): k = i + j*(n1-1), i.e.
     // direction 1 varies fastest. That is the order STEP-TAS lists a meshed
@@ -243,6 +266,9 @@ class ThermalMesh {
 
     std::shared_ptr<OpticalMaterial> _side1_optical;
     std::shared_ptr<OpticalMaterial> _side2_optical;
+    // (face pair, side) -> the face side's own optical material.
+    std::map<std::pair<MeshIndex, unsigned>, std::shared_ptr<OpticalMaterial>>
+        _face_opticals;
 
     std::vector<double> _dir1_mesh{0.0, 1.0};
     std::vector<double> _dir2_mesh{0.0, 1.0};
