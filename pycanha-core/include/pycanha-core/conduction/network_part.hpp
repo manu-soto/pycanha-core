@@ -232,11 +232,12 @@ struct CutFacePairs {
     const TmmBuildOptions& options = {});
 
 /**
- * @brief Sets the node area `a` from the model's triangulation.
+ * @brief Sets the node area `a` from the model's geometry.
  *
- * The area of every triangulated face on an active side, summed per node:
- * each item's cached triangulation, or its cut one. A node of the gmm that is
- * not in the tmm is skipped and reported. This is the one place the
+ * The area of every face pair on an active side, summed per node: exact for
+ * an uncut item (the same closed-form area its capacity is built from), and
+ * what the cut leaves of the triangulation for a cut one. A node of the gmm
+ * that is not in the tmm is skipped and reported. This is the one place the
  * conduction path triangulates; build_tmm_from_gmm never sets `a`.
  */
 BulkReport assign_node_areas(ThermalModel& model);
