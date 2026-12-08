@@ -38,4 +38,10 @@ void remove_degenerate_triangles(TriMeshD& mesh, double area_tolerance);
 [[nodiscard]] Point2D normalized_coordinates(const Primitive& primitive,
                                              const Point3D& point);
 
+// The point of `primitive` (in its frame) at the given (direction 1,
+// direction 2) cut fractions: the inverse of normalized_coordinates on the
+// surface. Throws std::logic_error for a cutter-only primitive.
+[[nodiscard]] Point3D point_at_fractions(const Primitive& primitive,
+                                         const Point2D& fractions);
+
 }  // namespace pycanha::gmm::cutting

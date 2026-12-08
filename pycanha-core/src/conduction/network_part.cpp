@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "cut_samples.hpp"
 #include "engine_detail.hpp"
 #include "pycanha-core/conduction/links.hpp"
 #include "pycanha-core/conduction/options.hpp"
@@ -104,12 +105,9 @@ void require_empty_tmm(const ThermalMathematicalModel& tmm) {
 
 namespace {
 
+using detail::removed_fraction;
 using detail::report_diagnostic;
 using gmm::NO_NODE;
-
-// At or below this surviving fraction a face pair is gone; below one minus it
-// the face pair is cut.
-constexpr double removed_fraction = 1e-9;
 
 // A face pair of this area or less (a collapsed cut interval) carries nothing:
 // the mesher drops triangles below the same area.
@@ -1978,11 +1976,9 @@ namespace {
         .is_supported();
 }
 
-// The triangulated area of each face pair of one target's mesh, handed to the
-// node of each active side.
-void collect_face_areas(
-    const gmm::TriMeshD& mesh, const gmm::ThermalMesh& thermal_mesh,
-    std::vector<std::pair<NodeNum, double>>& contributions) {
+// The triangulated area of each face of a mesh.
+[[nodiscard]] std::vector<double> triangulated_face_areas(
+    const gmm::TriMeshD& mesh) {
     std::vector<double> face_area(mesh.nf(), 0.0);
     for (Eigen::Index triangle = 0; triangle < mesh.triangles.rows();
          ++triangle) {
@@ -1993,6 +1989,49 @@ void collect_face_areas(
         face_area[to_sizet(to_idx(mesh.face_ids(triangle)))] +=
             0.5 * (vertex_1 - vertex_0).cross(vertex_2 - vertex_0).norm();
     }
+    return face_area;
+}
+
+// The area of each face pair a cut leaves in part (on the side-1 face of
+// `face_area`, the cut triangulation's) as its exact area times the share of
+// a samples x samples grid of its points that the cuts keep.
+void sample_cut_areas(const gmm::detail::ResolvedTarget& target,
+                      std::size_t samples, std::vector<double>& face_area) {
+    const gmm::GeometryItem& item = target.item;
+    const std::vector<double> uncut = triangulated_face_areas(item.mesh());
+    std::vector<double> fraction(face_area.size() / 2U, 0.0);
+    for (std::size_t face_pair = 0; face_pair < fraction.size(); ++face_pair) {
+        const double whole =
+            uncut[2U * face_pair] + uncut[(2U * face_pair) + 1U];
+        fraction[face_pair] = whole > 0.0 ? (face_area[2U * face_pair] +
+                                             face_area[(2U * face_pair) + 1U]) /
+                                                whole
+                                          : 0.0;
+    }
+    const std::vector<std::uint8_t> sampled = detail::partly_cut(fraction);
+    detail::sample_cut_fractions(target, samples, fraction);
+    const gmm::FacePairGeometryEvaluator geometry(item.primitive(),
+                                                  item.thermal_mesh());
+    const std::size_t dir1_face_pairs =
+        item.thermal_mesh().get_dir1_mesh().size() - 1U;
+    for (std::size_t face_pair = 0; face_pair < fraction.size(); ++face_pair) {
+        if (sampled[face_pair] == 0U) {
+            continue;
+        }
+        face_area[2U * face_pair] =
+            fraction[face_pair] *
+            geometry(static_cast<MeshIndex>(face_pair % dir1_face_pairs),
+                     static_cast<MeshIndex>(face_pair / dir1_face_pairs))
+                .area;
+        face_area[(2U * face_pair) + 1U] = 0.0;
+    }
+}
+
+// The area of each face pair, handed to the node of each active side.
+void collect_face_areas(
+    std::span<const double> face_area, const gmm::TriMeshD& mesh,
+    const gmm::ThermalMesh& thermal_mesh,
+    std::vector<std::pair<NodeNum, double>>& contributions) {
     for (std::size_t face = 0; face + 1U < face_area.size(); face += 2U) {
         // The triangles carry the side-1 face id; both sides share them.
         const double area = face_area[face] + face_area[face + 1U];
@@ -2040,25 +2079,42 @@ void collect_exact_face_areas(
 }  // namespace
 
 BulkReport assign_node_areas(ThermalModel& model) {
+    return assign_node_areas(model, TmmBuildOptions{});
+}
+
+BulkReport assign_node_areas(ThermalModel& model,
+                             const TmmBuildOptions& options) {
     const gmm::GeometryGroup& root = *model.gmm().root_group();
     const auto targets = gmm::detail::collect_targets(root, root.transform());
 
-    // Cut targets are meshed in parallel: their area is what the cut leaves of
-    // the triangulation. An uncut one needs no mesh, its face pairs' areas
-    // being exact.
+    // Cut targets are meshed (and sampled) in parallel: their area is what the
+    // cut leaves of the triangulation, or of the sample grid. An uncut one
+    // needs no mesh, its face pairs' areas being exact. Sampling reads the
+    // item's cached triangulation, which filling mutates, so it is made here
+    // first.
     std::vector<gmm::TriMeshD> cut_meshes(targets.size());
+    std::vector<std::vector<double>> cut_areas(targets.size());
     std::vector<std::size_t> cut_targets;
     for (std::size_t target = 0; target < targets.size(); ++target) {
-        if (has_faces(targets[target].item) &&
-            !targets[target].cutters.empty()) {
-            cut_targets.push_back(target);
+        const gmm::GeometryItem& item = targets[target].item;
+        if (!has_faces(item) || targets[target].cutters.empty()) {
+            continue;
         }
+        if (options.cut_area_samples > 0U) {
+            static_cast<void>(item.mesh());
+        }
+        cut_targets.push_back(target);
     }
     utils::parallel_for_index(
         cut_targets.size(), utils::workers_for(cut_targets.size()),
         [&](std::size_t entry) {
-            cut_meshes[cut_targets[entry]] =
-                gmm::detail::mesh_target(targets[cut_targets[entry]]);
+            const std::size_t target = cut_targets[entry];
+            cut_meshes[target] = gmm::detail::mesh_target(targets[target]);
+            cut_areas[target] = triangulated_face_areas(cut_meshes[target]);
+            if (options.cut_area_samples > 0U) {
+                sample_cut_areas(targets[target], options.cut_area_samples,
+                                 cut_areas[target]);
+            }
         });
 
     std::vector<std::pair<NodeNum, double>> contributions;
@@ -2070,8 +2126,8 @@ BulkReport assign_node_areas(ThermalModel& model) {
         if (targets[target].cutters.empty()) {
             collect_exact_face_areas(item, contributions);
         } else {
-            collect_face_areas(cut_meshes[target], item.thermal_mesh(),
-                               contributions);
+            collect_face_areas(cut_areas[target], cut_meshes[target],
+                               item.thermal_mesh(), contributions);
         }
     }
 

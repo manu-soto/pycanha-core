@@ -5,6 +5,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_bulk_tables.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_capacitance.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_cut_links.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_cut_sampling.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_invariants.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_planar.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_revolution.cpp"

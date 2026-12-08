@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "cut_samples.hpp"
 #include "engine_detail.hpp"
 #include "pycanha-core/conduction/network_part.hpp"
 #include "pycanha-core/conduction/options.hpp"
@@ -102,8 +103,11 @@ namespace {
 // area-weighted centroid of the surviving triangles, in the root frame. For
 // links across cut face pairs also the centroid of each whole face pair, from
 // the uncut triangulation, and the pieces of the shared edges that survive.
+// The options can measure the fraction on a grid of samples.
 [[nodiscard]] CutFacePairs cut_survival(
-    const gmm::detail::ResolvedTarget& target, bool with_links) {
+    const gmm::detail::ResolvedTarget& target, const TmmBuildOptions& options) {
+    const bool with_links =
+        options.cut_face_pair_links && options.intra_primitive_conductors;
     const gmm::GeometryItem& item = target.item;
     const gmm::ThermalMesh& thermal_mesh = item.thermal_mesh();
     const std::size_t face_pairs = (thermal_mesh.get_dir1_mesh().size() - 1U) *
@@ -158,6 +162,8 @@ namespace {
                 ? std::clamp(surviving / uncut_area[face_pair], 0.0, 1.0)
                 : 0.0;
     }
+    detail::sample_cut_fractions(target, options.cut_area_samples,
+                                 survival.fraction);
     return survival;
 }
 
@@ -226,9 +232,7 @@ TmmBuildReport build_tmm_from_gmm(ThermalModel& model,
             cut_targets.size(), utils::workers_for(cut_targets.size()),
             [&](std::size_t entry) {
                 survival[cut_targets[entry]] =
-                    cut_survival(targets[cut_targets[entry]],
-                                 options.cut_face_pair_links &&
-                                     options.intra_primitive_conductors);
+                    cut_survival(targets[cut_targets[entry]], options);
             });
     }
 
