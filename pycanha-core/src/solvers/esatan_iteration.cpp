@@ -308,14 +308,18 @@ void EsatanIteration::update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
     _cube(i) = t(i) * t(i) * t(i);
 }
 
-// x5 = x4 + d1 / (1 - d1/d0), node by node, for a node whose iterates rise
-// by shrinking steps; the cubes stay.
+// x5 = x4 + d1 / (1 - d1/d0), node by node, for a node whose iterates rise;
+// the factor 1 / (1 - d1/d0) is at most largest_factor. The cubes stay.
 void EsatanIteration::extrapolate(Eigen::Ref<Vector> t) const {
+    // The ratio d1/d0 from which the factor is capped.
+    constexpr double capped_ratio = 1.0 - (1.0 / largest_factor);
     for (Index i = 0; i < _nd; ++i) {
         const double d1 = t(i) - _current(i);
         const double d0 = _current(i) - _previous(i);
-        if (d0 > d1 && d1 > 0.0) {
-            t(i) = _current(i) + (d1 / (1.0 - (d1 / d0)));
+        if (d0 > 0.0 && d1 > 0.0) {
+            const double ratio = d1 / d0;
+            t(i) = ratio < capped_ratio ? _current(i) + (d1 / (1.0 - ratio))
+                                        : _current(i) + (largest_factor * d1);
         }
     }
 }
@@ -332,7 +336,7 @@ double EsatanIteration::iterate(int k, Eigen::Ref<Vector> t, const ConstRef& tb,
     for (const Index i : _order) {
         update(i, t, tb, q, c);
     }
-    if (k == extrapolated_iteration) {
+    if (k % extrapolation_interval == 0) {
         extrapolate(t);
     }
     change = t - _current;
