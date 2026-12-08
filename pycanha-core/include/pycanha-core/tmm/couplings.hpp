@@ -43,6 +43,10 @@ class Couplings {
     Couplings(Couplings&& other) noexcept;
     Couplings& operator=(Couplings&& other) noexcept;
 
+    /// The non-const accessor first sizes the matrices to the nodes and
+    /// stores the couplings added one at a time; the const one hands the
+    /// matrices out as they are (their count and value accessors include the
+    /// pending insertions, their blocks do not).
     [[nodiscard]] const CouplingMatrices& get_coupling_matrices()
         const noexcept;
     [[nodiscard]] CouplingMatrices& get_coupling_matrices() noexcept;
@@ -50,6 +54,9 @@ class Couplings {
     [[nodiscard]] double get_coupling_value(Index node_num_1, Index node_num_2);
     void set_coupling_value(Index node_num_1, Index node_num_2, double value);
 
+    // Single adds: amortised constant time; a coupling not stored yet waits
+    // in a list that the matrices store at the first access that needs them
+    // (see CouplingMatrices).
     void add_ovw_coupling(Index node_num_1, Index node_num_2, double value);
     void add_ovw_coupling(const Coupling& coupling);
     void add_ovw_coupling_verbose(Index node_num_1, Index node_num_2,

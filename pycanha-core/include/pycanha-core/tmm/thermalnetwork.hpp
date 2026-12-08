@@ -54,7 +54,8 @@ class ThermalNetwork {
     void remove_node(Index node_num);
 
     /// Sizes both coupling containers to the current nodes (nodes appended
-    /// at the end of their block grow them lazily).
+    /// at the end of their block grow them lazily) and stores the couplings
+    /// added one at a time (see CouplingMatrices).
     void synchronize_structure();
 
     /// Snapshot of the structure versions of the nodes and both coupling
