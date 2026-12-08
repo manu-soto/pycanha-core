@@ -140,6 +140,8 @@ const CouplingMatrices& Couplings::get_coupling_matrices() const noexcept {
 
 CouplingMatrices& Couplings::get_coupling_matrices() noexcept {
     synchronize_structure();
+    // The caller may read the blocks directly: they get every coupling.
+    _matrices.apply_pending();
     return _matrices;
 }
 
@@ -283,6 +285,8 @@ bool Couplings::coupling_exists(Index node_num_1, Index node_num_2) {
 }
 
 Coupling Couplings::get_coupling_from_coupling_idx(Index cidx) {
+    // Stored first, so a loop over the coupling indices reads the blocks.
+    _matrices.apply_pending();
     const auto [idx1, idx2, value] =
         _matrices.get_idxs_and_coupling_value_from_coupling_idx(cidx);
     if (idx1 < 0 || idx2 < 0) {
@@ -328,7 +332,9 @@ void Couplings::synchronize_structure() {
 
 void Couplings::remap_nodes(char type, std::span<const Index> old_to_new) {
     // The remap sizes every block to the current nodes, so appends that were
-    // still pending are applied on the way.
+    // still pending are applied on the way. Couplings added one at a time
+    // and not stored yet are in the old order: stored first.
+    _matrices.apply_pending();
     const auto diff_count = to_idx(_nodes->_diff_node_num_vector.size());
     const auto bound_count = to_idx(_nodes->_bound_node_num_vector.size());
     const std::span<const Index> identity;
@@ -562,6 +568,7 @@ BulkReport Couplings::set_values(std::span<const NodeNum> node_nums_1,
 
 Couplings::CouplingArrays Couplings::to_arrays() {
     synchronize_structure();
+    _matrices.apply_pending();
     CouplingArrays arrays;
     if (_nodes == nullptr) {
         return arrays;
