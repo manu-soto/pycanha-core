@@ -667,6 +667,7 @@ void CrankNicolson::begin_step() {
 CrankNicolson::StepIterations CrankNicolson::iterate_step() {
     int iterations = 0;
     bool converged = false;
+    double previous_change = 0.0;
     begin_relaxation_loop();
     begin_reuse_loop();
     for (solver_iter = 0; solver_iter < _resolved.max_iterations;
@@ -679,7 +680,9 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
         solve_step();
 
         // On the whole change dTd, whatever the relaxation.
-        converged = temperature_convergence_check();
+        converged = temperature_convergence_check() ||
+                    converged_by_contraction(previous_change);
+        previous_change = max_dT;
         if (!converged) {
             discard_slow_factors(*_network);
         }
@@ -807,6 +810,22 @@ void CrankNicolson::store_heat_flux_at_n0() {
     // may give a node a capacity, or take it away, during the run.
     _start_rate_weight = (Cd.array() > 0.0).cast<double>().matrix();
     _inside_step = true;
+}
+
+bool CrankNicolson::converged_by_contraction(double previous_change) const {
+    // Above it two changes say little about the next ones.
+    constexpr double largest_rate = 0.5;
+    // An iteration on earlier factors leaves a relative residual in each
+    // change, so its changes are no geometric series: on a radiative network
+    // whose nodes without capacity are weakly coupled, judging them as one
+    // left those nodes up to 20 times the tolerance off.
+    if (previous_change <= 0.0 || !relaxation_undamped() ||
+        _resolved.reuse_factors) {
+        return false;
+    }
+    const double rate = max_dT / previous_change;
+    return rate <= largest_rate &&
+           (rate / (1.0 - rate)) * max_dT < _resolved.tolerance;
 }
 
 // In both schemes an arithmetic node's row leaves out f^n, its heat flow at

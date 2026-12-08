@@ -744,7 +744,12 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .group = "",
          .doc = "Convergence tolerance [K]: the iterations of the steady "
                 "state, or of a time step, stop when no diffusive temperature "
-                "changes by more than this between two iterations.",
+                "changes by more than this between two iterations. A "
+                "Crank-Nicolson step also stops when, after an undamped "
+                "iteration and without reuse_factors, the changes shrink "
+                "to at most half per iteration and the changes still to "
+                "come, estimated as a geometric series from the last two, "
+                "stay below it.",
          .mutability = Mutability::LIVE,
          .solver_types = all_types}),
     field<Path<&S::max_iterations>, Path<&R::max_iterations>,
