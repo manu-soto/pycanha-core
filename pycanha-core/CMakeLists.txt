@@ -168,6 +168,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/esatan_iteration.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/jacobian_propagation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/periodic_state.cpp
 
     # Pure-CPU radiative services, built regardless of the raytracing option.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/aggregate.cpp
