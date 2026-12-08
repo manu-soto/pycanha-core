@@ -123,6 +123,15 @@ struct RetracerStatistics {
  * Only the IR band is traced: solar loads and solar optical properties are
  * not touched. Inactive faces and the Monte-Carlo residue are dropped from
  * the couplings and totalled in statistics().
+ *
+ * The coupling cut-off of AccumConfig::cutoff, when set, is applied to the
+ * node couplings of every trace, at the AfterCombining stage whatever its
+ * `stage` says (with the space node in the role of the space column), not
+ * to the face rows the accumulator holds (so not the per-face form
+ * ESATAN-TMS uses); what it removed from the last trace is in
+ * statistics().last_trace. A pair it removes from
+ * one trace and not from another simply gets 0 in that trace, as any pair
+ * of the pattern without a coupling does.
  */
 class RadiativeRetracer final : public solvers::Retracer {
   public:

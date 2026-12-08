@@ -22,12 +22,14 @@
 #include <variant>
 #include <vector>
 
+#include "cutoff_impl.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/ids.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
+#include "pycanha-core/radiative/cutoff.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/scene.hpp"
@@ -58,6 +60,16 @@ constexpr double property_sum_slack = 1e-9;
 // A face row for a face without a material; never read by the kernels,
 // valid for the scene's checks.
 constexpr std::array<float, 6> black_row{1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+
+// The configuration of the accumulator, which holds face rows. The retracer
+// writes node couplings, so it applies the coupling cut-off to the node
+// couplings it reduces each trace to (trace_nodes()), where a pair goes or
+// stays whole, and keeps it off here.
+AccumConfig face_rows(AccumConfig config) {
+    detail::validate_cutoff(config.cutoff);
+    config.cutoff = CouplingCutoff{};
+    return config;
+}
 
 // The stored pairs of an upper-triangular matrix by internal node index, as
 // node numbers, with their values.
@@ -173,7 +185,7 @@ RadiativeRetracer::RadiativeRetracer(
       _retrace_d_emissivity(retrace_d_emissivity),
       _geometry(read_geometry(gmm)),
       _scene(device, gmm.mesh_parts(), _geometry.rows),
-      _accumulator(_scene, Band::IR, _accum) {
+      _accumulator(_scene, Band::IR, face_rows(_accum)) {
     if (_tmm == nullptr) {
         throw std::invalid_argument(
             "RadiativeRetracer: the thermal model is null");
@@ -512,6 +524,14 @@ SparseMatrix RadiativeRetracer::trace_nodes() {
     _statistics.lost_total = nodes.lost_total;
     _statistics.intra_node_total = nodes.intra_node_total;
     _statistics.last_trace = result.stats;
+    if (_accum.cutoff.fraction > 0.0) {
+        // The space node is the space column of a face result: kept, and
+        // where the Space remainder goes.
+        const CutoffSummary cut =
+            cut_couplings(nodes.couplings, _accum.cutoff, _space_index);
+        _statistics.last_trace.cutoff_removed = cut.removed;
+        _statistics.last_trace.cutoff_removed_total = cut.removed_total;
+    }
     return std::move(nodes.couplings);
 }
 
