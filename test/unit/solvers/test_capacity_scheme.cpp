@@ -10,8 +10,10 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "solver_test_models.hpp"
 
@@ -93,6 +95,49 @@ double cooling_error(CapacityScheme scheme, double dt) {
     solver.solve();
     REQUIRE(solver.converged());
     return model->nodes().get_T(1) - exact_cooling(t0, tb, end);
+}
+
+// C1 in the callback before each iteration, step by step.
+using Capacities = std::vector<std::vector<double>>;
+
+// make_cooling_node() with C1 = 27.5 + 0.075 T1 + bump, the parameter bump
+// raised by 1 in every solver_loop callback; 3 steps of 5 iterations each.
+Capacities capacities_seen(pycanha::solvers::IterationMethod method,
+                           int formula_iterations) {
+    const auto model = make_cooling_node(300.0, 200.0);
+    model->parameters().add_parameter("bump", 0.0);
+    if (!model->formulas().remove_formula(model->entity("C1"))) {
+        return {};
+    }
+    model->formulas().add_formula("C1", "27.5 + 0.075 * T1 + bump");
+    CrankNicolson solver(model);
+    Settings settings;
+    settings.iteration_method = method;
+    settings.formula_iterations = formula_iterations;
+    settings.tolerance = 1e-15;  // never met
+    settings.max_iterations = 5;
+    solver.set_settings(settings);
+    solver.set_simulation_time(0.0, 30.0, 10.0, 10.0);
+    double bump = 0.0;
+    Capacities capacities;
+    model->python_extern_callback_solver_loop = [&]() {
+        if (solver.iteration() == 1) {
+            capacities.emplace_back();
+        }
+        if (solver.iteration() > 0) {
+            capacities.back().push_back(model->nodes().get_C(1));
+        }
+        bump += 1.0;
+        model->parameters().set_parameter("bump", bump);
+    };
+    model->python_callbacks_active = true;
+    solver.initialize();
+    solver.solve();
+    // The switch of the formulas is back.
+    if (!model->formulas().active) {
+        capacities.clear();
+    }
+    return capacities;
 }
 
 }  // namespace
@@ -225,6 +270,28 @@ TEST_CASE("ESATAN's iteration does not warn about the capacity scheme",
     esatan.iteration_method = IterationMethod::DIRECT;
     esatan.capacity_scheme.reset();
     REQUIRE(std::ranges::any_of(warnings(esatan), about_energy));
+}
+
+TEST_CASE("formula_iterations freezes the formulas after the first iterations",
+          "[solver][transient][capacity]") {
+    // The capacity formula reads a parameter that the callback raises by 1
+    // at every call: each application of the formulas moves C by about 1.
+    const auto method = GENERATE(pycanha::solvers::IterationMethod::DIRECT,
+                                 pycanha::solvers::IterationMethod::ESATAN);
+    INFO(pycanha::solvers::to_string(method));
+    const Capacities frozen = capacities_seen(method, 2);
+    const Capacities every = capacities_seen(method, 0);
+    // 3 steps of 5 iterations each.
+    REQUIRE(frozen.size() == 3);
+    REQUIRE(every.size() == 3);
+    // Applied before iterations 1 and 2, kept after.
+    REQUIRE(std::ranges::all_of(frozen, [](const std::vector<double>& c) {
+        return c.size() == 5 && c[1] - c[0] > 0.5 && c[2] == c[1] &&
+               c[4] == c[1];
+    }));
+    REQUIRE(std::ranges::all_of(every, [](const std::vector<double>& c) {
+        return c.size() == 5 && c[4] - c[3] > 0.5;
+    }));
 }
 
 TEST_CASE("ESATAN's iteration averages the rates of a changing capacity",

@@ -131,6 +131,7 @@ Settings fully_set() {
     settings.tolerance = 1e-4;
     settings.max_iterations = 20;
     settings.iteration_method = IterationMethod::ESATAN;
+    settings.formula_iterations = 2;
     settings.relaxation = 0.5;
     settings.relaxation_mode = RelaxationMode::FIXED;
     settings.storage = Storage::DENSE;
@@ -612,6 +613,26 @@ TEST_CASE("Only the Crank-Nicolson transient has iteration_method",
     REQUIRE(other.iteration_method == IterationMethod::DIRECT);
     REQUIRE_FALSE(other.applies("iteration_method"));
     REQUIRE(other.applies("storage"));
+}
+
+TEST_CASE("formula_iterations is a count of the Crank-Nicolson transient",
+          "[solver][settings]") {
+    REQUIRE(solvers::resolve(with_time_step(), crank_nicolson())
+                .formula_iterations == 0);
+    Settings settings = with_time_step();
+    settings.formula_iterations = 2;
+    // With either iteration method.
+    settings.iteration_method = IterationMethod::ESATAN;
+    const ResolvedSettings esatan =
+        solvers::resolve(settings, crank_nicolson());
+    REQUIRE(esatan.formula_iterations == 2);
+    REQUIRE(esatan.applies("formula_iterations"));
+    REQUIRE_FALSE(
+        solvers::resolve(settings, context(SolverType::JACOBIAN_PROPAGATION))
+            .applies("formula_iterations"));
+    REQUIRE_THROWS_AS(
+        settings.set("formula_iterations", SettingValue{std::int64_t{-1}}),
+        std::invalid_argument);
 }
 
 TEST_CASE("Settings are read and written by name", "[solver][settings]") {
