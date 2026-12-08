@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <functional>
+#include <span>
 #include <vector>
 
 #include "pycanha-core/conduction/options.hpp"
@@ -67,6 +69,54 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
                                    const gmm::ThermalMesh& thermal_mesh,
                                    const TmmBuildOptions& options,
                                    const LinkSink& links);
+
+/**
+ * @brief What a cut leaves of the two face pairs one in-plane link joins, in
+ * the item's own frame.
+ */
+struct CutLinkGeometry {
+    /// The straight pieces of the shared edge that both face pairs still
+    /// border, each as its two end points.
+    std::span<const std::array<Point3D, 2>> shared_edge;
+    /// Area-weighted centroid of what survives of face pair a and of b.
+    std::array<Point3D, 2> centroid{Point3D{0.0, 0.0, 0.0},
+                                    Point3D{0.0, 0.0, 0.0}};
+    /// Area-weighted centroid of the whole face pair a and of b, taken from
+    /// the same kind of triangulation as @c centroid, so that a face pair the
+    /// cut leaves whole has both equal.
+    std::array<Point3D, 2> whole_centroid{Point3D{0.0, 0.0, 0.0},
+                                          Point3D{0.0, 0.0, 0.0}};
+};
+
+/**
+ * @brief The conductance of an in-plane link once a cut has trimmed one or
+ * both of its face pairs.
+ *
+ * The link keeps the form intra_primitive_links gives it -- two
+ * half-resistances in series, each from a face pair's reference to the shared
+ * edge -- with two changes:
+ * - the transverse extent is taken over the pieces of the shared edge that
+ *   survive, instead of the whole edge;
+ * - each reference moves, along the link, as far as the cut moves the face
+ *   pair's centroid. A face pair the cut leaves whole keeps its reference.
+ *
+ * For a surface of revolution (and the rectangle) both are measured in the
+ * profile's coordinates: the angle or in-plane length around the axis, the
+ * potential along the meridian. A cut along constant-parameter lines leaves
+ * face pairs that are face pairs of a finer grid, and the conductance is then
+ * exactly that grid's. A Triangle or a Quadrilateral goes through the
+ * discrete shared-edge form, from the moved reference points to the midpoint
+ * of the surviving pieces. Elsewhere the result is the same estimate the
+ * uncut grid makes, not a solution of the field in what is left.
+ *
+ * @p link gives the face pairs and the side, its conductance is not read.
+ * Returns zero when nothing of the shared edge survives or the side does not
+ * conduct.
+ */
+[[nodiscard]] double cut_link_conductance(const gmm::Primitive& primitive,
+                                          const gmm::ThermalMesh& thermal_mesh,
+                                          const FacePairLink& link,
+                                          const CutLinkGeometry& cut);
 
 /**
  * @brief Conductance through the thickness of one face pair of @p pair_area.
