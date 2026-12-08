@@ -1,0 +1,450 @@
+#include <Eigen/Core>
+#include <algorithm>
+#include <catch2/catch_message.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/solvers/callback_registry.hpp"
+#include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/periodic_state.hpp"
+#include "pycanha-core/solvers/report.hpp"
+#include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/solvers/solver_registry.hpp"
+#include "pycanha-core/thermaldata/data_model.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalmodel.hpp"
+
+namespace {
+
+using pycanha::Index;
+using pycanha::ThermalMathematicalModel;
+using pycanha::solvers::SolveStatus;
+using pycanha::solvers::transient::CrankNicolson;
+using pycanha::solvers::transient::PeriodicMethod;
+using pycanha::solvers::transient::PeriodicSettings;
+using pycanha::solvers::transient::PeriodicState;
+
+constexpr double period = 6000.0;
+constexpr double time_step = 60.0;
+constexpr int plate_side = 4;
+constexpr int arithmetic_node = 500;
+constexpr int first_chain_node = 501;
+constexpr int chain_length = 3;
+constexpr int space_node = 9999;
+constexpr double start_temperature = 250.0;
+// A plain transient from the start reaches the periodic state within about
+// 1e-6 K after this many periods (slowest multiplier about 0.94).
+constexpr int reference_periods = 300;
+
+// An orbit model: a plate of 4 x 4 nodes in the sun for the first 55 % of
+// each period (ramps of 5 %) and radiating to space; an equipment chain of
+// three dissipating nodes with large capacities and weak links (the slow
+// modes), joined to the centre of the plate through a node without capacity.
+void build_orbit_model(ThermalMathematicalModel& model) {
+    for (int node = 1; node <= plate_side * plate_side; ++node) {
+        pycanha::Node plate(node);
+        plate.set_T(start_temperature);
+        plate.set_C(2000.0);
+        model.add_node(plate);
+    }
+    pycanha::Node joint(arithmetic_node);
+    joint.set_T(start_temperature);
+    joint.set_C(0.0);
+    model.add_node(joint);
+    for (int link = 0; link < chain_length; ++link) {
+        pycanha::Node equipment(first_chain_node + link);
+        equipment.set_T(start_temperature);
+        equipment.set_C(4000.0);
+        model.add_node(equipment);
+    }
+    pycanha::Node space(space_node);
+    space.set_type(pycanha::BOUNDARY_NODE);
+    space.set_T(3.0);
+    model.add_node(space);
+
+    for (int row = 0; row < plate_side; ++row) {
+        for (int col = 0; col < plate_side; ++col) {
+            const int node = (row * plate_side) + col + 1;
+            if (col + 1 < plate_side) {
+                model.add_conductive_coupling(node, node + 1, 0.5);
+            }
+            if (row + 1 < plate_side) {
+                model.add_conductive_coupling(node, node + plate_side, 0.5);
+            }
+            model.add_radiative_coupling(node, space_node, 0.05);
+        }
+    }
+    const int centre = ((plate_side / 2) * plate_side) + (plate_side / 2) + 1;
+    model.add_conductive_coupling(arithmetic_node, centre, 0.2);
+    model.add_conductive_coupling(arithmetic_node, first_chain_node, 0.2);
+    for (int link = 0; link < chain_length; ++link) {
+        const int node = first_chain_node + link;
+        if (link + 1 < chain_length) {
+            model.add_conductive_coupling(node, node + 1, 0.05);
+        }
+        model.add_radiative_coupling(node, space_node, 0.005);
+        model.nodes().set_qi(node, 2.0);
+    }
+
+    // The solar load of each plate node through a periodic table of time,
+    // as orbital loads arrive in a model.
+    constexpr double sun = 20.0;
+    model.parameters().add_table(
+        "sun", pycanha::LookupTable1D(
+                   Eigen::Vector<double, 5>(0.0, 0.05 * period, 0.55 * period,
+                                            0.6 * period, period),
+                   Eigen::Vector<double, 5>(0.0, sun, sun, 0.0, 0.0),
+                   pycanha::InterpolationMethod::Linear,
+                   pycanha::ExtrapolationMethod::Periodic));
+    for (int node = 1; node <= plate_side * plate_side; ++node) {
+        model.formulas().add_formula(
+            "QS" + std::to_string(node),
+            std::to_string(1.0 + (0.1 * node)) + " * sun(time)");
+    }
+}
+
+std::shared_ptr<ThermalMathematicalModel> make_orbit_model() {
+    auto model = std::make_shared<ThermalMathematicalModel>("orbit");
+    build_orbit_model(*model);
+    return model;
+}
+
+// One period with a tight inner iteration, an output at every step. One
+// thread: the model is small, and these tests run thousands of solves beside
+// the other tests.
+pycanha::solvers::Settings orbit_settings() {
+    pycanha::solvers::Settings settings;
+    settings.tolerance = 1.0e-10;
+    settings.max_iterations = 50;
+    settings.threads = 1;
+    settings.start_time = 0.0;
+    settings.end_time = period;
+    settings.time_step = time_step;
+    settings.output_interval = time_step;
+    settings.output_attributes = {pycanha::DataModelAttribute::T};
+    return settings;
+}
+
+Eigen::VectorXd diffusive_temperatures(const ThermalMathematicalModel& model) {
+    const auto& values = model.nodes().T_vector;
+    const Index count = model.nodes().get_num_diff_nodes();
+    return Eigen::Map<const Eigen::VectorXd>(values.data(), count);
+}
+
+void set_diffusive_temperatures(ThermalMathematicalModel& model,
+                                const Eigen::VectorXd& temperatures) {
+    auto& values = model.nodes().T_vector;
+    for (Index index = 0; index < temperatures.size(); ++index) {
+        values[pycanha::to_sizet(index)] = temperatures(index);
+    }
+}
+
+// The end of `reference_periods` plain transients, each started where the
+// previous one ended, from the uniform start (whose node without capacity
+// is in balance).
+const Eigen::VectorXd& reference_state() {
+    static const Eigen::VectorXd reference = [] {
+        auto model = make_orbit_model();
+        CrankNicolson plain(model);
+        plain.set_settings(orbit_settings());
+        plain.initialize();
+        for (int repeat = 0; repeat < reference_periods; ++repeat) {
+            plain.solve();
+        }
+        return Eigen::VectorXd(diffusive_temperatures(*model));
+    }();
+    return reference;
+}
+
+PeriodicSettings periodic_settings(PeriodicMethod method, int depth,
+                                   double tolerance, int max_periods) {
+    PeriodicSettings settings;
+    settings.method = method;
+    settings.anderson_depth = depth;
+    settings.tolerance = tolerance;
+    settings.max_periods = max_periods;
+    return settings;
+}
+
+// The reported period is a real transient: its first output is its start,
+// its last one its end, which the model holds.
+void check_reported_period(PeriodicState& solver,
+                           const ThermalMathematicalModel& model) {
+    const auto& report = solver.periodic_report();
+    const auto& stored = solver.output_model().get_dense_attribute(
+        pycanha::DataModelAttribute::T);
+    const Index count = model.nodes().get_num_diff_nodes();
+    const Eigen::VectorXd first = stored.values().row(0).head(count);
+    const Eigen::VectorXd last =
+        stored.values().row(stored.num_timesteps() - 1).head(count);
+    REQUIRE((last - diffusive_temperatures(model)).cwiseAbs().maxCoeff() ==
+            0.0);
+    REQUIRE(std::abs((last - first).cwiseAbs().maxCoeff() - report.change()) <=
+            1.0e-12);
+    REQUIRE(std::cmp_equal(report.changes.size(), report.periods));
+    REQUIRE(std::cmp_equal(report.predicted_errors.size(), report.periods));
+    REQUIRE(std::cmp_equal(report.load_changes.size(), report.periods));
+}
+
+// A 3 W heater on the last equipment node, on below 296 K and off above
+// 298 K, whose state is kept between calls in `heater_on`.
+void thermostat(pycanha::CallbackContext& context, bool& heater_on) {
+    constexpr int heater_node = first_chain_node + chain_length - 1;
+    const double temperature = context.tmm().nodes().get_T(heater_node);
+    if (temperature < 296.0) {
+        heater_on = true;
+    } else if (temperature > 298.0) {
+        heater_on = false;
+    }
+    static_cast<void>(
+        context.tmm().nodes().set_qi(heater_node, heater_on ? 5.0 : 2.0));
+}
+
+// No period met every test of the acceptance.
+bool none_accepted(const pycanha::solvers::transient::PeriodicReport& report,
+                   double tolerance) {
+    for (std::size_t index = 0; index < report.changes.size(); ++index) {
+        if (report.changes[index] <= tolerance &&
+            !(report.predicted_errors[index] > tolerance) &&
+            report.load_changes[index] <= tolerance) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// set_periodic_settings() refuses `settings` and keeps the previous ones.
+bool refused(PeriodicState& solver, const PeriodicSettings& settings) {
+    const PeriodicSettings before = solver.periodic_settings();
+    try {
+        solver.set_periodic_settings(settings);
+    } catch (const std::invalid_argument&) {
+        return solver.periodic_settings() == before;
+    }
+    return false;
+}
+
+std::vector<PeriodicSettings> invalid_periodic_settings() {
+    std::vector<PeriodicSettings> invalid(7);
+    invalid[0].max_periods = 0;
+    invalid[1].tolerance = 0.0;
+    invalid[2].anderson_depth = -1;
+    invalid[3].method = PeriodicMethod::ANDERSON;
+    invalid[3].anderson_depth = 0;
+    invalid[4].plain_periods = -1;
+    invalid[5].max_correction = 0.0;
+    invalid[6].growth_limit = 1.0;
+    return invalid;
+}
+
+}  // namespace
+
+TEST_CASE("PeriodicState reaches the state of a long plain repetition",
+          "[solver][transient][periodic]") {
+    const auto [method, depth] =
+        GENERATE(std::pair{PeriodicMethod::NEWTON_PICARD, 0},
+                 std::pair{PeriodicMethod::NEWTON_PICARD, 5},
+                 std::pair{PeriodicMethod::ANDERSON, 5});
+    CAPTURE(pycanha::solvers::transient::to_string(method), depth);
+    const Eigen::VectorXd& reference = reference_state();
+
+    auto model = make_orbit_model();
+    // The node without capacity starts far out of balance: the solver
+    // balances it, or the transients would keep the imbalance.
+    REQUIRE(model->nodes().set_T(arithmetic_node, 350.0));
+    PeriodicState solver(model);
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(periodic_settings(method, depth, 1.0e-6, 60));
+    solver.initialize();
+    solver.solve();
+
+    const auto& report = solver.periodic_report();
+    INFO(report.to_string());
+    REQUIRE(report.status == SolveStatus::CONVERGED);
+    REQUIRE(solver.converged());
+    REQUIRE(solver.report().status == SolveStatus::CONVERGED);
+    REQUIRE(report.periods <= 25);
+    REQUIRE(report.accelerated_periods > 0);
+    REQUIRE((diffusive_temperatures(*model) - reference).cwiseAbs().maxCoeff() <
+            1.0e-5);
+    REQUIRE(solver.report().steps ==
+            report.periods * static_cast<int>(period / time_step));
+    check_reported_period(solver, *model);
+}
+
+TEST_CASE("PeriodicState repeating plainly needs many more periods",
+          "[solver][transient][periodic]") {
+    const Eigen::VectorXd& reference = reference_state();
+    auto model = make_orbit_model();
+    PeriodicState solver(model);
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(
+        periodic_settings(PeriodicMethod::PICARD, 0, 1.0e-3, 400));
+    solver.initialize();
+    solver.solve();
+
+    const auto& report = solver.periodic_report();
+    INFO(report.to_string());
+    REQUIRE(report.status == SolveStatus::CONVERGED);
+    REQUIRE(report.accelerated_periods == 0);
+    // Slowest multiplier about 0.94: the accelerated methods take fewer
+    // than 25 periods for a thousand times tighter tolerance.
+    REQUIRE(report.periods > 100);
+    REQUIRE((diffusive_temperatures(*model) - reference).cwiseAbs().maxCoeff() <
+            2.0e-3);
+    // Accepted on the estimated distance, not on the change alone: the
+    // change fell below the tolerance several periods earlier.
+    REQUIRE(report.changes[report.changes.size() - 2] < 1.0e-3);
+}
+
+TEST_CASE("PeriodicState accepts a periodic start after one period",
+          "[solver][transient][periodic]") {
+    const auto method =
+        GENERATE(PeriodicMethod::PICARD, PeriodicMethod::ANDERSON,
+                 PeriodicMethod::NEWTON_PICARD);
+    CAPTURE(pycanha::solvers::transient::to_string(method));
+    auto model = make_orbit_model();
+    // The state and the loads of the end of a long plain repetition.
+    CrankNicolson plain(model);
+    plain.set_settings(orbit_settings());
+    plain.initialize();
+    set_diffusive_temperatures(*model, reference_state());
+    plain.solve();
+    const Eigen::VectorXd start = diffusive_temperatures(*model);
+
+    PeriodicState solver(model);
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(periodic_settings(method, 5, 1.0e-4, 10));
+    solver.initialize();
+    solver.solve();
+
+    const auto& report = solver.periodic_report();
+    INFO(report.to_string());
+    REQUIRE(report.status == SolveStatus::CONVERGED);
+    REQUIRE(report.periods == 1);
+    REQUIRE(report.accelerated_periods == 0);
+    REQUIRE((diffusive_temperatures(*model) - start).cwiseAbs().maxCoeff() <
+            1.0e-5);
+    check_reported_period(solver, *model);
+}
+
+TEST_CASE("PeriodicState refuses a period whose loads do not close",
+          "[solver][transient][periodic]") {
+    auto model = make_orbit_model();
+    CrankNicolson plain(model);
+    plain.set_settings(orbit_settings());
+    plain.initialize();
+    set_diffusive_temperatures(*model, reference_state());
+    plain.solve();
+    // A solar load the formula overwrites at the first step: the transient
+    // does not change, but the loads the first period started from are not
+    // those it ends with.
+    REQUIRE(model->nodes().set_qs(1, 99.0));
+
+    PeriodicState solver(model);
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(
+        periodic_settings(PeriodicMethod::NEWTON_PICARD, 5, 1.0e-4, 10));
+    solver.initialize();
+    solver.solve();
+
+    const auto& report = solver.periodic_report();
+    INFO(report.to_string());
+    REQUIRE(report.status == SolveStatus::CONVERGED);
+    REQUIRE(report.periods == 2);
+    REQUIRE(report.changes[0] < 1.0e-4);
+    REQUIRE(report.load_changes[0] > 1.0);
+    REQUIRE(report.load_changes[1] == 0.0);
+}
+
+TEST_CASE("PeriodicState reports no periodic state for a free thermostat",
+          "[solver][transient][periodic]") {
+    const auto [method, depth] =
+        GENERATE(std::pair{PeriodicMethod::PICARD, 0},
+                 std::pair{PeriodicMethod::ANDERSON, 5},
+                 std::pair{PeriodicMethod::NEWTON_PICARD, 0},
+                 std::pair{PeriodicMethod::NEWTON_PICARD, 5});
+    CAPTURE(pycanha::solvers::transient::to_string(method), depth);
+    // A 3 W heater on the last equipment node, on below 296 K and off above
+    // 298 K: it cycles about every 4.5 periods whatever the sun does, so no
+    // state repeats after one period.
+    pycanha::ThermalModel tm("thermostat");
+    build_orbit_model(tm.tmm());
+    bool heater_on = false;
+    tm.callbacks().after_timestep =
+        [&heater_on](pycanha::CallbackContext& context) {
+            thermostat(context, heater_on);
+        };
+
+    auto& solver = tm.solvers().transient().periodic_state();
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(periodic_settings(method, depth, 1.0e-3, 30));
+    solver.initialize();
+    solver.solve();
+
+    const auto& report = solver.periodic_report();
+    INFO(report.to_string());
+    REQUIRE(report.status == SolveStatus::NOT_CONVERGED);
+    REQUIRE_FALSE(solver.converged());
+    REQUIRE(solver.report().status == SolveStatus::NOT_CONVERGED);
+    REQUIRE(report.periods == 30);
+    REQUIRE(none_accepted(report, 1.0e-3));
+    check_reported_period(solver, tm.tmm());
+}
+
+TEST_CASE("PeriodicState checks its settings",
+          "[solver][transient][periodic]") {
+    auto model = make_orbit_model();
+    PeriodicState solver(model);
+    REQUIRE(solver.name() == "PeriodicState");
+    REQUIRE(solver.periodic_settings() == PeriodicSettings{});
+    REQUIRE(solver.periodic_report().status == SolveStatus::NOT_RUN);
+    REQUIRE(std::ranges::all_of(
+        invalid_periodic_settings(),
+        [&solver](const auto& settings) { return refused(solver, settings); }));
+    REQUIRE(solver.periodic_settings() == PeriodicSettings{});
+}
+
+TEST_CASE("PeriodicState refuses to solve before initialize()",
+          "[solver][transient][periodic]") {
+    auto model = make_orbit_model();
+    PeriodicState solver(model);
+    REQUIRE_THROWS_AS(solver.solve(), std::invalid_argument);
+}
+
+TEST_CASE("The solver registry holds one PeriodicState",
+          "[solver][transient][periodic]") {
+    pycanha::ThermalModel tm("registry");
+    build_orbit_model(tm.tmm());
+    auto& first = tm.solvers().transient().periodic_state();
+    auto& second = tm.solvers().transient().periodic_state();
+    REQUIRE(&first == &second);
+    REQUIRE(first.name() == "PeriodicState");
+    REQUIRE(first.solver_type() ==
+            pycanha::solvers::SolverType::CRANK_NICOLSON);
+
+    first.set_settings(orbit_settings());
+    first.set_periodic_settings(
+        periodic_settings(PeriodicMethod::NEWTON_PICARD, 5, 1.0e-3, 2));
+    first.initialize();
+    first.solve();
+    const auto dict = first.periodic_report().to_dict();
+    REQUIRE(std::get<std::int64_t>(dict.at("periods")) == 2);
+    REQUIRE(std::get<std::string>(dict.at("method")) == "NEWTON_PICARD");
+    REQUIRE(std::get<std::vector<double>>(dict.at("changes")).size() == 2);
+    REQUIRE_FALSE(first.periodic_report().to_string().empty());
+}

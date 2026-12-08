@@ -13,6 +13,7 @@ class SteadyState;
 }  // namespace steady
 namespace transient {
 class CrankNicolson;
+class PeriodicState;
 }  // namespace transient
 namespace sensitivity {
 class JacobianPropagation;
@@ -46,10 +47,12 @@ class TransientSolvers {
     TransientSolvers& operator=(TransientSolvers&&) noexcept = delete;
 
     [[nodiscard]] transient::CrankNicolson& crank_nicolson();
+    [[nodiscard]] transient::PeriodicState& periodic_state();
 
   private:
     std::shared_ptr<ThermalMathematicalModel> _tmm;
     std::unique_ptr<transient::CrankNicolson> _crank_nicolson;
+    std::unique_ptr<transient::PeriodicState> _periodic_state;
 };
 
 /// Sensitivity solvers of a model, created on first use.
