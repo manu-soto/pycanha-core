@@ -2006,24 +2006,51 @@ void collect_face_areas(
     }
 }
 
+// The exact area of each face pair of an uncut item, from its definition
+// rather than its triangulation (which falls short on a curved surface by
+// the tessellation error), handed to the node of each active side. The
+// capacity of the same face pair is built from the same exact area.
+void collect_exact_face_areas(
+    const gmm::GeometryItem& item,
+    std::vector<std::pair<NodeNum, double>>& contributions) {
+    const gmm::ThermalMesh& thermal_mesh = item.thermal_mesh();
+    const gmm::FacePairGeometryEvaluator geometry(item.primitive(),
+                                                  thermal_mesh);
+    const auto dir1_face_pairs =
+        static_cast<MeshIndex>(thermal_mesh.get_dir1_mesh().size() - 1U);
+    const auto dir2_face_pairs =
+        static_cast<MeshIndex>(thermal_mesh.get_dir2_mesh().size() - 1U);
+    for (MeshIndex j = 0; j < dir2_face_pairs; ++j) {
+        for (MeshIndex i = 0; i < dir1_face_pairs; ++i) {
+            const double area = geometry(i, j).area;
+            for (const unsigned side : {1U, 2U}) {
+                const std::int32_t start = side == 1U
+                                               ? thermal_mesh.get_node1_start()
+                                               : thermal_mesh.get_node2_start();
+                if (area > 0.0 && start >= 0 &&
+                    thermal_mesh.is_side_active(side)) {
+                    contributions.emplace_back(thermal_mesh.node_of(i, j, side),
+                                               area);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 BulkReport assign_node_areas(ThermalModel& model) {
     const gmm::GeometryGroup& root = *model.gmm().root_group();
     const auto targets = gmm::detail::collect_targets(root, root.transform());
 
-    // Cut targets are meshed in parallel; an uncut one reads its item's cached
-    // triangulation, which filling mutates, so those stay here.
+    // Cut targets are meshed in parallel: their area is what the cut leaves of
+    // the triangulation. An uncut one needs no mesh, its face pairs' areas
+    // being exact.
     std::vector<gmm::TriMeshD> cut_meshes(targets.size());
     std::vector<std::size_t> cut_targets;
     for (std::size_t target = 0; target < targets.size(); ++target) {
-        const gmm::GeometryItem& item = targets[target].item;
-        if (!has_faces(item)) {
-            continue;
-        }
-        if (targets[target].cutters.empty()) {
-            static_cast<void>(item.mesh());
-        } else {
+        if (has_faces(targets[target].item) &&
+            !targets[target].cutters.empty()) {
             cut_targets.push_back(target);
         }
     }
@@ -2037,11 +2064,14 @@ BulkReport assign_node_areas(ThermalModel& model) {
     std::vector<std::pair<NodeNum, double>> contributions;
     for (std::size_t target = 0; target < targets.size(); ++target) {
         const gmm::GeometryItem& item = targets[target].item;
-        if (has_faces(item)) {
-            collect_face_areas(targets[target].cutters.empty()
-                                   ? item.mesh()
-                                   : cut_meshes[target],
-                               item.thermal_mesh(), contributions);
+        if (!has_faces(item)) {
+            continue;
+        }
+        if (targets[target].cutters.empty()) {
+            collect_exact_face_areas(item, contributions);
+        } else {
+            collect_face_areas(cut_meshes[target], item.thermal_mesh(),
+                               contributions);
         }
     }
 
