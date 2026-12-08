@@ -170,11 +170,10 @@ const Eigen::VectorXd& reference_state() {
     return reference;
 }
 
-PeriodicSettings periodic_settings(PeriodicMethod method, int depth,
-                                   double tolerance, int max_periods) {
+PeriodicSettings periodic_settings(PeriodicMethod method, double tolerance,
+                                   int max_periods) {
     PeriodicSettings settings;
     settings.method = method;
-    settings.anderson_depth = depth;
     settings.tolerance = tolerance;
     settings.max_periods = max_periods;
     return settings;
@@ -200,18 +199,50 @@ void check_reported_period(PeriodicState& solver,
     REQUIRE(std::cmp_equal(report.load_changes.size(), report.periods));
 }
 
-// A 3 W heater on the last equipment node, on below 296 K and off above
-// 298 K, whose state is kept between calls in `heater_on`.
-void thermostat(pycanha::CallbackContext& context, bool& heater_on) {
-    constexpr int heater_node = first_chain_node + chain_length - 1;
-    const double temperature = context.tmm().nodes().get_T(heater_node);
-    if (temperature < 296.0) {
-        heater_on = true;
-    } else if (temperature > 298.0) {
-        heater_on = false;
+// A heater switched on below one temperature and off above another after
+// each time step, its state kept between steps and periods.
+struct Thermostat {
+    int node = 0;
+    double on_below = 0.0;
+    double off_above = 0.0;
+    double base_load = 0.0;  // QI of the node without the heater [W]
+    double power = 0.0;      // [W]
+    bool on = false;
+
+    void operator()(pycanha::CallbackContext& context) {
+        const double temperature = context.tmm().nodes().get_T(node);
+        if (temperature < on_below) {
+            on = true;
+        } else if (temperature > off_above) {
+            on = false;
+        }
+        static_cast<void>(
+            context.tmm().nodes().set_qi(node, base_load + (on ? power : 0.0)));
     }
-    static_cast<void>(
-        context.tmm().nodes().set_qi(heater_node, heater_on ? 5.0 : 2.0));
+};
+
+// 3 W on the last equipment node, 296-298 K: it cycles about every 4.5
+// periods whatever the sun does, so no state repeats after one period.
+Thermostat free_thermostat() {
+    return {.node = first_chain_node + chain_length - 1,
+            .on_below = 296.0,
+            .off_above = 298.0,
+            .base_load = 2.0,
+            .power = 3.0};
+}
+
+// 5 W on plate node 1, 274-278 K, inside the node's orbital swing (about
+// 268-284 K): on in eclipse, off in the sun, twice per period.
+Thermostat orbit_thermostat() {
+    return {.node = 1, .on_below = 274.0, .off_above = 278.0, .power = 5.0};
+}
+
+// A model with the thermostat, as a callback after every time step.
+void add_thermostat(pycanha::ThermalModel& tm, Thermostat& thermostat) {
+    tm.callbacks().after_timestep =
+        [&thermostat](pycanha::CallbackContext& context) {
+            thermostat(context);
+        };
 }
 
 // No period met every test of the acceptance.
@@ -255,11 +286,10 @@ std::vector<PeriodicSettings> invalid_periodic_settings() {
 
 TEST_CASE("PeriodicState reaches the state of a long plain repetition",
           "[solver][transient][periodic]") {
-    const auto [method, depth] =
-        GENERATE(std::pair{PeriodicMethod::NEWTON_PICARD, 0},
-                 std::pair{PeriodicMethod::NEWTON_PICARD, 5},
-                 std::pair{PeriodicMethod::ANDERSON, 5});
-    CAPTURE(pycanha::solvers::transient::to_string(method), depth);
+    const auto method = GENERATE(PeriodicMethod::NEWTON_PICARD,
+                                 PeriodicMethod::NEWTON_PICARD_ANDERSON,
+                                 PeriodicMethod::ANDERSON);
+    CAPTURE(pycanha::solvers::transient::to_string(method));
     const Eigen::VectorXd& reference = reference_state();
 
     auto model = make_orbit_model();
@@ -268,7 +298,7 @@ TEST_CASE("PeriodicState reaches the state of a long plain repetition",
     REQUIRE(model->nodes().set_T(arithmetic_node, 350.0));
     PeriodicState solver(model);
     solver.set_settings(orbit_settings());
-    solver.set_periodic_settings(periodic_settings(method, depth, 1.0e-6, 60));
+    solver.set_periodic_settings(periodic_settings(method, 1.0e-6, 60));
     solver.initialize();
     solver.solve();
 
@@ -293,7 +323,7 @@ TEST_CASE("PeriodicState repeating plainly needs many more periods",
     PeriodicState solver(model);
     solver.set_settings(orbit_settings());
     solver.set_periodic_settings(
-        periodic_settings(PeriodicMethod::PICARD, 0, 1.0e-3, 400));
+        periodic_settings(PeriodicMethod::PICARD, 1.0e-3, 400));
     solver.initialize();
     solver.solve();
 
@@ -328,7 +358,7 @@ TEST_CASE("PeriodicState accepts a periodic start after one period",
 
     PeriodicState solver(model);
     solver.set_settings(orbit_settings());
-    solver.set_periodic_settings(periodic_settings(method, 5, 1.0e-4, 10));
+    solver.set_periodic_settings(periodic_settings(method, 1.0e-4, 10));
     solver.initialize();
     solver.solve();
 
@@ -358,7 +388,7 @@ TEST_CASE("PeriodicState refuses a period whose loads do not close",
     PeriodicState solver(model);
     solver.set_settings(orbit_settings());
     solver.set_periodic_settings(
-        periodic_settings(PeriodicMethod::NEWTON_PICARD, 5, 1.0e-4, 10));
+        periodic_settings(PeriodicMethod::NEWTON_PICARD, 1.0e-4, 10));
     solver.initialize();
     solver.solve();
 
@@ -373,26 +403,18 @@ TEST_CASE("PeriodicState refuses a period whose loads do not close",
 
 TEST_CASE("PeriodicState reports no periodic state for a free thermostat",
           "[solver][transient][periodic]") {
-    const auto [method, depth] =
-        GENERATE(std::pair{PeriodicMethod::PICARD, 0},
-                 std::pair{PeriodicMethod::ANDERSON, 5},
-                 std::pair{PeriodicMethod::NEWTON_PICARD, 0},
-                 std::pair{PeriodicMethod::NEWTON_PICARD, 5});
-    CAPTURE(pycanha::solvers::transient::to_string(method), depth);
-    // A 3 W heater on the last equipment node, on below 296 K and off above
-    // 298 K: it cycles about every 4.5 periods whatever the sun does, so no
-    // state repeats after one period.
+    const auto method = GENERATE(
+        PeriodicMethod::PICARD, PeriodicMethod::ANDERSON,
+        PeriodicMethod::NEWTON_PICARD, PeriodicMethod::NEWTON_PICARD_ANDERSON);
+    CAPTURE(pycanha::solvers::transient::to_string(method));
     pycanha::ThermalModel tm("thermostat");
     build_orbit_model(tm.tmm());
-    bool heater_on = false;
-    tm.callbacks().after_timestep =
-        [&heater_on](pycanha::CallbackContext& context) {
-            thermostat(context, heater_on);
-        };
+    Thermostat thermostat = free_thermostat();
+    add_thermostat(tm, thermostat);
 
     auto& solver = tm.solvers().transient().periodic_state();
     solver.set_settings(orbit_settings());
-    solver.set_periodic_settings(periodic_settings(method, depth, 1.0e-3, 30));
+    solver.set_periodic_settings(periodic_settings(method, 1.0e-3, 30));
     solver.initialize();
     solver.solve();
 
@@ -404,6 +426,62 @@ TEST_CASE("PeriodicState reports no periodic state for a free thermostat",
     REQUIRE(report.periods == 30);
     REQUIRE(none_accepted(report, 1.0e-3));
     check_reported_period(solver, tm.tmm());
+}
+
+TEST_CASE(
+    "PeriodicState finds the state of a thermostat that follows the orbit",
+    "[solver][transient][periodic]") {
+    // The thermostat switches twice per period at the same steps once
+    // settled: a periodic state exists, which plain repetition reaches.
+    static const Eigen::VectorXd reference = [] {
+        pycanha::ThermalModel tm("orbit_thermostat_reference");
+        build_orbit_model(tm.tmm());
+        Thermostat thermostat = orbit_thermostat();
+        add_thermostat(tm, thermostat);
+        auto& plain = tm.solvers().transient().crank_nicolson();
+        plain.set_settings(orbit_settings());
+        plain.initialize();
+        for (int repeat = 0; repeat < reference_periods; ++repeat) {
+            plain.solve();
+        }
+        return Eigen::VectorXd(diffusive_temperatures(tm.tmm()));
+    }();
+    const auto method = GENERATE(PeriodicMethod::NEWTON_PICARD,
+                                 PeriodicMethod::NEWTON_PICARD_ANDERSON,
+                                 PeriodicMethod::ANDERSON);
+    CAPTURE(pycanha::solvers::transient::to_string(method));
+    pycanha::ThermalModel tm("orbit_thermostat");
+    build_orbit_model(tm.tmm());
+    Thermostat thermostat = orbit_thermostat();
+    add_thermostat(tm, thermostat);
+
+    auto& solver = tm.solvers().transient().periodic_state();
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(periodic_settings(method, 1.0e-3, 40));
+    solver.initialize();
+    solver.solve();
+
+    const auto& report = solver.periodic_report();
+    INFO(report.to_string());
+    REQUIRE(report.status == SolveStatus::CONVERGED);
+    REQUIRE(report.periods <= 25);
+    // The heater ends the period as it started it.
+    REQUIRE(report.load_change() == 0.0);
+    // Both within the tolerance of the periodic state.
+    REQUIRE(
+        (diffusive_temperatures(tm.tmm()) - reference).cwiseAbs().maxCoeff() <
+        3.0e-3);
+}
+
+TEST_CASE("PeriodicState refuses a period that is not whole time steps",
+          "[solver][transient][periodic]") {
+    auto model = make_orbit_model();
+    PeriodicState solver(model);
+    auto settings = orbit_settings();
+    settings.time_step = 70.0;  // 6000 s is 85.7 steps
+    solver.set_settings(settings);
+    solver.initialize();
+    REQUIRE_THROWS_AS(solver.solve(), std::invalid_argument);
 }
 
 TEST_CASE("PeriodicState checks its settings",
@@ -439,7 +517,7 @@ TEST_CASE("The solver registry holds one PeriodicState",
 
     first.set_settings(orbit_settings());
     first.set_periodic_settings(
-        periodic_settings(PeriodicMethod::NEWTON_PICARD, 5, 1.0e-3, 2));
+        periodic_settings(PeriodicMethod::NEWTON_PICARD, 1.0e-3, 2));
     first.initialize();
     first.solve();
     const auto dict = first.periodic_report().to_dict();
