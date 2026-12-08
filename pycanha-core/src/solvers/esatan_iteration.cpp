@@ -72,6 +72,7 @@ EsatanIteration::EsatanIteration(const NetworkCouplings& couplings, Index nd)
       _t_start(Vector::Zero(nd)),
       _tb_start(Vector::Zero(couplings.conductive_boundary->cols())),
       _f_start(Vector::Zero(nd)),
+      _c_start(Vector::Zero(nd)),
       _first(Vector::Zero(nd)),
       _cube(Vector::Zero(nd)),
       _earlier(Vector::Zero(nd)),
@@ -171,6 +172,7 @@ void EsatanIteration::begin_step(const ConstRef& t, const ConstRef& tb,
     _dt = dt;
     _t_start = t;
     _tb_start = tb;
+    _c_start = c;
     _order.clear();
     for (Index i = 0; i < _nd; ++i) {
         _has_capacity[to_sizet(i)] = c(i) > 0.0;
@@ -325,8 +327,11 @@ void EsatanIteration::update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
         sums.conductive +
         (_sigma * (sums.radiative_t4 + (3.0 * ti * cube * sums.radiative)));
     if (_has_capacity[to_sizet(i)]) {
+        // The rate of change at the start, f^n / C^n, carried by the current
+        // capacity: exactly f^n while C does not change.
         const double capacity_rate = c(i) / _dt;
-        t(i) = ((capacity_rate * _t_start(i)) + (0.5 * _f_start(i)) +
+        const double start = _f_start(i) * (c(i) / _c_start(i));
+        t(i) = ((capacity_rate * _t_start(i)) + (0.5 * start) +
                 (0.5 * (q(i) + flow))) /
                (capacity_rate + (0.5 * conductance));
     } else if (const double load = radiating_load(q(i), sums, _sigma);
@@ -384,8 +389,8 @@ std::int64_t EsatanIteration::bytes() const noexcept {
            bytes_of(_order) +
            static_cast<std::int64_t>(_has_capacity.size() / 8) +
            bytes_of(_t_start) + bytes_of(_tb_start) + bytes_of(_f_start) +
-           bytes_of(_first) + bytes_of(_cube) + bytes_of(_earlier) +
-           bytes_of(_previous) + bytes_of(_current);
+           bytes_of(_c_start) + bytes_of(_first) + bytes_of(_cube) +
+           bytes_of(_earlier) + bytes_of(_previous) + bytes_of(_current);
 }
 
 }  // namespace pycanha::solvers::detail
