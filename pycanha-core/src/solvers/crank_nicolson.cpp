@@ -301,7 +301,10 @@ void CrankNicolson::initialize() {
 }
 
 void CrankNicolson::warn_about_formulas() {
-    if (_resolved.capacity_scheme != CapacityScheme::AVERAGE_RATE) {
+    // capacity_scheme does not apply to ESATAN's iteration, whatever its
+    // value.
+    if (iterates_as_esatan() ||
+        _resolved.capacity_scheme != CapacityScheme::AVERAGE_RATE) {
         return;
     }
     static constexpr std::array<EntityType, 1> capacities{EntityType::c};
