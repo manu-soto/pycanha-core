@@ -169,3 +169,33 @@ TEST_CASE("AVERAGE_RATE is the default capacity scheme",
     REQUIRE(solver.resolved_settings().capacity_scheme ==
             CapacityScheme::AVERAGE_RATE);
 }
+
+TEST_CASE("ESATAN's iteration averages the rates of a changing capacity",
+          "[solver][transient][capacity][esatan]") {
+    // Its steps converge to (T - T^n)/dt = (f^n/C^n + f/C)/2, the equation
+    // of AVERAGE_RATE, not to that of AVERAGE_CAPACITY.
+    const auto run = [](const Settings& settings) {
+        const auto model = make_cooling_node(300.0, 200.0);
+        CrankNicolson solver(model);
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, 100.0, 10.0, 10.0);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        return Eigen::MatrixXd(solver.output_model().T().values());
+    };
+    Settings esatan;
+    esatan.iteration_method = pycanha::solvers::IterationMethod::ESATAN;
+    esatan.tolerance = 1e-12;
+    esatan.max_iterations = 1000;
+    const auto direct = [](CapacityScheme scheme) {
+        Settings settings = converged_settings(scheme);
+        settings.capacity_delta = 0.0;
+        return settings;
+    };
+    const Eigen::MatrixXd iterated = run(esatan);
+    const Eigen::MatrixXd rate = run(direct(CapacityScheme::AVERAGE_RATE));
+    const Eigen::MatrixXd mean = run(direct(CapacityScheme::AVERAGE_CAPACITY));
+    REQUIRE((iterated - rate).cwiseAbs().maxCoeff() < 1e-9);
+    REQUIRE((iterated - mean).cwiseAbs().maxCoeff() > 1e-6);
+}
