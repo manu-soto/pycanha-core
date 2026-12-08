@@ -1,3 +1,4 @@
+#include <Eigen/Core>
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
@@ -27,7 +28,11 @@
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
 
@@ -37,8 +42,10 @@
 
 namespace {
 
+using pycanha::LookupTable1D;
 using pycanha::NodeNum;
 using pycanha::ThermalModel;
+using pycanha::conduction::BulkTables;
 using pycanha::conduction::DiagnosticCode;
 using pycanha::conduction::TmmBuildOptions;
 using pycanha::conduction::TmmBuildReport;
@@ -397,6 +404,91 @@ TEST_CASE("cut links: the discrete shared-edge path",
     REQUIRE(report.links_trimmed == 1U);
     REQUIRE(couplings(model).at({1, 2}) ==
             Catch::Approx(thickness * 1.0 / 0.375).epsilon(1e-9));
+}
+
+namespace {
+
+// The first plate of add_trimmed_plates with the given bulk material: its
+// whole first row keeps three links and the cut row adds seven trimmed ones.
+void add_trimmed_low_plate(ThermalModel& model,
+                           std::shared_ptr<BulkMaterial> bulk) {
+    ThermalMesh mesh = grid(4, 4, 101);
+    mesh.set_side1_material(std::move(bulk));
+    model.gmm().add(cut_item(
+        "low", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 0.8}),
+        std::move(mesh), Cube({0.5, 0.0, 1.35}, {3.0, 3.0, 2.0}),
+        CutSense::KeepOutside));
+}
+
+// k(T) = 100 + 0.2 T [W/(m K)] on [100, 500] K, held at the ends.
+[[nodiscard]] double sheet_conductivity(double temperature) {
+    return 100.0 + (0.2 * temperature);
+}
+
+// The trimmed plate of a material whose number is 160 W/(m K) and whose
+// conductivity follows the table k_sheet, built at 250 K.
+[[nodiscard]] TmmBuildReport build_tabled_plate(ThermalModel& model,
+                                                BulkTables tables) {
+    auto bulk = std::make_shared<BulkMaterial>("tabled", 1.0, 160.0, 1.0);
+    bulk->set_conductivity_table("k_sheet");
+    model.parameters().add_table(
+        "k_sheet", LookupTable1D(Eigen::Vector2d(100.0, 500.0),
+                                 Eigen::Vector2d(sheet_conductivity(100.0),
+                                                 sheet_conductivity(500.0))));
+    add_trimmed_low_plate(model, bulk);
+    TmmBuildOptions options;
+    options.initial_temperature = 250.0;
+    options.bulk_tables = tables;
+    options.cut_face_pair_links = true;
+    return model.build_tmm_from_gmm(options);
+}
+
+// Every link of `model` is `ratio` times the same link of `unit`.
+void require_ratio(ThermalModel& model, const PairValues& unit, double ratio) {
+    const PairValues links = couplings(model);
+    REQUIRE(pairs_of(links) == pairs_of(unit));
+    for (const auto& [pair, value] : unit) {
+        INFO(pair.first << "-" << pair.second);
+        REQUIRE(links.at(pair) == Catch::Approx(ratio * value).epsilon(1e-12));
+    }
+}
+
+}  // namespace
+
+TEST_CASE("cut links: the trimmed links of a tabled sheet follow its table",
+          "[conduction][cut_links][bulk_tables]") {
+    // The same plate with conductivity 1: each link per unit conductivity.
+    ThermalModel unit_model("unit");
+    add_trimmed_low_plate(
+        unit_model, std::make_shared<BulkMaterial>("unit", 1.0, 1.0, 1.0));
+    TmmBuildOptions unit_options;
+    unit_options.cut_face_pair_links = true;
+    REQUIRE(unit_model.build_tmm_from_gmm(unit_options).links_trimmed == 7U);
+    const PairValues unit = couplings(unit_model);
+    REQUIRE(unit.size() == 10U);
+
+    // Every link, trimmed or whole, is k(T) times its unit value: a trimmed
+    // link computed from the material's k t would show k(T) * 160 instead.
+    ThermalModel tabled("tabled");
+    const TmmBuildReport report =
+        build_tabled_plate(tabled, BulkTables::FORMULAS);
+    REQUIRE(report.links_trimmed == 7U);
+    REQUIRE(report.conductance_formulas == 10U);
+    require_ratio(tabled, unit, sheet_conductivity(250.0));
+
+    // The formulas follow the node temperatures.
+    for (NodeNum node = 101; node <= 108; ++node) {
+        tabled.tmm().nodes().set_T(node, 400.0);
+    }
+    tabled.formulas().apply_formulas();
+    require_ratio(tabled, unit, sheet_conductivity(400.0));
+
+    // NUMBERS: the material's number, for the trimmed links as for the others.
+    ThermalModel numbers("numbers");
+    REQUIRE(
+        build_tabled_plate(numbers, BulkTables::NUMBERS).conductance_formulas ==
+        0U);
+    require_ratio(numbers, unit, 160.0);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
