@@ -25,10 +25,10 @@ struct MemoryEstimate {
     std::uint64_t host_bytes_block = 0;
     // Escape-direction tally (EscapeTallyConfig; zero without one): its
     // device cells, rows x resolution^2 x 8 B with the layout's rows (the
-    // faces Dense, tile_rows Tiled); the host-visible staging buffer of one
-    // read of them, as large, held only while a result (Dense) or a block
-    // (Tiled) is read; and Tiled, at most, the host rows (one dense row of
-    // resolution^2 x 8 B for each face something escapes from).
+    // accumulator's rows Dense, tile_rows Tiled); the host-visible staging
+    // buffer of one read of them, as large, held only while a result (Dense)
+    // or a block (Tiled) is read; and Tiled, at most, the host rows (one
+    // dense row of resolution^2 x 8 B for each row something escapes from).
     std::uint64_t gpu_bytes_escape = 0;
     std::uint64_t host_bytes_escape_readback = 0;
     std::uint64_t host_bytes_escape_rows = 0;
@@ -37,5 +37,13 @@ struct MemoryEstimate {
 [[nodiscard]] MemoryEstimate estimate_memory(
     const RadiativeScene& scene, const AccumConfig& config = {},
     const EscapeTallyConfig& escape = {});
+
+// The same for a NodeExchangeAccumulator over `num_nodes` nodes: its rows are
+// nodes and its row stride num_nodes + 1 + 3 (the faces in no node share one
+// column), so the dense and per-row figures follow the node count; the
+// scene cost is the scene's.
+[[nodiscard]] MemoryEstimate estimate_node_memory(
+    const RadiativeScene& scene, std::uint64_t num_nodes,
+    const AccumConfig& config = {}, const EscapeTallyConfig& escape = {});
 
 }  // namespace pycanha::radiative

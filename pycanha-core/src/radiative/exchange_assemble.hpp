@@ -69,6 +69,41 @@ struct ExchangeInputs {
     const ExchangeInputs& in, const AccumConfig& config,
     const AssemblyTuning& tuning = {});
 
+// Node rows (NodeExchangeAccumulator). The kernel has already summed the
+// cells to nodes and scaled every deposit by its emission share and pair
+// weight, so what is left is a unit per row, the transpose sum that makes
+// the upper triangle, and the buckets. A row's cells (stride num_nodes + 4):
+// the node columns, then the faces in no node, space, inactive, lost.
+struct NodeExchangeInputs {
+    ExchangeCellSource cells;
+    std::size_t num_nodes = 0;
+    // Per node: the largest A eps of its faces, which a deposit was divided
+    // by in the kernel, and the summed A eps (the threshold's divisor).
+    std::span<const double> node_scale;
+    std::span<const double> node_emissive_area;
+    // The rays every emitter sent, and the summed A eps of the emitters
+    // (the lost-energy fraction's denominator).
+    std::uint64_t rays_per_face = 0;
+    double emitted_area = 0.0;
+    double fp_scale = 0.0;
+    Band band = Band::IR;
+    // Absorptance derivatives: every cell is a signed (two's complement)
+    // value, worth cell_multiplier fixed-point units of a deposit.
+    bool signed_cells = false;
+    double cell_multiplier = 1.0;
+};
+
+// What one unit of a derivative cell is worth in deposit units (the
+// kernel's DERIVATIVE_UNIT, exchange.slang).
+inline constexpr double derivative_cell_multiplier = 1024.0;
+
+// `nodes`, total_rays and rays_per_face are filled in by the caller. The
+// lost-energy fraction is the lost H over the emitted A eps (the face result
+// takes it over the rays); the per-entry standard errors and the reciprocity
+// residual are face-pair quantities and stay 0.
+[[nodiscard]] NodeExchangeResult assemble_node_exchange(
+    const NodeExchangeInputs& in, const AccumConfig& config);
+
 // Largest deviation of a row's total deposits from the energy that row
 // emitted, in fixed-point units. Everything wraps mod 2^64 — the identity
 // the kernels maintain — so a correct trace returns exactly 0.
@@ -110,5 +145,28 @@ void match_stored_space(SparseMatrix& escape, const SparseMatrix& factors);
 [[nodiscard]] std::uint64_t escape_balance_error(
     ExchangeCellSource cells, EscapeCellSource escape, std::size_t bins,
     std::span<const std::uint64_t> rays_per_row);
+
+// The same tally in node rows (NodeExchangeAccumulator).
+struct NodeEscapeInputs {
+    EscapeCellSource cells;
+    std::size_t num_nodes = 0;
+    std::size_t bins = 0;
+    // As in NodeExchangeInputs.
+    std::span<const double> node_scale;
+    std::uint64_t rays_per_face = 0;
+    double fp_scale = 0.0;
+};
+
+// NodeExchangeResult::escape: nodes x bins, in the unit of the node rows'
+// space bucket, so that a row sums to it.
+[[nodiscard]] SparseMatrix assemble_node_escape(const NodeEscapeInputs& in);
+
+// escape_balance_error for node rows: `cells` is the node matrix (stride
+// num_nodes + 1 + 3, the space cell after the column of the faces in no
+// node), every row checked (a row that traced nothing holds zeros).
+[[nodiscard]] std::uint64_t node_escape_balance_error(ExchangeCellSource cells,
+                                                      EscapeCellSource escape,
+                                                      std::size_t num_nodes,
+                                                      std::size_t bins);
 
 }  // namespace pycanha::radiative::detail

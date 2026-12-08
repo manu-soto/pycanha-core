@@ -4,6 +4,36 @@
 
 namespace pycanha::radiative {
 
+// How each ray's emission point and direction are drawn (vf, exchange and
+// solar kernels; the bounces after the first interaction stay pseudo-random).
+enum class Sampler : std::uint8_t {
+    // Pseudo-random (PCG) — the default, the stream every golden value pins.
+    Random,
+    // Randomised quasi-Monte Carlo: the face point and the direction come from
+    // a 4-D Sobol' sequence (Joe & Kuo direction numbers) indexed by the ray
+    // index, Owen-scrambled per face, dimension and seed (hash-based nested
+    // uniform scrambling). Unbiased; still deterministic and invariant under
+    // chunking, and batches with different seeds are independent
+    // randomisations. Converges faster than Random on exchange integrals.
+    Sobol,
+};
+
+// Where the solar kernel's rays start (accumulate_solar only).
+enum class SolarSource : std::uint8_t {
+    // rays_per_face sample points on EVERY emitting face, each with a shadow
+    // ray toward the sun — the default, the stream every golden value pins.
+    // A face gets the same rays whatever its size or its share of the sun.
+    FaceSamples,
+    // rays_per_face rays IN TOTAL start on a plane square to the sun that
+    // covers the scene's non-celestial parts and travel along the sun
+    // direction; each carries the irradiance of its share of the plane's
+    // area (its projected area, so the cosine is implicit) to the first face
+    // it meets and on through the reflections. Rays go only where the sun
+    // reaches: a face receives rays in proportion to its sunlit projected
+    // area, and the shadowed or back-facing faces cost nothing.
+    SunPlane,
+};
+
 // Monte-Carlo trace control: a fixed ray count plus a seed make every run
 // deterministic and reproducible. Accuracy-targeted convergence is
 // intentionally NOT a C++ concept — the accumulate_* calls are
@@ -16,11 +46,26 @@ struct TraceSettings {
     std::uint32_t seed = 0;
     // MCRT ray-kill energy cutoff (exchange kernels).
     float energy_threshold = 1e-4F;
-    // Hard safety bound on the bounce loop.
-    std::uint32_t max_bounces = 64;
+    // Hard safety bound on the bounce loop. Russian roulette below
+    // energy_threshold already ends every path whose surfaces absorb
+    // anything, so the bound must not be reached before it does: the energy a
+    // ray still carries at the bound is dropped (a closed enclosure of
+    // emittance 0.05 keeps 0.95^64 = 3.7 % of it after 64 bounces). Only an
+    // enclosure that absorbs nothing needs the bound.
+    std::uint32_t max_bounces = 10'000;
     // Emit along the face normal instead of the cosine-weighted hemisphere
     // (the legacy `_Nodes` debugging mode; vf/exchange kernels only).
     bool normal_emission = false;
+    // Emission sampling (see Sampler).
+    Sampler sampler = Sampler::Random;
+    // Solar ray origin (see SolarSource); the other kernels ignore it.
+    SolarSource solar_source = SolarSource::FaceSamples;
+    // Rays leave a surface by a fixed number of float ULPs of the point
+    // (Wächter & Binder 2019; ~15 um at 1 m) instead of an epsilon of 1e-4
+    // of the scene's diagonal (0.15-0.2 mm on a 1.5 m spacecraft), through
+    // which rays leaked past sub-millimetre features. Off by default: the
+    // golden values pin the scaled epsilon.
+    bool robust_offset = false;
 };
 
 // Accumulator buffer layout. Kernels are identical in both layouts and cells
@@ -76,6 +121,20 @@ struct TriangulationConfig {
     // the combined upper triangle. Off at every model size: it doubles the
     // result memory and exists only for someone debugging a model.
     bool keep_full_matrix = false;
+    // RayDensity only: what N_i the weight's u = A_i/N_i reads. false: the
+    // rays face i actually emitted, the minimum-variance weight for the
+    // allocation that was traced. true: the mean over the emitting faces, so
+    // the weight follows the areas alone, as a uniform trace sets it.
+    //
+    // The combined value's expectation is the weighted mean of the two
+    // directions' expectations. Where those differ (faces that touch or
+    // overlap, a ray origin offset that leaks), actual-count weights move it
+    // whenever the rays are allocated other than uniformly (more rays to
+    // some faces, fewer to others) and the result then depends on the
+    // allocation. With area weights an uneven allocation changes only the
+    // noise. On a uniform trace both settings give the same weights, bit for
+    // bit. ConstrainedLeastSquares ignores it.
+    bool area_weights = false;
 };
 
 struct AccumConfig {
@@ -106,16 +165,18 @@ struct AccumConfig {
 // absorbs from a distant source in those directions, so the loads of a planet
 // or of any other far-away radiance are a sum over the cells for any number
 // of positions, without tracing again (ExchangeResult::escape, which also
-// says how to fold it and how accurate the fold is).
+// says how to fold it and how accurate the fold is; NodeExchangeResult::escape
+// in node rows).
 //
-// Memory (estimate_memory counts it): rows x resolution^2 u64 cells on the
-// device (rows = the faces in the Dense layout, tile_rows in the Tiled one),
-// the same in host-visible memory only while they are read back, and in the
-// Tiled layout a dense host row for each face something escapes from.
-// Refused: a resolution above DirectionGrid::max_resolution, a buffer beyond
-// a 32-bit cell index or the device's storage-buffer range (use Tiled or a
-// coarser grid), a scene with a planet part, normal_emission traces, and the
-// Metal backend, which does not trace it yet.
+// Memory (estimate_memory and estimate_node_memory count it): rows x
+// resolution^2 u64 cells on the device (rows = the accumulator's rows in the
+// Dense layout, tile_rows in the Tiled one), the same in host-visible memory
+// only while they are read back, and in the Tiled layout a dense host row for
+// each row something escapes from. Refused: a resolution above
+// DirectionGrid::max_resolution, a buffer beyond a 32-bit cell index or the
+// device's storage-buffer range (use Tiled or a coarser grid), a scene with a
+// planet part, normal_emission traces, and the Metal backend, which does not
+// trace it yet.
 struct EscapeTallyConfig {
     // Cells per side of the grid: resolution^2 cells of solid angle
     // 4 pi / resolution^2 each (resolution 64: 4096 cells of about 3.2

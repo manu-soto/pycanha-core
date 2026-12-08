@@ -349,6 +349,41 @@ TEST_CASE(
     }
 }
 
+TEST_CASE("radiative escape tally: the Sobol sampler tallies too",
+          "[radiative][gpu][exchange][escape]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // The QMC build of the kernel with the tally: the same factors as the
+    // QMC build without it, and rows that split the space column.
+    const auto model = make_parallel_plates(1.0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene = make_scene(device, *model, 0.5F);
+    rad::TraceSettings settings;
+    settings.rays_per_face = 4'096;
+    settings.seed = 5;
+    settings.sampler = rad::Sampler::Sobol;
+    rad::ExchangeAccumulator plain(scene, rad::Band::IR);
+    rad::ExchangeAccumulator tallied = tally_accumulator(scene, 8);
+    scene.accumulate_exchange(plain, settings);
+    scene.accumulate_exchange(tallied, settings);
+    const rad::ExchangeResult result = tallied.result();
+    REQUIRE(tallied.conservation_error() == 0);
+    REQUIRE(csr_bit_identical(result.factors, plain.result().factors));
+    REQUIRE(result.escape.has_value());
+    if (!result.escape.has_value()) {
+        return;  // the REQUIRE above already failed; do not dereference
+    }
+    for (Eigen::Index row = 0; row < 4; ++row) {
+        const double space =
+            csr_value(result.factors, row, space_column(scene));
+        REQUIRE(space > 0.0);
+        REQUIRE(row_sum(*result.escape, row) ==
+                Catch::Approx(space).epsilon(1e-12));
+    }
+}
+
 TEST_CASE("radiative escape tally: a closed box lets nothing out",
           "[radiative][gpu][exchange][escape]") {
     if (!rad::is_available()) {

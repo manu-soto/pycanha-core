@@ -1,7 +1,9 @@
 #pragma once
 
 #include <memory>
+#include <span>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 
@@ -12,6 +14,7 @@ class RadiativeScene;
 namespace detail {
 class VfAccumImpl;
 class ExchangeAccumImpl;
+class NodeExchangeAccumImpl;
 class SolarAccumImpl;
 }  // namespace detail
 
@@ -84,6 +87,76 @@ class ExchangeAccumulator {
 
   private:
     std::unique_ptr<detail::ExchangeAccumImpl> _impl;
+};
+
+// Exchange factors summed to nodes while they are traced. Where
+// ExchangeAccumulator holds face x face cells and aggregate_matrix sums them
+// to nodes afterwards, this one holds node x node cells: a face deposits
+// into the row and column of its node, scaled by the factors the face
+// assembly would apply to it (its emissive area, and the weight that
+// combines a face pair's two directions). The result is the aggregated face
+// result up to float rounding, while the GPU buffer and the host memory
+// follow the node pairs instead of the face pairs, and stop growing with the
+// rays.
+//
+// node_numbers: one per scene face, NO_NODE for a face in no node, as
+// aggregate_matrix takes them. Faces in no node are not traced; energy that
+// lands on them is reported in the unassigned column.
+//
+// Requirements, checked: every batch traces the same emitters (rays may
+// differ between batches but not between faces, which is what lets the
+// face pair weights be known while tracing; or see rays_per_face below);
+// TriangulationMode None or
+// RayDensity (ConstrainedLeastSquares is a projection over the whole face
+// matrix); keep_full_matrix off. A RayDensity trace weighs the two
+// directions by the faces' areas, which on such a uniform trace is what
+// both settings of TriangulationConfig::area_weights give. Vulkan only.
+//
+// absorptance_groups (optional): one per scene face, -1 for none or 0 to
+// max_absorptance_groups - 1. The result then also holds, per group, the
+// derivatives of its factors with respect to the band absorptance of the
+// group's faces (NodeExchangeResult::absorptance_derivatives), traced with
+// the same rays. Dense layout only.
+//
+// rays_per_face (optional): one per scene face, a per-face ray allocation
+// (0: the face is not traced). Each batch then traces some of these faces,
+// each with the rays allocated to it (a batch of rays_per_face N takes faces
+// allocated N), and every allocated face exactly once before result(). A ray
+// of a face traced N times carries N_ref / N of a uniform ray's weight, N_ref
+// the fewest rays any face of a node has, and the result is normalised as a
+// uniform trace of N_ref rays (stats.rays_per_face): the same expectation
+// whatever the allocation, only the noise moves. With RayDensity it needs
+// TriangulationConfig::area_weights, which weighs a pair's directions by
+// area as node rows do.
+//
+// escape (optional): the escape-direction tally in node rows, as for
+// ExchangeAccumulator (NodeExchangeResult::escape), in either layout and
+// with any of the options above (it has no absorptance derivative).
+class NodeExchangeAccumulator {
+  public:
+    NodeExchangeAccumulator(
+        const RadiativeScene& scene, Band band,
+        std::span<const NodeNum> node_numbers, AccumConfig config = {},
+        std::span<const std::int32_t> absorptance_groups = {},
+        std::span<const std::uint64_t> rays_per_face = {},
+        EscapeTallyConfig escape = {});
+    ~NodeExchangeAccumulator();
+    NodeExchangeAccumulator(NodeExchangeAccumulator&&) noexcept;
+    NodeExchangeAccumulator& operator=(NodeExchangeAccumulator&&) noexcept;
+    NodeExchangeAccumulator(const NodeExchangeAccumulator&) = delete;
+    NodeExchangeAccumulator& operator=(const NodeExchangeAccumulator&) = delete;
+
+    void reset();
+    [[nodiscard]] NodeExchangeResult result() const;
+    // With an escape tally, the max over node rows of |tally row sum - space
+    // cell| in raw fixed-point units: zero by construction, so a nonzero
+    // value means a broken kernel. Zero without a tally.
+    [[nodiscard]] std::uint64_t escape_balance_error() const;
+
+    [[nodiscard]] detail::NodeExchangeAccumImpl& impl() noexcept;
+
+  private:
+    std::unique_ptr<detail::NodeExchangeAccumImpl> _impl;
 };
 
 // Solar-absorption accumulator: per-face direct/total energy vectors
