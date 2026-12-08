@@ -1,9 +1,11 @@
 #pragma once
 
+#include <Eigen/Core>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/solvers/crank_nicolson.hpp"
@@ -58,6 +60,26 @@ struct PeriodicSettings {
     /// starts again.
     double growth_limit = 1.5;
 
+    /// Settling periods, before the reported ones, are cheaper transients
+    /// that bring the start close to the periodic state; the reported
+    /// periods then remove what they leave. They run when either of the
+    /// next two is set.
+    /// Time step of the settling periods [s], larger than the transient's;
+    /// 0: the transient's. The period must be a whole number of it.
+    double settling_time_step = 0.0;
+    /// After the first settling period the capacities of the nodes that
+    /// carry the slow modes are divided by this, which makes those modes
+    /// fast; 1: none.
+    double mass_scaling = 1.0;
+    /// A mode is slow when plain repetition leaves more than this share of
+    /// it after one period (its multiplier).
+    double slow_multiplier = 0.7;
+    /// Settling stops at a settling period that meets the acceptance tests
+    /// with this tolerance [K]...
+    double settling_tolerance = 1.0e-2;
+    /// ... or after this many settling periods.
+    int max_settling_periods = 20;
+
     [[nodiscard]] bool operator==(const PeriodicSettings&) const = default;
 };
 
@@ -67,8 +89,13 @@ struct PeriodicReport {
     /// max_periods ran out, FAILED when solve() stopped on an error.
     SolveStatus status = SolveStatus::NOT_RUN;
     PeriodicMethod method = PeriodicMethod::NEWTON_PICARD;
-    /// Periods run, the reported one included.
+    /// Periods run, settling periods and the reported one included.
     int periods = 0;
+    /// The first settling_periods of them were settling periods.
+    int settling_periods = 0;
+    /// The periods' time steps over those of a reported period: what the
+    /// solve cost in periods at the transient's time step.
+    double equivalent_periods = 0.0;
     /// Periods started from an accelerated state.
     int accelerated_periods = 0;
     /// Times the acceleration started again after a growing change.
@@ -83,9 +110,14 @@ struct PeriodicReport {
     std::vector<double> load_changes;
     /// The node with the largest change in the last period.
     std::int64_t change_node = -1;
+    /// With mass_scaling: the multipliers of the slow modes found and the
+    /// nodes whose capacities were scaled during settling.
+    std::vector<double> slow_multipliers;
+    std::int64_t scaled_nodes = 0;
     /// Time spent building and factorising the linearised operator [s].
     double operator_time = 0.0;
-    /// Wall time of solve() [s].
+    /// Wall time of the settling periods and of solve() [s].
+    double settling_time = 0.0;
     double solve_time = 0.0;
 
     [[nodiscard]] bool converged() const noexcept {
@@ -155,6 +187,20 @@ struct PeriodicReport {
  * non-smooth; a thermostat that cycles with a period that is not the
  * model's has no periodic state and solve() ends NOT_CONVERGED.
  *
+ * Settling periods (settling_time_step, mass_scaling) run first, on a
+ * second Crank-Nicolson transient of the model with the settling time step,
+ * which callbacks see as the running solver, and whose output model,
+ * "<output_name>_settling", is removed at their end. With mass_scaling the
+ * first settling period is plain; the slowest modes of the linearised
+ * network at its end (subspace iteration on A^-1 C) give the nodes that
+ * carry 90 % of their energy C v^2, and those whose temperature swung by at
+ * most 1 K over that period get their capacity divided by mass_scaling in
+ * the model until the settling ends (a capacity a formula sets is set again
+ * by it). Settling stops at the first settling period that meets the
+ * acceptance tests with settling_tolerance; the capacities are restored and
+ * the reported periods start from its end, so the periodic state reported
+ * is that of the model at its own capacities and time step.
+ *
  * report() adds up the transients of every period (steps, iterations,
  * factorizations, times); its status is CONVERGED only when the periodic
  * state was found and every step of every period converged. converged()
@@ -181,9 +227,11 @@ class PeriodicState : public CrankNicolson {
     [[nodiscard]] const PeriodicSettings& periodic_settings() const noexcept {
         return _periodic;
     }
-    /// Throws std::invalid_argument for max_periods or anderson_depth < 1, a
-    /// tolerance or a max_correction that is not positive, a negative
-    /// plain_periods, or growth_limit <= 1.
+    /// Throws std::invalid_argument for max_periods, anderson_depth or
+    /// max_settling_periods < 1, a tolerance, settling_tolerance or
+    /// max_correction that is not positive, a negative plain_periods or
+    /// settling_time_step, growth_limit <= 1, mass_scaling < 1, or a
+    /// slow_multiplier outside (0, 1).
     /// May change at any time, also between solves.
     void set_periodic_settings(const PeriodicSettings& settings);
 
@@ -213,7 +261,33 @@ class PeriodicState : public CrankNicolson {
                                                VectorXd& correction);
     void record_period(const PeriodFigures& figures);
     // Writes the start of a period after the first into the model.
-    void restart_period(const VectorXd& start_state);
+    void restart_period(const VectorXd& start_state, bool settling);
+
+    // Periods of one transient: the reported ones (runner null: this
+    // solver's) or the settling ones.
+    struct Phase {
+        CrankNicolson* runner = nullptr;
+        double time_step = 0.0;
+        int steps = 1;
+        double tolerance = 0.0;
+        int max_periods = 1;
+    };
+    // Runs periods from the model's temperatures until one is accepted with
+    // the phase's tolerance or max_periods ran; true when accepted.
+    bool run_phase(const Phase& phase, const PeriodicSettings& options,
+                   SolverReport& total);
+    void settle(const PeriodicSettings& options, SolverReport& total);
+    void begin_settling(const PeriodicSettings& options);
+    // Restores the scaled capacities and releases the settling transient.
+    void end_settling() noexcept;
+    // The modes of the linearised network whose multiplier over a period
+    // exceeds `slow` (columns), and those multipliers.
+    [[nodiscard]] std::pair<Eigen::MatrixXd, std::vector<double>> slow_modes(
+        double slow);
+    void scale_slow_nodes(const PeriodicSettings& options);
+    // Throws std::invalid_argument when `span` is not a whole number of
+    // `time_step`.
+    void check_whole_steps(double span, double time_step) const;
     [[nodiscard]] static bool accepted(const PeriodFigures& figures,
                                        double tolerance) noexcept;
     // The Newton-Picard correction of the change `change` over a period that
@@ -221,10 +295,10 @@ class PeriodicState : public CrankNicolson {
     // the linearised network cannot be factorised.
     [[nodiscard]] bool newton_picard_correction(const VectorXd& change,
                                                 VectorXd& correction);
-    // Brings the nodes whose capacity is negligible for the time step to
-    // their heat balance with the others at the model's temperatures and
-    // loads.
-    void balance_arithmetic_nodes();
+    // Brings the nodes whose capacity is negligible for a time step of
+    // `time_step` over `steps` steps to their heat balance with the others at
+    // the model's temperatures and loads.
+    void balance_arithmetic_nodes(double time_step, int steps);
     // QI + QS + QA + QE + QR of the diffusive nodes.
     [[nodiscard]] VectorXd diffusive_loads() const;
     // Conductive plus linearised radiative couplings of each diffusive node
@@ -240,6 +314,11 @@ class PeriodicState : public CrankNicolson {
     std::unique_ptr<detail::LinearizedNetwork> _operator;
     std::unique_ptr<detail::LinearizedNetwork> _operator_shifted;
     bool _operator_failed_warned = false;
+
+    // The settling transient and the capacities scaled during settling
+    // (diffusive index, capacity).
+    std::unique_ptr<CrankNicolson> _settling;
+    std::vector<std::pair<Index, double>> _scaled_capacities;
 };
 
 }  // namespace pycanha::solvers::transient
