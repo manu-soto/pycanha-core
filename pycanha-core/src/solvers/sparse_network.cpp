@@ -109,6 +109,10 @@ class SparseNetwork final : public LinearizedNetwork {
         _factorizer->apply_live_settings(settings);
     }
 
+    [[nodiscard]] int threads() const noexcept override {
+        return _factorizer->threads();
+    }
+
     [[nodiscard]] bool zero_pivot() const noexcept override {
         return _factorizer->zero_pivot();
     }

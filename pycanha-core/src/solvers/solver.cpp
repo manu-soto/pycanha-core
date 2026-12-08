@@ -41,6 +41,7 @@
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 #include "pycanha-core/utils/thread_pool.hpp"
+#include "pycanha-core/utils/threads.hpp"
 
 namespace pycanha::solvers {
 
@@ -810,6 +811,32 @@ void Solver::end_retracer() {
 
 bool Solver::has_radiation() const noexcept {
     return KRdd.nonZeros() != 0 || KRdb.nonZeros() != 0;
+}
+
+void Solver::warn_if_cpus_busy(int threads) const {
+    if (threads <= 1) {
+        return;
+    }
+    const std::optional<double> busy = pycanha::other_busy_cpus();
+    if (!busy.has_value()) {
+        return;
+    }
+    const int logical = pycanha::logical_cpus();
+    // Half a CPU of margin for the measurement's noise.
+    constexpr double margin = 0.5;
+    if (static_cast<double>(threads) <=
+        static_cast<double>(logical) - *busy + margin) {
+        return;
+    }
+    // Logged only, not kept in the report: it describes the machine at this
+    // moment, not the run.
+    SPDLOG_LOGGER_WARN(
+        get_logger(),
+        "{}: {} threads for the factorizations, but other processes keep "
+        "about {:.0f} of the {} logical CPUs busy. Threads that wait for a "
+        "CPU can make each factorization many times slower: set threads to "
+        "the CPUs left free, or to 1.",
+        name(), threads, *busy, logical);
 }
 
 bool Solver::temperature_convergence_check() {
