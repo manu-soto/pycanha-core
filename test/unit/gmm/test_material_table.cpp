@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -165,4 +166,42 @@ TEST_CASE("material_table: only active sides without a material are warned of",
     REQUIRE(warnings.front().message.contains("active side 2 "));
     REQUIRE(warnings.back().message.contains("'bare'"));
     REQUIRE(warnings.back().message.contains("active side 1/2 "));
+}
+
+TEST_CASE("material_table: a face side takes its own optical material",
+          "[gmm][materials]") {
+    const auto paint = std::make_shared<OpticalMaterial>(
+        "paint", OpticalMaterial::Properties{0.8, 0.0, 0.0, 0.3, 0.0, 0.0});
+    const auto mirror = std::make_shared<OpticalMaterial>(
+        "mirror", OpticalMaterial::Properties{0.05, 0.9, 0.0, 0.1, 0.9, 0.0});
+    GeometryModel model{"faces"};
+    // 3 x 2 face pairs, direction 1 fastest: face pair 4 is (i 1, j 1).
+    ThermalMesh mesh({0.0, 0.25, 0.5, 1.0}, {0.0, 0.5, 1.0});
+    mesh.set_side1_optical(paint);
+    mesh.set_side2_optical(paint);
+    mesh.set_face_optical(4, 2, mirror);
+    REQUIRE(mesh.num_face_opticals() == 1U);
+    REQUIRE(mesh.get_face_optical(4, 2) == mirror);
+    REQUIRE(mesh.get_face_optical(4, 1) == paint);
+    REQUIRE(mesh.get_face_optical(3, 2) == paint);
+    REQUIRE_THROWS_AS(mesh.set_face_optical(6, 1, mirror),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(mesh.get_face_optical(0, 3), std::invalid_argument);
+    model.add(make_panel("panel", std::move(mesh)));
+
+    const auto table = model.material_table();
+    REQUIRE(table.face_material.size() == 12);
+    const auto mirror_row = table.face_material[(2 * 4) + 1];
+    REQUIRE(table.properties(mirror_row, 0) == Catch::Approx(0.05));
+    for (int face = 0; face < 12; ++face) {
+        if (face != (2 * 4) + 1) {
+            REQUIRE(table.face_material[face] != mirror_row);
+        }
+    }
+
+    // nullptr returns the face side to its side's material.
+    ThermalMesh again({0.0, 1.0}, {0.0, 1.0});
+    again.set_face_optical(0, 1, mirror);
+    again.set_face_optical(0, 1, nullptr);
+    REQUIRE(again.num_face_opticals() == 0U);
 }

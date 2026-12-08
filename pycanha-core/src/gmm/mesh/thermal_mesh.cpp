@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -137,6 +138,36 @@ std::int64_t ThermalMesh::node_step(unsigned direction, unsigned side) const {
     // order STEP-TAS uses for a meshed surface, so a face's index here is the
     // index it has in an exchanged model.
     return step * static_cast<std::int64_t>(_dir1_mesh.size() - 1U);
+}
+
+const std::shared_ptr<OpticalMaterial>& ThermalMesh::get_face_optical(
+    MeshIndex face_pair, unsigned side) const {
+    if (side != 1U && side != 2U) {
+        throw std::invalid_argument(
+            "ThermalMesh::get_face_optical: side must be 1 or 2");
+    }
+    const auto own = _face_opticals.find({face_pair, side});
+    if (own != _face_opticals.end()) {
+        return own->second;
+    }
+    return side == 1U ? _side1_optical : _side2_optical;
+}
+
+void ThermalMesh::set_face_optical(MeshIndex face_pair, unsigned side,
+                                   std::shared_ptr<OpticalMaterial> optical) {
+    if (side != 1U && side != 2U) {
+        throw std::invalid_argument(
+            "ThermalMesh::set_face_optical: side must be 1 or 2");
+    }
+    if (face_pair >= get_number_of_pair_faces()) {
+        throw std::invalid_argument(
+            "ThermalMesh::set_face_optical: face_pair is out of range");
+    }
+    if (optical == nullptr) {
+        _face_opticals.erase({face_pair, side});
+        return;
+    }
+    _face_opticals[{face_pair, side}] = std::move(optical);
 }
 
 NodeNum ThermalMesh::node_of(MeshIndex i, MeshIndex j, unsigned side) const {
