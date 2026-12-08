@@ -485,11 +485,11 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
 
 double cut_link_conductance(const gmm::Primitive& primitive,
                             const gmm::ThermalMesh& thermal_mesh,
+                            const TmmBuildOptions& options,
                             const FacePairLink& link,
                             const CutLinkGeometry& cut) {
-    const double conductance_thickness = side_conductance_thickness(
-        thermal_mesh, link.side,
-        TmmBuildOptions{.bulk_tables = BulkTables::NUMBERS});
+    const double conductance_thickness =
+        side_conductance_thickness(thermal_mesh, link.side, options);
     if (!thermal_mesh.is_valid() || conductance_thickness <= 0.0 ||
         cut.shared_edge.empty()) {
         return 0.0;

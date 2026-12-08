@@ -111,10 +111,13 @@ struct CutLinkGeometry {
  *
  * @p link gives the face pairs and the side, its conductance is not read.
  * Returns zero when nothing of the shared edge survives or the side does not
- * conduct.
+ * conduct. Like intra_primitive_links, a side whose conductivity follows a
+ * table (options.bulk_tables = FORMULAS) gives the conductance per unit
+ * conductivity.
  */
 [[nodiscard]] double cut_link_conductance(const gmm::Primitive& primitive,
                                           const gmm::ThermalMesh& thermal_mesh,
+                                          const TmmBuildOptions& options,
                                           const FacePairLink& link,
                                           const CutLinkGeometry& cut);
 
