@@ -20,6 +20,7 @@ namespace {
 using pycanha::NodeNum;
 using pycanha::ThermalMathematicalModel;
 using pycanha::solvers::CapacityScheme;
+using pycanha::solvers::IterationMethod;
 using pycanha::solvers::Settings;
 using pycanha::solvers::transient::CrankNicolson;
 
@@ -187,4 +188,71 @@ TEST_CASE("AVERAGE_RATE warns about capacities of the temperatures",
     };
     REQUIRE(warned(CapacityScheme::AVERAGE_RATE));
     REQUIRE_FALSE(warned(CapacityScheme::AVERAGE_CAPACITY));
+}
+
+TEST_CASE("ESATAN's iteration does not warn about the capacity scheme",
+          "[solver][transient][capacity][esatan]") {
+    // The scheme does not apply there: neither its default nor a set value
+    // warns about the capacities; a set value is only reported as not
+    // applied.
+    const auto warnings = [](const Settings& settings) {
+        const auto model = make_cooling_node(300.0, 200.0);
+        CrankNicolson solver(model);
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, 10.0, 1.0, 10.0);
+        solver.initialize();
+        return solver.report().warnings;
+    };
+    const auto about_energy = [](const std::string& warning) {
+        return warning.contains("keep their energy");
+    };
+    const auto not_applied = [](const std::string& warning) {
+        return warning.contains("not applied") &&
+               warning.contains("capacity_scheme");
+    };
+    Settings esatan;
+    esatan.iteration_method = IterationMethod::ESATAN;
+    const std::vector<std::string> by_default = warnings(esatan);
+    REQUIRE(std::ranges::none_of(by_default, about_energy));
+    REQUIRE(std::ranges::none_of(by_default, not_applied));
+
+    esatan.capacity_scheme = CapacityScheme::AVERAGE_CAPACITY;
+    const std::vector<std::string> with_scheme = warnings(esatan);
+    REQUIRE(std::ranges::none_of(with_scheme, about_energy));
+    REQUIRE(std::ranges::any_of(with_scheme, not_applied));
+
+    // Without it the default warns (the negative control).
+    esatan.iteration_method = IterationMethod::DIRECT;
+    esatan.capacity_scheme.reset();
+    REQUIRE(std::ranges::any_of(warnings(esatan), about_energy));
+}
+
+TEST_CASE("ESATAN's iteration averages the rates of a changing capacity",
+          "[solver][transient][capacity][esatan]") {
+    // Its steps converge to (T - T^n)/dt = (f^n/C^n + f/C)/2, the equation
+    // of AVERAGE_RATE, not to that of AVERAGE_CAPACITY.
+    const auto run = [](const Settings& settings) {
+        const auto model = make_cooling_node(300.0, 200.0);
+        CrankNicolson solver(model);
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, 100.0, 10.0, 10.0);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        return Eigen::MatrixXd(solver.output_model().T().values());
+    };
+    Settings esatan;
+    esatan.iteration_method = pycanha::solvers::IterationMethod::ESATAN;
+    esatan.tolerance = 1e-12;
+    esatan.max_iterations = 1000;
+    const auto direct = [](CapacityScheme scheme) {
+        Settings settings = converged_settings(scheme);
+        settings.capacity_delta = 0.0;
+        return settings;
+    };
+    const Eigen::MatrixXd iterated = run(esatan);
+    const Eigen::MatrixXd rate = run(direct(CapacityScheme::AVERAGE_RATE));
+    const Eigen::MatrixXd mean = run(direct(CapacityScheme::AVERAGE_CAPACITY));
+    REQUIRE((iterated - rate).cwiseAbs().maxCoeff() < 1e-9);
+    REQUIRE((iterated - mean).cwiseAbs().maxCoeff() > 1e-6);
 }

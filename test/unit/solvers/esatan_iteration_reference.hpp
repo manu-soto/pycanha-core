@@ -1,12 +1,8 @@
 #pragma once
 
-// Four small networks and the iterates of ESATAN-TMS's Crank-Nicolson
-// iteration on them (iteration_method = ESATAN), computed in kelvin by an
-// independent implementation written coupling by coupling. The same
-// implementation, run in degrees Celsius as ESATAN holds the temperatures,
-// reproduces ESATAN-TMS's records of these networks to rounding, except in
-// one step of node_without_capacity_between(): there ESATAN's last change
-// lies within rounding of the tolerance and it does one sweep more.
+// Four small networks and the iterates of iteration_method = ESATAN on them,
+// as regression values: computed in kelvin by an independent implementation
+// of the iteration, written coupling by coupling.
 
 #include <vector>
 

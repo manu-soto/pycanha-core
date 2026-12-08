@@ -2,8 +2,11 @@
 
 #include <Eigen/Core>
 #include <Eigen/Sparse>
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -32,6 +35,33 @@ std::span<const double> values_of(const SparseMatrix& matrix) {
     return {matrix.valuePtr(), to_sizet(matrix.nonZeros())};
 }
 
+// The temperature T > 0 of a node without capacity that radiates, from its
+// balance a T^4 + b T = c (a = sigma sum GR, b = sum G, c = Q + sum G T_j +
+// sigma sum GR T_j^4, with c > 0), by Newton's method from t. The left side
+// grows and is convex for T > 0, so the steps shrink from any start above
+// zero; they stop when one no longer does (the root to rounding).
+double balanced_temperature(double a, double b, double c, double t) {
+    constexpr int max_steps = 100;
+    if (!(t > 0.0)) {
+        // Above the root: a T^4 <= c and b T <= c there.
+        t = std::sqrt(std::sqrt(c / a));
+        if (b > 0.0) {
+            t = std::min(t, c / b);
+        }
+    }
+    double last = std::numeric_limits<double>::infinity();
+    for (int n = 0; n < max_steps; ++n) {
+        const double t3 = t * t * t;
+        const double step = ((a * t3 * t) + (b * t) - c) / ((4.0 * a * t3) + b);
+        if (!(std::abs(step) < last)) {
+            break;
+        }
+        t -= step;
+        last = std::abs(step);
+    }
+    return t;
+}
+
 }  // namespace
 
 EsatanIteration::EsatanIteration(const NetworkCouplings& couplings, Index nd)
@@ -42,8 +72,10 @@ EsatanIteration::EsatanIteration(const NetworkCouplings& couplings, Index nd)
       _t_start(Vector::Zero(nd)),
       _tb_start(Vector::Zero(couplings.conductive_boundary->cols())),
       _f_start(Vector::Zero(nd)),
+      _c_start(Vector::Zero(nd)),
       _first(Vector::Zero(nd)),
       _cube(Vector::Zero(nd)),
+      _earlier(Vector::Zero(nd)),
       _previous(Vector::Zero(nd)),
       _current(Vector::Zero(nd)) {
     _order.reserve(to_sizet(nd));
@@ -140,6 +172,7 @@ void EsatanIteration::begin_step(const ConstRef& t, const ConstRef& tb,
     _dt = dt;
     _t_start = t;
     _tb_start = tb;
+    _c_start = c;
     _order.clear();
     for (Index i = 0; i < _nd; ++i) {
         _has_capacity[to_sizet(i)] = c(i) > 0.0;
@@ -236,13 +269,19 @@ void EsatanIteration::forward_step(const ConstRef& q, const ConstRef& c) {
                 flow += it.value() * _tb_start(it.col());
             }
         }
+        // A node without capacity balances its radiation exactly, against
+        // the latest values of its neighbours.
+        Sums balance{.conductance = conductance, .conductive = flow};
         for (std::size_t p = _radiative.start[row];
              p < _radiative.start[row + 1]; ++p) {
             const Index j = _radiative.node[p];
-            const double g = radiative_conductance(
-                _sigma, radiative[_radiative.slot[p]], ti, _t_start(j));
+            const double coupling = radiative[_radiative.slot[p]];
+            const double g =
+                radiative_conductance(_sigma, coupling, ti, _t_start(j));
             conductance += g;
             flow += g * neighbour(j);
+            balance.radiative += coupling;
+            balance.radiative_t4 += coupling * fourth(neighbour(j));
         }
         for (SparseMatrix::InnerIterator it(*_couplings.radiative_boundary, i);
              it; ++it) {
@@ -250,15 +289,31 @@ void EsatanIteration::forward_step(const ConstRef& q, const ConstRef& c) {
             const double g = radiative_conductance(_sigma, it.value(), ti, tj);
             conductance += g;
             flow += g * tj;
+            balance.radiative += it.value();
+            balance.radiative_t4 += it.value() * fourth(tj);
         }
         if (capacity) {
             const double capacity_rate = c(i) / _dt;
             _first(i) = ((capacity_rate * ti) + q(i) + flow) /
                         (capacity_rate + conductance);
+        } else if (const double load = radiating_load(q(i), balance, _sigma);
+                   load > 0.0) {
+            _first(i) = balanced_temperature(_sigma * balance.radiative,
+                                             balance.conductance, load, ti);
         } else if (conductance > 0.0) {
             _first(i) = (q(i) + flow) / conductance;
         }
     }
+}
+
+// c = Q + sum G T_j + sigma sum GR T_j^4 of the balance of a node without
+// capacity that radiates; 0 for a node without radiative couplings.
+double EsatanIteration::radiating_load(double load, const Sums& sums,
+                                       double sigma) noexcept {
+    if (!(sums.radiative > 0.0)) {
+        return 0.0;
+    }
+    return load + sums.conductive + (sigma * sums.radiative_t4);
 }
 
 void EsatanIteration::update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
@@ -272,23 +327,37 @@ void EsatanIteration::update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
         sums.conductive +
         (_sigma * (sums.radiative_t4 + (3.0 * ti * cube * sums.radiative)));
     if (_has_capacity[to_sizet(i)]) {
+        // The rate of change at the start, f^n / C^n, carried by the current
+        // capacity: exactly f^n while C does not change.
         const double capacity_rate = c(i) / _dt;
-        t(i) = ((capacity_rate * _t_start(i)) + (0.5 * _f_start(i)) +
+        const double start = _f_start(i) * (c(i) / _c_start(i));
+        t(i) = ((capacity_rate * _t_start(i)) + (0.5 * start) +
                 (0.5 * (q(i) + flow))) /
                (capacity_rate + (0.5 * conductance));
+    } else if (const double load = radiating_load(q(i), sums, _sigma);
+               load > 0.0) {
+        t(i) = balanced_temperature(_sigma * sums.radiative, sums.conductance,
+                                    load, ti);
     } else if (conductance > 0.0) {
         t(i) = (q(i) + flow) / conductance;
     }
     _cube(i) = t(i) * t(i) * t(i);
 }
 
-// x5 = x4 + d1 / (1 - d1/d0), node by node; the cubes stay.
+// x5 = x4 + d1 / (1 - d1/d0), node by node, where the ratio of the node's
+// changes has settled; the cubes stay.
 void EsatanIteration::extrapolate(Eigen::Ref<Vector> t) const {
     for (Index i = 0; i < _nd; ++i) {
         const double d1 = t(i) - _current(i);
         const double d0 = _current(i) - _previous(i);
-        if (d0 != 0.0 && d1 != d0) {
-            t(i) = _current(i) + (d1 / (1.0 - (d1 / d0)));
+        const double before = _previous(i) - _earlier(i);
+        if (d0 == 0.0 || d1 == d0 || before == 0.0) {
+            continue;
+        }
+        const double ratio = d1 / d0;
+        if (std::abs(ratio - (d0 / before)) <=
+            settled_ratio * std::abs(ratio)) {
+            t(i) = _current(i) + (d1 / (1.0 - ratio));
         }
     }
 }
@@ -299,7 +368,8 @@ double EsatanIteration::iterate(int k, Eigen::Ref<Vector> t, const ConstRef& tb,
     if (k == 1) {
         _cube = t.array().cube();
     }
-    // x_{k-1} and x_k: the extrapolation reads both.
+    // x_{k-2}, x_{k-1} and x_k: the extrapolation reads all three.
+    std::swap(_earlier, _previous);
     std::swap(_previous, _current);
     _current = t;
     for (const Index i : _order) {
@@ -319,8 +389,8 @@ std::int64_t EsatanIteration::bytes() const noexcept {
            bytes_of(_order) +
            static_cast<std::int64_t>(_has_capacity.size() / 8) +
            bytes_of(_t_start) + bytes_of(_tb_start) + bytes_of(_f_start) +
-           bytes_of(_first) + bytes_of(_cube) + bytes_of(_previous) +
-           bytes_of(_current);
+           bytes_of(_c_start) + bytes_of(_first) + bytes_of(_cube) +
+           bytes_of(_earlier) + bytes_of(_previous) + bytes_of(_current);
 }
 
 }  // namespace pycanha::solvers::detail

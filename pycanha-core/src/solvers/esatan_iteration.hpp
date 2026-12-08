@@ -21,24 +21,34 @@ namespace pycanha::solvers::detail {
  * - the first iterate is a forward step: each node with capacity, in
  *   ascending node number, P_i = (C_i/dt T^n_i + Q_i + sum_j g_ij T^n_j) /
  *   (C_i/dt + sum_j g_ij), with g = GL, or for a radiative coupling
- *   GR sigma (T^n_i^2 + T^n_j^2)(T^n_i + T^n_j); then each node without,
- *   P_k = (Q_k + sum_j g_kj P_j) / sum_j g_kj, with the latest P.
+ *   GR sigma (T^n_i^2 + T^n_j^2)(T^n_i + T^n_j); then each node without in
+ *   balance with the latest P: P_k = (Q_k + sum_j GL_kj P_j) / sum_j GL_kj,
+ *   or, when it radiates, the root of its balance (below).
  *
  * Iteration k = 1, 2, ... is a Gauss-Seidel sweep, the nodes with capacity
  * in ascending node number and then those without, with the current loads,
  * capacities and boundary temperatures:
- *   C_i/dt (T_i - T^n_i) = (f^n_i + f_i) / 2  and  0 = f_k,
- * with the radiation of f linearised at the node's current temperature t
+ *   (T_i - T^n_i) / dt = (f^n_i / C^n_i + f_i / C_i) / 2  and  0 = f_k,
+ * the rates of change at both ends of the step, each with its own capacity
+ * (C_i the current one), with the radiation of f_i linearised at the node's
+ * current temperature t
  * against the cube S it stored at its last update:
  *   sigma GR (T_j^4 - T_i^4) ~ sigma GR (T_j^4 + 3 t S - 4 S T_i).
  * After its update a node stores S = T_i^3, so that S = t^3 and this is the
  * tangent of the radiation, except after the fourth iteration. The cubes
- * start from the first iterate as the first iteration finds it. The fourth
- * iteration is extrapolated node by node with Aitken's formula from the
- * last three iterates, x5 = x4 + d1 / (1 - d1/d0) with d1 = g - x4 and
- * d0 = x4 - x3, where g is the sweep's result (g itself when d0 = 0 or
- * d1 = d0); the cubes keep the sweep's values. A node without capacity and
- * without couplings keeps its temperature.
+ * start from the first iterate as the first iteration finds it. A node
+ * without capacity that radiates is not linearised: its balance
+ *   Q_k + sum_j GL_kj (T_j - T_k) + sigma sum_j GR_kj (T_j^4 - T_k^4) = 0
+ * is solved for T_k (Newton's method to rounding), in the forward step and
+ * in every sweep.
+ *
+ * The fourth iteration is extrapolated node by node with Aitken's formula
+ * from the last three iterates, x5 = x4 + d1 / (1 - d1/d0) with d1 = g - x4
+ * and d0 = x4 - x3, where g is the sweep's result, when the ratio of the
+ * node's changes has settled: |d1/d0 - d0/d| <= settled_ratio |d1/d0|,
+ * d = x3 - x2. Otherwise (or when d0 = 0 or d1 = d0) the node keeps g. The
+ * cubes keep the sweep's values. A node without capacity and without
+ * couplings keeps its temperature.
  *
  * A one-way coupling G from node u to node d enters the balance of d alone,
  * as a conductance G to u does: in f^n, in the forward step and in every
@@ -54,6 +64,9 @@ class EsatanIteration {
 
     /// The iteration that is extrapolated.
     static constexpr int extrapolated_iteration = 4;
+    /// How far the ratio of a node's successive changes may still move, as
+    /// a fraction of it, for its extrapolation.
+    static constexpr double settled_ratio = 1e-2;
 
     /// Index tables of the couplings of the nd diffusive nodes. The
     /// matrices must keep their pattern (the solver is initialised again
@@ -107,6 +120,8 @@ class EsatanIteration {
                                                   Index nd);
     [[nodiscard]] Sums sums_at(Index i, const ConstRef& t,
                                const ConstRef& tb) const;
+    [[nodiscard]] static double radiating_load(double load, const Sums& sums,
+                                               double sigma) noexcept;
     void forward_step(const ConstRef& q, const ConstRef& c);
     [[nodiscard]] double start_flux(Index i, const ConstRef& q) const;
     void update(Index i, Eigen::Ref<Vector> t, const ConstRef& tb,
@@ -123,15 +138,17 @@ class EsatanIteration {
     // The nodes with capacity at the start of the step, then those without.
     std::vector<Index> _order;
     std::vector<bool> _has_capacity;
-    // T^n, the boundary temperatures at the start of the step, f^n and the
-    // forward step.
+    // T^n, the boundary temperatures at the start of the step, f^n, C^n and
+    // the forward step.
     Vector _t_start;
     Vector _tb_start;
     Vector _f_start;
+    Vector _c_start;
     Vector _first;
     // The cube each node stored at its last update.
     Vector _cube;
-    // x_{k-1} and x_k of the current iteration.
+    // x_{k-2}, x_{k-1} and x_k of the current iteration.
+    Vector _earlier;
     Vector _previous;
     Vector _current;
 };
