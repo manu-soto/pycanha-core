@@ -112,10 +112,16 @@ BulkReport ThermalNetwork::add_nodes(const NodeBatch& batch) {
 }
 
 void ThermalNetwork::synchronize_structure() {
+    // Sized, and with the couplings added one at a time stored: the callers
+    // (solvers, formulas, the retracer) read the blocks next.
     _conductive_couplings->_couplings.synchronize_structure();
+    _conductive_couplings->_couplings._matrices.apply_pending();
     _radiative_couplings->_couplings.synchronize_structure();
+    _radiative_couplings->_couplings._matrices.apply_pending();
     _one_way_couplings->_from_lower.synchronize_structure();
+    _one_way_couplings->_from_lower._matrices.apply_pending();
     _one_way_couplings->_from_higher.synchronize_structure();
+    _one_way_couplings->_from_higher._matrices.apply_pending();
 }
 
 StructureVersions ThermalNetwork::structure_versions() const noexcept {

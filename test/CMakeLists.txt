@@ -104,6 +104,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_sparse_utils.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_structure_versions.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_one_way_couplings.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_single_insertions.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_nodes.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_thermal_network.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_thermal_mathematical_model.cpp"
