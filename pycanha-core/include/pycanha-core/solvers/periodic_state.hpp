@@ -106,9 +106,9 @@ struct PeriodicReport {
 /**
  * The period is the transient's time span, end_time - start_time, which
  * must be one period of the loads (an orbit; a periodic table spans it) and
- * a whole number of time steps: the transient does not shorten its last
- * step, so another span would not end where the next period starts
- * (solve() throws std::invalid_argument).
+ * a whole number of time steps, so that every step of a period has the same
+ * length (solve() throws std::invalid_argument otherwise; a plain transient
+ * would shorten its last steps instead).
  * Every other setting is the Crank-Nicolson one: one run of solve() repeats
  * the transient from start_time, each time from temperatures chosen by the
  * method (PeriodicSettings), until a period ends where it started. The model
