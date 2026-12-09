@@ -25,6 +25,7 @@
 #include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
 
@@ -314,6 +315,56 @@ TEST_CASE("PeriodicState reaches the state of a long plain repetition",
     REQUIRE(solver.report().steps ==
             report.periods * static_cast<int>(period / time_step));
     check_reported_period(solver, *model);
+}
+
+TEST_CASE("PeriodicState follows one-way couplings and the network's constant",
+          "[solver][transient][periodic][oneway]") {
+    // The orbit model with twice the default Stefan-Boltzmann constant and
+    // every GR halved, a flow from the plate's centre into the node without
+    // capacity, and one from the space node into the first equipment node.
+    const auto make_model = [] {
+        auto model = make_orbit_model();
+        model->set_stefan_boltzmann(2.0 * pycanha::STF_BOLTZ);
+        for (int node = 1; node <= plate_side * plate_side; ++node) {
+            model->radiative_couplings().set_coupling_value(node, space_node,
+                                                            0.025);
+        }
+        for (int link = 0; link < chain_length; ++link) {
+            model->radiative_couplings().set_coupling_value(
+                first_chain_node + link, space_node, 0.0025);
+        }
+        const int centre =
+            ((plate_side / 2) * plate_side) + (plate_side / 2) + 1;
+        model->add_one_way_coupling(centre, arithmetic_node, 0.1);
+        model->add_one_way_coupling(space_node, first_chain_node, 0.01);
+        return model;
+    };
+    const Eigen::VectorXd reference = [&] {
+        auto model = make_model();
+        CrankNicolson plain(model);
+        plain.set_settings(orbit_settings());
+        plain.initialize();
+        for (int repeat = 0; repeat < reference_periods; ++repeat) {
+            plain.solve();
+        }
+        return Eigen::VectorXd(diffusive_temperatures(*model));
+    }();
+
+    auto model = make_model();
+    REQUIRE(model->nodes().set_T(arithmetic_node, 350.0));
+    PeriodicState solver(model);
+    solver.set_settings(orbit_settings());
+    solver.set_periodic_settings(
+        periodic_settings(PeriodicMethod::NEWTON_PICARD, 1.0e-6, 60));
+    solver.initialize();
+    solver.solve();
+
+    const auto& report = solver.periodic_report();
+    INFO(report.to_string());
+    REQUIRE(report.status == SolveStatus::CONVERGED);
+    REQUIRE(report.periods <= 25);
+    REQUIRE((diffusive_temperatures(*model) - reference).cwiseAbs().maxCoeff() <
+            1.0e-5);
 }
 
 TEST_CASE("PeriodicState repeating plainly needs many more periods",
