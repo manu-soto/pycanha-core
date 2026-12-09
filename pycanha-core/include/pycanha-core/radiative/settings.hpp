@@ -257,6 +257,7 @@ struct AccumConfig {
     // Applies to the VF and the exchange accumulator alike.
     TriangulationConfig triangulation;
     // Applies to the VF and the exchange accumulator alike. Off by default.
+    // NodeExchangeAccumulator refuses it: it holds no face rows to rank.
     CouplingCutoff cutoff{};
 };
 

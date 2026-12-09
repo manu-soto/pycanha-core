@@ -365,6 +365,10 @@ TEST_CASE("radiative vulkan: node rows refuse what they cannot reproduce",
     require_config_refused(
         bench, with_triangulation(rad::TriangulationMode::RayDensity,
                                   /*keep_full=*/true));
+    rad::AccumConfig with_cutoff = with_triangulation(
+        rad::TriangulationMode::RayDensity, /*keep_full=*/false);
+    with_cutoff.cutoff.fraction = 0.01;
+    require_config_refused(bench, with_cutoff);
     const std::vector<NodeNum> short_nodes(num_faces - 1, 1);
     REQUIRE_THROWS_AS(
         rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR, short_nodes),
