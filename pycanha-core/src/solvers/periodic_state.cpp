@@ -351,12 +351,18 @@ void PeriodicState::prepare(bool log_warnings) {
     ResolvedSettings settings = _resolved;
     settings.reuse_factors = false;
     settings.fixed_couplings = false;
-    const detail::NetworkCouplings couplings{.conductive = &KLdd,
-                                             .conductive_boundary = &KLdb,
-                                             .radiative = &KRdd,
-                                             .radiative_boundary = &KRdb};
+    // The one-way couplings as the transient reads them, when there are some.
+    const bool one_way = has_one_way();
+    const detail::NetworkCouplings couplings{
+        .conductive = &KLdd,
+        .conductive_boundary = &KLdb,
+        .radiative = &KRdd,
+        .radiative_boundary = &KRdb,
+        .one_way = one_way ? &_one_way.domain : nullptr,
+        .one_way_boundary = one_way ? &_one_way.boundary : nullptr};
     const detail::NetworkOptions options{.symmetric = _symmetric,
                                          .radiation = has_radiation(),
+                                         .one_way = one_way,
                                          .skip_unchanged = false,
                                          .keep_matrix = false,
                                          .fixed_couplings = false};
@@ -395,7 +401,7 @@ VectorXd PeriodicState::diffusive_loads() const {
 
 VectorXd PeriodicState::node_conductances() const {
     VectorXd conductance = VectorXd::Zero(nd);
-    const VectorXd t3 = (4.0 * STF_BOLTZ) * Td.array().cube();
+    const VectorXd t3 = (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
     for (Index row = 0; row < KLdd.outerSize(); ++row) {
         for (SpMatRow::InnerIterator it(KLdd, row); it; ++it) {
             if (it.col() != row) {
@@ -422,6 +428,15 @@ VectorXd PeriodicState::node_conductances() const {
             conductance(row) += it.value() * t3(row);
         }
     }
+    // A one-way coupling enters the balance of its downstream node (the row)
+    // only.
+    for (const auto* one_way : {&_one_way.domain, &_one_way.boundary}) {
+        for (Index row = 0; row < one_way->outerSize(); ++row) {
+            for (SpMatRow::InnerIterator it(*one_way, row); it; ++it) {
+                conductance(row) += it.value();
+            }
+        }
+    }
     return conductance;
 }
 
@@ -443,7 +458,11 @@ bool PeriodicState::newton_picard_correction(const VectorXd& change,
     VectorXd capacities = Cd;
     capacities.array() += _resolved.capacity_delta;
     const VectorXd temperatures = Td;
-    const VectorXd t3 = (4.0 * STF_BOLTZ) * temperatures.array().cube();
+    // The network's constant and the one-way values a formula or a callback
+    // may have changed, as the transient reads them.
+    _one_way.refresh();
+    const VectorXd t3 =
+        (4.0 * tnw.stefan_boltzmann()) * temperatures.array().cube();
     VectorXd radiation = VectorXd::Zero(nd);
 
     bool succeeded = false;
@@ -514,9 +533,16 @@ void PeriodicState::balance_arithmetic_nodes() {
     for (const Index node : arithmetic) {
         hold(node) = 0.0;
     }
+    _one_way.refresh();
+    const double sigma = tnw.stefan_boltzmann();
     const VectorXd t4_boundary =
-        (STF_BOLTZ * Tb.array().square().square()).matrix();
-    const VectorXd boundary_heat = (KLdb * Tb) + (KRdb * t4_boundary);
+        (sigma * Tb.array().square().square()).matrix();
+    VectorXd boundary_heat = (KLdb * Tb) + (KRdb * t4_boundary);
+    if (has_one_way()) {
+        // A boundary upstream node of a one-way coupling heats its
+        // downstream node by G T_u.
+        boundary_heat += _one_way.boundary * Tb;
+    }
     const VectorXd loads = diffusive_loads();
     VectorXd radiation = VectorXd::Zero(nd);
     VectorXd product = VectorXd::Zero(nd);
@@ -525,7 +551,7 @@ void PeriodicState::balance_arithmetic_nodes() {
         for (int iteration = 0; iteration < max_balance_iterations;
              ++iteration) {
             const VectorXd temperatures = Td;
-            const VectorXd t3 = (4.0 * STF_BOLTZ) * temperatures.array().cube();
+            const VectorXd t3 = (4.0 * sigma) * temperatures.array().cube();
             _operator->begin_solve();
             _operator->linearize(t3, temperatures, VectorXd(), radiation);
             _operator->multiply(temperatures, product);
