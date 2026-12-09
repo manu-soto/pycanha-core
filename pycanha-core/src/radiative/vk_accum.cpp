@@ -498,6 +498,12 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
             "NodeExchangeAccumulator never holds one (use "
             "ExchangeAccumulator)");
     }
+    if (_config.cutoff.fraction != 0.0) {
+        throw std::invalid_argument(
+            "pycanha::radiative: AccumConfig::cutoff ranks the couplings of "
+            "each face; NodeExchangeAccumulator holds node rows only (use "
+            "ExchangeAccumulator, or cut_couplings() on the node matrix)");
+    }
     if (!std::isfinite(tri.exponent) || tri.exponent <= 0.0) {
         throw std::invalid_argument(
             "pycanha::radiative: the triangulation exponent must be finite "
