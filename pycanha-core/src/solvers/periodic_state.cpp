@@ -643,7 +643,8 @@ void PeriodicState::solve() {
     if (std::abs((num_time_steps * _resolved.time_step) - span) > eps_time) {
         throw std::invalid_argument(std::format(
             "{}: the period, end_time - start_time = {} s, is not a whole "
-            "number of time steps of {} s: the last step would end past it",
+            "number of time steps of {} s: the periodic state takes equal "
+            "steps over its period",
             name(), span, _resolved.time_step));
     }
     _operator_failed_warned = false;
