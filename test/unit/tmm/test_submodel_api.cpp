@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/couplings.hpp"
@@ -401,6 +402,24 @@ TEST_CASE("submodel api: a node object added to a submodel", "[submodels]") {
     REQUIRE(tmm.nodes().get_T(4, panel) == 260.0);
     REQUIRE(tmm.nodes().get_type(4, panel) == 'B');
     REQUIRE_FALSE(tmm.nodes().is_node(4));
+}
+
+TEST_CASE("submodel api: entities of the model", "[submodels]") {
+    Fixture model;
+    const auto& helper = model.tmm.entities();
+    REQUIRE(helper.temperature(2, model.panel).get_value() == 12.0);
+    REQUIRE(helper.temperature(2).get_value() == 2.0);
+    REQUIRE(helper.attribute("qi", 1, model.radiator) ==
+            model.tmm.entity("QI:radiator:1"));
+    REQUIRE(helper.capacity(3, model.panel).string_representation() ==
+            "C:panel:3");
+    model.tmm.add_conductive_coupling(1, 2, 0.5, model.panel, model.radiator);
+    REQUIRE(helper.conductive_coupling(2, 1, model.radiator, model.panel)
+                .get_value() == 0.5);
+    REQUIRE(helper.radiative_coupling(1, 2, model.panel, model.radiator)
+                .string_representation() == "GR(panel:1,radiator:2)");
+    REQUIRE_THROWS_AS(helper.attribute("GL", 1, model.panel),
+                      std::invalid_argument);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

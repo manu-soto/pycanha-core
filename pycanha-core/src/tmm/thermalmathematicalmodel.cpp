@@ -575,47 +575,105 @@ void ThermalMathematicalModel::initialize_internal_time_parameter() {
 
 Entity EntitiesHelper::attribute(std::string_view token,
                                  NodeNum node_num) const {
-    return _tmm->entity(std::string(token) + std::to_string(node_num));
+    return attribute(token, node_num, ROOT_SUBMODEL);
+}
+
+Entity EntitiesHelper::attribute(std::string_view token, NodeNum node_num,
+                                 SubmodelId submodel) const {
+    const auto type =
+        detail::lookup_entity_type(detail::normalize_entity_text(token));
+    if (!type.has_value() || (detail::entity_ops(*type).node_count != 1U)) {
+        throw std::invalid_argument(
+            "Unknown thermal entity '" + std::string(token) +
+            _tmm->nodes().node_label(node_num, submodel) + "'");
+    }
+    return Entity::make(_tmm->network(), *type, node_num, Entity::invalid_node,
+                        submodel, ROOT_SUBMODEL);
 }
 
 Entity EntitiesHelper::temperature(NodeNum node_num) const {
-    return attribute("T", node_num);
+    return Entity::t(_tmm->network(), node_num);
+}
+
+Entity EntitiesHelper::temperature(NodeNum node_num,
+                                   SubmodelId submodel) const {
+    return Entity::t(_tmm->network(), node_num, submodel);
 }
 
 Entity EntitiesHelper::capacity(NodeNum node_num) const {
-    return attribute("C", node_num);
+    return Entity::c(_tmm->network(), node_num);
+}
+
+Entity EntitiesHelper::capacity(NodeNum node_num, SubmodelId submodel) const {
+    return Entity::c(_tmm->network(), node_num, submodel);
 }
 
 Entity EntitiesHelper::solar_heat(NodeNum node_num) const {
-    return attribute("QS", node_num);
+    return Entity::qs(_tmm->network(), node_num);
+}
+
+Entity EntitiesHelper::solar_heat(NodeNum node_num, SubmodelId submodel) const {
+    return Entity::qs(_tmm->network(), node_num, submodel);
 }
 
 Entity EntitiesHelper::albedo_heat(NodeNum node_num) const {
-    return attribute("QA", node_num);
+    return Entity::qa(_tmm->network(), node_num);
+}
+
+Entity EntitiesHelper::albedo_heat(NodeNum node_num,
+                                   SubmodelId submodel) const {
+    return Entity::qa(_tmm->network(), node_num, submodel);
 }
 
 Entity EntitiesHelper::earth_ir(NodeNum node_num) const {
-    return attribute("QE", node_num);
+    return Entity::qe(_tmm->network(), node_num);
+}
+
+Entity EntitiesHelper::earth_ir(NodeNum node_num, SubmodelId submodel) const {
+    return Entity::qe(_tmm->network(), node_num, submodel);
 }
 
 Entity EntitiesHelper::internal_heat(NodeNum node_num) const {
-    return attribute("QI", node_num);
+    return Entity::qi(_tmm->network(), node_num);
+}
+
+Entity EntitiesHelper::internal_heat(NodeNum node_num,
+                                     SubmodelId submodel) const {
+    return Entity::qi(_tmm->network(), node_num, submodel);
 }
 
 Entity EntitiesHelper::other_heat(NodeNum node_num) const {
-    return attribute("QR", node_num);
+    return Entity::qr(_tmm->network(), node_num);
+}
+
+Entity EntitiesHelper::other_heat(NodeNum node_num, SubmodelId submodel) const {
+    return Entity::qr(_tmm->network(), node_num, submodel);
 }
 
 Entity EntitiesHelper::conductive_coupling(NodeNum node_num_1,
                                            NodeNum node_num_2) const {
-    return _tmm->entity("GL(" + std::to_string(node_num_1) + "," +
-                        std::to_string(node_num_2) + ")");
+    return Entity::gl(_tmm->network(), node_num_1, node_num_2);
+}
+
+Entity EntitiesHelper::conductive_coupling(NodeNum node_num_1,
+                                           NodeNum node_num_2,
+                                           SubmodelId submodel_1,
+                                           SubmodelId submodel_2) const {
+    return Entity::gl(_tmm->network(), node_num_1, node_num_2, submodel_1,
+                      submodel_2);
 }
 
 Entity EntitiesHelper::radiative_coupling(NodeNum node_num_1,
                                           NodeNum node_num_2) const {
-    return _tmm->entity("GR(" + std::to_string(node_num_1) + "," +
-                        std::to_string(node_num_2) + ")");
+    return Entity::gr(_tmm->network(), node_num_1, node_num_2);
+}
+
+Entity EntitiesHelper::radiative_coupling(NodeNum node_num_1,
+                                          NodeNum node_num_2,
+                                          SubmodelId submodel_1,
+                                          SubmodelId submodel_2) const {
+    return Entity::gr(_tmm->network(), node_num_1, node_num_2, submodel_1,
+                      submodel_2);
 }
 
 }  // namespace pycanha

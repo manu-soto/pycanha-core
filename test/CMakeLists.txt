@@ -72,6 +72,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/parameters/test_callable_formula.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/parameters/test_generated_formulas.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/parameters/test_formula_templates.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/parameters/test_submodel_formulas.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/parameters/test_formula_staleness.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/parameters/test_formula_blocks.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_steady_state.cpp"

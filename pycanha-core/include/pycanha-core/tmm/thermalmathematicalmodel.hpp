@@ -51,6 +51,30 @@ class EntitiesHelper {
     [[nodiscard]] Entity radiative_coupling(NodeNum node_num_1,
                                             NodeNum node_num_2) const;
 
+    // The same for nodes of submodels.
+    [[nodiscard]] Entity attribute(std::string_view token, NodeNum node_num,
+                                   SubmodelId submodel) const;
+    [[nodiscard]] Entity temperature(NodeNum node_num,
+                                     SubmodelId submodel) const;
+    [[nodiscard]] Entity capacity(NodeNum node_num, SubmodelId submodel) const;
+    [[nodiscard]] Entity solar_heat(NodeNum node_num,
+                                    SubmodelId submodel) const;
+    [[nodiscard]] Entity albedo_heat(NodeNum node_num,
+                                     SubmodelId submodel) const;
+    [[nodiscard]] Entity earth_ir(NodeNum node_num, SubmodelId submodel) const;
+    [[nodiscard]] Entity internal_heat(NodeNum node_num,
+                                       SubmodelId submodel) const;
+    [[nodiscard]] Entity other_heat(NodeNum node_num,
+                                    SubmodelId submodel) const;
+    [[nodiscard]] Entity conductive_coupling(NodeNum node_num_1,
+                                             NodeNum node_num_2,
+                                             SubmodelId submodel_1,
+                                             SubmodelId submodel_2) const;
+    [[nodiscard]] Entity radiative_coupling(NodeNum node_num_1,
+                                            NodeNum node_num_2,
+                                            SubmodelId submodel_1,
+                                            SubmodelId submodel_2) const;
+
   private:
     ThermalMathematicalModel* _tmm;
 };

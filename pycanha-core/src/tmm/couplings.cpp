@@ -984,10 +984,12 @@ Couplings::CouplingArrays Couplings::to_arrays() {
     // nodes, without a concatenated copy of them.
     const std::span<const NodeNum> diff(_nodes->_diff_node_keys);
     const std::span<const NodeNum> bound(_nodes->_bound_node_keys);
+    // Sized once and written in place: the export costs the same whatever
+    // the state of the allocator.
     const auto total = to_sizet(_matrices.get_num_total_couplings());
-    arrays.node_1.reserve(total);
-    arrays.node_2.reserve(total);
-    arrays.values.reserve(total);
+    arrays.node_1.resize(total);
+    arrays.node_2.resize(total);
+    arrays.values.resize(total);
     const std::array<
         std::tuple<const Eigen::SparseMatrix<double, Eigen::RowMajor>*,
                    std::span<const NodeNum>, std::span<const NodeNum>>,
@@ -995,14 +997,16 @@ Couplings::CouplingArrays Couplings::to_arrays() {
         blocks{{{&_matrices.sparse_dd, diff, diff},
                 {&_matrices.sparse_db, diff, bound},
                 {&_matrices.sparse_bb, bound, bound}}};
+    std::size_t entry = 0U;
     for (const auto& [matrix, rows, cols] : blocks) {
         for (Index row = 0; row < matrix->outerSize(); ++row) {
             for (Eigen::SparseMatrix<double, Eigen::RowMajor>::InnerIterator it(
                      *matrix, row);
                  it; ++it) {
-                arrays.node_1.push_back(rows[to_sizet(it.row())]);
-                arrays.node_2.push_back(cols[to_sizet(it.col())]);
-                arrays.values.push_back(it.value());
+                arrays.node_1[entry] = rows[to_sizet(it.row())];
+                arrays.node_2[entry] = cols[to_sizet(it.col())];
+                arrays.values[entry] = it.value();
+                ++entry;
             }
         }
     }

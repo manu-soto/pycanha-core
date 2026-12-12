@@ -37,8 +37,11 @@ struct ParsedExpression {
 [[nodiscard]] ParsedExpression parse_expression(const std::string& expression,
                                                 std::string_view display = {});
 
-// A node of an entity in a formula shape: one of the formula's own node
-// numbers (`slot` true, `value` is the slot), or a node fixed by the shape.
+// A node of an entity in a formula shape: one of the formula's own nodes
+// (`slot` true, `value` is the slot), or a node fixed by the shape (`value`
+// is its key). Formulas hold node keys (see node_key), so a node of a
+// submodel stays apart from the ROOT node with the same number and a
+// renamed submodel changes nothing.
 struct NodeRef {
     NodeNum value{0};
     bool slot{false};
@@ -57,7 +60,7 @@ struct EntityPattern {
     NodeRef node_2;
 
     [[nodiscard]] bool operator==(const EntityPattern&) const = default;
-    // The entity of a formula with these node numbers.
+    // The entity of a formula with these node keys.
     [[nodiscard]] Entity resolve(ThermalNetwork& network,
                                  std::span<const NodeNum> nodes) const;
 };
@@ -83,7 +86,7 @@ struct ShapeText {
     [[nodiscard]] std::string key() const;
 };
 
-// The node numbers and numbers of one formula of a shape.
+// The node keys and numbers of one formula of a shape.
 struct ShapeValues {
     std::vector<NodeNum> nodes;
     std::vector<double> numbers;
@@ -161,10 +164,12 @@ struct FormulaShape {
     const FormulaShape& shape);
 
 // The expression of one formula of `shape`. Negative numbers are put in
-// parentheses.
+// parentheses; a node of a submodel is written with the name `names` gives
+// its submodel now (T:panel:5, GL(panel:5,12)).
 [[nodiscard]] std::string print_expression(const FormulaShape& shape,
                                            std::span<const NodeNum> nodes,
-                                           std::span<const double> numbers);
+                                           std::span<const double> numbers,
+                                           const Nodes* names);
 
 }  // namespace detail
 

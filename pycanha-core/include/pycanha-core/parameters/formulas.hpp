@@ -19,6 +19,7 @@
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
 namespace pycanha {
@@ -73,10 +74,14 @@ struct FormulaTemplate {
     std::string expression;
 };
 
-// The values of a template slot, one per formula.
+// The values of a template slot, one per formula. A node slot holds node
+// numbers and their submodels: ROOT by default, one submodel for every
+// value (`submodels.scalar`) or one per value (`submodels.array`, as long as
+// `values`).
 struct NodeSlot {
     std::string name;
     std::span<const NodeNum> values;
+    SubmodelColumn submodels{};
 };
 struct NumberSlot {
     std::string name;
@@ -322,7 +327,8 @@ class Formulas {
         [[nodiscard]] bool operator==(const Stamp&) const = default;
     };
 
-    // A target as the index stores it; the network is the collection's.
+    // A target as the index stores it (node keys); the network is the
+    // collection's.
     struct TargetKey {
         NodeNum node_1{0};
         NodeNum node_2{0};
@@ -340,7 +346,7 @@ class Formulas {
     struct Batch {
         std::shared_ptr<const detail::FormulaShape> shape;
         std::shared_ptr<CallableFormula> callable;
-        // Per formula, shape->text.node_slots node numbers and
+        // Per formula, shape->text.node_slots node keys and
         // shape->text.numbers.size() numbers.
         std::vector<NodeNum> nodes;
         std::vector<double> numbers;

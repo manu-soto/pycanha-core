@@ -32,6 +32,7 @@
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/thread_pool.hpp"
@@ -211,7 +212,9 @@ class Formulas::Collisions {
 // slot order.
 struct Formulas::PreparedTemplate {
     std::shared_ptr<const detail::FormulaShape> shape;
+    // Node keys per slot: the slot's own numbers for ROOT, else `keys`.
     std::vector<std::span<const NodeNum>> nodes;
+    std::vector<std::vector<NodeKey>> keys;
     std::vector<std::span<const double>> numbers;
     std::size_t count{1U};
 
@@ -320,8 +323,8 @@ std::optional<Entity> Formulas::try_resolve_entity(
 }
 
 Formulas::TargetKey Formulas::key_of(const Entity& entity) noexcept {
-    return {.node_1 = entity.node_1(),
-            .node_2 = entity.node_2(),
+    return {.node_1 = entity.key_1(),
+            .node_2 = entity.key_2(),
             .type = entity.type()};
 }
 
@@ -620,8 +623,30 @@ Formulas::PreparedTemplate Formulas::prepare_template(
         }
         return found->values;
     };
+    // A slot with submodels gives its node keys; a ROOT slot's numbers are
+    // its keys already.
+    prepared.keys.reserve(named.node_slots.size());
     for (const auto& name : named.node_slots) {
-        prepared.nodes.push_back(take(name, values_of(nodes, name)));
+        const auto values = take(name, values_of(nodes, name));
+        const auto& slot = *std::ranges::find(
+            nodes, name, [](const NodeSlot& node) { return node.name; });
+        const auto& submodels = slot.submodels;
+        if (submodels.array.empty() && (submodels.scalar == ROOT_SUBMODEL)) {
+            prepared.nodes.push_back(values);
+            continue;
+        }
+        if (!submodels.array.empty() &&
+            (submodels.array.size() != values.size())) {
+            throw std::invalid_argument(
+                "Slot '" + name + "' has " + std::to_string(values.size()) +
+                " node numbers and " + std::to_string(submodels.array.size()) +
+                " submodels");
+        }
+        auto& keys = prepared.keys.emplace_back(values.size());
+        for (std::size_t entry = 0U; entry < values.size(); ++entry) {
+            keys[entry] = detail::entity_key(values[entry], submodels[entry]);
+        }
+        prepared.nodes.emplace_back(keys);
     }
     for (const auto& name : named.number_slots) {
         prepared.numbers.push_back(take(name, values_of(numbers, name)));
@@ -671,11 +696,12 @@ void Formulas::add_formulas(const FormulaTemplate& shape,
     });
     if (const auto twice = std::ranges::adjacent_find(keys);
         twice != keys.end()) {
-        throw std::invalid_argument(
-            "The template gives two formulas for '" +
-            Entity::make(*_network, twice->type, twice->node_1, twice->node_2)
-                .string_representation() +
-            "'");
+        throw std::invalid_argument("The template gives two formulas for '" +
+                                    Entity::from_keys(*_network, twice->type,
+                                                      twice->node_1,
+                                                      twice->node_2)
+                                        .string_representation() +
+                                    "'");
     }
 
     if (prepared.shape->reads_target) {
