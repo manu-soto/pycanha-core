@@ -575,7 +575,7 @@ bool Nodes::set_T(NodeNum node_num, double T) {
     return resolve_set_dense_attr(T_vector, T, "Set", node_num);
 }
 
-bool Nodes::set_T(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_T(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_dense_attr(T_vector, value, "Set", node_num, submodel);
 }
 
@@ -599,7 +599,7 @@ bool Nodes::set_C(NodeNum node_num, double C) {
     return resolve_set_dense_attr(C_vector, C, "Set", node_num);
 }
 
-bool Nodes::set_C(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_C(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_dense_attr(C_vector, value, "Set", node_num, submodel);
 }
 
@@ -623,7 +623,7 @@ bool Nodes::set_qs(NodeNum node_num, double value) {
     return resolve_set_load_attr(qs_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_qs(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_qs(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_load_attr(qs_vector, value, "Set", node_num, submodel);
 }
 
@@ -647,7 +647,7 @@ bool Nodes::set_qa(NodeNum node_num, double value) {
     return resolve_set_load_attr(qa_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_qa(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_qa(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_load_attr(qa_vector, value, "Set", node_num, submodel);
 }
 
@@ -671,7 +671,7 @@ bool Nodes::set_qe(NodeNum node_num, double value) {
     return resolve_set_load_attr(qe_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_qe(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_qe(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_load_attr(qe_vector, value, "Set", node_num, submodel);
 }
 
@@ -695,7 +695,7 @@ bool Nodes::set_qi(NodeNum node_num, double value) {
     return resolve_set_load_attr(qi_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_qi(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_qi(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_load_attr(qi_vector, value, "Set", node_num, submodel);
 }
 
@@ -719,7 +719,7 @@ bool Nodes::set_qr(NodeNum node_num, double value) {
     return resolve_set_load_attr(qr_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_qr(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_qr(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_load_attr(qr_vector, value, "Set", node_num, submodel);
 }
 
@@ -743,7 +743,7 @@ bool Nodes::set_a(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(a_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_a(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_a(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_sparse_attr(a_vector, value, "Set", node_num, submodel);
 }
 
@@ -767,7 +767,7 @@ bool Nodes::set_fx(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(fx_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_fx(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_fx(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_sparse_attr(fx_vector, value, "Set", node_num, submodel);
 }
 
@@ -791,7 +791,7 @@ bool Nodes::set_fy(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(fy_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_fy(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_fy(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_sparse_attr(fy_vector, value, "Set", node_num, submodel);
 }
 
@@ -815,7 +815,7 @@ bool Nodes::set_fz(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(fz_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_fz(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_fz(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_sparse_attr(fz_vector, value, "Set", node_num, submodel);
 }
 
@@ -839,7 +839,7 @@ bool Nodes::set_eps(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(eps_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_eps(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_eps(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_sparse_attr(eps_vector, value, "Set", node_num,
                                    submodel);
 }
@@ -864,7 +864,7 @@ bool Nodes::set_aph(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(aph_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_aph(NodeNum node_num, SubmodelId submodel, double value) {
+bool Nodes::set_aph(NodeNum node_num, double value, SubmodelId submodel) {
     return resolve_set_sparse_attr(aph_vector, value, "Set", node_num,
                                    submodel);
 }
@@ -889,8 +889,8 @@ bool Nodes::set_literal_C(NodeNum node_num, const std::string& str) {
     return resolve_set_literal_attr(literals_C, str, "Set", node_num);
 }
 
-bool Nodes::set_literal_C(NodeNum node_num, SubmodelId submodel,
-                          const std::string& str) {
+bool Nodes::set_literal_C(NodeNum node_num, const std::string& str,
+                          SubmodelId submodel) {
     return resolve_set_literal_attr(literals_C, str, "Set", node_num, submodel);
 }
 
@@ -915,7 +915,7 @@ bool Nodes::set_type(NodeNum node_num, char type) {
     return true;
 }
 
-bool Nodes::set_type(NodeNum node_num, SubmodelId submodel, char type) {
+bool Nodes::set_type(NodeNum node_num, char type, SubmodelId submodel) {
     if (type != 'D' && type != 'B') {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "Invalid node type. It should be 'D' or 'B'.");
@@ -985,6 +985,18 @@ struct NumberBounds {
     NodeNum highest = std::numeric_limits<NodeNum>::min();
     Index count = 0;
 };
+
+// The rejection of a bulk call whose submodel array does not match its
+// node array, logged once.
+BulkReport submodel_length_mismatch(const char* function, std::size_t submodels,
+                                    std::size_t node_nums) {
+    BulkReport report = BulkReport::reject_all(
+        node_nums, std::to_string(submodels) + " submodels for " +
+                       std::to_string(node_nums) + " node numbers");
+    SPDLOG_LOGGER_WARN(pycanha::get_logger(), "{}: {}", function,
+                       report.first_rejections.front());
+    return report;
+}
 
 }  // namespace
 
@@ -1156,6 +1168,17 @@ std::string Nodes::node_label_from_idx(Index idx) const {
         return {};
     }
     return key_label(key_at(idx));
+}
+
+std::string Nodes::node_label(NodeNum node_num, SubmodelId submodel) const {
+    if (submodel == ROOT_SUBMODEL) {
+        return std::to_string(node_num);
+    }
+    const std::string name =
+        _submodels.contains(submodel)
+            ? _submodels.name(submodel)
+            : "#" + std::to_string(std::to_underlying(submodel));
+    return name + ":" + std::to_string(node_num);
 }
 
 bool Nodes::is_node(NodeNum node_num) const {
@@ -1718,14 +1741,17 @@ void reorder_sparse(Eigen::SparseVector<Scalar>& sparse,
 }  // namespace
 
 std::vector<std::uint8_t> Nodes::retype_marks(
-    std::span<const NodeNum> node_nums, char type, BulkReport& report) const {
+    std::span<const NodeNum> node_nums, const SubmodelColumn& submodels,
+    char type, BulkReport& report) const {
     const Index diff_count = to_idx(_diff_node_keys.size());
     std::vector<std::uint8_t> moving(
         _diff_node_keys.size() + _bound_node_keys.size(), 0U);
-    for (const NodeNum node_num : node_nums) {
+    for (std::size_t entry = 0; entry < node_nums.size(); ++entry) {
+        const NodeNum node_num = node_nums[entry];
+        const SubmodelId submodel = submodels[entry];
         Index index = 0;
-        if (!find_node_index(node_num, index, nullptr)) {
-            report.reject("node " + std::to_string(node_num) +
+        if (!find_node_index(node_num, submodel, index, nullptr)) {
+            report.reject("node " + node_label(node_num, submodel) +
                           " does not exist");
             continue;
         }
@@ -1773,6 +1799,28 @@ void Nodes::reorder_storage(std::span<const NodeKey> keys,
 }
 
 BulkReport Nodes::set_types(std::span<const NodeNum> node_nums, char type) {
+    return set_types_sm(node_nums, type, SubmodelColumn{});
+}
+
+BulkReport Nodes::set_types(std::span<const NodeNum> node_nums, char type,
+                            SubmodelId submodel) {
+    return set_types_sm(node_nums, type,
+                        SubmodelColumn{.scalar = submodel, .array = {}});
+}
+
+BulkReport Nodes::set_types(std::span<const NodeNum> node_nums, char type,
+                            std::span<const SubmodelId> submodels) {
+    if (submodels.size() != node_nums.size()) {
+        return submodel_length_mismatch("set_types", submodels.size(),
+                                        node_nums.size());
+    }
+    return set_types_sm(
+        node_nums, type,
+        SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels});
+}
+
+BulkReport Nodes::set_types_sm(std::span<const NodeNum> node_nums, char type,
+                               const SubmodelColumn& submodels) {
     BulkReport report;
     if (type != 'D' && type != 'B') {
         report.rejected = node_nums.size();
@@ -1784,7 +1832,7 @@ BulkReport Nodes::set_types(std::span<const NodeNum> node_nums, char type) {
         return report;
     }
     const std::vector<std::uint8_t> moving =
-        retype_marks(node_nums, type, report);
+        retype_marks(node_nums, submodels, type, report);
     if (report.rejected > 0) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "set_types: {} of {} nodes rejected, e.g. {}",
@@ -2565,28 +2613,19 @@ void merge_sparse_values(Eigen::SparseVector<double>& sparse,
 
 }  // namespace
 
-BulkReport Nodes::set_values(NodeAttribute attribute,
-                             std::span<const NodeNum> node_nums,
-                             std::span<const double> values) {
+template <typename IndexOf, typename Describe>
+BulkReport Nodes::set_values_impl(NodeAttribute attribute,
+                                  std::span<const double> values,
+                                  const IndexOf& index_of,
+                                  const Describe& describe) {
     BulkReport report;
-    if (node_nums.size() != values.size()) {
-        report.rejected = node_nums.size();
-        report.first_rejections.push_back(
-            std::to_string(values.size()) + " values for " +
-            std::to_string(node_nums.size()) + " node numbers");
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "set_values: {}",
-                           report.first_rejections.front());
-        return report;
-    }
-
     ensure_node_map();
     std::vector<std::pair<Index, std::size_t>> targets;  // (index, entry)
-    targets.reserve(node_nums.size());
-    for (std::size_t entry = 0; entry < node_nums.size(); ++entry) {
-        const std::optional<Index> index = lookup_node_index(node_nums[entry]);
+    targets.reserve(values.size());
+    for (std::size_t entry = 0; entry < values.size(); ++entry) {
+        const std::optional<Index> index = index_of(entry);
         if (!index.has_value()) {
-            report.reject("node " + std::to_string(node_nums[entry]) +
-                          " does not exist");
+            report.reject("node " + describe(entry) + " does not exist");
             continue;
         }
         targets.emplace_back(*index, entry);
@@ -2617,38 +2656,95 @@ BulkReport Nodes::set_values(NodeAttribute attribute,
     if (report.rejected > 0) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "set_values: {} of {} nodes skipped, e.g. {}",
-                           report.rejected, node_nums.size(),
+                           report.rejected, values.size(),
                            report.first_rejections.front());
     }
     return report;
 }
 
-BulkReport Nodes::get_values(NodeAttribute attribute,
+BulkReport Nodes::set_values(NodeAttribute attribute,
                              std::span<const NodeNum> node_nums,
-                             std::span<double> values) const {
-    BulkReport report;
+                             std::span<const double> values) {
     if (node_nums.size() != values.size()) {
-        report.rejected = node_nums.size();
-        report.first_rejections.push_back(
-            std::to_string(values.size()) + " outputs for " +
-            std::to_string(node_nums.size()) + " node numbers");
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "get_values: {}",
+        BulkReport report = BulkReport::reject_all(
+            node_nums.size(), std::to_string(values.size()) + " values for " +
+                                  std::to_string(node_nums.size()) +
+                                  " node numbers");
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "set_values: {}",
                            report.first_rejections.front());
         return report;
     }
+    return set_values_impl(
+        attribute, values,
+        [this, node_nums](std::size_t entry) {
+            return lookup_node_index(node_nums[entry]);
+        },
+        [node_nums](std::size_t entry) {
+            return std::to_string(node_nums[entry]);
+        });
+}
 
+BulkReport Nodes::set_values(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<const double> values,
+                             SubmodelId submodel) {
+    return set_values_sm(attribute, node_nums, values,
+                         SubmodelColumn{.scalar = submodel, .array = {}});
+}
+
+BulkReport Nodes::set_values(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<const double> values,
+                             std::span<const SubmodelId> submodels) {
+    if (submodels.size() != node_nums.size()) {
+        return submodel_length_mismatch("set_values", submodels.size(),
+                                        node_nums.size());
+    }
+    return set_values_sm(
+        attribute, node_nums, values,
+        SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels});
+}
+
+BulkReport Nodes::set_values_sm(NodeAttribute attribute,
+                                std::span<const NodeNum> node_nums,
+                                std::span<const double> values,
+                                const SubmodelColumn& submodels) {
+    if (node_nums.size() != values.size()) {
+        BulkReport report = BulkReport::reject_all(
+            node_nums.size(), std::to_string(values.size()) + " values for " +
+                                  std::to_string(node_nums.size()) +
+                                  " node numbers");
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "set_values: {}",
+                           report.first_rejections.front());
+        return report;
+    }
+    return set_values_impl(
+        attribute, values,
+        [this, node_nums, submodels](std::size_t entry) {
+            return lookup_node_index(node_nums[entry], submodels[entry]);
+        },
+        [this, node_nums, submodels](std::size_t entry) {
+            return node_label(node_nums[entry], submodels[entry]);
+        });
+}
+
+template <typename IndexOf, typename Describe>
+BulkReport Nodes::get_values_impl(NodeAttribute attribute,
+                                  std::span<double> values,
+                                  const IndexOf& index_of,
+                                  const Describe& describe) const {
+    BulkReport report;
     ensure_node_map();
     const auto* dense = dense_storage(attribute);
     if (dense == nullptr) {
         dense = load_storage(attribute);
     }
     const auto* sparse = sparse_storage(attribute);
-    for (std::size_t entry = 0; entry < node_nums.size(); ++entry) {
-        const std::optional<Index> index = lookup_node_index(node_nums[entry]);
+    for (std::size_t entry = 0; entry < values.size(); ++entry) {
+        const std::optional<Index> index = index_of(entry);
         if (!index.has_value()) {
             values[entry] = std::numeric_limits<double>::quiet_NaN();
-            report.reject("node " + std::to_string(node_nums[entry]) +
-                          " does not exist");
+            report.reject("node " + describe(entry) + " does not exist");
             continue;
         }
         if (dense != nullptr) {
@@ -2662,10 +2758,76 @@ BulkReport Nodes::get_values(NodeAttribute attribute,
     if (report.rejected > 0) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "get_values: {} of {} nodes do not exist, e.g. {}",
-                           report.rejected, node_nums.size(),
+                           report.rejected, values.size(),
                            report.first_rejections.front());
     }
     return report;
+}
+
+BulkReport Nodes::get_values(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<double> values) const {
+    if (node_nums.size() != values.size()) {
+        BulkReport report = BulkReport::reject_all(
+            node_nums.size(), std::to_string(values.size()) + " outputs for " +
+                                  std::to_string(node_nums.size()) +
+                                  " node numbers");
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "get_values: {}",
+                           report.first_rejections.front());
+        return report;
+    }
+    return get_values_impl(
+        attribute, values,
+        [this, node_nums](std::size_t entry) {
+            return lookup_node_index(node_nums[entry]);
+        },
+        [node_nums](std::size_t entry) {
+            return std::to_string(node_nums[entry]);
+        });
+}
+
+BulkReport Nodes::get_values(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<double> values,
+                             SubmodelId submodel) const {
+    return get_values_sm(attribute, node_nums, values,
+                         SubmodelColumn{.scalar = submodel, .array = {}});
+}
+
+BulkReport Nodes::get_values(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<double> values,
+                             std::span<const SubmodelId> submodels) const {
+    if (submodels.size() != node_nums.size()) {
+        return submodel_length_mismatch("get_values", submodels.size(),
+                                        node_nums.size());
+    }
+    return get_values_sm(
+        attribute, node_nums, values,
+        SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels});
+}
+
+BulkReport Nodes::get_values_sm(NodeAttribute attribute,
+                                std::span<const NodeNum> node_nums,
+                                std::span<double> values,
+                                const SubmodelColumn& submodels) const {
+    if (node_nums.size() != values.size()) {
+        BulkReport report = BulkReport::reject_all(
+            node_nums.size(), std::to_string(values.size()) + " outputs for " +
+                                  std::to_string(node_nums.size()) +
+                                  " node numbers");
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "get_values: {}",
+                           report.first_rejections.front());
+        return report;
+    }
+    return get_values_impl(
+        attribute, values,
+        [this, node_nums, submodels](std::size_t entry) {
+            return lookup_node_index(node_nums[entry], submodels[entry]);
+        },
+        [this, node_nums, submodels](std::size_t entry) {
+            return node_label(node_nums[entry], submodels[entry]);
+        });
 }
 
 std::vector<double> Nodes::get_values(NodeAttribute attribute) const {

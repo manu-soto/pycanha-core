@@ -18,8 +18,10 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -102,6 +104,18 @@ static_assert(submodel_base == 2 * number_bias);
 }
 
 }  // namespace node_key
+
+/// The submodels of the entries of a bulk call: @c scalar for every entry
+/// when @c array is empty, else one per entry.
+struct SubmodelColumn {
+    SubmodelId scalar = ROOT_SUBMODEL;
+    std::span<const SubmodelId> array;
+
+    [[nodiscard]] constexpr SubmodelId operator[](
+        std::size_t entry) const noexcept {
+        return array.empty() ? scalar : array[entry];
+    }
+};
 
 /**
  * @brief Names and ids of the submodels of one model.

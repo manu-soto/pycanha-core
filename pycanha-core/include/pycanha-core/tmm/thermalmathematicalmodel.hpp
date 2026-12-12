@@ -10,6 +10,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
 namespace pycanha::solvers {
@@ -113,8 +114,23 @@ class ThermalMathematicalModel {
 
     void add_node(Node node);
     void add_node(Index node_num);
+    /// Adds a node to a submodel, see Nodes::add_node.
+    void add_node(Node node, SubmodelId submodel);
+    void add_node(NodeNum node_num, SubmodelId submodel);
     /// Bulk node insertion, see Nodes::add_nodes.
     BulkReport add_nodes(const NodeBatch& batch);
+    BulkReport add_nodes(const NodeBatch& batch, SubmodelId submodel);
+    BulkReport add_nodes(const NodeBatch& batch,
+                         std::span<const SubmodelId> submodels);
+
+    /// Submodels, see Nodes::add_submodel and the functions after it.
+    SubmodelId add_submodel(std::string_view new_name);
+    void rename_submodel(SubmodelId submodel, std::string_view new_name);
+    void remove_submodel(SubmodelId submodel);
+    [[nodiscard]] std::optional<SubmodelId> submodel_id(
+        std::string_view wanted_name) const;
+    [[nodiscard]] const std::string& submodel_name(SubmodelId submodel) const;
+    [[nodiscard]] std::vector<SubmodelId> submodel_ids() const;
     /// Bulk coupling insertion by node number, see Couplings::add_couplings.
     BulkReport add_conductive_couplings(
         std::span<const NodeNum> node_nums_1,
@@ -130,12 +146,59 @@ class ThermalMathematicalModel {
                                 double value);
     void add_conductive_coupling(Coupling coupling);
     void add_radiative_coupling(Coupling coupling);
+
+    // The same for nodes of submodels: one submodel per node, after the
+    // other arguments (bulk: one per end, or one per coupling and end).
+    BulkReport add_conductive_couplings(std::span<const NodeNum> node_nums_1,
+                                        std::span<const NodeNum> node_nums_2,
+                                        std::span<const double> values,
+                                        CouplingMerge merge,
+                                        SubmodelId submodel_1,
+                                        SubmodelId submodel_2);
+    BulkReport add_conductive_couplings(
+        std::span<const NodeNum> node_nums_1,
+        std::span<const NodeNum> node_nums_2, std::span<const double> values,
+        CouplingMerge merge, std::span<const SubmodelId> submodels_1,
+        std::span<const SubmodelId> submodels_2);
+    BulkReport add_radiative_couplings(std::span<const NodeNum> node_nums_1,
+                                       std::span<const NodeNum> node_nums_2,
+                                       std::span<const double> values,
+                                       CouplingMerge merge,
+                                       SubmodelId submodel_1,
+                                       SubmodelId submodel_2);
+    BulkReport add_radiative_couplings(std::span<const NodeNum> node_nums_1,
+                                       std::span<const NodeNum> node_nums_2,
+                                       std::span<const double> values,
+                                       CouplingMerge merge,
+                                       std::span<const SubmodelId> submodels_1,
+                                       std::span<const SubmodelId> submodels_2);
+    void add_conductive_coupling(NodeNum node_num_1, NodeNum node_num_2,
+                                 double value, SubmodelId submodel_1,
+                                 SubmodelId submodel_2);
+    void add_radiative_coupling(NodeNum node_num_1, NodeNum node_num_2,
+                                double value, SubmodelId submodel_1,
+                                SubmodelId submodel_2);
     [[nodiscard]] double flow_conductive(Index node_num_1, Index node_num_2);
     [[nodiscard]] double flow_conductive(const std::vector<Index>& node_nums_1,
                                          const std::vector<Index>& node_nums_2);
     [[nodiscard]] double flow_radiative(Index node_num_1, Index node_num_2);
     [[nodiscard]] double flow_radiative(const std::vector<Index>& node_nums_1,
                                         const std::vector<Index>& node_nums_2);
+    /// Flows between nodes of submodels, see ThermalNetwork.
+    [[nodiscard]] double flow_conductive(NodeNum node_num_1, NodeNum node_num_2,
+                                         SubmodelId submodel_1,
+                                         SubmodelId submodel_2);
+    [[nodiscard]] double flow_conductive(
+        const std::vector<NodeNum>& node_nums_1,
+        const std::vector<NodeNum>& node_nums_2, SubmodelId submodel_1,
+        SubmodelId submodel_2);
+    [[nodiscard]] double flow_radiative(NodeNum node_num_1, NodeNum node_num_2,
+                                        SubmodelId submodel_1,
+                                        SubmodelId submodel_2);
+    [[nodiscard]] double flow_radiative(const std::vector<NodeNum>& node_nums_1,
+                                        const std::vector<NodeNum>& node_nums_2,
+                                        SubmodelId submodel_1,
+                                        SubmodelId submodel_2);
     // Turns the user callbacks (C and Python) on or off. The model time and
     // the formulas are updated in every callback regardless; the formulas
     // have their own switch, Formulas::active.

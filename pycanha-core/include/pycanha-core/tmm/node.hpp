@@ -264,8 +264,8 @@ class Node {
     double resolve_get_double(double (Nodes::*nodes_getter)(NodeNum,
                                                             SubmodelId),
                               double LocalStorage::* local_member);
-    void resolve_set_double(bool (Nodes::*nodes_setter)(NodeNum, SubmodelId,
-                                                        double),
+    void resolve_set_double(bool (Nodes::*nodes_setter)(NodeNum, double,
+                                                        SubmodelId),
                             double LocalStorage::* local_member, double value);
 
     /**

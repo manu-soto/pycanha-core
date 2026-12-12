@@ -2,10 +2,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 
@@ -47,9 +49,15 @@ class ThermalNetwork {
     ~ThermalNetwork() = default;
 
     void add_node(Node& node);
+    /// Adds a node to a submodel, see Nodes::add_node.
+    void add_node(Node& node, SubmodelId submodel);
     /// Bulk node insertion, see Nodes::add_nodes.
     BulkReport add_nodes(const NodeBatch& batch);
+    BulkReport add_nodes(const NodeBatch& batch, SubmodelId submodel);
+    BulkReport add_nodes(const NodeBatch& batch,
+                         std::span<const SubmodelId> submodels);
     void remove_node(Index node_num);
+    void remove_node(NodeNum node_num, SubmodelId submodel);
 
     /// Sizes both coupling containers to the current nodes (nodes appended
     /// at the end of their block grow them lazily).
@@ -82,6 +90,24 @@ class ThermalNetwork {
     [[nodiscard]] double flow_radiative(Index node_num_1, Index node_num_2);
     [[nodiscard]] double flow_radiative(const std::vector<Index>& node_nums_1,
                                         const std::vector<Index>& node_nums_2);
+
+    // The same for nodes of submodels. The group versions take one submodel
+    // per group: the flow from the nodes node_nums_1 of submodel_1 to the
+    // nodes node_nums_2 of submodel_2.
+    [[nodiscard]] double flow_conductive(NodeNum node_num_1, NodeNum node_num_2,
+                                         SubmodelId submodel_1,
+                                         SubmodelId submodel_2);
+    [[nodiscard]] double flow_conductive(
+        const std::vector<NodeNum>& node_nums_1,
+        const std::vector<NodeNum>& node_nums_2, SubmodelId submodel_1,
+        SubmodelId submodel_2);
+    [[nodiscard]] double flow_radiative(NodeNum node_num_1, NodeNum node_num_2,
+                                        SubmodelId submodel_1,
+                                        SubmodelId submodel_2);
+    [[nodiscard]] double flow_radiative(const std::vector<NodeNum>& node_nums_1,
+                                        const std::vector<NodeNum>& node_nums_2,
+                                        SubmodelId submodel_1,
+                                        SubmodelId submodel_2);
 
     [[nodiscard]] std::shared_ptr<Nodes> nodes_ptr() noexcept;
     [[nodiscard]] std::shared_ptr<const Nodes> nodes_ptr() const noexcept;

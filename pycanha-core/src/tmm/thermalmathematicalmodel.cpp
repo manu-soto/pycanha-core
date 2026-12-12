@@ -22,6 +22,7 @@
 #include "pycanha-core/tmm/coupling.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
@@ -219,12 +220,58 @@ const RadiativeCouplings& ThermalMathematicalModel::radiative_couplings()
 void ThermalMathematicalModel::add_node(Node node) { _network->add_node(node); }
 
 void ThermalMathematicalModel::add_node(Index node_num) {
-    Node node(static_cast<int>(node_num));
+    Node node(static_cast<NodeNum>(node_num));
     _network->add_node(node);
+}
+
+void ThermalMathematicalModel::add_node(Node node, SubmodelId submodel) {
+    _network->add_node(node, submodel);
+}
+
+void ThermalMathematicalModel::add_node(NodeNum node_num, SubmodelId submodel) {
+    Node node(node_num);
+    _network->add_node(node, submodel);
 }
 
 BulkReport ThermalMathematicalModel::add_nodes(const NodeBatch& batch) {
     return _network->add_nodes(batch);
+}
+
+BulkReport ThermalMathematicalModel::add_nodes(const NodeBatch& batch,
+                                               SubmodelId submodel) {
+    return _network->add_nodes(batch, submodel);
+}
+
+BulkReport ThermalMathematicalModel::add_nodes(
+    const NodeBatch& batch, std::span<const SubmodelId> submodels) {
+    return _network->add_nodes(batch, submodels);
+}
+
+SubmodelId ThermalMathematicalModel::add_submodel(std::string_view new_name) {
+    return nodes().add_submodel(new_name);
+}
+
+void ThermalMathematicalModel::rename_submodel(SubmodelId submodel,
+                                               std::string_view new_name) {
+    nodes().rename_submodel(submodel, new_name);
+}
+
+void ThermalMathematicalModel::remove_submodel(SubmodelId submodel) {
+    nodes().remove_submodel(submodel);
+}
+
+std::optional<SubmodelId> ThermalMathematicalModel::submodel_id(
+    std::string_view wanted_name) const {
+    return nodes().submodel_id(wanted_name);
+}
+
+const std::string& ThermalMathematicalModel::submodel_name(
+    SubmodelId submodel) const {
+    return nodes().submodel_name(submodel);
+}
+
+std::vector<SubmodelId> ThermalMathematicalModel::submodel_ids() const {
+    return nodes().submodel_ids();
 }
 
 BulkReport ThermalMathematicalModel::add_conductive_couplings(
@@ -251,6 +298,58 @@ void ThermalMathematicalModel::add_radiative_coupling(Index node_num_1,
                                                       Index node_num_2,
                                                       double value) {
     radiative_couplings().add_coupling(node_num_1, node_num_2, value);
+}
+
+BulkReport ThermalMathematicalModel::add_conductive_couplings(
+    std::span<const NodeNum> node_nums_1, std::span<const NodeNum> node_nums_2,
+    std::span<const double> values, CouplingMerge merge, SubmodelId submodel_1,
+    SubmodelId submodel_2) {
+    return conductive_couplings().add_couplings(
+        node_nums_1, node_nums_2, values, merge, submodel_1, submodel_2);
+}
+
+BulkReport ThermalMathematicalModel::add_conductive_couplings(
+    std::span<const NodeNum> node_nums_1, std::span<const NodeNum> node_nums_2,
+    std::span<const double> values, CouplingMerge merge,
+    std::span<const SubmodelId> submodels_1,
+    std::span<const SubmodelId> submodels_2) {
+    return conductive_couplings().add_couplings(
+        node_nums_1, node_nums_2, values, merge, submodels_1, submodels_2);
+}
+
+BulkReport ThermalMathematicalModel::add_radiative_couplings(
+    std::span<const NodeNum> node_nums_1, std::span<const NodeNum> node_nums_2,
+    std::span<const double> values, CouplingMerge merge, SubmodelId submodel_1,
+    SubmodelId submodel_2) {
+    return radiative_couplings().add_couplings(node_nums_1, node_nums_2, values,
+                                               merge, submodel_1, submodel_2);
+}
+
+BulkReport ThermalMathematicalModel::add_radiative_couplings(
+    std::span<const NodeNum> node_nums_1, std::span<const NodeNum> node_nums_2,
+    std::span<const double> values, CouplingMerge merge,
+    std::span<const SubmodelId> submodels_1,
+    std::span<const SubmodelId> submodels_2) {
+    return radiative_couplings().add_couplings(node_nums_1, node_nums_2, values,
+                                               merge, submodels_1, submodels_2);
+}
+
+void ThermalMathematicalModel::add_conductive_coupling(NodeNum node_num_1,
+                                                       NodeNum node_num_2,
+                                                       double value,
+                                                       SubmodelId submodel_1,
+                                                       SubmodelId submodel_2) {
+    conductive_couplings().add_coupling(node_num_1, node_num_2, value,
+                                        submodel_1, submodel_2);
+}
+
+void ThermalMathematicalModel::add_radiative_coupling(NodeNum node_num_1,
+                                                      NodeNum node_num_2,
+                                                      double value,
+                                                      SubmodelId submodel_1,
+                                                      SubmodelId submodel_2) {
+    radiative_couplings().add_coupling(node_num_1, node_num_2, value,
+                                       submodel_1, submodel_2);
 }
 
 void ThermalMathematicalModel::add_conductive_coupling(Coupling coupling) {
@@ -281,6 +380,38 @@ double ThermalMathematicalModel::flow_radiative(
     const std::vector<Index>& node_nums_1,
     const std::vector<Index>& node_nums_2) {
     return network().flow_radiative(node_nums_1, node_nums_2);
+}
+
+double ThermalMathematicalModel::flow_conductive(NodeNum node_num_1,
+                                                 NodeNum node_num_2,
+                                                 SubmodelId submodel_1,
+                                                 SubmodelId submodel_2) {
+    return network().flow_conductive(node_num_1, node_num_2, submodel_1,
+                                     submodel_2);
+}
+
+double ThermalMathematicalModel::flow_conductive(
+    const std::vector<NodeNum>& node_nums_1,
+    const std::vector<NodeNum>& node_nums_2, SubmodelId submodel_1,
+    SubmodelId submodel_2) {
+    return network().flow_conductive(node_nums_1, node_nums_2, submodel_1,
+                                     submodel_2);
+}
+
+double ThermalMathematicalModel::flow_radiative(NodeNum node_num_1,
+                                                NodeNum node_num_2,
+                                                SubmodelId submodel_1,
+                                                SubmodelId submodel_2) {
+    return network().flow_radiative(node_num_1, node_num_2, submodel_1,
+                                    submodel_2);
+}
+
+double ThermalMathematicalModel::flow_radiative(
+    const std::vector<NodeNum>& node_nums_1,
+    const std::vector<NodeNum>& node_nums_2, SubmodelId submodel_1,
+    SubmodelId submodel_2) {
+    return network().flow_radiative(node_nums_1, node_nums_2, submodel_1,
+                                    submodel_2);
 }
 
 void ThermalMathematicalModel::callback_solver_loop() {

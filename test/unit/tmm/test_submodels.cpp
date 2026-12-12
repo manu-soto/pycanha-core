@@ -156,7 +156,7 @@ TEST_CASE("submodels: the same number in ROOT and two submodels",
     REQUIRE(nodes.get_C(5) == 0.0);
     REQUIRE(root_node.get_submodel() == ROOT_SUBMODEL);
 
-    REQUIRE(nodes.set_T(5, radiator, 310.0));
+    REQUIRE(nodes.set_T(5, 310.0, radiator));
     REQUIRE(nodes.get_T(5, radiator) == 310.0);
     REQUIRE(nodes.is_node(5, panel));
     REQUIRE_FALSE(nodes.is_node(6, panel));
@@ -311,7 +311,7 @@ TEST_CASE("submodels: diffusive and boundary blocks", "[submodels]") {
     REQUIRE(nodes.get_idx_from_node_num(2, panel) == 3);
 
     // Moving a submodel node to the other block keeps its submodel.
-    REQUIRE(nodes.set_type(1, panel, 'B'));
+    REQUIRE(nodes.set_type(1, 'B', panel));
     REQUIRE(nodes.get_type(1, panel) == 'B');
     REQUIRE(nodes.get_type(1) == 'D');
     REQUIRE(nodes.get_T(1, panel) == 11.0);
@@ -337,8 +337,8 @@ TEST_CASE("submodels: removing a submodel removes its nodes and couplings",
     nodes.add_node(root_b);
     tmm.conductive_couplings().add_coupling(1, 2, 0.5);
     tmm.conductive_couplings().add_coupling(3, 4, 0.25);
-    nodes.set_qi(2, radiator, 9.0);
-    nodes.set_a(3, radiator, 2.0);
+    nodes.set_qi(2, 9.0, radiator);
+    nodes.set_a(3, 2.0, radiator);
 
     nodes.remove_submodel(panel);
     REQUIRE(nodes.num_nodes() == 7);
@@ -373,7 +373,7 @@ TEST_CASE("submodels: removing one node of a submodel", "[submodels]") {
         auto panel_node = node(number, 10.0 + static_cast<double>(number));
         nodes.add_node(panel_node, panel);
     }
-    nodes.set_a(3, panel, 7.0);
+    nodes.set_a(3, 7.0, panel);
 
     nodes.remove_node(2, panel);
     REQUIRE(nodes.num_nodes() == 5);

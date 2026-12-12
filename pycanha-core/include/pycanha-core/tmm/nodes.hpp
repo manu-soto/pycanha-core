@@ -443,6 +443,11 @@ class Nodes {
      * has the type is accepted unchanged.
      */
     BulkReport set_types(std::span<const NodeNum> node_nums, char type);
+    /// The same for nodes of one submodel, or of one submodel per node.
+    BulkReport set_types(std::span<const NodeNum> node_nums, char type,
+                         SubmodelId submodel);
+    BulkReport set_types(std::span<const NodeNum> node_nums, char type,
+                         std::span<const SubmodelId> submodels);
     // NOLINTBEGIN(readability-identifier-naming)
     bool set_T(NodeNum node_num, double T);  ///< Temperature [K] setter.
     bool set_C(NodeNum node_num, double C);  ///< Thermal capacity [J/K] setter.
@@ -480,19 +485,19 @@ class Nodes {
     double get_fz(NodeNum node_num, SubmodelId submodel);
     double get_eps(NodeNum node_num, SubmodelId submodel);
     double get_aph(NodeNum node_num, SubmodelId submodel);
-    bool set_T(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_C(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_qs(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_qa(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_qe(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_qi(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_qr(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_a(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_fx(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_fy(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_fz(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_eps(NodeNum node_num, SubmodelId submodel, double value);
-    bool set_aph(NodeNum node_num, SubmodelId submodel, double value);
+    bool set_T(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_C(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qs(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qa(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qe(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qi(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qr(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_a(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_fx(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_fy(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_fz(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_eps(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_aph(NodeNum node_num, double value, SubmodelId submodel);
     double* get_T_value_ref(NodeNum node_num, SubmodelId submodel);
     double* get_C_value_ref(NodeNum node_num, SubmodelId submodel);
     double* get_qs_value_ref(NodeNum node_num, SubmodelId submodel);
@@ -507,10 +512,10 @@ class Nodes {
     double* get_eps_value_ref(NodeNum node_num, SubmodelId submodel);
     double* get_aph_value_ref(NodeNum node_num, SubmodelId submodel);
     char get_type(NodeNum node_num, SubmodelId submodel);
-    bool set_type(NodeNum node_num, SubmodelId submodel, char type);
+    bool set_type(NodeNum node_num, char type, SubmodelId submodel);
     std::string get_literal_C(NodeNum node_num, SubmodelId submodel) const;
-    bool set_literal_C(NodeNum node_num, SubmodelId submodel,
-                       const std::string& str);
+    bool set_literal_C(NodeNum node_num, const std::string& str,
+                       SubmodelId submodel);
     // NOLINTEND(readability-identifier-naming)
 
     // NOLINTBEGIN(readability-identifier-naming)
@@ -575,6 +580,10 @@ class Nodes {
     /// The node at internal index @p idx as text: "12" for a ROOT node,
     /// "panel:12" for one of submodel "panel"; empty for a bad index.
     [[nodiscard]] std::string node_label_from_idx(Index idx) const;
+    /// A node as text, as node_label_from_idx; "#7:12" for an unknown
+    /// submodel id 7. The node need not exist.
+    [[nodiscard]] std::string node_label(NodeNum node_num,
+                                         SubmodelId submodel) const;
     bool is_node(NodeNum node_num) const;  ///< Check if node is stored.
     [[nodiscard]] bool is_node(NodeNum node_num, SubmodelId submodel) const;
     Node get_node_from_node_num(
@@ -622,12 +631,28 @@ class Nodes {
     BulkReport set_values(NodeAttribute attribute,
                           std::span<const NodeNum> node_nums,
                           std::span<const double> values);
+    /// The same for nodes of one submodel, or of one submodel per node.
+    BulkReport set_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<const double> values, SubmodelId submodel);
+    BulkReport set_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<const double> values,
+                          std::span<const SubmodelId> submodels);
 
     /// Reads one attribute of many nodes into @p values (same length as
     /// @p node_nums). Unknown nodes read as NaN and are reported.
     BulkReport get_values(NodeAttribute attribute,
                           std::span<const NodeNum> node_nums,
                           std::span<double> values) const;
+    /// The same for nodes of one submodel, or of one submodel per node.
+    BulkReport get_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<double> values, SubmodelId submodel) const;
+    BulkReport get_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<double> values,
+                          std::span<const SubmodelId> submodels) const;
 
     /// One attribute of every node, in internal order.
     [[nodiscard]] std::vector<double> get_values(NodeAttribute attribute) const;
@@ -677,10 +702,33 @@ class Nodes {
     void notify_single_insertion(char type, Index local_index,
                                  Index old_block_size);
 
-    // Marks the nodes set_types has to move to the other block.
+    // Marks the nodes set_types has to move to the other block; entry i is
+    // node (node_nums[i], submodels[i]).
     [[nodiscard]] std::vector<std::uint8_t> retype_marks(
-        std::span<const NodeNum> node_nums, char type,
-        BulkReport& report) const;
+        std::span<const NodeNum> node_nums, const SubmodelColumn& submodels,
+        char type, BulkReport& report) const;
+    BulkReport set_types_sm(std::span<const NodeNum> node_nums, char type,
+                            const SubmodelColumn& submodels);
+    // Bulk attribute access; index_of(entry) is the internal index of entry
+    // `entry`, if it exists, and describe(entry) names it.
+    template <typename IndexOf, typename Describe>
+    BulkReport set_values_impl(NodeAttribute attribute,
+                               std::span<const double> values,
+                               const IndexOf& index_of,
+                               const Describe& describe);
+    template <typename IndexOf, typename Describe>
+    BulkReport get_values_impl(NodeAttribute attribute,
+                               std::span<double> values,
+                               const IndexOf& index_of,
+                               const Describe& describe) const;
+    BulkReport set_values_sm(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<const double> values,
+                             const SubmodelColumn& submodels);
+    BulkReport get_values_sm(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<double> values,
+                             const SubmodelColumn& submodels) const;
     // Moves the marked nodes to the other block: the nodes and the coupling
     // matrices are reordered once. Returns how many moved.
     Index apply_retype(std::span<const std::uint8_t> moving, char type);
