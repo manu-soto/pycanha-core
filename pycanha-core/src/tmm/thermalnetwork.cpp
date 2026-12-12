@@ -85,9 +85,9 @@ void ThermalNetwork::add_node(Node& node) {
     const char type = node.get_type();
     const NodeNum user_node_num = node.get_node_num();
 
-    // Checked on the sorted number vectors, so adding a node never forces a
-    // rebuild of the node number map.
-    if (_nodes->has_node_number(user_node_num)) {
+    // Checked on the sorted key vectors, so adding a node never forces a
+    // rebuild of the node number map. A ROOT node's key is its number.
+    if (_nodes->has_node_key(user_node_num)) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "ThermalNetwork: node {} already exists.",
                            user_node_num);

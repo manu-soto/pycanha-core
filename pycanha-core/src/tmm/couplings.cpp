@@ -315,8 +315,8 @@ void Couplings::synchronize_structure() {
         return;
     }
 
-    const auto diff_count = to_idx(_nodes->_diff_node_num_vector.size());
-    const auto bound_count = to_idx(_nodes->_bound_node_num_vector.size());
+    const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
+    const auto bound_count = to_idx(_nodes->_bound_node_keys.size());
 
     ensure_sparse_dimensions(_matrices.sparse_dd, diff_count, diff_count);
     ensure_sparse_dimensions(_matrices.sparse_db, diff_count, bound_count);
@@ -327,8 +327,8 @@ void Couplings::synchronize_structure() {
 void Couplings::remap_nodes(char type, std::span<const Index> old_to_new) {
     // The remap sizes every block to the current nodes, so appends that were
     // still pending are applied on the way.
-    const auto diff_count = to_idx(_nodes->_diff_node_num_vector.size());
-    const auto bound_count = to_idx(_nodes->_bound_node_num_vector.size());
+    const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
+    const auto bound_count = to_idx(_nodes->_bound_node_keys.size());
     const std::span<const Index> identity;
     if (type == 'D') {
         CouplingMatrices::remap(_matrices.sparse_dd, old_to_new, old_to_new,
@@ -350,8 +350,8 @@ void Couplings::remap_nodes(char type, std::span<const Index> old_to_new) {
 void Couplings::reorder_nodes(std::span<const Index> old_to_new,
                               Index old_diff_count) {
     _matrices.reorder(old_to_new, old_diff_count,
-                      to_idx(_nodes->_diff_node_num_vector.size()),
-                      to_idx(_nodes->_bound_node_num_vector.size()));
+                      to_idx(_nodes->_diff_node_keys.size()),
+                      to_idx(_nodes->_bound_node_keys.size()));
     _synced_version = _nodes->structure_version();
 }
 
@@ -560,8 +560,8 @@ Couplings::CouplingArrays Couplings::to_arrays() {
     }
     // Rows and columns are read straight from the two number blocks of the
     // nodes, without a concatenated copy of them.
-    const std::span<const NodeNum> diff(_nodes->_diff_node_num_vector);
-    const std::span<const NodeNum> bound(_nodes->_bound_node_num_vector);
+    const std::span<const NodeNum> diff(_nodes->_diff_node_keys);
+    const std::span<const NodeNum> bound(_nodes->_bound_node_keys);
     const auto total = to_sizet(_matrices.get_num_total_couplings());
     arrays.node_1.reserve(total);
     arrays.node_2.reserve(total);

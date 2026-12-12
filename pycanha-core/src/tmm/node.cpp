@@ -13,6 +13,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
 using namespace pycanha;  // NOLINT(build/namespaces)
@@ -21,14 +22,18 @@ Node::Node(NodeNum node_num)
     : _local_storage_ptr(std::make_unique<LocalStorage>()),
       _node_num(node_num) {}
 
-Node::Node(NodeNum node_num, const std::weak_ptr<Nodes>& parent_pointer)
-    : _parent_pointer(parent_pointer), _node_num(node_num) {}
+Node::Node(NodeNum node_num, const std::weak_ptr<Nodes>& parent_pointer,
+           SubmodelId submodel)
+    : _parent_pointer(parent_pointer),
+      _node_num(node_num),
+      _submodel(submodel) {}
 
-double Node::resolve_get_double(double (Nodes::*nodes_getter)(NodeNum),
+double Node::resolve_get_double(double (Nodes::*nodes_getter)(NodeNum,
+                                                              SubmodelId),
                                 double LocalStorage::* local_member) {
     if (auto parent_nodes = _parent_pointer.lock()) {
         Nodes& nodes_ref = *parent_nodes;
-        const double temp = (nodes_ref.*nodes_getter)(_node_num);
+        const double temp = (nodes_ref.*nodes_getter)(_node_num, _submodel);
         if (std::isnan(temp)) {
             _parent_pointer.reset();
             SPDLOG_LOGGER_WARN(
@@ -49,12 +54,13 @@ double Node::resolve_get_double(double (Nodes::*nodes_getter)(NodeNum),
     return std::nan("");
 }
 
-void Node::resolve_set_double(bool (Nodes::*nodes_setter)(NodeNum, double),
+void Node::resolve_set_double(bool (Nodes::*nodes_setter)(NodeNum, SubmodelId,
+                                                          double),
                               double LocalStorage::* local_member,
                               double value) {
     if (auto parent_nodes = _parent_pointer.lock()) {
         Nodes& nodes_ref = *parent_nodes;
-        if (!(nodes_ref.*nodes_setter)(_node_num, value)) {
+        if (!(nodes_ref.*nodes_setter)(_node_num, _submodel, value)) {
             _parent_pointer.reset();
             SPDLOG_LOGGER_WARN(
                 pycanha::get_logger(),
@@ -78,14 +84,16 @@ void Node::resolve_set_double(bool (Nodes::*nodes_setter)(NodeNum, double),
 Node::Node(Node&& other_node) noexcept
     : _parent_pointer(std::move(other_node._parent_pointer)),
       _local_storage_ptr(std::move(other_node._local_storage_ptr)),
-      _node_num(other_node._node_num) {
+      _node_num(other_node._node_num),
+      _submodel(other_node._submodel) {
     SPDLOG_LOGGER_TRACE(pycanha::get_logger(), "Node: move constructor called");
 }
 
 // Copy constructor
 Node::Node(const Node& other_node)
     : _parent_pointer(other_node._parent_pointer),
-      _node_num(other_node._node_num) {
+      _node_num(other_node._node_num),
+      _submodel(other_node._submodel) {
     if (other_node._local_storage_ptr) {
         _local_storage_ptr =
             std::make_unique<LocalStorage>(*other_node._local_storage_ptr);
@@ -102,6 +110,7 @@ Node& Node::operator=(const Node& other_node) {
     }
 
     _node_num = other_node._node_num;
+    _submodel = other_node._submodel;
     _parent_pointer = other_node._parent_pointer;
 
     if (other_node._local_storage_ptr) {
@@ -119,6 +128,7 @@ Node& Node::operator=(Node&& other_node) noexcept {
     if (this != &other_node) {
         // Transfer ownership of resources from other_node to this object
         _node_num = other_node._node_num;
+        _submodel = other_node._submodel;
         _parent_pointer = std::move(other_node._parent_pointer);
         _local_storage_ptr = std::move(other_node._local_storage_ptr);
 
@@ -236,7 +246,7 @@ void Node::set_aph(double value) {
 
 char Node::get_type() {
     if (auto parent_nodes = _parent_pointer.lock()) {
-        const char temp = parent_nodes->get_type(_node_num);
+        const char temp = parent_nodes->get_type(_node_num, _submodel);
         if (temp == static_cast<char>(0)) {
             _parent_pointer.reset();
             SPDLOG_LOGGER_WARN(
@@ -257,7 +267,7 @@ char Node::get_type() {
 
 void Node::set_type(char type) {
     if (auto parent_nodes = _parent_pointer.lock()) {
-        if (!(parent_nodes->set_type(_node_num, type))) {
+        if (!(parent_nodes->set_type(_node_num, _submodel, type))) {
             _parent_pointer.reset();
             SPDLOG_LOGGER_WARN(
                 pycanha::get_logger(),
@@ -275,7 +285,7 @@ void Node::set_type(char type) {
 
 std::string Node::get_literal_C() const {
     if (auto parent_nodes = _parent_pointer.lock()) {
-        return parent_nodes->get_literal_C(_node_num);
+        return parent_nodes->get_literal_C(_node_num, _submodel);
     } else if (_local_storage_ptr != nullptr) {
         return _local_storage_ptr->literal_C;
     } else {
@@ -288,7 +298,7 @@ std::string Node::get_literal_C() const {
 
 void Node::set_literal_C(const std::string& str) {
     if (auto parent_nodes = _parent_pointer.lock()) {
-        if (!(parent_nodes->set_literal_C(_node_num, str))) {
+        if (!(parent_nodes->set_literal_C(_node_num, _submodel, str))) {
             _parent_pointer.reset();
             SPDLOG_LOGGER_WARN(
                 pycanha::get_logger(),
@@ -309,9 +319,12 @@ void Node::set_node_num(NodeNum node_num) { _node_num = node_num; }
 
 NodeNum Node::get_node_num() const { return _node_num; }
 
+SubmodelId Node::get_submodel() const noexcept { return _submodel; }
+
 std::optional<Index> Node::get_int_node_num() {
     if (auto parent_nodes = _parent_pointer.lock()) {
-        const auto temp = parent_nodes->get_idx_from_node_num(_node_num);
+        const auto temp =
+            parent_nodes->get_idx_from_node_num(_node_num, _submodel);
         if (!temp.has_value()) {
             SPDLOG_LOGGER_DEBUG(
                 pycanha::get_logger(),

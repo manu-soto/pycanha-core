@@ -15,7 +15,9 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,7 @@
 #include "pycanha-core/tmm/couplings.hpp"
 #include "pycanha-core/tmm/literalstring.hpp"
 #include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
 using namespace pycanha;  // NOLINT(build/namespaces)
@@ -41,8 +44,9 @@ Nodes::Nodes() {
 // Copy Constructor
 Nodes::Nodes(const Nodes& other)
     : estimated_number_of_nodes(other.estimated_number_of_nodes),
-      _diff_node_num_vector(other._diff_node_num_vector),
-      _bound_node_num_vector(other._bound_node_num_vector),
+      _diff_node_keys(other._diff_node_keys),
+      _bound_node_keys(other._bound_node_keys),
+      _submodels(other._submodels),
       T_vector(other.T_vector),
       C_vector(other.C_vector),
       qs_vector(other.qs_vector),
@@ -68,10 +72,8 @@ Nodes::Nodes(const Nodes& other)
       literals_fz(other.literals_fz),
       literals_eps(other.literals_eps),
       literals_aph(other.literals_aph),
-      _usr_to_int_node_num(other._usr_to_int_node_num),
-      _dense_node_index(other._dense_node_index),
-      _dense_base(other._dense_base),
-      _dense_mapped(other._dense_mapped),
+      _root_table(other._root_table),
+      _submodel_tables(other._submodel_tables),
       _structure_version(other._structure_version),
       _mapped_version(other._mapped_version) {
     SPDLOG_LOGGER_TRACE(pycanha::get_logger(),
@@ -90,8 +92,9 @@ Nodes& Nodes::operator=(const Nodes& other) {
 
         // Copy data members
         estimated_number_of_nodes = other.estimated_number_of_nodes;
-        _diff_node_num_vector = other._diff_node_num_vector;
-        _bound_node_num_vector = other._bound_node_num_vector;
+        _diff_node_keys = other._diff_node_keys;
+        _bound_node_keys = other._bound_node_keys;
+        _submodels = other._submodels;
         T_vector = other.T_vector;
         C_vector = other.C_vector;
         qs_vector = other.qs_vector;
@@ -117,10 +120,8 @@ Nodes& Nodes::operator=(const Nodes& other) {
         literals_fz = other.literals_fz;
         literals_eps = other.literals_eps;
         literals_aph = other.literals_aph;
-        _usr_to_int_node_num = other._usr_to_int_node_num;
-        _dense_node_index = other._dense_node_index;
-        _dense_base = other._dense_base;
-        _dense_mapped = other._dense_mapped;
+        _root_table = other._root_table;
+        _submodel_tables = other._submodel_tables;
         // A whole new structure under whatever observes this instance: a
         // version neither side has used yet.
         _structure_version =
@@ -137,8 +138,9 @@ Nodes& Nodes::operator=(const Nodes& other) {
 Nodes::Nodes(Nodes&& other) noexcept
     : estimated_number_of_nodes(other.estimated_number_of_nodes),
       _self_pointer(std::move(other._self_pointer)),
-      _diff_node_num_vector(std::move(other._diff_node_num_vector)),
-      _bound_node_num_vector(std::move(other._bound_node_num_vector)),
+      _diff_node_keys(std::move(other._diff_node_keys)),
+      _bound_node_keys(std::move(other._bound_node_keys)),
+      _submodels(std::move(other._submodels)),
       T_vector(std::move(other.T_vector)),
       C_vector(std::move(other.C_vector)),
       qs_vector(std::move(other.qs_vector)),
@@ -164,10 +166,8 @@ Nodes::Nodes(Nodes&& other) noexcept
       literals_fz(std::move(other.literals_fz)),
       literals_eps(std::move(other.literals_eps)),
       literals_aph(std::move(other.literals_aph)),
-      _usr_to_int_node_num(std::move(other._usr_to_int_node_num)),
-      _dense_node_index(std::move(other._dense_node_index)),
-      _dense_base(other._dense_base),
-      _dense_mapped(other._dense_mapped),
+      _root_table(std::move(other._root_table)),
+      _submodel_tables(std::move(other._submodel_tables)),
       _structure_version(other._structure_version),
       _mapped_version(other._mapped_version) {
     SPDLOG_LOGGER_TRACE(pycanha::get_logger(),
@@ -185,8 +185,9 @@ Nodes& Nodes::operator=(Nodes&& other) noexcept {
 
         // Move data members
         estimated_number_of_nodes = other.estimated_number_of_nodes;
-        _diff_node_num_vector = std::move(other._diff_node_num_vector);
-        _bound_node_num_vector = std::move(other._bound_node_num_vector);
+        _diff_node_keys = std::move(other._diff_node_keys);
+        _bound_node_keys = std::move(other._bound_node_keys);
+        _submodels = std::move(other._submodels);
         T_vector = std::move(other.T_vector);
         C_vector = std::move(other.C_vector);
         qs_vector = std::move(other.qs_vector);
@@ -213,10 +214,8 @@ Nodes& Nodes::operator=(Nodes&& other) noexcept {
         literals_eps = std::move(other.literals_eps);
         literals_aph = std::move(other.literals_aph);
         const bool other_mapped = other.is_mapped();
-        _usr_to_int_node_num = std::move(other._usr_to_int_node_num);
-        _dense_node_index = std::move(other._dense_node_index);
-        _dense_base = other._dense_base;
-        _dense_mapped = other._dense_mapped;
+        _root_table = std::move(other._root_table);
+        _submodel_tables = std::move(other._submodel_tables);
         _structure_version =
             std::max(_structure_version, other._structure_version) + 1U;
         _mapped_version = other_mapped ? _structure_version : 0U;
@@ -249,24 +248,76 @@ void Nodes::ensure_node_map() const {
     }
 }
 
-std::optional<Index> Nodes::lookup_node_index(NodeNum node_num) const {
-    if (_dense_mapped) {
-        const Index offset =
-            static_cast<Index>(node_num) - static_cast<Index>(_dense_base);
-        if (offset < 0 || offset >= std::ssize(_dense_node_index)) {
-            return std::nullopt;
-        }
-        const std::int32_t index = _dense_node_index[to_sizet(offset)];
-        if (index < 0) {
-            return std::nullopt;
-        }
-        return Index{index};
+bool Nodes::NumberTable::store(NodeNum node_num, Index index, Index limit) {
+    if (!dense_mapped) {
+        sparse[node_num] = index;
+        return true;
     }
-    const auto it = _usr_to_int_node_num.find(node_num);
-    if (it == _usr_to_int_node_num.end()) {
+    const Index offset =
+        static_cast<Index>(node_num) - static_cast<Index>(base);
+    if (offset < 0) {
+        return false;
+    }
+    if (offset >= std::ssize(dense)) {
+        if (offset >= limit) {
+            return false;
+        }
+        dense.resize(to_sizet(offset + 1), -1);
+    }
+    dense[to_sizet(offset)] = static_cast<std::int32_t>(index);
+    return true;
+}
+
+void Nodes::NumberTable::reset(NodeNum lowest, NodeNum highest, Index count,
+                               Index limit) {
+    dense.clear();
+    sparse.clear();
+    base = 0;
+    dense_mapped = true;
+    if (count == 0) {
+        return;
+    }
+    const Index span =
+        static_cast<Index>(highest) - static_cast<Index>(lowest) + 1;
+    dense_mapped = span <= limit;
+    if (dense_mapped) {
+        base = lowest;
+        dense.assign(to_sizet(span), -1);
+    } else {
+        sparse.reserve(to_sizet(count));
+    }
+}
+
+void Nodes::NumberTable::fill(std::span<const NodeKey> keys, NodeKey offset,
+                              Index first_index) {
+    if (dense_mapped) {
+        // reset() sized the table for every number, so no check is needed.
+        const NodeKey shift = offset + base;
+        for (std::size_t position = 0; position < keys.size(); ++position) {
+            dense[to_sizet(keys[position] - shift)] =
+                static_cast<std::int32_t>(first_index + to_idx(position));
+        }
+        return;
+    }
+    for (std::size_t position = 0; position < keys.size(); ++position) {
+        sparse.emplace(keys[position] - offset, first_index + to_idx(position));
+    }
+}
+
+std::optional<Index> Nodes::lookup_node_index(NodeNum node_num,
+                                              SubmodelId submodel) const {
+    if (submodel == ROOT_SUBMODEL) {
+        return _root_table.find(node_num);
+    }
+    const auto slot = std::size_t{std::to_underlying(submodel)};
+    if (slot >= _submodel_tables.size()) {
         return std::nullopt;
     }
-    return it->second;
+    return _submodel_tables[slot].find(node_num);
+}
+
+std::optional<Index> Nodes::lookup_key(NodeKey key) const {
+    return lookup_node_index(node_key::number(key), node_key::submodel(key));
 }
 
 bool Nodes::find_node_index(NodeNum node_num, Index& index,
@@ -284,58 +335,86 @@ bool Nodes::find_node_index(NodeNum node_num, Index& index,
     return true;
 }
 
-double Nodes::resolve_get_dense_attr(NodeNum node_num,
-                                     const std::vector<double>& storage) const {
+bool Nodes::find_node_index(NodeNum node_num, SubmodelId submodel, Index& index,
+                            const char* error_prefix) const {
+    ensure_node_map();
+    const std::optional<Index> found = lookup_node_index(node_num, submodel);
+    if (!found.has_value()) {
+        if (error_prefix != nullptr) {
+            SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                               "{} Error: Node does not exist.", error_prefix);
+        }
+        return false;
+    }
+    index = *found;
+    return true;
+}
+
+// The helpers below take the node as `where...`: a number (ROOT) or a number
+// and a submodel, forwarded to the matching find_node_index. Each accessor is
+// one find and one branch, with no intermediate result to test again.
+
+template <typename... Where>
+double Nodes::resolve_get_dense_attr(const std::vector<double>& storage,
+                                     const char* prefix, Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(where..., index, prefix)) {
         return std::nan("");
     }
     return storage[to_sizet(index)];
 }
 
-bool Nodes::resolve_set_dense_attr(NodeNum node_num,
-                                   std::vector<double>& storage, double value) {
+template <typename... Where>
+bool Nodes::resolve_set_dense_attr(std::vector<double>& storage, double value,
+                                   const char* prefix, Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Set")) {
+    if (!find_node_index(where..., index, prefix)) {
         return false;
     }
     storage[to_sizet(index)] = value;
     return true;
 }
 
-double* Nodes::resolve_get_dense_attr_ref(NodeNum node_num,
-                                          std::vector<double>& storage) {
+template <typename... Where>
+double* Nodes::resolve_get_dense_attr_ref(std::vector<double>& storage,
+                                          const char* prefix,
+                                          Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(where..., index, prefix)) {
         return nullptr;
     }
     return &storage[to_sizet(index)];
 }
 
+template <typename... Where>
 double Nodes::resolve_get_sparse_attr(
-    NodeNum node_num, const Eigen::SparseVector<double>& storage) const {
+    const Eigen::SparseVector<double>& storage, const char* prefix,
+    Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(where..., index, prefix)) {
         return std::nan("");
     }
     return storage.coeff(index);
 }
 
-bool Nodes::resolve_set_sparse_attr(NodeNum node_num,
-                                    Eigen::SparseVector<double>& storage,
-                                    double value) {
+template <typename... Where>
+bool Nodes::resolve_set_sparse_attr(Eigen::SparseVector<double>& storage,
+                                    double value, const char* prefix,
+                                    Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Set")) {
+    if (!find_node_index(where..., index, prefix)) {
         return false;
     }
     storage.coeffRef(index) = value;
     return true;
 }
 
-double* Nodes::resolve_get_sparse_attr_ref(
-    NodeNum node_num, Eigen::SparseVector<double>& storage) {
+template <typename... Where>
+double* Nodes::resolve_get_sparse_attr_ref(Eigen::SparseVector<double>& storage,
+                                           const char* prefix,
+                                           Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(where..., index, prefix)) {
         return nullptr;
     }
     return &storage.coeffRef(index);
@@ -351,19 +430,21 @@ std::array<std::vector<double>*, 5> Nodes::loads() noexcept {
     return {&qs_vector, &qa_vector, &qe_vector, &qi_vector, &qr_vector};
 }
 
-double Nodes::resolve_get_load_attr(NodeNum node_num,
-                                    const std::vector<double>& storage) const {
+template <typename... Where>
+double Nodes::resolve_get_load_attr(const std::vector<double>& storage,
+                                    const char* prefix, Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(where..., index, prefix)) {
         return std::nan("");
     }
     return storage.empty() ? 0.0 : storage[to_sizet(index)];
 }
 
-bool Nodes::resolve_set_load_attr(NodeNum node_num,
-                                  std::vector<double>& storage, double value) {
+template <typename... Where>
+bool Nodes::resolve_set_load_attr(std::vector<double>& storage, double value,
+                                  const char* prefix, Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Set")) {
+    if (!find_node_index(where..., index, prefix)) {
         return false;
     }
     if (storage.empty() && value == 0.0) {
@@ -374,43 +455,57 @@ bool Nodes::resolve_set_load_attr(NodeNum node_num,
     return true;
 }
 
-double* Nodes::resolve_get_load_attr_ref(NodeNum node_num,
-                                         std::vector<double>& storage) {
+template <typename... Where>
+double* Nodes::resolve_get_load_attr_ref(std::vector<double>& storage,
+                                         const char* prefix,
+                                         Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(where..., index, prefix)) {
         return nullptr;
     }
     make_dense(storage);
     return &storage[to_sizet(index)];
 }
 
+template <typename... Where>
 std::string Nodes::resolve_get_literal_attr(
-    NodeNum node_num, const Eigen::SparseVector<LiteralString>& storage) const {
+    const Eigen::SparseVector<LiteralString>& storage, const char* prefix,
+    Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(where..., index, prefix)) {
         return {};
     }
     return storage.coeff(index).get_literal();
 }
 
+template <typename... Where>
 bool Nodes::resolve_set_literal_attr(
-    NodeNum node_num, Eigen::SparseVector<LiteralString>& storage,
-    const std::string& value) {
+    Eigen::SparseVector<LiteralString>& storage, const std::string& value,
+    const char* prefix, Where... where) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, "Set")) {
+    if (!find_node_index(where..., index, prefix)) {
         return false;
     }
     storage.coeffRef(index) = value;
     return true;
 }
 
-void Nodes::add_node(Node& node) {
+void Nodes::add_node(Node& node) { add_node(node, ROOT_SUBMODEL); }
+
+void Nodes::add_node(Node& node, SubmodelId submodel) {
     // Info obtained from "node"
     const char type = node.get_type();
     const NodeNum node_num = node.get_node_num();
 
     Index insert_idx = 0;
 
+    if (!_submodels.contains(submodel)) {
+        SPDLOG_LOGGER_ERROR(pycanha::get_logger(),
+                            "Node {} not inserted: there is no submodel with "
+                            "id {}.",
+                            node_num, std::to_underlying(submodel));
+        return;
+    }
     if (!is_valid_node_num(node_num)) {
         SPDLOG_LOGGER_ERROR(pycanha::get_logger(),
                             "Node {} not inserted: node numbers must lie "
@@ -426,27 +521,28 @@ void Nodes::add_node(Node& node) {
         return;
     }
 
-    // Searched in the sorted number vectors rather than in the map, so an
+    // Searched in the sorted key vectors rather than in the map, so an
     // insertion never forces a rebuild of the map.
-    if (has_node_number(node_num)) {
+    const NodeKey key = node_key::make(node_num, submodel);
+    if (has_node_key(key)) {
         SPDLOG_LOGGER_ERROR(pycanha::get_logger(), "Node {} already inserted.",
-                            node_num);
+                            key_label(key));
         return;
     }
 
     if (type == 'D') {
-        auto it = std::ranges::upper_bound(_diff_node_num_vector, node_num);
-        insert_idx = to_idx(std::distance(_diff_node_num_vector.begin(), it));
+        auto it = std::ranges::upper_bound(_diff_node_keys, key);
+        insert_idx = to_idx(std::distance(_diff_node_keys.begin(), it));
     } else if (type == 'B') {
-        auto it = std::ranges::upper_bound(_bound_node_num_vector, node_num);
-        insert_idx = to_idx(std::distance(_bound_node_num_vector.begin(), it));
-        insert_idx += to_idx(_diff_node_num_vector.size());
+        auto it = std::ranges::upper_bound(_bound_node_keys, key);
+        insert_idx = to_idx(std::distance(_bound_node_keys.begin(), it));
+        insert_idx += to_idx(_diff_node_keys.size());
     } else {
         SPDLOG_LOGGER_ERROR(pycanha::get_logger(), "Wrong node type.");
         return;
     }
 
-    add_node_insert_idx(node, insert_idx);
+    add_node_insert_idx(node, insert_idx, key);
 }
 
 void Nodes::add_nodes(std::vector<Node>& node_vector) {
@@ -460,167 +556,342 @@ Index Nodes::num_nodes() const { return to_idx(T_vector.size()); }
 Index Nodes::get_num_nodes() const { return to_idx(T_vector.size()); }
 
 Index Nodes::get_num_diff_nodes() const {
-    return to_idx(_diff_node_num_vector.size());
+    return to_idx(_diff_node_keys.size());
 }
 
 Index Nodes::get_num_bound_nodes() const {
-    return to_idx(_bound_node_num_vector.size());
+    return to_idx(_bound_node_keys.size());
 }
 
 double Nodes::get_T(NodeNum node_num) {
-    return resolve_get_dense_attr(node_num, T_vector);
+    return resolve_get_dense_attr(T_vector, "Get", node_num);
 }
 
-double Nodes::get_C(NodeNum node_num) {
-    return resolve_get_dense_attr(node_num, C_vector);
+double Nodes::get_T(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_dense_attr(T_vector, "Get", node_num, submodel);
 }
 
 bool Nodes::set_T(NodeNum node_num, double T) {
-    return resolve_set_dense_attr(node_num, T_vector, T);
+    return resolve_set_dense_attr(T_vector, T, "Set", node_num);
 }
 
-bool Nodes::set_C(NodeNum node_num, double C) {
-    return resolve_set_dense_attr(node_num, C_vector, C);
+bool Nodes::set_T(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_dense_attr(T_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_T_value_ref(NodeNum node_num) {
-    return resolve_get_dense_attr_ref(node_num, T_vector);
+    return resolve_get_dense_attr_ref(T_vector, "Get", node_num);
+}
+
+double* Nodes::get_T_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_dense_attr_ref(T_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_C(NodeNum node_num) {
+    return resolve_get_dense_attr(C_vector, "Get", node_num);
+}
+
+double Nodes::get_C(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_dense_attr(C_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_C(NodeNum node_num, double C) {
+    return resolve_set_dense_attr(C_vector, C, "Set", node_num);
+}
+
+bool Nodes::set_C(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_dense_attr(C_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_C_value_ref(NodeNum node_num) {
-    return resolve_get_dense_attr_ref(node_num, C_vector);
+    return resolve_get_dense_attr_ref(C_vector, "Get", node_num);
+}
+
+double* Nodes::get_C_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_dense_attr_ref(C_vector, "Get", node_num, submodel);
 }
 
 double Nodes::get_qs(NodeNum node_num) {
-    return resolve_get_load_attr(node_num, qs_vector);
+    return resolve_get_load_attr(qs_vector, "Get", node_num);
 }
 
-double Nodes::get_qa(NodeNum node_num) {
-    return resolve_get_load_attr(node_num, qa_vector);
-}
-
-double Nodes::get_qe(NodeNum node_num) {
-    return resolve_get_load_attr(node_num, qe_vector);
-}
-
-double Nodes::get_qi(NodeNum node_num) {
-    return resolve_get_load_attr(node_num, qi_vector);
-}
-
-double Nodes::get_qr(NodeNum node_num) {
-    return resolve_get_load_attr(node_num, qr_vector);
-}
-
-double Nodes::get_a(NodeNum node_num) {
-    return resolve_get_sparse_attr(node_num, a_vector);
-}
-
-double Nodes::get_fx(NodeNum node_num) {
-    return resolve_get_sparse_attr(node_num, fx_vector);
-}
-
-double Nodes::get_fy(NodeNum node_num) {
-    return resolve_get_sparse_attr(node_num, fy_vector);
-}
-
-double Nodes::get_fz(NodeNum node_num) {
-    return resolve_get_sparse_attr(node_num, fz_vector);
-}
-
-double Nodes::get_eps(NodeNum node_num) {
-    return resolve_get_sparse_attr(node_num, eps_vector);
-}
-
-double Nodes::get_aph(NodeNum node_num) {
-    return resolve_get_sparse_attr(node_num, aph_vector);
+double Nodes::get_qs(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr(qs_vector, "Get", node_num, submodel);
 }
 
 bool Nodes::set_qs(NodeNum node_num, double value) {
-    return resolve_set_load_attr(node_num, qs_vector, value);
+    return resolve_set_load_attr(qs_vector, value, "Set", node_num);
 }
 
-bool Nodes::set_qa(NodeNum node_num, double value) {
-    return resolve_set_load_attr(node_num, qa_vector, value);
-}
-
-bool Nodes::set_qe(NodeNum node_num, double value) {
-    return resolve_set_load_attr(node_num, qe_vector, value);
-}
-
-bool Nodes::set_qi(NodeNum node_num, double value) {
-    return resolve_set_load_attr(node_num, qi_vector, value);
-}
-
-bool Nodes::set_qr(NodeNum node_num, double value) {
-    return resolve_set_load_attr(node_num, qr_vector, value);
-}
-
-bool Nodes::set_a(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(node_num, a_vector, value);
-}
-
-bool Nodes::set_fx(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(node_num, fx_vector, value);
-}
-
-bool Nodes::set_fy(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(node_num, fy_vector, value);
-}
-
-bool Nodes::set_fz(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(node_num, fz_vector, value);
-}
-
-bool Nodes::set_eps(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(node_num, eps_vector, value);
-}
-
-bool Nodes::set_aph(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(node_num, aph_vector, value);
+bool Nodes::set_qs(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_load_attr(qs_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_qs_value_ref(NodeNum node_num) {
-    return resolve_get_load_attr_ref(node_num, qs_vector);
+    return resolve_get_load_attr_ref(qs_vector, "Get", node_num);
+}
+
+double* Nodes::get_qs_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr_ref(qs_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_qa(NodeNum node_num) {
+    return resolve_get_load_attr(qa_vector, "Get", node_num);
+}
+
+double Nodes::get_qa(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr(qa_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_qa(NodeNum node_num, double value) {
+    return resolve_set_load_attr(qa_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_qa(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_load_attr(qa_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_qa_value_ref(NodeNum node_num) {
-    return resolve_get_load_attr_ref(node_num, qa_vector);
+    return resolve_get_load_attr_ref(qa_vector, "Get", node_num);
+}
+
+double* Nodes::get_qa_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr_ref(qa_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_qe(NodeNum node_num) {
+    return resolve_get_load_attr(qe_vector, "Get", node_num);
+}
+
+double Nodes::get_qe(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr(qe_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_qe(NodeNum node_num, double value) {
+    return resolve_set_load_attr(qe_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_qe(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_load_attr(qe_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_qe_value_ref(NodeNum node_num) {
-    return resolve_get_load_attr_ref(node_num, qe_vector);
+    return resolve_get_load_attr_ref(qe_vector, "Get", node_num);
+}
+
+double* Nodes::get_qe_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr_ref(qe_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_qi(NodeNum node_num) {
+    return resolve_get_load_attr(qi_vector, "Get", node_num);
+}
+
+double Nodes::get_qi(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr(qi_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_qi(NodeNum node_num, double value) {
+    return resolve_set_load_attr(qi_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_qi(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_load_attr(qi_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_qi_value_ref(NodeNum node_num) {
-    return resolve_get_load_attr_ref(node_num, qi_vector);
+    return resolve_get_load_attr_ref(qi_vector, "Get", node_num);
+}
+
+double* Nodes::get_qi_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr_ref(qi_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_qr(NodeNum node_num) {
+    return resolve_get_load_attr(qr_vector, "Get", node_num);
+}
+
+double Nodes::get_qr(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr(qr_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_qr(NodeNum node_num, double value) {
+    return resolve_set_load_attr(qr_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_qr(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_load_attr(qr_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_qr_value_ref(NodeNum node_num) {
-    return resolve_get_load_attr_ref(node_num, qr_vector);
+    return resolve_get_load_attr_ref(qr_vector, "Get", node_num);
+}
+
+double* Nodes::get_qr_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_load_attr_ref(qr_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_a(NodeNum node_num) {
+    return resolve_get_sparse_attr(a_vector, "Get", node_num);
+}
+
+double Nodes::get_a(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr(a_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_a(NodeNum node_num, double value) {
+    return resolve_set_sparse_attr(a_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_a(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_sparse_attr(a_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_a_value_ref(NodeNum node_num) {
-    return resolve_get_sparse_attr_ref(node_num, a_vector);
+    return resolve_get_sparse_attr_ref(a_vector, "Get", node_num);
+}
+
+double* Nodes::get_a_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr_ref(a_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_fx(NodeNum node_num) {
+    return resolve_get_sparse_attr(fx_vector, "Get", node_num);
+}
+
+double Nodes::get_fx(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr(fx_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_fx(NodeNum node_num, double value) {
+    return resolve_set_sparse_attr(fx_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_fx(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_sparse_attr(fx_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_fx_value_ref(NodeNum node_num) {
-    return resolve_get_sparse_attr_ref(node_num, fx_vector);
+    return resolve_get_sparse_attr_ref(fx_vector, "Get", node_num);
+}
+
+double* Nodes::get_fx_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr_ref(fx_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_fy(NodeNum node_num) {
+    return resolve_get_sparse_attr(fy_vector, "Get", node_num);
+}
+
+double Nodes::get_fy(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr(fy_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_fy(NodeNum node_num, double value) {
+    return resolve_set_sparse_attr(fy_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_fy(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_sparse_attr(fy_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_fy_value_ref(NodeNum node_num) {
-    return resolve_get_sparse_attr_ref(node_num, fy_vector);
+    return resolve_get_sparse_attr_ref(fy_vector, "Get", node_num);
+}
+
+double* Nodes::get_fy_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr_ref(fy_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_fz(NodeNum node_num) {
+    return resolve_get_sparse_attr(fz_vector, "Get", node_num);
+}
+
+double Nodes::get_fz(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr(fz_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_fz(NodeNum node_num, double value) {
+    return resolve_set_sparse_attr(fz_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_fz(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_sparse_attr(fz_vector, value, "Set", node_num, submodel);
 }
 
 double* Nodes::get_fz_value_ref(NodeNum node_num) {
-    return resolve_get_sparse_attr_ref(node_num, fz_vector);
+    return resolve_get_sparse_attr_ref(fz_vector, "Get", node_num);
+}
+
+double* Nodes::get_fz_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr_ref(fz_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_eps(NodeNum node_num) {
+    return resolve_get_sparse_attr(eps_vector, "Get", node_num);
+}
+
+double Nodes::get_eps(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr(eps_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_eps(NodeNum node_num, double value) {
+    return resolve_set_sparse_attr(eps_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_eps(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_sparse_attr(eps_vector, value, "Set", node_num,
+                                   submodel);
 }
 
 double* Nodes::get_eps_value_ref(NodeNum node_num) {
-    return resolve_get_sparse_attr_ref(node_num, eps_vector);
+    return resolve_get_sparse_attr_ref(eps_vector, "Get", node_num);
+}
+
+double* Nodes::get_eps_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr_ref(eps_vector, "Get", node_num, submodel);
+}
+
+double Nodes::get_aph(NodeNum node_num) {
+    return resolve_get_sparse_attr(aph_vector, "Get", node_num);
+}
+
+double Nodes::get_aph(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr(aph_vector, "Get", node_num, submodel);
+}
+
+bool Nodes::set_aph(NodeNum node_num, double value) {
+    return resolve_set_sparse_attr(aph_vector, value, "Set", node_num);
+}
+
+bool Nodes::set_aph(NodeNum node_num, SubmodelId submodel, double value) {
+    return resolve_set_sparse_attr(aph_vector, value, "Set", node_num,
+                                   submodel);
 }
 
 double* Nodes::get_aph_value_ref(NodeNum node_num) {
-    return resolve_get_sparse_attr_ref(node_num, aph_vector);
+    return resolve_get_sparse_attr_ref(aph_vector, "Get", node_num);
+}
+
+double* Nodes::get_aph_value_ref(NodeNum node_num, SubmodelId submodel) {
+    return resolve_get_sparse_attr_ref(aph_vector, "Get", node_num, submodel);
+}
+
+std::string Nodes::get_literal_C(NodeNum node_num) const {
+    return resolve_get_literal_attr(literals_C, "Get", node_num);
+}
+
+std::string Nodes::get_literal_C(NodeNum node_num, SubmodelId submodel) const {
+    return resolve_get_literal_attr(literals_C, "Get", node_num, submodel);
+}
+
+bool Nodes::set_literal_C(NodeNum node_num, const std::string& str) {
+    return resolve_set_literal_attr(literals_C, str, "Set", node_num);
+}
+
+bool Nodes::set_literal_C(NodeNum node_num, SubmodelId submodel,
+                          const std::string& str) {
+    return resolve_set_literal_attr(literals_C, str, "Set", node_num, submodel);
 }
 
 /////////////////////////////////////////////////////////////////////////
@@ -644,17 +915,35 @@ bool Nodes::set_type(NodeNum node_num, char type) {
     return true;
 }
 
-char Nodes::get_type(NodeNum node_num) {
+bool Nodes::set_type(NodeNum node_num, SubmodelId submodel, char type) {
+    if (type != 'D' && type != 'B') {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "Invalid node type. It should be 'D' or 'B'.");
+        return false;
+    }
     Index index = 0;
-    if (!find_node_index(node_num, index, "Get")) {
+    if (!find_node_index(node_num, submodel, index, "Set")) {
+        return false;
+    }
+    const bool is_diffusive = index < to_idx(_diff_node_keys.size());
+    if (is_diffusive == (type == 'B')) {
+        std::vector<std::uint8_t> moving(T_vector.size(), 0U);
+        moving[to_sizet(index)] = 1U;
+        static_cast<void>(apply_retype(moving, type));
+    }
+    return true;
+}
+
+char Nodes::get_type(NodeNum node_num) {
+    return get_type(node_num, ROOT_SUBMODEL);
+}
+
+char Nodes::get_type(NodeNum node_num, SubmodelId submodel) {
+    Index index = 0;
+    if (!find_node_index(node_num, submodel, index, "Get")) {
         return static_cast<char>(0);
     }
-
-    const auto diff_size = to_idx(_diff_node_num_vector.size());
-    if (index < diff_size) {
-        return 'D';
-    }
-    return 'B';
+    return index < to_idx(_diff_node_keys.size()) ? 'D' : 'B';
 }
 
 namespace {
@@ -666,81 +955,108 @@ namespace {
     return (4 * num_nodes) + 1024;
 }
 
+[[nodiscard]] std::size_t slot_of(SubmodelId submodel) noexcept {
+    return std::size_t{std::to_underlying(submodel)};
+}
+
+// Calls visit(submodel, first, last) for each run [first, last) of the keys
+// of one submodel in a sorted key block: ROOT first, then by id.
+template <typename Visit>
+void for_each_run(const std::vector<NodeKey>& keys, const Visit& visit) {
+    if (!keys.empty() && !node_key::in_submodel(keys.back())) {
+        visit(ROOT_SUBMODEL, std::size_t{0}, keys.size());
+        return;
+    }
+    std::size_t first = 0;
+    while (first < keys.size()) {
+        const SubmodelId submodel = node_key::submodel(keys[first]);
+        const auto end =
+            std::lower_bound(keys.begin() + to_idx(first), keys.end(),
+                             node_key::range(submodel).second);
+        const auto last = to_sizet(std::distance(keys.begin(), end));
+        visit(submodel, first, last);
+        first = last;
+    }
+}
+
+// The numbers of one submodel's nodes: their range and count.
+struct NumberBounds {
+    NodeNum lowest = std::numeric_limits<NodeNum>::max();
+    NodeNum highest = std::numeric_limits<NodeNum>::min();
+    Index count = 0;
+};
+
 }  // namespace
 
 void Nodes::create_node_num_map() const {
-    _usr_to_int_node_num.clear();
-    _dense_node_index.clear();
+    const Index node_count =
+        to_idx(_diff_node_keys.size()) + to_idx(_bound_node_keys.size());
+    const Index limit = dense_map_limit(node_count);
+    _submodel_tables.resize(_submodels.id_bound());
 
-    const Index node_count = to_idx(_diff_node_num_vector.size()) +
-                             to_idx(_bound_node_num_vector.size());
-    _dense_mapped = true;
-    _dense_base = 0;
-    if (node_count > 0) {
-        // Both vectors are sorted, so their ends bound every number.
-        NodeNum lowest = std::numeric_limits<NodeNum>::max();
-        NodeNum highest = std::numeric_limits<NodeNum>::min();
-        for (const auto* numbers :
-             {&_diff_node_num_vector, &_bound_node_num_vector}) {
-            if (!numbers->empty()) {
-                lowest = std::min(lowest, numbers->front());
-                highest = std::max(highest, numbers->back());
-            }
-        }
-        const Index span =
-            static_cast<Index>(highest) - static_cast<Index>(lowest) + 1;
-        _dense_mapped = span <= dense_map_limit(node_count);
-        if (_dense_mapped) {
-            _dense_base = lowest;
-            _dense_node_index.assign(to_sizet(span), -1);
-        } else {
-            _usr_to_int_node_num.reserve(to_sizet(node_count));
-        }
+    // Each run of one submodel is sorted, so its ends bound its numbers.
+    std::vector<NumberBounds> bounds(_submodel_tables.size());
+    for (const auto* keys : {&_diff_node_keys, &_bound_node_keys}) {
+        for_each_run(*keys, [&](SubmodelId submodel, std::size_t first,
+                                std::size_t last) {
+            NumberBounds& entry = bounds[slot_of(submodel)];
+            entry.lowest =
+                std::min(entry.lowest, node_key::number((*keys)[first]));
+            entry.highest =
+                std::max(entry.highest, node_key::number((*keys)[last - 1]));
+            entry.count += to_idx(last - first);
+        });
+    }
+    _root_table.reset(bounds.front().lowest, bounds.front().highest,
+                      bounds.front().count, limit);
+    for (std::size_t slot = 1; slot < bounds.size(); ++slot) {
+        _submodel_tables[slot].reset(bounds[slot].lowest, bounds[slot].highest,
+                                     bounds[slot].count, limit);
+    }
 
-        Index internal_index = 0;
-        for (const auto* numbers :
-             {&_diff_node_num_vector, &_bound_node_num_vector}) {
-            for (const NodeNum node_num : *numbers) {
-                static_cast<void>(store_node_index(node_num, internal_index));
-                ++internal_index;
+    Index block_start = 0;
+    for (const auto* keys : {&_diff_node_keys, &_bound_node_keys}) {
+        for_each_run(*keys, [&](SubmodelId submodel, std::size_t first,
+                                std::size_t last) {
+            const std::span<const NodeKey> run =
+                std::span<const NodeKey>(*keys).subspan(first, last - first);
+            const Index first_index = block_start + to_idx(first);
+            if (submodel == ROOT_SUBMODEL) {
+                _root_table.fill(run, 0, first_index);
+                return;
             }
-        }
+            // key - offset is the node number throughout the run.
+            _submodel_tables[slot_of(submodel)].fill(
+                run, node_key::range(submodel).first + node_key::number_bias,
+                first_index);
+        });
+        block_start += to_idx(keys->size());
     }
 
     _mapped_version = _structure_version;
 }
 
-bool Nodes::store_node_index(NodeNum node_num, Index index) const {
-    if (!_dense_mapped) {
-        _usr_to_int_node_num[node_num] = index;
-        return true;
+bool Nodes::store_key_index(NodeKey key, Index index) const {
+    const Index limit = dense_map_limit(to_idx(_diff_node_keys.size()) +
+                                        to_idx(_bound_node_keys.size()));
+    if (!node_key::in_submodel(key)) {
+        return _root_table.store(key, index, limit);
     }
-    const Index offset =
-        static_cast<Index>(node_num) - static_cast<Index>(_dense_base);
-    if (offset < 0) {
+    const std::size_t slot = slot_of(node_key::submodel(key));
+    if (slot >= _submodel_tables.size()) {
         return false;
     }
-    if (offset >= std::ssize(_dense_node_index)) {
-        const Index node_count = to_idx(_diff_node_num_vector.size()) +
-                                 to_idx(_bound_node_num_vector.size());
-        if (offset >= dense_map_limit(node_count)) {
-            return false;
-        }
-        _dense_node_index.resize(to_sizet(offset + 1), -1);
-    }
-    _dense_node_index[to_sizet(offset)] = static_cast<std::int32_t>(index);
-    return true;
+    return _submodel_tables[slot].store(node_key::number(key), index, limit);
 }
 
 bool Nodes::shift_boundary_node_indices(Index shift) const {
-    return std::ranges::all_of(_bound_node_num_vector, [this, shift](
-                                                           NodeNum node_num) {
-        const std::optional<Index> index = lookup_node_index(node_num);
-        return index.has_value() && store_node_index(node_num, *index + shift);
+    return std::ranges::all_of(_bound_node_keys, [this, shift](NodeKey key) {
+        const std::optional<Index> index = lookup_key(key);
+        return index.has_value() && store_key_index(key, *index + shift);
     });
 }
 
-void Nodes::update_map_after_append(char type, std::span<const NodeNum> numbers,
+void Nodes::update_map_after_append(char type, std::span<const NodeKey> keys,
                                     bool map_was_valid) {
     // The structure changed either way; the map follows in place only when
     // it was valid and the new numbers fit it, and is rebuilt on the next
@@ -750,29 +1066,42 @@ void Nodes::update_map_after_append(char type, std::span<const NodeNum> numbers,
         return;
     }
 
-    const auto count = to_idx(numbers.size());
-    const Index diff_count = to_idx(_diff_node_num_vector.size());
+    const auto count = to_idx(keys.size());
+    const Index diff_count = to_idx(_diff_node_keys.size());
     const Index first_index =
-        type == 'D'
-            ? diff_count - count
-            : diff_count + to_idx(_bound_node_num_vector.size()) - count;
+        type == 'D' ? diff_count - count
+                    : diff_count + to_idx(_bound_node_keys.size()) - count;
 
     // A diffusive append moves the whole boundary block down by `count`.
     const bool updated =
         (type != 'D' || shift_boundary_node_indices(count)) &&
-        std::ranges::all_of(
-            std::views::iota(Index{0}, count), [&](Index position) {
-                return store_node_index(numbers[to_sizet(position)],
-                                        first_index + position);
-            });
+        std::ranges::all_of(std::views::iota(Index{0}, count),
+                            [&](Index position) {
+                                return store_key_index(keys[to_sizet(position)],
+                                                       first_index + position);
+                            });
     if (updated) {
         _mapped_version = _structure_version;
     }
 }
 
-bool Nodes::has_node_number(NodeNum node_num) const {
-    return std::ranges::binary_search(_diff_node_num_vector, node_num) ||
-           std::ranges::binary_search(_bound_node_num_vector, node_num);
+bool Nodes::has_node_key(NodeKey key) const {
+    return std::ranges::binary_search(_diff_node_keys, key) ||
+           std::ranges::binary_search(_bound_node_keys, key);
+}
+
+NodeKey Nodes::key_at(Index idx) const {
+    const auto diff_size = to_idx(_diff_node_keys.size());
+    return idx < diff_size ? _diff_node_keys[to_sizet(idx)]
+                           : _bound_node_keys[to_sizet(idx - diff_size)];
+}
+
+std::string Nodes::key_label(NodeKey key) const {
+    if (!node_key::in_submodel(key)) {
+        return std::to_string(key);
+    }
+    return _submodels.name(node_key::submodel(key)) + ":" +
+           std::to_string(node_key::number(key));
 }
 
 std::uint64_t Nodes::structure_version() const noexcept {
@@ -788,32 +1117,55 @@ std::optional<Index> Nodes::get_idx_from_node_num(NodeNum node_num) const {
     return index;
 }
 
-std::optional<NodeNum> Nodes::get_node_num_from_idx(Index idx) const {
-    ensure_node_map();
-    const auto diff_size = to_idx(_diff_node_num_vector.size());
-    const auto bound_size = to_idx(_bound_node_num_vector.size());
-
-    if (idx < 0) {
+std::optional<Index> Nodes::get_idx_from_node_num(NodeNum node_num,
+                                                  SubmodelId submodel) const {
+    Index index = 0;
+    if (!find_node_index(node_num, submodel, index, nullptr)) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
         return std::nullopt;
     }
+    return index;
+}
 
-    if (idx < diff_size) {
-        return _diff_node_num_vector[to_sizet(idx)];
+std::optional<NodeNum> Nodes::get_node_num_from_idx(Index idx) const {
+    if (idx < 0 || idx >= num_nodes()) {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
+        return std::nullopt;
     }
-
-    const auto adjusted = idx - diff_size;
-    if (adjusted >= 0 && adjusted < bound_size) {
-        return _bound_node_num_vector[to_sizet(adjusted)];
+    const NodeKey key = key_at(idx);
+    if (node_key::in_submodel(key)) {
+        throw std::logic_error("The node at internal index " +
+                               std::to_string(idx) + " is " + key_label(key) +
+                               ", in a submodel: use get_node_num_sm_from_idx");
     }
+    return key;
+}
 
-    SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
-    return std::nullopt;
+std::optional<std::pair<NodeNum, SubmodelId>> Nodes::get_node_num_sm_from_idx(
+    Index idx) const {
+    if (idx < 0 || idx >= num_nodes()) {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
+        return std::nullopt;
+    }
+    const NodeKey key = key_at(idx);
+    return std::pair{node_key::number(key), node_key::submodel(key)};
+}
+
+std::string Nodes::node_label_from_idx(Index idx) const {
+    if (idx < 0 || idx >= num_nodes()) {
+        return {};
+    }
+    return key_label(key_at(idx));
 }
 
 bool Nodes::is_node(NodeNum node_num) const {
     Index index = 0;
     return find_node_index(node_num, index, nullptr);
+}
+
+bool Nodes::is_node(NodeNum node_num, SubmodelId submodel) const {
+    Index index = 0;
+    return find_node_index(node_num, submodel, index, nullptr);
 }
 
 Node Nodes::get_node_from_node_num(NodeNum node_num) {
@@ -824,13 +1176,19 @@ Node Nodes::get_node_from_node_num(NodeNum node_num) {
     }
 }
 
+Node Nodes::get_node_from_node_num(NodeNum node_num, SubmodelId submodel) {
+    if (is_node(node_num, submodel)) {
+        return {node_num, _self_pointer, submodel};
+    }
+    return Node(NodeNum{-1});
+}
+
 Node Nodes::get_node_from_idx(Index idx) {
-    const auto node_num = get_node_num_from_idx(idx);
-    if (!node_num.has_value()) {
+    const auto node = get_node_num_sm_from_idx(idx);
+    if (!node.has_value()) {
         return Node(NodeNum{-1});
     }
-
-    return {*node_num, _self_pointer};
+    return {node->first, _self_pointer, node->second};
 }
 
 void Nodes::insert_displace(Eigen::SparseVector<LiteralString>& sparse,
@@ -883,51 +1241,6 @@ void Nodes::insert_displace(Eigen::SparseVector<double>& sparse, Index index,
     }
 }
 
-void Nodes::delete_displace(Eigen::SparseVector<LiteralString>& sparse,
-                            Index index) {
-    std::vector<int> indices;
-    std::vector<LiteralString> values;
-    for (Eigen::SparseVector<LiteralString>::InnerIterator it(sparse); it;
-         ++it) {
-        if (it.index() != index) {
-            indices.push_back(it.index() > index ? it.index() - 1 : it.index());
-            values.push_back(it.value());
-        }
-    }
-    sparse.setZero();
-    for (size_t i = 0; i < indices.size(); ++i) {
-        sparse.coeffRef(indices[i]) = values[i];
-    }
-}
-
-void Nodes::delete_displace(Eigen::SparseVector<double>& sparse, Index index) {
-    // Drops the entry at `index` and moves every later one up by one, so the
-    // attributes stay aligned with the nodes that remain.
-    const auto stored = to_sizet(sparse.nonZeros());
-    const std::span<int> indices(sparse.innerIndexPtr(), stored);
-    const std::span<double> values(sparse.valuePtr(), stored);
-    std::size_t kept = 0;
-    for (std::size_t position = 0; position < stored; ++position) {
-        if (indices[position] == index) {
-            continue;
-        }
-        indices[kept] = indices[position] > index ? indices[position] - 1
-                                                  : indices[position];
-        values[kept] = values[position];
-        ++kept;
-    }
-    sparse.data().resize(to_idx(kept));
-    sparse.conservativeResize(sparse.size() - 1);
-}
-
-std::string Nodes::get_literal_C(NodeNum node_num) const {
-    return resolve_get_literal_attr(node_num, literals_C);
-}
-
-bool Nodes::set_literal_C(NodeNum node_num, const std::string& str) {
-    return resolve_set_literal_attr(node_num, literals_C, str);
-}
-
 namespace {
 
 // Inserts one node's value into a load that holds `old_size` values when
@@ -945,85 +1258,223 @@ void insert_load(std::vector<double>& load, std::size_t old_size, Index index,
 
 }  // namespace
 
-void Nodes::remove_node(NodeNum node_num) {
-    auto idx = get_idx_from_node_num(node_num);
+namespace {
 
+// Drops the entries of a sparse attribute whose index maps to -1 and moves
+// the others to their new index, in place; the order is kept. The vector
+// loses one slot for every removed index below its size: a literal vector
+// can be shorter than the node count.
+template <typename Scalar, typename NewIndex, typename RemovedBelow>
+void drop_entries(Eigen::SparseVector<Scalar>& sparse, NewIndex new_index,
+                  RemovedBelow removed_below) {
+    using StorageIndex = Eigen::SparseVector<Scalar>::StorageIndex;
+    auto& data = sparse.data();
+    const Index stored = sparse.nonZeros();
+    Index kept = 0;
+    for (Index entry = 0; entry < stored; ++entry) {
+        const Index target = new_index(Index{data.index(entry)});
+        if (target < 0) {
+            continue;
+        }
+        data.index(kept) = static_cast<StorageIndex>(target);
+        if (kept != entry) {
+            data.value(kept) = std::move(data.value(entry));
+        }
+        ++kept;
+    }
+    data.resize(kept);
+    sparse.conservativeResize(sparse.size() - removed_below(sparse.size()));
+}
+
+// Old -> new position in a block of `size` nodes after removing
+// [first, last); -1 for a removed node.
+[[nodiscard]] std::vector<Index> block_after_removal(Index size, Index first,
+                                                     Index last) {
+    std::vector<Index> old_to_new(to_sizet(size));
+    for (Index old_index = 0; old_index < size; ++old_index) {
+        Index new_index = old_index;
+        if (old_index >= last) {
+            new_index = old_index - (last - first);
+        } else if (old_index >= first) {
+            new_index = -1;
+        }
+        old_to_new[to_sizet(old_index)] = new_index;
+    }
+    return old_to_new;
+}
+
+}  // namespace
+
+void Nodes::remove_ranges(Index diff_first, Index diff_last, Index bound_first,
+                          Index bound_last) {
+    const Index diff_count = to_idx(_diff_node_keys.size());
+    const Index bound_count = to_idx(_bound_node_keys.size());
+    const Index diff_removed = diff_last - diff_first;
+    const Index bound_removed = bound_last - bound_first;
+    if (diff_removed + bound_removed == 0) {
+        return;
+    }
+
+    // The boundary range first, so the diffusive one stays where it is.
+    const std::array<std::pair<Index, Index>, 2> ranges{
+        {{diff_count + bound_first, diff_count + bound_last},
+         {diff_first, diff_last}}};
+    const auto erase_ranges = [&ranges](auto& values) {
+        for (const auto& [first, last] : ranges) {
+            values.erase(values.begin() + first, values.begin() + last);
+        }
+    };
+    erase_ranges(T_vector);
+    erase_ranges(C_vector);
+    for (auto* load : loads()) {
+        if (!load->empty()) {
+            erase_ranges(*load);
+        }
+    }
+
+    // Removed indices below `size`, for a vector of that size.
+    const auto removed_below = [&](Index size) {
+        const auto overlap = [size](Index first, Index last) {
+            return std::max(Index{0}, std::min(last, size) - first);
+        };
+        return overlap(diff_first, diff_last) +
+               overlap(diff_count + bound_first, diff_count + bound_last);
+    };
+    const auto new_index = [&](Index old_index) -> Index {
+        if (old_index < diff_first) {
+            return old_index;
+        }
+        if (old_index < diff_last) {
+            return -1;
+        }
+        if (old_index < diff_count + bound_first) {
+            return old_index - diff_removed;
+        }
+        if (old_index < diff_count + bound_last) {
+            return -1;
+        }
+        return old_index - diff_removed - bound_removed;
+    };
+    for (auto* sparse : {&a_vector, &fx_vector, &fy_vector, &fz_vector,
+                         &eps_vector, &aph_vector}) {
+        drop_entries(*sparse, new_index, removed_below);
+    }
+    for (auto* literals :
+         {&literals_C, &literals_qs, &literals_qa, &literals_qe, &literals_qi,
+          &literals_qr, &literals_a, &literals_fx, &literals_fy, &literals_fz,
+          &literals_eps, &literals_aph}) {
+        drop_entries(*literals, new_index, removed_below);
+    }
+
+    _diff_node_keys.erase(_diff_node_keys.begin() + diff_first,
+                          _diff_node_keys.begin() + diff_last);
+    _bound_node_keys.erase(_bound_node_keys.begin() + bound_first,
+                           _bound_node_keys.begin() + bound_last);
+    ++_structure_version;
+
+    // Every coupling container drops the rows and columns of the removed
+    // nodes and moves the later nodes of the same block up.
+    if (_first_observer != nullptr) {
+        if (diff_removed > 0) {
+            notify_block_remap(
+                'D', block_after_removal(diff_count, diff_first, diff_last));
+        }
+        if (bound_removed > 0) {
+            notify_block_remap(
+                'B', block_after_removal(bound_count, bound_first, bound_last));
+        }
+    }
+}
+
+void Nodes::remove_node(NodeNum node_num) {
+    remove_node(node_num, ROOT_SUBMODEL);
+}
+
+void Nodes::remove_node(NodeNum node_num, SubmodelId submodel) {
+    const auto idx = get_idx_from_node_num(node_num, submodel);
     if (!idx.has_value()) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node {} does not exist.",
                            node_num);
         return;
     }
-
-    const Index diff_count = to_idx(_diff_node_num_vector.size());
-    const char type = *idx < diff_count ? 'D' : 'B';
-    const Index local_index = type == 'D' ? *idx : *idx - diff_count;
-    const Index old_block_size =
-        type == 'D' ? diff_count : to_idx(_bound_node_num_vector.size());
-
-    T_vector.erase(T_vector.begin() + *idx);
-    C_vector.erase(C_vector.begin() + *idx);
-
-    for (auto* load : loads()) {
-        if (!load->empty()) {
-            load->erase(load->begin() + *idx);
-        }
-    }
-    delete_displace(a_vector, *idx);
-    delete_displace(fx_vector, *idx);
-    delete_displace(fy_vector, *idx);
-    delete_displace(fz_vector, *idx);
-    delete_displace(eps_vector, *idx);
-    delete_displace(aph_vector, *idx);
-
-    delete_displace(literals_C, *idx);
-
-    // Reshape node vector and conductors
-    if (*idx < to_idx(_diff_node_num_vector.size())) {
-        _diff_node_num_vector.erase(_diff_node_num_vector.begin() + *idx);
+    const Index diff_count = to_idx(_diff_node_keys.size());
+    if (*idx < diff_count) {
+        remove_ranges(*idx, *idx + 1, 0, 0);
     } else {
-        _bound_node_num_vector.erase(
-            _bound_node_num_vector.begin() +
-            (*idx - to_idx(_diff_node_num_vector.size())));
-    }
-    ++_structure_version;
-
-    // Every coupling container drops the node's row and column and moves the
-    // later nodes up by one.
-    if (_first_observer != nullptr) {
-        std::vector<Index> old_to_new(to_sizet(old_block_size));
-        for (Index old_index = 0; old_index < old_block_size; ++old_index) {
-            Index new_index = old_index;
-            if (old_index == local_index) {
-                new_index = -1;
-            } else if (old_index > local_index) {
-                new_index = old_index - 1;
-            }
-            old_to_new[to_sizet(old_index)] = new_index;
-        }
-        notify_block_remap(type, old_to_new);
+        remove_ranges(0, 0, *idx - diff_count, *idx - diff_count + 1);
     }
 }
 
-void Nodes::add_node_insert_idx(Node& node, Index insert_idx) {
+SubmodelId Nodes::add_submodel(std::string_view name) {
+    const SubmodelId submodel = _submodels.add(name);
+    _submodel_tables.resize(_submodels.id_bound());
+    SPDLOG_LOGGER_DEBUG(pycanha::get_logger(), "Submodel '{}' added, id {}",
+                        _submodels.name(submodel),
+                        std::to_underlying(submodel));
+    return submodel;
+}
+
+void Nodes::rename_submodel(SubmodelId submodel, std::string_view name) {
+    _submodels.rename(submodel, name);
+}
+
+void Nodes::remove_submodel(SubmodelId submodel) {
+    if (submodel == ROOT_SUBMODEL) {
+        throw std::invalid_argument("The root submodel cannot be removed");
+    }
+    const std::string name = _submodels.name(submodel);  // throws if unknown
+    const auto [first_key, last_key] = node_key::range(submodel);
+    const auto run = [first_key, last_key](const std::vector<NodeKey>& keys) {
+        const auto first = std::ranges::lower_bound(keys, first_key);
+        const auto last = std::lower_bound(first, keys.end(), last_key);
+        return std::pair{to_idx(std::distance(keys.begin(), first)),
+                         to_idx(std::distance(keys.begin(), last))};
+    };
+    const auto [diff_first, diff_last] = run(_diff_node_keys);
+    const auto [bound_first, bound_last] = run(_bound_node_keys);
+    remove_ranges(diff_first, diff_last, bound_first, bound_last);
+    _submodels.remove(submodel);
+    _submodel_tables[slot_of(submodel)] = NumberTable{};
+    SPDLOG_LOGGER_INFO(pycanha::get_logger(),
+                       "Submodel '{}' removed with its {} nodes", name,
+                       diff_last - diff_first + bound_last - bound_first);
+}
+
+std::optional<SubmodelId> Nodes::submodel_id(std::string_view name) const {
+    return _submodels.find(name);
+}
+
+const std::string& Nodes::submodel_name(SubmodelId submodel) const {
+    return _submodels.name(submodel);
+}
+
+std::vector<SubmodelId> Nodes::submodel_ids() const { return _submodels.ids(); }
+
+const SubmodelRegistry& Nodes::submodels() const noexcept { return _submodels; }
+
+bool Nodes::has_submodel_nodes() const noexcept {
+    return (!_diff_node_keys.empty() &&
+            node_key::in_submodel(_diff_node_keys.back())) ||
+           (!_bound_node_keys.empty() &&
+            node_key::in_submodel(_bound_node_keys.back()));
+}
+
+void Nodes::add_node_insert_idx(Node& node, Index insert_idx, NodeKey key) {
     // Info obtained from "node"
     const char type = node.get_type();
-    const NodeNum node_num = node.get_node_num();
 
     const bool map_was_valid = is_mapped();
-    const Index diff_count = to_idx(_diff_node_num_vector.size());
+    const Index diff_count = to_idx(_diff_node_keys.size());
     const Index local_index =
         type == 'D' ? insert_idx : insert_idx - diff_count;
     const Index old_block_size =
-        type == 'D' ? diff_count : to_idx(_bound_node_num_vector.size());
+        type == 'D' ? diff_count : to_idx(_bound_node_keys.size());
 
     if (type == 'D') {
-        _diff_node_num_vector.insert(_diff_node_num_vector.begin() + insert_idx,
-                                     node_num);
+        _diff_node_keys.insert(_diff_node_keys.begin() + insert_idx, key);
     } else if (type == 'B') {
-        _bound_node_num_vector.insert(
-            _bound_node_num_vector.begin() +
-                (insert_idx - to_idx(_diff_node_num_vector.size())),
-            node_num);
+        _bound_node_keys.insert(
+            _bound_node_keys.begin() + (insert_idx - diff_count), key);
     } else {
         SPDLOG_LOGGER_ERROR(pycanha::get_logger(), "Wrong node type.");
         return;
@@ -1054,11 +1505,12 @@ void Nodes::add_node_insert_idx(Node& node, Index insert_idx) {
 
     // The node instance now points to this TNs instance
     node.set_thermal_nodes_parent(_self_pointer);
+    node._submodel = node_key::submodel(key);
 
     if (local_index == old_block_size) {
         // Appended at the end of its block: no stored index moves, so the
         // coupling containers only grow, lazily, and the map follows in place.
-        update_map_after_append(type, std::span<const NodeNum>(&node_num, 1U),
+        update_map_after_append(type, std::span<const NodeKey>(&key, 1U),
                                 map_was_valid);
     } else {
         ++_structure_version;
@@ -1069,14 +1521,42 @@ void Nodes::add_node_insert_idx(Node& node, Index insert_idx) {
 bool Nodes::is_mapped() const { return _mapped_version == _structure_version; }
 
 std::vector<NodeNum> Nodes::node_numbers() const {
+    if (has_submodel_nodes()) {
+        throw std::logic_error(
+            "The model has nodes in submodels, which their numbers alone do "
+            "not identify: use node_numbers_sm");
+    }
     std::vector<NodeNum> numbers;
-    numbers.reserve(_diff_node_num_vector.size() +
-                    _bound_node_num_vector.size());
-    numbers.insert(numbers.end(), _diff_node_num_vector.begin(),
-                   _diff_node_num_vector.end());
-    numbers.insert(numbers.end(), _bound_node_num_vector.begin(),
-                   _bound_node_num_vector.end());
+    numbers.reserve(_diff_node_keys.size() + _bound_node_keys.size());
+    numbers.insert(numbers.end(), _diff_node_keys.begin(),
+                   _diff_node_keys.end());
+    numbers.insert(numbers.end(), _bound_node_keys.begin(),
+                   _bound_node_keys.end());
     return numbers;
+}
+
+std::vector<NodeKey> Nodes::node_keys() const {
+    std::vector<NodeKey> keys;
+    keys.reserve(_diff_node_keys.size() + _bound_node_keys.size());
+    keys.insert(keys.end(), _diff_node_keys.begin(), _diff_node_keys.end());
+    keys.insert(keys.end(), _bound_node_keys.begin(), _bound_node_keys.end());
+    return keys;
+}
+
+std::pair<std::vector<NodeNum>, std::vector<SubmodelId>>
+Nodes::node_numbers_sm() const {
+    std::pair<std::vector<NodeNum>, std::vector<SubmodelId>> result;
+    auto& [numbers, ids] = result;
+    const std::size_t count = _diff_node_keys.size() + _bound_node_keys.size();
+    numbers.reserve(count);
+    ids.reserve(count);
+    for (const auto* keys : {&_diff_node_keys, &_bound_node_keys}) {
+        for (const NodeKey key : *keys) {
+            numbers.push_back(node_key::number(key));
+            ids.push_back(node_key::submodel(key));
+        }
+    }
+    return result;
 }
 
 void Nodes::reserve(Index num_nodes) {
@@ -1102,7 +1582,7 @@ void Nodes::reserve(Index num_nodes) {
             load->reserve(size);
         }
     }
-    _diff_node_num_vector.reserve(size);
+    _diff_node_keys.reserve(size);
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,16 +1640,16 @@ void Nodes::notify_single_insertion(char type, Index local_index,
 namespace {
 
 // The internal order after some nodes change type: each block is the nodes
-// that stay in it merged, by increasing number, with the ones moving into it;
-// the diffusive block first. `numbers` is the old internal order and
-// `moving` marks the nodes that change block. Returns the old internal index
-// of every new position.
+// that stay in it merged, by increasing key, with the ones moving into it;
+// the diffusive block first. `keys` is the old internal order and `moving`
+// marks the nodes that change block. Returns the old internal index of every
+// new position.
 [[nodiscard]] std::vector<Index> retyped_order(
-    std::span<const NodeNum> numbers, Index diff_count,
+    std::span<const NodeKey> keys, Index diff_count,
     std::span<const std::uint8_t> moving) {
-    const auto num_nodes = to_idx(numbers.size());
+    const auto num_nodes = to_idx(keys.size());
     std::vector<Index> new_to_old;
-    new_to_old.reserve(numbers.size());
+    new_to_old.reserve(keys.size());
     // Moves a cursor to the next node of [cursor, end) whose mark is `wanted`.
     const auto advance = [&moving](Index& cursor, Index end,
                                    std::uint8_t wanted) {
@@ -1188,7 +1668,7 @@ namespace {
             const bool take_stay =
                 come >= come_end ||
                 (stay < stay_end &&
-                 numbers[to_sizet(stay)] < numbers[to_sizet(come)]);
+                 keys[to_sizet(stay)] < keys[to_sizet(come)]);
             if (take_stay) {
                 new_to_old.push_back(stay++);
                 advance(stay, stay_end, 0U);
@@ -1239,9 +1719,9 @@ void reorder_sparse(Eigen::SparseVector<Scalar>& sparse,
 
 std::vector<std::uint8_t> Nodes::retype_marks(
     std::span<const NodeNum> node_nums, char type, BulkReport& report) const {
-    const Index diff_count = to_idx(_diff_node_num_vector.size());
+    const Index diff_count = to_idx(_diff_node_keys.size());
     std::vector<std::uint8_t> moving(
-        _diff_node_num_vector.size() + _bound_node_num_vector.size(), 0U);
+        _diff_node_keys.size() + _bound_node_keys.size(), 0U);
     for (const NodeNum node_num : node_nums) {
         Index index = 0;
         if (!find_node_index(node_num, index, nullptr)) {
@@ -1258,18 +1738,18 @@ std::vector<std::uint8_t> Nodes::retype_marks(
     return moving;
 }
 
-void Nodes::reorder_storage(std::span<const NodeNum> numbers,
+void Nodes::reorder_storage(std::span<const NodeKey> keys,
                             std::span<const Index> new_to_old,
                             Index diff_count) {
-    _diff_node_num_vector.resize(to_sizet(diff_count));
-    _bound_node_num_vector.resize(new_to_old.size() - to_sizet(diff_count));
+    _diff_node_keys.resize(to_sizet(diff_count));
+    _bound_node_keys.resize(new_to_old.size() - to_sizet(diff_count));
     for (std::size_t new_index = 0; new_index < new_to_old.size();
          ++new_index) {
-        const NodeNum number = numbers[to_sizet(new_to_old[new_index])];
+        const NodeKey key = keys[to_sizet(new_to_old[new_index])];
         if (std::cmp_less(new_index, diff_count)) {
-            _diff_node_num_vector[new_index] = number;
+            _diff_node_keys[new_index] = key;
         } else {
-            _bound_node_num_vector[new_index - to_sizet(diff_count)] = number;
+            _bound_node_keys[new_index - to_sizet(diff_count)] = key;
         }
     }
 
@@ -1311,9 +1791,19 @@ BulkReport Nodes::set_types(std::span<const NodeNum> node_nums, char type) {
                            report.rejected, node_nums.size(),
                            report.first_rejections.front());
     }
-    const auto moved = std::ranges::count(moving, std::uint8_t{1U});
+    const Index moved = apply_retype(moving, type);
+    if (moved > 0) {
+        SPDLOG_LOGGER_DEBUG(pycanha::get_logger(),
+                            "set_types: {} nodes moved to type '{}'", moved,
+                            type);
+    }
+    return report;
+}
+
+Index Nodes::apply_retype(std::span<const std::uint8_t> moving, char type) {
+    const auto moved = to_idx(std::ranges::count(moving, std::uint8_t{1U}));
     if (moved == 0) {
-        return report;
+        return 0;
     }
 
     // Every coupling container is sized to the current nodes before they
@@ -1322,15 +1812,14 @@ BulkReport Nodes::set_types(std::span<const NodeNum> node_nums, char type) {
          observer = observer->_next_observer) {
         observer->synchronize_structure();
     }
-    const Index old_diff_count = to_idx(_diff_node_num_vector.size());
+    const Index old_diff_count = to_idx(_diff_node_keys.size());
     const Index new_diff_count =
         type == 'D' ? old_diff_count + moved : old_diff_count - moved;
-    std::vector<NodeNum> numbers(_diff_node_num_vector);
-    numbers.insert(numbers.end(), _bound_node_num_vector.begin(),
-                   _bound_node_num_vector.end());
+    std::vector<NodeKey> keys(_diff_node_keys);
+    keys.insert(keys.end(), _bound_node_keys.begin(), _bound_node_keys.end());
     const std::vector<Index> new_to_old =
-        retyped_order(numbers, old_diff_count, moving);
-    reorder_storage(numbers, new_to_old, new_diff_count);
+        retyped_order(keys, old_diff_count, moving);
+    reorder_storage(keys, new_to_old, new_diff_count);
     ++_structure_version;
 
     if (_first_observer != nullptr) {
@@ -1344,9 +1833,7 @@ BulkReport Nodes::set_types(std::span<const NodeNum> node_nums, char type) {
             observer->reorder_nodes(old_to_new, old_diff_count);
         }
     }
-    SPDLOG_LOGGER_DEBUG(pycanha::get_logger(),
-                        "set_types: {} nodes moved to type '{}'", moved, type);
-    return report;
+    return moved;
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,9 +1927,9 @@ void place_load(std::vector<double>& load, const BatchPlacement& placement,
     place_dense(load, placement, column);
 }
 
-// Same for the numbers of the block itself.
-void place_numbers(std::vector<NodeNum>& block, const BatchPlacement& placement,
-                   std::span<const NodeNum> numbers) {
+// Same for the keys of the block itself.
+void place_numbers(std::vector<NodeKey>& block, const BatchPlacement& placement,
+                   std::span<const NodeKey> numbers) {
     if (placement.append) {
         block.reserve(block.size() + to_sizet(placement.count));
         for (Index j = 0; j < placement.count; ++j) {
@@ -1455,7 +1942,7 @@ void place_numbers(std::vector<NodeNum>& block, const BatchPlacement& placement,
         // Growing would copy the block before moving it again: merge it
         // straight into new storage instead, one pass. Before entry j come
         // new_local(j) - j old nodes.
-        std::vector<NodeNum> merged;
+        std::vector<NodeKey> merged;
         merged.reserve(new_size);
         auto old_next = block.begin();
         for (Index j = 0; j < placement.count; ++j) {
@@ -1582,61 +2069,70 @@ namespace {
     return std::nullopt;
 }
 
-// Whether every number of a batch is a valid node number: one pass, or just
-// the two ends when the batch is sorted.
-[[nodiscard]] bool all_valid_numbers(std::span<const NodeNum> numbers,
-                                     bool sorted) {
-    if (numbers.empty()) {
-        return true;
-    }
-    return sorted ? is_valid_node_num(numbers.front()) &&
-                        is_valid_node_num(numbers.back())
-                  : std::ranges::all_of(numbers, is_valid_node_num);
+// Whether a batch key is valid. In a ROOT batch the keys are the numbers
+// themselves and must lie in the node number range; in any other batch an
+// invalid entry was given a key below that range.
+[[nodiscard]] bool valid_key(NodeKey key, bool keys_are_numbers) noexcept {
+    return keys_are_numbers ? is_valid_node_num(key) : key >= MIN_NODE_NUM;
 }
 
-// Why a batch entry is rejected, or nullptr when it is accepted.
-[[nodiscard]] const char* rejection_reason(bool invalid, bool repeated,
-                                           bool exists) noexcept {
-    if (invalid) {
-        return " is outside the node number range (-2^47, 2^47)";
+// Whether every key of a batch is valid: one pass, or just the two ends when
+// the batch is sorted.
+[[nodiscard]] bool all_valid_keys(std::span<const NodeKey> keys, bool sorted,
+                                  bool keys_are_numbers) {
+    const auto valid = [keys_are_numbers](NodeKey key) {
+        return valid_key(key, keys_are_numbers);
+    };
+    if (keys.empty()) {
+        return true;
     }
+    return sorted ? valid(keys.front()) && valid(keys.back())
+                  : std::ranges::all_of(keys, valid);
+}
+
+// Why a valid batch entry is rejected, or nullptr when it is accepted.
+[[nodiscard]] const char* rejection_reason(bool repeated,
+                                           bool exists) noexcept {
     if (repeated) {
         return " appears more than once in the batch";
     }
     return exists ? " already exists" : nullptr;
 }
 
-// Whether a strictly increasing batch of valid numbers is accepted whole: it
-// lies above every number of its block and none of its numbers is in the
-// other block, so its entries need no check one by one.
-[[nodiscard]] bool accepted_whole(std::span<const NodeNum> numbers,
-                                  const std::vector<NodeNum>& block,
-                                  const std::vector<NodeNum>& other_block) {
-    if (numbers.empty()) {
+// Whether a strictly increasing batch of valid keys is accepted whole: it
+// lies above every key of its block and none of its keys is in the other
+// block, so its entries need no check one by one.
+[[nodiscard]] bool accepted_whole(std::span<const NodeKey> keys,
+                                  const std::vector<NodeKey>& block,
+                                  const std::vector<NodeKey>& other_block) {
+    if (keys.empty()) {
         return true;
     }
-    if (!block.empty() && numbers.front() <= block.back()) {
+    if (!block.empty() && keys.front() <= block.back()) {
         return false;
     }
-    const auto other = std::ranges::lower_bound(other_block, numbers.front());
-    return other == other_block.end() || *other > numbers.back();
+    const auto other = std::ranges::lower_bound(other_block, keys.front());
+    return other == other_block.end() || *other > keys.back();
 }
 
-// The batch entries to insert, by increasing number: every copy of a number
-// repeated in the batch and every number already stored is rejected. The
-// batch itself is never copied, only a permutation of it when it is not
-// sorted.
+// The batch entries to insert, by increasing key: every invalid entry, every
+// copy of a key repeated in the batch and every key already stored is
+// rejected. The batch itself is never copied, only a permutation of it when
+// it is not sorted. `describe(position, invalid)` gives the text of a
+// rejection: the whole message for an invalid entry, "node <label>"
+// otherwise.
+template <typename Describe>
 [[nodiscard]] BatchPlacement select_entries(
-    std::span<const NodeNum> numbers, const std::vector<NodeNum>& block,
-    const std::vector<NodeNum>& other_block, BulkReport& report) {
-    const auto count = to_idx(numbers.size());
-    const bool sorted = std::ranges::adjacent_find(
-                            numbers, std::greater_equal<>{}) == numbers.end();
-    // The per-entry range test below only runs when some number is out of
-    // range.
-    const bool all_valid = all_valid_numbers(numbers, sorted);
+    std::span<const NodeKey> keys, bool keys_are_numbers,
+    const std::vector<NodeKey>& block, const std::vector<NodeKey>& other_block,
+    BulkReport& report, const Describe& describe) {
+    const auto count = to_idx(keys.size());
+    const bool sorted =
+        std::ranges::adjacent_find(keys, std::greater_equal<>{}) == keys.end();
+    // The per-entry validity test below only runs when some key is invalid.
+    const bool all_valid = all_valid_keys(keys, sorted, keys_are_numbers);
     BatchPlacement placement;
-    if (sorted && all_valid && accepted_whole(numbers, block, other_block)) {
+    if (sorted && all_valid && accepted_whole(keys, block, other_block)) {
         placement.count = count;
         return placement;
     }
@@ -1644,9 +2140,8 @@ namespace {
     if (!sorted) {
         order.resize(to_sizet(count));
         std::ranges::iota(order, 0U);
-        std::ranges::stable_sort(order, {}, [&numbers](std::uint32_t entry) {
-            return numbers[entry];
-        });
+        std::ranges::stable_sort(
+            order, {}, [&keys](std::uint32_t entry) { return keys[entry]; });
     }
     const auto ordered = [&](Index j) {
         return sorted ? to_sizet(j) : std::size_t{order[to_sizet(j)]};
@@ -1654,28 +2149,32 @@ namespace {
 
     placement.identity = sorted;
     std::size_t cursor = 0;
+    const auto reject = [&](Index j, std::string message) {
+        if (placement.identity) {
+            // Everything before j was accepted: materialise it.
+            placement.identity = false;
+            placement.accepted.resize(to_sizet(j));
+            std::ranges::iota(placement.accepted, 0U);
+        }
+        report.reject(std::move(message));
+    };
     for (Index j = 0; j < count; ++j) {
         const std::size_t position = ordered(j);
-        const NodeNum node_num = numbers[position];
-        const bool invalid = !all_valid && !is_valid_node_num(node_num);
-        const bool repeated =
-            (j > 0 && numbers[ordered(j - 1)] == node_num) ||
-            (j + 1 < count && numbers[ordered(j + 1)] == node_num);
-        while (cursor < block.size() && block[cursor] < node_num) {
+        const NodeKey key = keys[position];
+        if (!all_valid && !valid_key(key, keys_are_numbers)) {
+            reject(j, describe(position, true));
+            continue;
+        }
+        const bool repeated = (j > 0 && keys[ordered(j - 1)] == key) ||
+                              (j + 1 < count && keys[ordered(j + 1)] == key);
+        while (cursor < block.size() && block[cursor] < key) {
             ++cursor;
         }
-        const bool exists =
-            (cursor < block.size() && block[cursor] == node_num) ||
-            std::ranges::binary_search(other_block, node_num);
-        if (const char* reason = rejection_reason(invalid, repeated, exists);
+        const bool exists = (cursor < block.size() && block[cursor] == key) ||
+                            std::ranges::binary_search(other_block, key);
+        if (const char* reason = rejection_reason(repeated, exists);
             reason != nullptr) {
-            if (placement.identity) {
-                // Everything before j was accepted: materialise it.
-                placement.identity = false;
-                placement.accepted.resize(to_sizet(j));
-                std::ranges::iota(placement.accepted, 0U);
-            }
-            report.reject("node " + std::to_string(node_num) + reason);
+            reject(j, describe(position, false) + reason);
             continue;
         }
         if (!placement.identity) {
@@ -1690,8 +2189,8 @@ namespace {
 // First position at or after `from` whose number is not below `number`.
 // The search gallops from `from`, so walking k numbers through a block of n
 // costs O(k log(n / k)) and never reads the block between them.
-[[nodiscard]] Index gallop_lower_bound(const std::vector<NodeNum>& block,
-                                       Index from, NodeNum number) {
+[[nodiscard]] Index gallop_lower_bound(const std::vector<NodeKey>& block,
+                                       Index from, NodeKey number) {
     const auto size = to_idx(block.size());
     Index bound = 1;
     while (from + bound <= size && block[to_sizet(from + bound - 1)] < number) {
@@ -1707,8 +2206,8 @@ namespace {
 // on an append; otherwise each accepted entry finds its place in the block,
 // and the old nodes between two of them move by the entries before them.
 void plan_positions(BatchPlacement& placement,
-                    const std::vector<NodeNum>& block,
-                    std::span<const NodeNum> numbers) {
+                    const std::vector<NodeKey>& block,
+                    std::span<const NodeKey> numbers) {
     placement.old_block_size = to_idx(block.size());
     placement.append =
         block.empty() || numbers[placement.batch_position(0)] > block.back();
@@ -1733,32 +2232,127 @@ void plan_positions(BatchPlacement& placement,
 
 }  // namespace
 
+namespace {
+
+// Rejects a whole batch with one reason.
+BulkReport reject_batch(std::size_t count, const std::string& problem) {
+    BulkReport report;
+    report.rejected = count;
+    report.first_rejections.push_back(problem);
+    SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                       "add_nodes: batch of {} nodes rejected: {}", count,
+                       problem);
+    return report;
+}
+
+// The key given to an invalid batch entry: below every valid key, and
+// different for every entry so that two invalid entries never look repeated.
+[[nodiscard]] NodeKey invalid_key(std::size_t position) noexcept {
+    return std::numeric_limits<NodeKey>::min() + to_idx(position);
+}
+
+constexpr const char* out_of_range =
+    " is outside the node number range (-2^47, 2^47)";
+
+}  // namespace
+
 BulkReport Nodes::add_nodes(const NodeBatch& batch) {
+    return add_keyed_nodes(batch, batch.numbers, /*keys_are_numbers=*/true,
+                           [&batch](std::size_t position) {
+                               return "node " +
+                                      std::to_string(batch.numbers[position]) +
+                                      out_of_range;
+                           });
+}
+
+BulkReport Nodes::add_nodes(const NodeBatch& batch, SubmodelId submodel) {
+    if (submodel == ROOT_SUBMODEL) {
+        return add_nodes(batch);
+    }
+    if (!_submodels.contains(submodel)) {
+        return reject_batch(batch.numbers.size(),
+                            "there is no submodel with id " +
+                                std::to_string(std::to_underlying(submodel)));
+    }
+    std::vector<NodeKey> keys(batch.numbers.size());
+    for (std::size_t position = 0; position < keys.size(); ++position) {
+        const NodeNum node_num = batch.numbers[position];
+        keys[position] = is_valid_node_num(node_num)
+                             ? node_key::make(node_num, submodel)
+                             : invalid_key(position);
+    }
+    const std::string& name = _submodels.name(submodel);
+    return add_keyed_nodes(batch, keys, /*keys_are_numbers=*/false,
+                           [&batch, &name](std::size_t position) {
+                               return "node " + name + ":" +
+                                      std::to_string(batch.numbers[position]) +
+                                      out_of_range;
+                           });
+}
+
+BulkReport Nodes::add_nodes(const NodeBatch& batch,
+                            std::span<const SubmodelId> submodels) {
+    if (submodels.size() != batch.numbers.size()) {
+        return reject_batch(
+            batch.numbers.size(),
+            std::to_string(submodels.size()) + " submodels for " +
+                std::to_string(batch.numbers.size()) + " node numbers");
+    }
+    std::vector<NodeKey> keys(batch.numbers.size());
+    for (std::size_t position = 0; position < keys.size(); ++position) {
+        const NodeNum node_num = batch.numbers[position];
+        const SubmodelId submodel = submodels[position];
+        keys[position] =
+            is_valid_node_num(node_num) && _submodels.contains(submodel)
+                ? node_key::make(node_num, submodel)
+                : invalid_key(position);
+    }
+    return add_keyed_nodes(
+        batch, keys, /*keys_are_numbers=*/false,
+        [&](std::size_t position) -> std::string {
+            const NodeNum node_num = batch.numbers[position];
+            const SubmodelId submodel = submodels[position];
+            if (!_submodels.contains(submodel)) {
+                return "node " + std::to_string(node_num) +
+                       " is in submodel id " +
+                       std::to_string(std::to_underlying(submodel)) +
+                       ", which does not exist";
+            }
+            const std::string prefix = submodel == ROOT_SUBMODEL
+                                           ? std::string{}
+                                           : _submodels.name(submodel) + ":";
+            return "node " + prefix + std::to_string(node_num) + out_of_range;
+        });
+}
+
+BulkReport Nodes::add_keyed_nodes(
+    const NodeBatch& batch, std::span<const NodeKey> keys,
+    bool keys_are_numbers,
+    const std::function<std::string(std::size_t)>& invalid_message) {
     BulkReport report;
     const char type = batch.type;
     if (const auto problem = batch_problem(batch, num_nodes());
         problem.has_value()) {
-        report.rejected = batch.numbers.size();
-        report.first_rejections.push_back(*problem);
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                           "add_nodes: batch of {} nodes rejected: {}",
-                           batch.numbers.size(), *problem);
-        return report;
+        return reject_batch(batch.numbers.size(), *problem);
     }
 
-    auto& block = type == 'D' ? _diff_node_num_vector : _bound_node_num_vector;
+    auto& block = type == 'D' ? _diff_node_keys : _bound_node_keys;
+    const auto describe = [&](std::size_t position, bool invalid) {
+        return invalid ? invalid_message(position)
+                       : "node " + key_label(keys[position]);
+    };
     BatchPlacement placement = select_entries(
-        batch.numbers, block,
-        type == 'D' ? _bound_node_num_vector : _diff_node_num_vector, report);
+        keys, keys_are_numbers, block,
+        type == 'D' ? _bound_node_keys : _diff_node_keys, report, describe);
     report.accepted = to_sizet(placement.count);
 
     if (placement.count > 0) {
-        plan_positions(placement, block, batch.numbers);
+        plan_positions(placement, block, keys);
         placement.block_start =
-            type == 'D' ? 0 : to_idx(_diff_node_num_vector.size());
+            type == 'D' ? 0 : to_idx(_diff_node_keys.size());
         placement.num_nodes_before = to_idx(T_vector.size());
         const bool map_was_valid = is_mapped();
-        place_numbers(block, placement, batch.numbers);
+        place_numbers(block, placement, keys);
         place_dense(T_vector, placement, batch.temperature);
         place_dense(C_vector, placement, batch.capacity);
         place_load(qs_vector, placement, batch.qs);
@@ -1781,7 +2375,7 @@ BulkReport Nodes::add_nodes(const NodeBatch& batch) {
         if (placement.append) {
             update_map_after_append(
                 type,
-                std::span<const NodeNum>(block).last(to_sizet(placement.count)),
+                std::span<const NodeKey>(block).last(to_sizet(placement.count)),
                 map_was_valid);
         } else {
             ++_structure_version;

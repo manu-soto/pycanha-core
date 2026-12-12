@@ -41,6 +41,7 @@
 #include <string>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 
@@ -114,6 +115,12 @@ class Node {
      */
     NodeNum _node_num;
 
+    /**
+     * The submodel of an associated node; ROOT for a node that is not
+     * associated (it gets one when it is added to a submodel).
+     */
+    SubmodelId _submodel{ROOT_SUBMODEL};
+
     // Public methods
   public:
     //-----------------------------------------
@@ -134,7 +141,8 @@ class Node {
      * Similar to the previous one, but given directly the weak pointer to the
      * Nodes instance.
      */
-    Node(NodeNum node_num, const std::weak_ptr<Nodes>& parent_pointer);
+    Node(NodeNum node_num, const std::weak_ptr<Nodes>& parent_pointer,
+         SubmodelId submodel = ROOT_SUBMODEL);
 
     // Move constructor
     Node(Node&& other_node) noexcept;
@@ -157,6 +165,8 @@ class Node {
 
     // TODO: Inconsistent nomenclature
     [[nodiscard]] NodeNum get_node_num() const;  ///< User node number getter.
+    /// The submodel of an associated node; ROOT for a local one.
+    [[nodiscard]] SubmodelId get_submodel() const noexcept;
     std::optional<Index> get_int_node_num();  ///< Internal node number getter.
     /**
      * Two valid types:
@@ -251,9 +261,11 @@ class Node {
 
     // Private methods
   private:
-    double resolve_get_double(double (Nodes::*nodes_getter)(NodeNum),
+    double resolve_get_double(double (Nodes::*nodes_getter)(NodeNum,
+                                                            SubmodelId),
                               double LocalStorage::* local_member);
-    void resolve_set_double(bool (Nodes::*nodes_setter)(NodeNum, double),
+    void resolve_set_double(bool (Nodes::*nodes_setter)(NodeNum, SubmodelId,
+                                                        double),
                             double LocalStorage::* local_member, double value);
 
     /**

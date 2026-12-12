@@ -43,21 +43,10 @@ constexpr std::array<DataModelAttribute, 13> dense_attributes = {
     DataModelAttribute::FZ,
 };
 
+// The output columns are labelled with node keys: the node numbers for a
+// model without submodels, and still one distinct label per node with them.
 std::vector<Index> build_node_numbers(const Nodes& nodes) {
-    std::vector<Index> node_numbers;
-    node_numbers.reserve(to_sizet(nodes.get_num_nodes()));
-
-    for (Index index = 0; index < nodes.get_num_nodes(); ++index) {
-        const auto node_num = nodes.get_node_num_from_idx(index);
-        if (!node_num.has_value()) {
-            throw std::runtime_error(
-                "Could not resolve node number for solver output mapping");
-        }
-
-        node_numbers.push_back(to_idx(*node_num));
-    }
-
-    return node_numbers;
+    return nodes.node_keys();
 }
 
 void set_dense_output(DataModel& model, DataModelAttribute attribute,

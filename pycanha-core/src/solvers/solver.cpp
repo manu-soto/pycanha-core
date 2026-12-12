@@ -499,12 +499,13 @@ void Solver::record_nonconverged(int step, double time, int iterations) {
     Index max_index = 0;
     const double change =
         dTd.size() > 0 ? dTd.cwiseAbs().maxCoeff(&max_index) : 0.0;
-    const auto node = tmm.nodes().get_node_num_from_idx(max_index);
+    const auto node = tmm.nodes().get_node_num_sm_from_idx(max_index);
+    const std::string label = tmm.nodes().node_label_from_idx(max_index);
     const NonConvergedStep entry{.step = step,
                                  .time = time,
                                  .iterations = iterations,
                                  .max_dT = change,
-                                 .node = node.has_value() ? *node : -1};
+                                 .node = node.has_value() ? node->first : -1};
     ++_report.nonconverged_steps;
     if (_report.nonconverged.size() < SolverReport::max_listed_steps) {
         _report.nonconverged.push_back(entry);
@@ -516,13 +517,13 @@ void Solver::record_nonconverged(int step, double time, int iterations) {
         warn(
             std::format("did not converge after {} iterations: max. dT = "
                         "{:.3g} K at node {}",
-                        iterations, entry.max_dT, entry.node));
+                        iterations, entry.max_dT, label));
     } else {
         warn(
             std::format("time step {} (t = {} s) did not converge after {} "
                         "iterations: max. dT = {:.3g} K at node {}. Later "
                         "non-converged steps are only counted; see report()",
-                        step, time, iterations, entry.max_dT, entry.node));
+                        step, time, iterations, entry.max_dT, label));
     }
 }
 

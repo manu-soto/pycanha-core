@@ -164,9 +164,7 @@ TEST_CASE("node numbers: batches merged at random positions",
         for (int batch_index = 0; batch_index < 4; ++batch_index) {
             std::vector<NodeNum> numbers(
                 static_cast<std::size_t>(size(generator)));
-            for (auto& entry : numbers) {
-                entry = number(generator);
-            }
+            std::ranges::generate(numbers, [&] { return number(generator); });
             if (batch_index % 2 == 0) {
                 std::ranges::sort(numbers);
             }
