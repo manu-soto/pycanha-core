@@ -40,7 +40,7 @@ struct ParsedExpression {
 // A node of an entity in a formula shape: one of the formula's own node
 // numbers (`slot` true, `value` is the slot), or a node fixed by the shape.
 struct NodeRef {
-    std::int32_t value{0};
+    NodeNum value{0};
     bool slot{false};
 
     [[nodiscard]] bool operator==(const NodeRef&) const = default;

@@ -37,8 +37,8 @@ class RadiativeCouplings {
                              std::span<const NodeNum> node_nums_2,
                              std::span<const double> values,
                              CouplingMerge merge = CouplingMerge::OVERWRITE);
-    BulkReport add_couplings(std::span<const std::int64_t> node_nums_1,
-                             std::span<const std::int64_t> node_nums_2,
+    BulkReport add_couplings(std::span<const std::int32_t> node_nums_1,
+                             std::span<const std::int32_t> node_nums_2,
                              std::span<const double> values,
                              CouplingMerge merge = CouplingMerge::OVERWRITE);
     /// Bulk insertion by internal index, see Couplings::append_couplings.

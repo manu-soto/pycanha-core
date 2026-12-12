@@ -98,10 +98,9 @@ class Couplings {
                              std::span<const NodeNum> node_nums_2,
                              std::span<const double> values,
                              CouplingMerge merge = CouplingMerge::OVERWRITE);
-    /// The same, reading 64-bit node numbers in place. A number outside the
-    /// NodeNum range is rejected, never wrapped.
-    BulkReport add_couplings(std::span<const std::int64_t> node_nums_1,
-                             std::span<const std::int64_t> node_nums_2,
+    /// The same, reading 32-bit node numbers in place.
+    BulkReport add_couplings(std::span<const std::int32_t> node_nums_1,
+                             std::span<const std::int32_t> node_nums_2,
                              std::span<const double> values,
                              CouplingMerge merge = CouplingMerge::OVERWRITE);
 

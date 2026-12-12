@@ -41,8 +41,8 @@ BulkReport RadiativeCouplings::add_couplings(
 }
 
 BulkReport RadiativeCouplings::add_couplings(
-    std::span<const std::int64_t> node_nums_1,
-    std::span<const std::int64_t> node_nums_2, std::span<const double> values,
+    std::span<const std::int32_t> node_nums_1,
+    std::span<const std::int32_t> node_nums_2, std::span<const double> values,
     CouplingMerge merge) {
     return _couplings.add_couplings(node_nums_1, node_nums_2, values, merge);
 }

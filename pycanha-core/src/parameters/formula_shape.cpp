@@ -406,7 +406,7 @@ class Templatizer : public ShapeWriter {
         if (found == _values.nodes.end()) {
             _values.nodes.push_back(node);
         }
-        return {.value = static_cast<std::int32_t>(slot), .slot = true};
+        return {.value = static_cast<NodeNum>(slot), .slot = true};
     }
 
     [[nodiscard]] std::size_t number(std::size_t position) {
@@ -549,7 +549,7 @@ class NamedParser : public ShapeWriter {
         if (found == _node_slots.end()) {
             _node_slots.emplace_back(name);
         }
-        return {.value = static_cast<std::int32_t>(slot), .slot = true};
+        return {.value = static_cast<NodeNum>(slot), .slot = true};
     }
 
     // A node written as {name} or as a node number.

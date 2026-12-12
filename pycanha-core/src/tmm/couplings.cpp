@@ -13,7 +13,6 @@
 #include <span>
 #include <string>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -30,11 +29,10 @@ namespace pycanha {
 namespace {
 
 [[nodiscard]] std::optional<NodeNum> to_int_node_number(Index node_num) {
-    if (node_num > static_cast<Index>(std::numeric_limits<NodeNum>::max()) ||
-        node_num < static_cast<Index>(std::numeric_limits<NodeNum>::min())) {
+    if (!is_valid_node_num(static_cast<NodeNum>(node_num))) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                           "Couplings: Node number {} exceeds supported "
-                           "NodeNum range.",
+                           "Couplings: Node number {} is outside the node "
+                           "number range (-2^47, 2^47).",
                            node_num);
         return std::nullopt;
     }
@@ -392,14 +390,8 @@ BulkReport Couplings::add_couplings_impl(
 
     synchronize_structure();
     _nodes->ensure_node_map();
+    // A number outside the node number range is simply not found.
     const auto index_of = [this](NodeNumber node_num) -> std::optional<Index> {
-        if constexpr (!std::is_same_v<NodeNumber, NodeNum>) {
-            if (std::cmp_less(node_num, std::numeric_limits<NodeNum>::min()) ||
-                std::cmp_greater(node_num,
-                                 std::numeric_limits<NodeNum>::max())) {
-                return std::nullopt;
-            }
-        }
         return _nodes->lookup_node_index(static_cast<NodeNum>(node_num));
     };
     // Entry `entry` in its block, or block -1 when it cannot be stored; the
@@ -464,8 +456,8 @@ BulkReport Couplings::add_couplings(std::span<const NodeNum> node_nums_1,
     return add_couplings_impl(node_nums_1, node_nums_2, values, merge);
 }
 
-BulkReport Couplings::add_couplings(std::span<const std::int64_t> node_nums_1,
-                                    std::span<const std::int64_t> node_nums_2,
+BulkReport Couplings::add_couplings(std::span<const std::int32_t> node_nums_1,
+                                    std::span<const std::int32_t> node_nums_2,
                                     std::span<const double> values,
                                     CouplingMerge merge) {
     return add_couplings_impl(node_nums_1, node_nums_2, values, merge);
@@ -566,28 +558,28 @@ Couplings::CouplingArrays Couplings::to_arrays() {
     if (_nodes == nullptr) {
         return arrays;
     }
-    const std::vector<NodeNum> numbers = _nodes->node_numbers();
-    const Index num_diff = _matrices.sparse_dd.rows();
+    // Rows and columns are read straight from the two number blocks of the
+    // nodes, without a concatenated copy of them.
+    const std::span<const NodeNum> diff(_nodes->_diff_node_num_vector);
+    const std::span<const NodeNum> bound(_nodes->_bound_node_num_vector);
     const auto total = to_sizet(_matrices.get_num_total_couplings());
     arrays.node_1.reserve(total);
     arrays.node_2.reserve(total);
     arrays.values.reserve(total);
     const std::array<
-        std::pair<const Eigen::SparseMatrix<double, Eigen::RowMajor>*,
-                  std::pair<Index, Index>>,
+        std::tuple<const Eigen::SparseMatrix<double, Eigen::RowMajor>*,
+                   std::span<const NodeNum>, std::span<const NodeNum>>,
         3>
-        blocks{{{&_matrices.sparse_dd, {0, 0}},
-                {&_matrices.sparse_db, {0, num_diff}},
-                {&_matrices.sparse_bb, {num_diff, num_diff}}}};
-    for (const auto& [matrix, offsets] : blocks) {
+        blocks{{{&_matrices.sparse_dd, diff, diff},
+                {&_matrices.sparse_db, diff, bound},
+                {&_matrices.sparse_bb, bound, bound}}};
+    for (const auto& [matrix, rows, cols] : blocks) {
         for (Index row = 0; row < matrix->outerSize(); ++row) {
             for (Eigen::SparseMatrix<double, Eigen::RowMajor>::InnerIterator it(
                      *matrix, row);
                  it; ++it) {
-                arrays.node_1.push_back(
-                    numbers[to_sizet(it.row() + offsets.first)]);
-                arrays.node_2.push_back(
-                    numbers[to_sizet(it.col() + offsets.second)]);
+                arrays.node_1.push_back(rows[to_sizet(it.row())]);
+                arrays.node_2.push_back(cols[to_sizet(it.col())]);
                 arrays.values.push_back(it.value());
             }
         }

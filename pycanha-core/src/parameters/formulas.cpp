@@ -232,10 +232,11 @@ struct Formulas::PreparedTemplate {
 
 std::size_t Formulas::TargetKey::Hash::operator()(
     const TargetKey& key) const noexcept {
+    // Both node numbers are 64-bit: the first is spread by a multiplication
+    // before the second is mixed in, so no bits of either are dropped.
     std::uint64_t value =
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(key.node_1))
-         << 32U) |
-        static_cast<std::uint32_t>(key.node_2);
+        (static_cast<std::uint64_t>(key.node_1) * 0xC2B2AE3D27D4EB4FULL) ^
+        static_cast<std::uint64_t>(key.node_2);
     value ^= (static_cast<std::uint64_t>(std::to_underlying(key.type)) + 1U) *
              0x9E3779B97F4A7C15ULL;
     // A 64-bit finalizer, so nearby node numbers spread over the buckets.

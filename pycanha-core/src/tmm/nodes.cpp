@@ -411,6 +411,21 @@ void Nodes::add_node(Node& node) {
 
     Index insert_idx = 0;
 
+    if (!is_valid_node_num(node_num)) {
+        SPDLOG_LOGGER_ERROR(pycanha::get_logger(),
+                            "Node {} not inserted: node numbers must lie "
+                            "strictly between -2^47 and 2^47.",
+                            node_num);
+        return;
+    }
+    if (num_nodes() >= MAX_NUM_NODES) {
+        SPDLOG_LOGGER_ERROR(pycanha::get_logger(),
+                            "Node {} not inserted: the model already holds "
+                            "the maximum of {} nodes.",
+                            node_num, MAX_NUM_NODES);
+        return;
+    }
+
     // Searched in the sorted number vectors rather than in the map, so an
     // insertion never forces a rebuild of the map.
     if (has_node_number(node_num)) {
@@ -452,159 +467,159 @@ Index Nodes::get_num_bound_nodes() const {
     return to_idx(_bound_node_num_vector.size());
 }
 
-double Nodes::get_T(int node_num) {
+double Nodes::get_T(NodeNum node_num) {
     return resolve_get_dense_attr(node_num, T_vector);
 }
 
-double Nodes::get_C(int node_num) {
+double Nodes::get_C(NodeNum node_num) {
     return resolve_get_dense_attr(node_num, C_vector);
 }
 
-bool Nodes::set_T(int node_num, double T) {
+bool Nodes::set_T(NodeNum node_num, double T) {
     return resolve_set_dense_attr(node_num, T_vector, T);
 }
 
-bool Nodes::set_C(int node_num, double C) {
+bool Nodes::set_C(NodeNum node_num, double C) {
     return resolve_set_dense_attr(node_num, C_vector, C);
 }
 
-double* Nodes::get_T_value_ref(int node_num) {
+double* Nodes::get_T_value_ref(NodeNum node_num) {
     return resolve_get_dense_attr_ref(node_num, T_vector);
 }
 
-double* Nodes::get_C_value_ref(int node_num) {
+double* Nodes::get_C_value_ref(NodeNum node_num) {
     return resolve_get_dense_attr_ref(node_num, C_vector);
 }
 
-double Nodes::get_qs(int node_num) {
+double Nodes::get_qs(NodeNum node_num) {
     return resolve_get_load_attr(node_num, qs_vector);
 }
 
-double Nodes::get_qa(int node_num) {
+double Nodes::get_qa(NodeNum node_num) {
     return resolve_get_load_attr(node_num, qa_vector);
 }
 
-double Nodes::get_qe(int node_num) {
+double Nodes::get_qe(NodeNum node_num) {
     return resolve_get_load_attr(node_num, qe_vector);
 }
 
-double Nodes::get_qi(int node_num) {
+double Nodes::get_qi(NodeNum node_num) {
     return resolve_get_load_attr(node_num, qi_vector);
 }
 
-double Nodes::get_qr(int node_num) {
+double Nodes::get_qr(NodeNum node_num) {
     return resolve_get_load_attr(node_num, qr_vector);
 }
 
-double Nodes::get_a(int node_num) {
+double Nodes::get_a(NodeNum node_num) {
     return resolve_get_sparse_attr(node_num, a_vector);
 }
 
-double Nodes::get_fx(int node_num) {
+double Nodes::get_fx(NodeNum node_num) {
     return resolve_get_sparse_attr(node_num, fx_vector);
 }
 
-double Nodes::get_fy(int node_num) {
+double Nodes::get_fy(NodeNum node_num) {
     return resolve_get_sparse_attr(node_num, fy_vector);
 }
 
-double Nodes::get_fz(int node_num) {
+double Nodes::get_fz(NodeNum node_num) {
     return resolve_get_sparse_attr(node_num, fz_vector);
 }
 
-double Nodes::get_eps(int node_num) {
+double Nodes::get_eps(NodeNum node_num) {
     return resolve_get_sparse_attr(node_num, eps_vector);
 }
 
-double Nodes::get_aph(int node_num) {
+double Nodes::get_aph(NodeNum node_num) {
     return resolve_get_sparse_attr(node_num, aph_vector);
 }
 
-bool Nodes::set_qs(int node_num, double value) {
+bool Nodes::set_qs(NodeNum node_num, double value) {
     return resolve_set_load_attr(node_num, qs_vector, value);
 }
 
-bool Nodes::set_qa(int node_num, double value) {
+bool Nodes::set_qa(NodeNum node_num, double value) {
     return resolve_set_load_attr(node_num, qa_vector, value);
 }
 
-bool Nodes::set_qe(int node_num, double value) {
+bool Nodes::set_qe(NodeNum node_num, double value) {
     return resolve_set_load_attr(node_num, qe_vector, value);
 }
 
-bool Nodes::set_qi(int node_num, double value) {
+bool Nodes::set_qi(NodeNum node_num, double value) {
     return resolve_set_load_attr(node_num, qi_vector, value);
 }
 
-bool Nodes::set_qr(int node_num, double value) {
+bool Nodes::set_qr(NodeNum node_num, double value) {
     return resolve_set_load_attr(node_num, qr_vector, value);
 }
 
-bool Nodes::set_a(int node_num, double value) {
+bool Nodes::set_a(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(node_num, a_vector, value);
 }
 
-bool Nodes::set_fx(int node_num, double value) {
+bool Nodes::set_fx(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(node_num, fx_vector, value);
 }
 
-bool Nodes::set_fy(int node_num, double value) {
+bool Nodes::set_fy(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(node_num, fy_vector, value);
 }
 
-bool Nodes::set_fz(int node_num, double value) {
+bool Nodes::set_fz(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(node_num, fz_vector, value);
 }
 
-bool Nodes::set_eps(int node_num, double value) {
+bool Nodes::set_eps(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(node_num, eps_vector, value);
 }
 
-bool Nodes::set_aph(int node_num, double value) {
+bool Nodes::set_aph(NodeNum node_num, double value) {
     return resolve_set_sparse_attr(node_num, aph_vector, value);
 }
 
-double* Nodes::get_qs_value_ref(int node_num) {
+double* Nodes::get_qs_value_ref(NodeNum node_num) {
     return resolve_get_load_attr_ref(node_num, qs_vector);
 }
 
-double* Nodes::get_qa_value_ref(int node_num) {
+double* Nodes::get_qa_value_ref(NodeNum node_num) {
     return resolve_get_load_attr_ref(node_num, qa_vector);
 }
 
-double* Nodes::get_qe_value_ref(int node_num) {
+double* Nodes::get_qe_value_ref(NodeNum node_num) {
     return resolve_get_load_attr_ref(node_num, qe_vector);
 }
 
-double* Nodes::get_qi_value_ref(int node_num) {
+double* Nodes::get_qi_value_ref(NodeNum node_num) {
     return resolve_get_load_attr_ref(node_num, qi_vector);
 }
 
-double* Nodes::get_qr_value_ref(int node_num) {
+double* Nodes::get_qr_value_ref(NodeNum node_num) {
     return resolve_get_load_attr_ref(node_num, qr_vector);
 }
 
-double* Nodes::get_a_value_ref(int node_num) {
+double* Nodes::get_a_value_ref(NodeNum node_num) {
     return resolve_get_sparse_attr_ref(node_num, a_vector);
 }
 
-double* Nodes::get_fx_value_ref(int node_num) {
+double* Nodes::get_fx_value_ref(NodeNum node_num) {
     return resolve_get_sparse_attr_ref(node_num, fx_vector);
 }
 
-double* Nodes::get_fy_value_ref(int node_num) {
+double* Nodes::get_fy_value_ref(NodeNum node_num) {
     return resolve_get_sparse_attr_ref(node_num, fy_vector);
 }
 
-double* Nodes::get_fz_value_ref(int node_num) {
+double* Nodes::get_fz_value_ref(NodeNum node_num) {
     return resolve_get_sparse_attr_ref(node_num, fz_vector);
 }
 
-double* Nodes::get_eps_value_ref(int node_num) {
+double* Nodes::get_eps_value_ref(NodeNum node_num) {
     return resolve_get_sparse_attr_ref(node_num, eps_vector);
 }
 
-double* Nodes::get_aph_value_ref(int node_num) {
+double* Nodes::get_aph_value_ref(NodeNum node_num) {
     return resolve_get_sparse_attr_ref(node_num, aph_vector);
 }
 
@@ -905,7 +920,7 @@ void Nodes::delete_displace(Eigen::SparseVector<double>& sparse, Index index) {
     sparse.conservativeResize(sparse.size() - 1);
 }
 
-std::string Nodes::get_literal_C(int node_num) const {
+std::string Nodes::get_literal_C(NodeNum node_num) const {
     return resolve_get_literal_attr(node_num, literals_C);
 }
 
@@ -1435,7 +1450,25 @@ void place_numbers(std::vector<NodeNum>& block, const BatchPlacement& placement,
         }
         return;
     }
-    block.resize(to_sizet(placement.old_block_size + placement.count));
+    const auto new_size = to_sizet(placement.old_block_size + placement.count);
+    if (new_size > block.capacity()) {
+        // Growing would copy the block before moving it again: merge it
+        // straight into new storage instead, one pass. Before entry j come
+        // new_local(j) - j old nodes.
+        std::vector<NodeNum> merged;
+        merged.reserve(new_size);
+        auto old_next = block.begin();
+        for (Index j = 0; j < placement.count; ++j) {
+            const auto old_end = block.begin() + (placement.new_local(j) - j);
+            merged.insert(merged.end(), old_next, old_end);
+            old_next = old_end;
+            merged.push_back(numbers[placement.batch_position(j)]);
+        }
+        merged.insert(merged.end(), old_next, block.end());
+        block.swap(merged);
+        return;
+    }
+    block.resize(new_size);
     for (Index old_local = placement.old_block_size - 1; old_local >= 0;
          --old_local) {
         block[to_sizet(placement.old_local_to_new(old_local))] =
@@ -1521,9 +1554,14 @@ void place_sparse(Eigen::SparseVector<double>& storage,
 namespace {
 
 // Why a batch cannot be taken at all, if it cannot.
-[[nodiscard]] std::optional<std::string> batch_problem(const NodeBatch& batch) {
+[[nodiscard]] std::optional<std::string> batch_problem(const NodeBatch& batch,
+                                                       Index num_nodes) {
     if (batch.type != 'D' && batch.type != 'B') {
         return std::string("wrong node type '") + batch.type + "'";
+    }
+    if (to_idx(batch.numbers.size()) > MAX_NUM_NODES - num_nodes) {
+        return "the model would exceed the maximum of " +
+               std::to_string(MAX_NUM_NODES) + " nodes";
     }
     const std::array<std::span<const double>, 13> columns{
         batch.temperature, batch.capacity, batch.qs, batch.qa, batch.qe,
@@ -1544,6 +1582,46 @@ namespace {
     return std::nullopt;
 }
 
+// Whether every number of a batch is a valid node number: one pass, or just
+// the two ends when the batch is sorted.
+[[nodiscard]] bool all_valid_numbers(std::span<const NodeNum> numbers,
+                                     bool sorted) {
+    if (numbers.empty()) {
+        return true;
+    }
+    return sorted ? is_valid_node_num(numbers.front()) &&
+                        is_valid_node_num(numbers.back())
+                  : std::ranges::all_of(numbers, is_valid_node_num);
+}
+
+// Why a batch entry is rejected, or nullptr when it is accepted.
+[[nodiscard]] const char* rejection_reason(bool invalid, bool repeated,
+                                           bool exists) noexcept {
+    if (invalid) {
+        return " is outside the node number range (-2^47, 2^47)";
+    }
+    if (repeated) {
+        return " appears more than once in the batch";
+    }
+    return exists ? " already exists" : nullptr;
+}
+
+// Whether a strictly increasing batch of valid numbers is accepted whole: it
+// lies above every number of its block and none of its numbers is in the
+// other block, so its entries need no check one by one.
+[[nodiscard]] bool accepted_whole(std::span<const NodeNum> numbers,
+                                  const std::vector<NodeNum>& block,
+                                  const std::vector<NodeNum>& other_block) {
+    if (numbers.empty()) {
+        return true;
+    }
+    if (!block.empty() && numbers.front() <= block.back()) {
+        return false;
+    }
+    const auto other = std::ranges::lower_bound(other_block, numbers.front());
+    return other == other_block.end() || *other > numbers.back();
+}
+
 // The batch entries to insert, by increasing number: every copy of a number
 // repeated in the batch and every number already stored is rejected. The
 // batch itself is never copied, only a permutation of it when it is not
@@ -1554,6 +1632,14 @@ namespace {
     const auto count = to_idx(numbers.size());
     const bool sorted = std::ranges::adjacent_find(
                             numbers, std::greater_equal<>{}) == numbers.end();
+    // The per-entry range test below only runs when some number is out of
+    // range.
+    const bool all_valid = all_valid_numbers(numbers, sorted);
+    BatchPlacement placement;
+    if (sorted && all_valid && accepted_whole(numbers, block, other_block)) {
+        placement.count = count;
+        return placement;
+    }
     std::vector<std::uint32_t> order;
     if (!sorted) {
         order.resize(to_sizet(count));
@@ -1566,12 +1652,12 @@ namespace {
         return sorted ? to_sizet(j) : std::size_t{order[to_sizet(j)]};
     };
 
-    BatchPlacement placement;
     placement.identity = sorted;
     std::size_t cursor = 0;
     for (Index j = 0; j < count; ++j) {
         const std::size_t position = ordered(j);
         const NodeNum node_num = numbers[position];
+        const bool invalid = !all_valid && !is_valid_node_num(node_num);
         const bool repeated =
             (j > 0 && numbers[ordered(j - 1)] == node_num) ||
             (j + 1 < count && numbers[ordered(j + 1)] == node_num);
@@ -1581,16 +1667,15 @@ namespace {
         const bool exists =
             (cursor < block.size() && block[cursor] == node_num) ||
             std::ranges::binary_search(other_block, node_num);
-        if (repeated || exists) {
+        if (const char* reason = rejection_reason(invalid, repeated, exists);
+            reason != nullptr) {
             if (placement.identity) {
                 // Everything before j was accepted: materialise it.
                 placement.identity = false;
                 placement.accepted.resize(to_sizet(j));
                 std::ranges::iota(placement.accepted, 0U);
             }
-            report.reject("node " + std::to_string(node_num) +
-                          (repeated ? " appears more than once in the batch"
-                                    : " already exists"));
+            report.reject("node " + std::to_string(node_num) + reason);
             continue;
         }
         if (!placement.identity) {
@@ -1602,8 +1687,25 @@ namespace {
     return placement;
 }
 
+// First position at or after `from` whose number is not below `number`.
+// The search gallops from `from`, so walking k numbers through a block of n
+// costs O(k log(n / k)) and never reads the block between them.
+[[nodiscard]] Index gallop_lower_bound(const std::vector<NodeNum>& block,
+                                       Index from, NodeNum number) {
+    const auto size = to_idx(block.size());
+    Index bound = 1;
+    while (from + bound <= size && block[to_sizet(from + bound - 1)] < number) {
+        bound *= 2;
+    }
+    const auto first = block.begin() + from + (bound / 2);
+    const auto last = block.begin() + std::min(from + bound, size);
+    return to_idx(std::distance(block.begin(),
+                                std::ranges::lower_bound(first, last, number)));
+}
+
 // Where every node of the block and every accepted entry lands: nothing moves
-// on an append; otherwise one merge walk of the two sorted sequences.
+// on an append; otherwise each accepted entry finds its place in the block,
+// and the old nodes between two of them move by the entries before them.
 void plan_positions(BatchPlacement& placement,
                     const std::vector<NodeNum>& block,
                     std::span<const NodeNum> numbers) {
@@ -1616,20 +1718,16 @@ void plan_positions(BatchPlacement& placement,
     placement.old_to_new.resize(to_sizet(placement.old_block_size));
     placement.new_local_positions.resize(to_sizet(placement.count));
     Index old_local = 0;
-    Index j = 0;
-    for (Index merged = 0; merged < placement.old_block_size + placement.count;
-         ++merged) {
-        const bool take_old =
-            j == placement.count ||
-            (old_local < placement.old_block_size &&
-             block[to_sizet(old_local)] < numbers[placement.batch_position(j)]);
-        if (take_old) {
-            placement.old_to_new[to_sizet(old_local)] = merged;
-            ++old_local;
-        } else {
-            placement.new_local_positions[to_sizet(j)] = merged;
-            ++j;
+    for (Index j = 0; j < placement.count; ++j) {
+        const Index position = gallop_lower_bound(
+            block, old_local, numbers[placement.batch_position(j)]);
+        for (; old_local < position; ++old_local) {
+            placement.old_to_new[to_sizet(old_local)] = old_local + j;
         }
+        placement.new_local_positions[to_sizet(j)] = position + j;
+    }
+    for (; old_local < placement.old_block_size; ++old_local) {
+        placement.old_to_new[to_sizet(old_local)] = old_local + placement.count;
     }
 }
 
@@ -1638,7 +1736,8 @@ void plan_positions(BatchPlacement& placement,
 BulkReport Nodes::add_nodes(const NodeBatch& batch) {
     BulkReport report;
     const char type = batch.type;
-    if (const auto problem = batch_problem(batch); problem.has_value()) {
+    if (const auto problem = batch_problem(batch, num_nodes());
+        problem.has_value()) {
         report.rejected = batch.numbers.size();
         report.first_rejections.push_back(*problem);
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),

@@ -23,10 +23,10 @@ namespace pycanha {
 namespace {
 
 [[nodiscard]] NodeNum to_node_num(Index node_num) {
-    if (node_num > static_cast<Index>(std::numeric_limits<NodeNum>::max()) ||
-        node_num < static_cast<Index>(std::numeric_limits<NodeNum>::min())) {
+    if (!is_valid_node_num(static_cast<NodeNum>(node_num))) {
         throw std::out_of_range(
-            "ThermalNetwork node number exceeds NodeNum range");
+            "ThermalNetwork node number is outside the node number range "
+            "(-2^47, 2^47)");
     }
     return static_cast<NodeNum>(node_num);
 }
@@ -83,7 +83,7 @@ void ThermalNetwork::add_node(Node& node) {
     }
 
     const char type = node.get_type();
-    const int user_node_num = node.get_node_num();
+    const NodeNum user_node_num = node.get_node_num();
 
     // Checked on the sorted number vectors, so adding a node never forces a
     // rebuild of the node number map.
