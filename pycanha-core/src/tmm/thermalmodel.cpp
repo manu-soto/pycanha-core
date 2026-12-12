@@ -1,18 +1,21 @@
 #include "pycanha-core/tmm/thermalmodel.hpp"
 
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "pycanha-core/conduction/builder.hpp"
 #include "pycanha-core/conduction/options.hpp"
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/callback_registry.hpp"
 #include "pycanha-core/solvers/solver_registry.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 
 namespace pycanha {
@@ -109,6 +112,17 @@ const CallbackRegistry& ThermalModel::callbacks() const noexcept {
 conduction::TmmBuildReport ThermalModel::build_tmm_from_gmm(
     const conduction::TmmBuildOptions& options) {
     return conduction::build_tmm_from_gmm(*this, options);
+}
+
+FlattenMapping ThermalModel::flatten() { return _tmm->flatten(); }
+
+FlattenMapping ThermalModel::flatten(std::span<const SubmodelId> submodels,
+                                     std::span<const NodeNum> offsets) {
+    return _tmm->flatten(submodels, offsets);
+}
+
+void ThermalModel::unflatten(const FlattenMapping& mapping) {
+    _tmm->unflatten(mapping);
 }
 
 }  // namespace pycanha

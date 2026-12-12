@@ -78,6 +78,7 @@ class Nodes {
     friend class Node;
     friend class Couplings;
     friend class ThermalNetwork;
+    friend class ThermalMathematicalModel;
 
   public:
     int estimated_number_of_nodes{100};  // TODO: Is this useful? Delete?
@@ -732,6 +733,15 @@ class Nodes {
     // Moves the marked nodes to the other block: the nodes and the coupling
     // matrices are reordered once. Returns how many moved.
     Index apply_retype(std::span<const std::uint8_t> moving, char type);
+    // Puts the nodes in the order new_to_old gives (see reorder_storage),
+    // the coupling matrices with them; `keys` is the key each node has
+    // after the move, in the old internal order.
+    void move_nodes(std::span<const NodeKey> keys,
+                    std::span<const Index> new_to_old, Index diff_count);
+    // Gives every node a new key, in internal order (diffusive, then
+    // boundary). The keys must be unique. Nodes and couplings move only
+    // when a block is no longer sorted.
+    void assign_keys(std::span<const NodeKey> keys);
     // Puts every node and attribute in the order new_to_old gives (the old
     // internal index of each new one), the first diff_count diffusive;
     // `keys` is the old internal order of the node keys.

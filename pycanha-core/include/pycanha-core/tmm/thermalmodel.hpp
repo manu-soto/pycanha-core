@@ -1,10 +1,13 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <string>
 
 #include "pycanha-core/conduction/options.hpp"
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha::solvers {
 class SolverRegistry;
@@ -61,6 +64,13 @@ class ThermalModel {
     /// pycanha::conduction::build_tmm_from_gmm.
     [[nodiscard]] conduction::TmmBuildReport build_tmm_from_gmm(
         const conduction::TmmBuildOptions& options = {});
+
+    /// Moves every submodel node to ROOT and back, see
+    /// ThermalMathematicalModel::flatten and unflatten.
+    FlattenMapping flatten();
+    FlattenMapping flatten(std::span<const SubmodelId> submodels,
+                           std::span<const NodeNum> offsets);
+    void unflatten(const FlattenMapping& mapping);
 
   private:
     std::string _name;

@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -175,5 +176,47 @@ class SubmodelRegistry {
     std::vector<std::string> _names;
     std::unordered_map<std::string, SubmodelId> _ids_by_name;
 };
+
+/**
+ * @brief What flattening a model did: for every node it moved to ROOT, the
+ * number it got there and the key it had before, sorted by number.
+ *
+ * ThermalMathematicalModel::unflatten takes it to move those nodes back.
+ */
+struct FlattenMapping {
+    std::vector<NodeNum> numbers;
+    std::vector<NodeKey> keys;
+};
+
+namespace detail {
+
+/// The nodes a renumbering gives a new key: their old keys, sorted, with the
+/// new key of each; and the same pairs sorted by new key.
+struct NodeRenumbering {
+    std::vector<NodeKey> old_keys;
+    std::vector<NodeKey> new_keys;
+    std::vector<NodeKey> taken_keys;
+    std::vector<NodeKey> taken_from;
+
+    /// The new key of node `key`, if the renumbering moves it.
+    [[nodiscard]] std::optional<NodeKey> find(NodeKey key) const {
+        const auto found = std::ranges::lower_bound(old_keys, key);
+        if ((found == old_keys.end()) || (*found != key)) {
+            return std::nullopt;
+        }
+        return new_keys[static_cast<std::size_t>(found - old_keys.begin())];
+    }
+
+    /// The old key of the node that takes key `key`, if one does.
+    [[nodiscard]] std::optional<NodeKey> taker(NodeKey key) const {
+        const auto found = std::ranges::lower_bound(taken_keys, key);
+        if ((found == taken_keys.end()) || (*found != key)) {
+            return std::nullopt;
+        }
+        return taken_from[static_cast<std::size_t>(found - taken_keys.begin())];
+    }
+};
+
+}  // namespace detail
 
 }  // namespace pycanha

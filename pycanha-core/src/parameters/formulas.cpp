@@ -4,6 +4,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1025,6 +1026,85 @@ void Formulas::pack(std::uint32_t batch, std::vector<std::uint32_t>& moved) {
         _open.erase(open);
     }
     stored = Batch{};
+}
+
+std::optional<std::string> Formulas::renumbering_conflict(
+    const detail::NodeRenumbering& renumbering) const {
+    if (_network == nullptr) {
+        return std::nullopt;
+    }
+    // A message for the first node of `keys` that does not exist and whose
+    // key a renumbered node would take.
+    const auto first_conflict =
+        [&](std::span<const NodeKey> keys,
+            detail::FormulaRef formula) -> std::optional<std::string> {
+        for (const NodeKey key : keys) {
+            if (renumbering.find(key).has_value()) {
+                continue;
+            }
+            if (const auto taker = renumbering.taker(key)) {
+                const Nodes& nodes = std::as_const(*_network).nodes();
+                return "the formula of " +
+                       target_of(formula).string_representation() +
+                       " uses node " + detail::node_key_label(&nodes, key) +
+                       ", which does not exist, and node " +
+                       detail::node_key_label(&nodes, *taker) +
+                       " would take its number";
+            }
+        }
+        return std::nullopt;
+    };
+    for (const auto formula : _order) {
+        if (!is_alive(formula)) {
+            continue;
+        }
+        const auto& batch = _batches[formula.batch];
+        std::optional<std::string> found;
+        if (batch.shape != nullptr) {
+            found = first_conflict(batch.nodes_of(formula.instance), formula);
+        } else {
+            const auto& entity = batch.callable->entity();
+            const std::array<NodeKey, 2> keys{entity.key_1(), entity.key_2()};
+            found = first_conflict(
+                std::span<const NodeKey>(keys).first(
+                    detail::entity_ops(entity.type()).node_count),
+                formula);
+        }
+        if (found.has_value()) {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
+void Formulas::renumber_nodes(const detail::NodeRenumbering& renumbering) {
+    if (_network == nullptr) {
+        return;
+    }
+    const auto renumbered = [&renumbering](NodeKey key) {
+        return renumbering.find(key).value_or(key);
+    };
+    for (auto& batch : _batches) {
+        if (batch.shape != nullptr) {
+            std::ranges::transform(batch.nodes, batch.nodes.begin(),
+                                   renumbered);
+        } else if (batch.callable != nullptr) {
+            Formula& formula = *batch.callable;
+            const Entity& entity = formula.entity();
+            const auto count = detail::entity_ops(entity.type()).node_count;
+            formula._entity = Entity::from_keys(
+                *_network, entity.type(),
+                count >= 1U ? renumbered(entity.key_1()) : entity.key_1(),
+                count == 2U ? renumbered(entity.key_2()) : entity.key_2());
+        }
+    }
+    _positions.clear();
+    for (const auto formula : _order) {
+        if (is_alive(formula)) {
+            _positions.emplace(key_of(target_of(formula)), formula);
+        }
+    }
+    ++_formulas_version;
 }
 
 void Formulas::compact() {

@@ -1854,12 +1854,6 @@ Index Nodes::apply_retype(std::span<const std::uint8_t> moving, char type) {
         return 0;
     }
 
-    // Every coupling container is sized to the current nodes before they
-    // move, so its matrices match the old order exactly.
-    for (Couplings* observer = _first_observer; observer != nullptr;
-         observer = observer->_next_observer) {
-        observer->synchronize_structure();
-    }
     const Index old_diff_count = to_idx(_diff_node_keys.size());
     const Index new_diff_count =
         type == 'D' ? old_diff_count + moved : old_diff_count - moved;
@@ -1867,7 +1861,20 @@ Index Nodes::apply_retype(std::span<const std::uint8_t> moving, char type) {
     keys.insert(keys.end(), _bound_node_keys.begin(), _bound_node_keys.end());
     const std::vector<Index> new_to_old =
         retyped_order(keys, old_diff_count, moving);
-    reorder_storage(keys, new_to_old, new_diff_count);
+    move_nodes(keys, new_to_old, new_diff_count);
+    return moved;
+}
+
+void Nodes::move_nodes(std::span<const NodeKey> keys,
+                       std::span<const Index> new_to_old, Index diff_count) {
+    // Every coupling container is sized to the current nodes before they
+    // move, so its matrices match the old order exactly.
+    for (Couplings* observer = _first_observer; observer != nullptr;
+         observer = observer->_next_observer) {
+        observer->synchronize_structure();
+    }
+    const Index old_diff_count = to_idx(_diff_node_keys.size());
+    reorder_storage(keys, new_to_old, diff_count);
     ++_structure_version;
 
     if (_first_observer != nullptr) {
@@ -1881,7 +1888,27 @@ Index Nodes::apply_retype(std::span<const std::uint8_t> moving, char type) {
             observer->reorder_nodes(old_to_new, old_diff_count);
         }
     }
-    return moved;
+}
+
+void Nodes::assign_keys(std::span<const NodeKey> keys) {
+    const auto diff_count = _diff_node_keys.size();
+    const auto diffusive = keys.first(diff_count);
+    const auto boundary = keys.subspan(diff_count);
+    if (std::ranges::is_sorted(diffusive) && std::ranges::is_sorted(boundary)) {
+        std::ranges::copy(diffusive, _diff_node_keys.begin());
+        std::ranges::copy(boundary, _bound_node_keys.begin());
+        ++_structure_version;
+        return;
+    }
+    std::vector<Index> new_to_old(keys.size());
+    std::ranges::iota(new_to_old, Index{0});
+    const auto by_key = [keys](Index first, Index second) {
+        return keys[to_sizet(first)] < keys[to_sizet(second)];
+    };
+    const std::span<Index> order(new_to_old);
+    std::ranges::sort(order.first(diff_count), by_key);
+    std::ranges::sort(order.subspan(diff_count), by_key);
+    move_nodes(keys, new_to_old, to_idx(diff_count));
 }
 
 // ---------------------------------------------------------------------------

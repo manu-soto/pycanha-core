@@ -155,6 +155,36 @@ class ThermalMathematicalModel {
         std::string_view wanted_name) const;
     [[nodiscard]] const std::string& submodel_name(SubmodelId submodel) const;
     [[nodiscard]] std::vector<SubmodelId> submodel_ids() const;
+
+    /**
+     * Moves the nodes of every submodel to ROOT, for tools without
+     * submodels; solving needs no flattening. ROOT nodes keep their
+     * numbers; node n of the j-th submodel (j = 1, 2, ... in id order)
+     * becomes j * 10^k + n, where k is the number of decimal digits of the
+     * largest |number| of the model. Couplings and formulas follow their
+     * nodes. The submodels stay registered, empty, so unflatten() returns
+     * the nodes to the same ids. Returns what moved, for unflatten().
+     *
+     * Throws std::invalid_argument, changing nothing, when a new number
+     * falls outside the node number range, two nodes would share a number,
+     * or a formula uses a node that does not exist and whose number a moved
+     * node would take.
+     */
+    FlattenMapping flatten();
+    /// The same with explicit offsets: node n of submodels[i] becomes
+    /// offsets[i] + n. Every submodel with nodes needs an offset; ROOT and
+    /// unknown or repeated ids are refused.
+    FlattenMapping flatten(std::span<const SubmodelId> submodels,
+                           std::span<const NodeNum> offsets);
+    /**
+     * Returns to its submodel every ROOT node whose number `mapping` lists.
+     * Nodes added since flatten() stay in ROOT, and nodes removed since are
+     * skipped; so are nodes whose submodel was removed (with a warning).
+     * Throws std::invalid_argument, changing nothing, for a mapping that is
+     * not sorted by number or maps to ROOT, when a node already has the key
+     * a node would get back, or for a formula conflict as in flatten().
+     */
+    void unflatten(const FlattenMapping& mapping);
     /// Bulk coupling insertion by node number, see Couplings::add_couplings.
     BulkReport add_conductive_couplings(
         std::span<const NodeNum> node_nums_1,
@@ -274,6 +304,15 @@ class ThermalMathematicalModel {
     bool _time_synchronized{false};
 
     void associate_resources();
+    // Flattens with offsets[id] for the nodes of submodel id (none when it
+    // was not given; one outside the node number range is refused).
+    FlattenMapping flatten_with(
+        std::span<const std::optional<NodeNum>> offsets);
+    // Gives the nodes the keys `new_keys` (in internal order) and rewrites
+    // the formulas to match, or throws std::invalid_argument naming
+    // `operation` and changes nothing.
+    void renumber(std::span<const NodeKey> new_keys,
+                  std::string_view operation);
     void initialize_internal_time_parameter();
     inline void internal_callback_common();
 

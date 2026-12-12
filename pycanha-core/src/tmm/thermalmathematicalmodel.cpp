@@ -2,6 +2,12 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -29,6 +35,203 @@
 namespace pycanha {
 
 namespace {
+
+// The number of decimal digits of |number|, at least 1.
+[[nodiscard]] int decimal_digits(NodeNum number) {
+    int digits = 1;
+    for (NodeNum rest = number < 0 ? -number : number; rest >= 10; rest /= 10) {
+        ++digits;
+    }
+    return digits;
+}
+
+using KeyPairs = std::vector<std::pair<NodeKey, NodeKey>>;
+
+// The pairs of both runs sorted by their first key. Each run is usually
+// sorted already, and is then merged in one pass.
+[[nodiscard]] KeyPairs sorted_pairs(const KeyPairs& first,
+                                    const KeyPairs& second) {
+    KeyPairs pairs;
+    pairs.reserve(first.size() + second.size());
+    if (std::ranges::is_sorted(first) && std::ranges::is_sorted(second)) {
+        std::ranges::merge(first, second, std::back_inserter(pairs));
+        return pairs;
+    }
+    pairs.insert(pairs.end(), first.begin(), first.end());
+    pairs.insert(pairs.end(), second.begin(), second.end());
+    std::ranges::sort(pairs);
+    return pairs;
+}
+
+// Whether the keys strictly increase.
+[[nodiscard]] bool strictly_sorted(std::span<const NodeKey> keys) {
+    return std::ranges::adjacent_find(keys, std::greater_equal{}) == keys.end();
+}
+
+// A key two of `keys` share, if any. The diffusive keys are the first
+// `diff_count`; each block is usually sorted, and then not copied.
+[[nodiscard]] std::optional<NodeKey> shared_key(std::span<const NodeKey> keys,
+                                                std::size_t diff_count) {
+    std::array<std::vector<NodeKey>, 2> copies;
+    std::array<std::span<const NodeKey>, 2> blocks{keys.first(diff_count),
+                                                   keys.subspan(diff_count)};
+    for (std::size_t b = 0U; b < blocks.size(); ++b) {
+        if (strictly_sorted(blocks.at(b))) {
+            continue;
+        }
+        copies.at(b).assign(blocks.at(b).begin(), blocks.at(b).end());
+        std::ranges::sort(copies.at(b));
+        const auto repeated = std::ranges::adjacent_find(copies.at(b));
+        if (repeated != copies.at(b).end()) {
+            return *repeated;
+        }
+        blocks.at(b) = copies.at(b);
+    }
+    const auto diffusive = blocks.at(0);
+    const auto boundary = blocks.at(1);
+    std::size_t d = 0U;
+    std::size_t b = 0U;
+    while ((d < diffusive.size()) && (b < boundary.size())) {
+        if (diffusive[d] < boundary[b]) {
+            ++d;
+        } else if (boundary[b] < diffusive[d]) {
+            ++b;
+        } else {
+            return diffusive[d];
+        }
+    }
+    return std::nullopt;
+}
+
+// The (old, new) pairs of the nodes whose key changes, per block, sorted by
+// old key (the blocks are sorted by key). `old_keys` holds both blocks.
+[[nodiscard]] std::pair<KeyPairs, KeyPairs> moved_pairs(
+    std::span<const NodeKey> old_keys, std::span<const NodeKey> new_keys,
+    std::size_t diff_count) {
+    std::pair<KeyPairs, KeyPairs> moved;
+    for (std::size_t i = 0U; i < old_keys.size(); ++i) {
+        if (old_keys[i] != new_keys[i]) {
+            (i < diff_count ? moved.first : moved.second)
+                .emplace_back(old_keys[i], new_keys[i]);
+        }
+    }
+    return moved;
+}
+
+[[nodiscard]] KeyPairs swapped(KeyPairs pairs) {
+    for (auto& [first, second] : pairs) {
+        std::swap(first, second);
+    }
+    return pairs;
+}
+
+// Both blocks of keys, diffusive first, in one vector.
+[[nodiscard]] std::vector<NodeKey> joined(const std::vector<NodeKey>& first,
+                                          const std::vector<NodeKey>& second) {
+    std::vector<NodeKey> keys;
+    keys.reserve(first.size() + second.size());
+    keys.insert(keys.end(), first.begin(), first.end());
+    keys.insert(keys.end(), second.begin(), second.end());
+    return keys;
+}
+
+// Writes the flat number of each submodel key of `keys` (offset of its
+// submodel + number), or throws std::invalid_argument.
+void flatten_keys(const Nodes& nodes, std::span<NodeKey> keys,
+                  std::span<const std::optional<NodeNum>> offsets) {
+    for (NodeKey& key : keys) {
+        const SubmodelId id = node_key::submodel(key);
+        const auto& offset = offsets[std::to_underlying(id)];
+        if (!offset.has_value()) {
+            throw std::invalid_argument("flatten: submodel '" +
+                                        nodes.submodel_name(id) +
+                                        "' has nodes but no offset");
+        }
+        const NodeNum number = node_key::number(key);
+        if (!is_valid_node_num(*offset) ||
+            !is_valid_node_num(*offset + number)) {
+            throw std::invalid_argument(
+                "flatten: node " + detail::node_key_label(&nodes, key) +
+                " would be outside the range of node numbers");
+        }
+        key = *offset + number;
+    }
+}
+
+using Runs = std::array<std::pair<std::size_t, std::size_t>, 2>;
+
+// The mapping of the nodes at positions [first, last) of both runs, sorted by
+// new key: the runs are merged when each is sorted.
+template <typename OldKey>
+[[nodiscard]] FlattenMapping mapping_of(std::span<const NodeKey> new_keys,
+                                        const Runs& runs,
+                                        const OldKey& old_key) {
+    const auto run = [&](std::size_t b) {
+        return new_keys.subspan(runs.at(b).first,
+                                runs.at(b).second - runs.at(b).first);
+    };
+    FlattenMapping mapping;
+    const std::size_t count = run(0).size() + run(1).size();
+    mapping.numbers.reserve(count);
+    mapping.keys.reserve(count);
+    const auto add = [&](std::size_t i) {
+        mapping.numbers.push_back(new_keys[i]);
+        mapping.keys.push_back(old_key(i));
+    };
+    if (strictly_sorted(run(0)) && strictly_sorted(run(1))) {
+        std::size_t d = runs[0].first;
+        std::size_t b = runs[1].first;
+        while ((d < runs[0].second) || (b < runs[1].second)) {
+            const bool take_d =
+                (b == runs[1].second) ||
+                ((d < runs[0].second) && (new_keys[d] < new_keys[b]));
+            add(take_d ? d++ : b++);
+        }
+        return mapping;
+    }
+    std::vector<std::size_t> order;
+    order.reserve(count);
+    for (const auto& [first, last] : runs) {
+        for (std::size_t i = first; i < last; ++i) {
+            order.push_back(i);
+        }
+    }
+    std::ranges::sort(order, {},
+                      [new_keys](std::size_t i) { return new_keys[i]; });
+    std::ranges::for_each(order, add);
+    return mapping;
+}
+
+// Throws std::invalid_argument for a mapping unflatten cannot use.
+void check_mapping(const FlattenMapping& mapping) {
+    if (mapping.numbers.size() != mapping.keys.size()) {
+        throw std::invalid_argument(
+            "unflatten: the mapping has " +
+            std::to_string(mapping.numbers.size()) + " numbers but " +
+            std::to_string(mapping.keys.size()) + " keys");
+    }
+    for (std::size_t entry = 0U; entry < mapping.numbers.size(); ++entry) {
+        const NodeNum number = mapping.numbers[entry];
+        if (!is_valid_node_num(number) ||
+            ((entry > 0U) && (number <= mapping.numbers[entry - 1U]))) {
+            throw std::invalid_argument(
+                "unflatten: the mapping numbers are not valid node numbers "
+                "sorted in increasing order");
+        }
+        if (!node_key::in_submodel(mapping.keys[entry])) {
+            throw std::invalid_argument("unflatten: the mapping returns node " +
+                                        std::to_string(number) + " to ROOT");
+        }
+    }
+}
+
+// Position of the first key of a submodel in a block (ROOT keys come first).
+[[nodiscard]] std::size_t first_submodel_key(
+    const std::vector<NodeKey>& block) {
+    return static_cast<std::size_t>(
+        std::ranges::lower_bound(block, node_key::submodel_base) -
+        block.begin());
+}
 
 [[nodiscard]] std::shared_ptr<ThermalNetwork> require_network(
     std::shared_ptr<ThermalNetwork> network) {
@@ -272,6 +475,196 @@ const std::string& ThermalMathematicalModel::submodel_name(
 
 std::vector<SubmodelId> ThermalMathematicalModel::submodel_ids() const {
     return nodes().submodel_ids();
+}
+
+FlattenMapping ThermalMathematicalModel::flatten() {
+    const Nodes& stored = nodes();
+    NodeNum largest = 0;
+    for (const auto* block :
+         {&stored._diff_node_keys, &stored._bound_node_keys}) {
+        for (const NodeKey key : *block) {
+            const NodeNum number = node_key::number(key);
+            largest = std::max(largest, number < 0 ? -number : number);
+        }
+    }
+    NodeNum block_size = 1;
+    for (int digit = 0; digit < decimal_digits(largest); ++digit) {
+        block_size *= 10;
+    }
+    std::vector<std::optional<NodeNum>> offsets(MAX_SUBMODEL_ID + 1U);
+    NodeNum position = 0;
+    for (const SubmodelId id : stored.submodel_ids()) {
+        if (id == ROOT_SUBMODEL) {
+            continue;
+        }
+        ++position;
+        offsets[std::to_underlying(id)] =
+            position <= MAX_NODE_NUM / block_size
+                ? position * block_size
+                : std::numeric_limits<NodeNum>::max();
+    }
+    return flatten_with(offsets);
+}
+
+FlattenMapping ThermalMathematicalModel::flatten(
+    std::span<const SubmodelId> submodels, std::span<const NodeNum> offsets) {
+    if (submodels.size() != offsets.size()) {
+        throw std::invalid_argument(
+            "flatten: " + std::to_string(submodels.size()) + " submodels but " +
+            std::to_string(offsets.size()) + " offsets");
+    }
+    std::vector<std::optional<NodeNum>> by_id(MAX_SUBMODEL_ID + 1U);
+    for (std::size_t entry = 0U; entry < submodels.size(); ++entry) {
+        const SubmodelId id = submodels[entry];
+        if (id == ROOT_SUBMODEL) {
+            throw std::invalid_argument("flatten: ROOT takes no offset");
+        }
+        if (!nodes().submodels().contains(id)) {
+            throw std::invalid_argument("flatten: unknown submodel id " +
+                                        std::to_string(std::to_underlying(id)));
+        }
+        auto& offset = by_id[std::to_underlying(id)];
+        if (offset.has_value()) {
+            throw std::invalid_argument("flatten: two offsets for submodel '" +
+                                        nodes().submodel_name(id) + "'");
+        }
+        offset = offsets[entry];
+    }
+    return flatten_with(by_id);
+}
+
+FlattenMapping ThermalMathematicalModel::flatten_with(
+    std::span<const std::optional<NodeNum>> offsets) {
+    const Nodes& stored = nodes();
+    const auto& diffusive = stored._diff_node_keys;
+    const auto& boundary = stored._bound_node_keys;
+    const std::size_t diff_count = diffusive.size();
+    // The submodel nodes of each block are its last ones: [first, last).
+    const Runs moved{std::pair{first_submodel_key(diffusive), diff_count},
+                     std::pair{diff_count + first_submodel_key(boundary),
+                               diff_count + boundary.size()}};
+    if ((moved[0].first == moved[0].second) &&
+        (moved[1].first == moved[1].second)) {
+        SPDLOG_LOGGER_INFO(get_logger(), "flatten: no node of a submodel");
+        return {};
+    }
+
+    std::vector<NodeKey> new_keys = joined(diffusive, boundary);
+    for (const auto& [first, last] : moved) {
+        flatten_keys(stored, std::span(new_keys).subspan(first, last - first),
+                     offsets);
+    }
+    const auto old_key = [&](std::size_t i) {
+        return i < diff_count ? diffusive[i] : boundary[i - diff_count];
+    };
+    FlattenMapping mapping = mapping_of(new_keys, moved, old_key);
+    const std::size_t count = mapping.numbers.size();
+
+    renumber(new_keys, "flatten");
+    SPDLOG_LOGGER_INFO(get_logger(), "flatten: {} nodes moved to ROOT", count);
+    return mapping;
+}
+
+void ThermalMathematicalModel::unflatten(const FlattenMapping& mapping) {
+    check_mapping(mapping);
+
+    const Nodes& stored = nodes();
+    const auto& diffusive = stored._diff_node_keys;
+    const auto& boundary = stored._bound_node_keys;
+    const std::size_t diff_count = diffusive.size();
+    std::vector<NodeKey> new_keys = joined(diffusive, boundary);
+    std::size_t moved = 0U;
+    std::size_t left_in_root = 0U;
+    // ROOT keys come first in each block, sorted, as do the numbers.
+    const std::array<std::pair<std::size_t, std::size_t>, 2> roots{
+        std::pair{std::size_t{0U}, first_submodel_key(diffusive)},
+        std::pair{diff_count, diff_count + first_submodel_key(boundary)}};
+    for (const auto& [first, last] : roots) {
+        std::size_t entry = 0U;
+        for (std::size_t i = first; i < last; ++i) {
+            const NodeKey key = new_keys[i];
+            while ((entry < mapping.numbers.size()) &&
+                   (mapping.numbers[entry] < key)) {
+                ++entry;
+            }
+            if (entry == mapping.numbers.size()) {
+                break;
+            }
+            if (mapping.numbers[entry] != key) {
+                continue;
+            }
+            const NodeKey restored = mapping.keys[entry];
+            if (stored.submodels().contains(node_key::submodel(restored))) {
+                new_keys[i] = restored;
+                ++moved;
+            } else {
+                ++left_in_root;
+            }
+        }
+    }
+    if (moved > 0U) {
+        renumber(new_keys, "unflatten");
+    }
+    if (left_in_root > 0U) {
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "unflatten: {} nodes stay in ROOT: their "
+                           "submodel was removed",
+                           left_in_root);
+    }
+    SPDLOG_LOGGER_INFO(
+        get_logger(), "unflatten: {} nodes returned to their submodels", moved);
+}
+
+void ThermalMathematicalModel::renumber(std::span<const NodeKey> new_keys,
+                                        std::string_view operation) {
+    Nodes& stored = nodes();
+    const std::size_t diff_count = stored._diff_node_keys.size();
+    const auto old_key = [&stored, diff_count](std::size_t i) {
+        return i < diff_count ? stored._diff_node_keys[i]
+                              : stored._bound_node_keys[i - diff_count];
+    };
+    if (const auto shared = shared_key(new_keys, diff_count)) {
+        std::vector<std::string> owners;
+        for (std::size_t i = 0U; (i < new_keys.size()) && (owners.size() < 2U);
+             ++i) {
+            if (new_keys[i] == *shared) {
+                owners.push_back(detail::node_key_label(&stored, old_key(i)));
+            }
+        }
+        throw std::invalid_argument(std::string(operation) + ": nodes " +
+                                    owners.front() + " and " + owners.back() +
+                                    " would both be node " +
+                                    detail::node_key_label(&stored, *shared));
+    }
+
+    const bool with_formulas = formulas().size() != 0U;
+    detail::NodeRenumbering renumbering;
+    if (with_formulas) {
+        const std::vector<NodeKey> old_keys =
+            joined(stored._diff_node_keys, stored._bound_node_keys);
+        const auto [diffusive, boundary] =
+            moved_pairs(old_keys, new_keys, diff_count);
+        for (const auto& [old_number, new_number] :
+             sorted_pairs(diffusive, boundary)) {
+            renumbering.old_keys.push_back(old_number);
+            renumbering.new_keys.push_back(new_number);
+        }
+        for (const auto& [new_number, old_number] :
+             sorted_pairs(swapped(diffusive), swapped(boundary))) {
+            renumbering.taken_keys.push_back(new_number);
+            renumbering.taken_from.push_back(old_number);
+        }
+        if (const auto conflict =
+                formulas().renumbering_conflict(renumbering)) {
+            throw std::invalid_argument(std::string(operation) + ": " +
+                                        *conflict);
+        }
+    }
+
+    stored.assign_keys(new_keys);
+    if (with_formulas) {
+        formulas().renumber_nodes(renumbering);
+    }
 }
 
 BulkReport ThermalMathematicalModel::add_conductive_couplings(

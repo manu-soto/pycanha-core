@@ -318,6 +318,15 @@ class Formulas {
     [[nodiscard]] FormulaDependencies dependencies() const;
 
   private:
+    // Renumbering nodes (flattening a model) rewrites the formulas' keys.
+    friend class ThermalMathematicalModel;
+
+    // Why the formulas cannot follow `renumbering`: a formula reads or writes
+    // a node that does not exist, whose key a renumbered node would take.
+    [[nodiscard]] std::optional<std::string> renumbering_conflict(
+        const detail::NodeRenumbering& renumbering) const;
+    // Gives every node key of the formulas its new key.
+    void renumber_nodes(const detail::NodeRenumbering& renumbering);
     // The counters a validation or compile was done against.
     struct Stamp {
         std::uint64_t formulas{0U};
