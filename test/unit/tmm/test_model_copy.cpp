@@ -3,6 +3,7 @@
 #include <memory>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -262,6 +263,65 @@ TEST_CASE("model copy: a thermal model copies its geometry", "[tmm][copy]") {
     copy->tmm().nodes().set_T(1, 500.0);
     REQUIRE(model.gmm().contains("panel"));
     REQUIRE(model.tmm().nodes().get_T(1) == 0.0);
+}
+
+TEST_CASE("flattened copy: the copy is flat, the original is not",
+          "[tmm][copy][flatten]") {
+    const Model model;
+    const auto keys = model.tmm->nodes().node_keys();
+    // The largest number is 3 (one digit), so the panel nodes become 11-13.
+    const auto [flat, mapping] = model.tmm->flattened();
+    REQUIRE(flat->name == "original_copy");
+    REQUIRE(mapping.numbers == std::vector<NodeNum>{11, 12, 13});
+    REQUIRE(model.tmm->nodes().node_keys() == keys);
+    REQUIRE(model.tmm->nodes().is_node(1, model.panel));
+    REQUIRE_FALSE(model.tmm->nodes().is_node(11));
+
+    REQUIRE(flat->nodes().get_T(12) == 102.0);
+    REQUIRE(flat->nodes().get_type(13) == 'B');
+    REQUIRE(flat->conductive_couplings().get_coupling_value(12, 13) == 2.0);
+    REQUIRE(flat->radiative_couplings().get_coupling_value(1, 11) == 0.5);
+    flat->formulas().apply_formulas();
+    REQUIRE(flat->nodes().get_qi(1) == 2.0 * 102.0);
+
+    // The mapping takes the copy back to the submodels of the original.
+    flat->unflatten(mapping);
+    REQUIRE(flat->nodes().node_keys() == keys);
+}
+
+TEST_CASE("flattened copy: explicit offsets and refusals",
+          "[tmm][copy][flatten]") {
+    const Model model;
+    const auto keys = model.tmm->nodes().node_keys();
+    const std::vector<SubmodelId> panel{model.panel};
+    const std::vector<NodeNum> offset{100};
+    const auto [flat, mapping] =
+        model.tmm->flattened(panel, offset, "flat", /*with_thermal_data=*/true);
+    REQUIRE(flat->name == "flat");
+    REQUIRE(mapping.numbers == std::vector<NodeNum>{101, 102, 103});
+
+    // Node 1 of the panel would land on ROOT node 1: refused, and the
+    // original is untouched.
+    const std::vector<NodeNum> clash{0};
+    REQUIRE_THROWS_AS(model.tmm->flattened(panel, clash),
+                      std::invalid_argument);
+    REQUIRE(model.tmm->nodes().node_keys() == keys);
+}
+
+TEST_CASE("flattened copy: a thermal model keeps its geometry",
+          "[tmm][copy][flatten]") {
+    ThermalModel model("sat");
+    model.gmm().add(plate("panel", ThermalMesh{}));
+    const SubmodelId wall = model.tmm().add_submodel("wall");
+    pycanha::Node node(1);
+    model.tmm().nodes().add_node(node, wall);
+
+    const auto [flat, mapping] = model.flattened();
+    REQUIRE(flat->name() == "sat_copy");
+    REQUIRE(flat->gmm().contains("panel"));
+    REQUIRE(mapping.numbers == std::vector<NodeNum>{11});
+    REQUIRE(flat->tmm().nodes().is_node(11));
+    REQUIRE(model.tmm().nodes().is_node(1, wall));
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -198,6 +199,23 @@ class ThermalMathematicalModel {
     [[nodiscard]] std::shared_ptr<ThermalMathematicalModel> copy(
         const std::optional<std::string>& new_name = std::nullopt,
         bool with_thermal_data = false) const;
+
+    /**
+     * A flattened copy: copy(new_name, with_thermal_data), then flatten() on
+     * the copy. Returns the copy and its mapping. This model is never
+     * changed, also when the flatten is refused (it throws as flatten does).
+     */
+    [[nodiscard]] std::pair<std::shared_ptr<ThermalMathematicalModel>,
+                            FlattenMapping>
+    flattened(const std::optional<std::string>& new_name = std::nullopt,
+              bool with_thermal_data = false) const;
+    /// The same with the offset of each submodel given, see flatten.
+    [[nodiscard]] std::pair<std::shared_ptr<ThermalMathematicalModel>,
+                            FlattenMapping>
+    flattened(std::span<const SubmodelId> submodels,
+              std::span<const NodeNum> offsets,
+              const std::optional<std::string>& new_name = std::nullopt,
+              bool with_thermal_data = false) const;
     /// Bulk coupling insertion by node number, see Couplings::add_couplings.
     BulkReport add_conductive_couplings(
         std::span<const NodeNum> node_nums_1,

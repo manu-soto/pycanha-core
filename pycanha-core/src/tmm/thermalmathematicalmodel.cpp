@@ -498,6 +498,24 @@ std::shared_ptr<ThermalMathematicalModel> ThermalMathematicalModel::copy(
     return model;
 }
 
+std::pair<std::shared_ptr<ThermalMathematicalModel>, FlattenMapping>
+ThermalMathematicalModel::flattened(const std::optional<std::string>& new_name,
+                                    bool with_thermal_data) const {
+    auto flat = copy(new_name, with_thermal_data);
+    auto mapping = flat->flatten();
+    return {std::move(flat), std::move(mapping)};
+}
+
+std::pair<std::shared_ptr<ThermalMathematicalModel>, FlattenMapping>
+ThermalMathematicalModel::flattened(std::span<const SubmodelId> submodels,
+                                    std::span<const NodeNum> offsets,
+                                    const std::optional<std::string>& new_name,
+                                    bool with_thermal_data) const {
+    auto flat = copy(new_name, with_thermal_data);
+    auto mapping = flat->flatten(submodels, offsets);
+    return {std::move(flat), std::move(mapping)};
+}
+
 FlattenMapping ThermalMathematicalModel::flatten() {
     const Nodes& stored = nodes();
     NodeNum largest = 0;

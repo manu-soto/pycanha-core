@@ -135,4 +135,22 @@ std::shared_ptr<ThermalModel> ThermalModel::copy(
         std::move(copy_name), std::move(copied_tmm), std::move(copied_gmm));
 }
 
+std::pair<std::shared_ptr<ThermalModel>, FlattenMapping>
+ThermalModel::flattened(const std::optional<std::string>& new_name,
+                        bool with_thermal_data) const {
+    auto flat = this->copy(new_name, with_thermal_data);
+    auto mapping = flat->flatten();
+    return {std::move(flat), std::move(mapping)};
+}
+
+std::pair<std::shared_ptr<ThermalModel>, FlattenMapping>
+ThermalModel::flattened(std::span<const SubmodelId> submodels,
+                        std::span<const NodeNum> offsets,
+                        const std::optional<std::string>& new_name,
+                        bool with_thermal_data) const {
+    auto flat = this->copy(new_name, with_thermal_data);
+    auto mapping = flat->flatten(submodels, offsets);
+    return {std::move(flat), std::move(mapping)};
+}
+
 }  // namespace pycanha
