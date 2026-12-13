@@ -123,6 +123,19 @@ constexpr std::uint32_t dropped = std::numeric_limits<std::uint32_t>::max();
 // 2, break even at 3 and win from 4.
 constexpr std::uint32_t block_run_minimum = 4U;
 
+// The first names of a list, for a log line: "a, b, c and 7 more".
+[[nodiscard]] std::string joined_names(std::span<const std::string> names) {
+    constexpr std::size_t shown = 5U;
+    std::string text;
+    for (std::size_t i = 0U; i < std::min(names.size(), shown); ++i) {
+        text += (i == 0U ? "" : ", ") + names[i];
+    }
+    if (names.size() > shown) {
+        text += " and " + std::to_string(names.size() - shown) + " more";
+    }
+    return text;
+}
+
 [[nodiscard]] std::uint32_t to_u32(std::size_t value) {
     return static_cast<std::uint32_t>(value);
 }
@@ -293,6 +306,67 @@ Formulas::Formulas(std::shared_ptr<ThermalNetwork> network,
     : _network(std::move(network)),
       _parameters(std::move(parameters)),
       _parameters_with_derivatives(_parameters) {}
+
+Formulas::Formulas(CopyKey /*key*/, const Formulas& other,
+                   std::shared_ptr<ThermalNetwork> network,
+                   std::shared_ptr<Parameters> parameters)
+    : _network(std::move(network)),
+      _parameters(std::move(parameters)),
+      _parameters_with_derivatives(other._parameters_with_derivatives),
+      _formulas_version(other._formulas_version + 1U) {
+    _parameters_with_derivatives.associate(_parameters);
+
+    // Expression batches are copied with their shapes rebuilt on these
+    // parameters; callable batches (one formula each) are left out.
+    constexpr auto left_out = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> new_batch(other._batches.size(), left_out);
+    std::vector<std::string> callables;
+    _batches.reserve(other._batches.size());
+    for (std::size_t batch = 0U; batch < other._batches.size(); ++batch) {
+        const auto& stored = other._batches[batch];
+        if (stored.callable != nullptr) {
+            if (stored.live > 0U) {
+                callables.push_back(
+                    stored.callable->entity().string_representation());
+            }
+            continue;
+        }
+        new_batch[batch] = to_u32(_batches.size());
+        _batches.push_back(stored);
+        _batches.back().shape = adopt_shape(stored.shape);
+    }
+    const auto moved = [&new_batch](detail::FormulaRef formula) {
+        return detail::FormulaRef{.batch = new_batch[formula.batch],
+                                  .instance = formula.instance};
+    };
+    _order.reserve(other._order.size());
+    for (const auto formula : other._order) {
+        if (new_batch[formula.batch] != left_out) {
+            _order.push_back(moved(formula));
+            _removed += is_alive(_order.back()) ? 0U : 1U;
+        }
+    }
+    _positions.reserve(other._positions.size());
+    for (const auto& [target, formula] : other._positions) {
+        if (new_batch[formula.batch] != left_out) {
+            _positions.emplace(target, moved(formula));
+        }
+    }
+    for (const auto& [key, batch] : other._open) {
+        if (new_batch[batch] != left_out) {
+            const auto& copied = _batches[new_batch[batch]];
+            _open.insert_or_assign(
+                BatchKey{.shape = copied.shape.get(), .origin = key.origin},
+                new_batch[batch]);
+        }
+    }
+    if (!callables.empty()) {
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "copy: {} callable formulas left out (a function "
+                           "cannot be copied): {}",
+                           callables.size(), joined_names(callables));
+    }
+}
 
 void Formulas::associate(std::shared_ptr<ThermalNetwork> network,
                          std::shared_ptr<Parameters> parameters) {

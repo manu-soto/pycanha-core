@@ -171,6 +171,18 @@ class Formulas {
 
     Formulas(const Formulas&) = delete;
     Formulas& operator=(const Formulas&) = delete;
+    /// Lets only ThermalMathematicalModel::copy call the copying
+    /// constructor, so formulas are never copied by accident.
+    class CopyKey {
+        CopyKey() = default;
+        friend class ThermalMathematicalModel;
+    };
+    /// A copy of the formulas of `other` on `network` and `parameters`.
+    /// Callable formulas are left out (a function cannot be copied), with a
+    /// warning.
+    Formulas(CopyKey key, const Formulas& other,
+             std::shared_ptr<ThermalNetwork> network,
+             std::shared_ptr<Parameters> parameters);
     Formulas(Formulas&&) noexcept = default;
     Formulas& operator=(Formulas&&) noexcept = default;
     ~Formulas() = default;

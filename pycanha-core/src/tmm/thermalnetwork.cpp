@@ -14,6 +14,7 @@
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/couplings.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
@@ -76,6 +77,20 @@ ThermalNetwork::ThermalNetwork(std::shared_ptr<Nodes> nodes,
 
     SPDLOG_LOGGER_TRACE(pycanha::get_logger(),
                         "ThermalNetwork: constructor with shared resources");
+}
+
+std::shared_ptr<ThermalNetwork> ThermalNetwork::copy() const {
+    auto copied_nodes = std::make_shared<Nodes>(*_nodes);
+    auto conductive = std::make_shared<ConductiveCouplings>(copied_nodes);
+    auto radiative = std::make_shared<RadiativeCouplings>(copied_nodes);
+    const auto copy_matrices = [](const Couplings& from, Couplings& to) {
+        to._matrices = from._matrices;
+        to._synced_version = from._synced_version;
+    };
+    copy_matrices(_conductive_couplings->couplings(), conductive->couplings());
+    copy_matrices(_radiative_couplings->couplings(), radiative->couplings());
+    return std::make_shared<ThermalNetwork>(
+        std::move(copied_nodes), std::move(conductive), std::move(radiative));
 }
 
 void ThermalNetwork::add_node(Node& node) {

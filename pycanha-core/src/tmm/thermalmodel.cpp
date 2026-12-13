@@ -1,6 +1,7 @@
 #include "pycanha-core/tmm/thermalmodel.hpp"
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -123,6 +124,15 @@ FlattenMapping ThermalModel::flatten(std::span<const SubmodelId> submodels,
 
 void ThermalModel::unflatten(const FlattenMapping& mapping) {
     _tmm->unflatten(mapping);
+}
+
+std::shared_ptr<ThermalModel> ThermalModel::copy(
+    const std::optional<std::string>& new_name, bool with_thermal_data) const {
+    std::string copy_name = new_name.value_or(_name + "_copy");
+    auto copied_tmm = _tmm->copy(copy_name, with_thermal_data);
+    auto copied_gmm = _gmm->copy(copy_name);
+    return std::make_shared<ThermalModel>(
+        std::move(copy_name), std::move(copied_tmm), std::move(copied_gmm));
 }
 
 }  // namespace pycanha

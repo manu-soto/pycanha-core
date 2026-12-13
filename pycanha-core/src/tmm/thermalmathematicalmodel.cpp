@@ -477,6 +477,27 @@ std::vector<SubmodelId> ThermalMathematicalModel::submodel_ids() const {
     return nodes().submodel_ids();
 }
 
+std::shared_ptr<ThermalMathematicalModel> ThermalMathematicalModel::copy(
+    const std::optional<std::string>& new_name, bool with_thermal_data) const {
+    auto copied_network = _network->copy();
+    auto copied_parameters =
+        std::make_shared<Parameters>(Parameters::CopyKey{}, *_parameters_shptr);
+    auto copied_formulas =
+        std::make_shared<Formulas>(Formulas::CopyKey{}, *_formulas_shptr,
+                                   copied_network, copied_parameters);
+    auto copied_thermal_data =
+        with_thermal_data ? std::make_shared<ThermalData>(*_thermal_data_shptr)
+                          : std::make_shared<ThermalData>();
+    auto model = std::make_shared<ThermalMathematicalModel>(
+        new_name.value_or(name + "_copy"), std::move(copied_network),
+        std::move(copied_parameters), std::move(copied_formulas),
+        std::move(copied_thermal_data));
+    model->time = time;
+    SPDLOG_LOGGER_INFO(get_logger(), "copy: model '{}' copied as '{}'", name,
+                       model->name);
+    return model;
+}
+
 FlattenMapping ThermalMathematicalModel::flatten() {
     const Nodes& stored = nodes();
     NodeNum largest = 0;

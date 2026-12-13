@@ -35,6 +35,7 @@ class ThermalNetwork {
     friend class Nodes;
     friend class CouplingMatrices;
     friend class SteadyStateNonSymmetricSolver;
+    friend class ThermalMathematicalModel;
 
   public:
     ThermalNetwork();
@@ -113,6 +114,10 @@ class ThermalNetwork {
     [[nodiscard]] std::shared_ptr<const Nodes> nodes_ptr() const noexcept;
 
   private:
+    // An independent copy: nodes and both coupling containers, the
+    // containers attached to the copied nodes.
+    [[nodiscard]] std::shared_ptr<ThermalNetwork> copy() const;
+
     std::shared_ptr<Nodes> _nodes;
     std::shared_ptr<ConductiveCouplings> _conductive_couplings;
     std::shared_ptr<RadiativeCouplings> _radiative_couplings;

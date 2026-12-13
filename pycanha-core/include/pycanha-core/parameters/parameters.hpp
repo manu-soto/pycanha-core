@@ -21,6 +21,7 @@
 namespace pycanha {
 
 class Parameters;
+class ThermalMathematicalModel;
 
 namespace detail {
 // Pointer access to parameter values for the formula evaluator; not part
@@ -80,6 +81,14 @@ class Parameters {
 
     Parameters(const Parameters&) = delete;
     Parameters& operator=(const Parameters&) = delete;
+    /// Lets only ThermalMathematicalModel::copy call the copying
+    /// constructor, so parameters are never copied by accident.
+    class CopyKey {
+        CopyKey() = default;
+        friend class ThermalMathematicalModel;
+    };
+    /// An independent copy of `other`, for ThermalMathematicalModel::copy.
+    Parameters(CopyKey key, const Parameters& other);
     Parameters(Parameters&&) noexcept = default;
     Parameters& operator=(Parameters&&) noexcept = default;
 

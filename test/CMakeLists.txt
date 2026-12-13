@@ -100,6 +100,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_submodels.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_submodel_api.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_flatten.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_model_copy.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_thermal_network.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_thermal_mathematical_model.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/tmm/test_esatan_reader.cpp"

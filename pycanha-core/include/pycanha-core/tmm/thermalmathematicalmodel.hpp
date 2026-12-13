@@ -185,6 +185,19 @@ class ThermalMathematicalModel {
      * a node would get back, or for a formula conflict as in flatten().
      */
     void unflatten(const FlattenMapping& mapping);
+
+    /**
+     * An independent copy of the model: changing either never changes the
+     * other. The only way to copy a model (it has no copy constructor), so
+     * no copy is made by accident. The copy is named `new_name`, or the
+     * name + "_copy"; it has the nodes, couplings, submodels, parameters,
+     * tables, expression formulas and time of this model, and the thermal
+     * data only when `with_thermal_data`. Callable formulas are left out (a
+     * function cannot be copied), with a warning; solvers are not copied.
+     */
+    [[nodiscard]] std::shared_ptr<ThermalMathematicalModel> copy(
+        const std::optional<std::string>& new_name = std::nullopt,
+        bool with_thermal_data = false) const;
     /// Bulk coupling insertion by node number, see Couplings::add_couplings.
     BulkReport add_conductive_couplings(
         std::span<const NodeNum> node_nums_1,

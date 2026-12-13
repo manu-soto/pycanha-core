@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -71,6 +72,13 @@ class ThermalModel {
     FlattenMapping flatten(std::span<const SubmodelId> submodels,
                            std::span<const NodeNum> offsets);
     void unflatten(const FlattenMapping& mapping);
+
+    /// An independent copy of the model and its geometry, see
+    /// ThermalMathematicalModel::copy. The copy has no solvers and no
+    /// callbacks.
+    [[nodiscard]] std::shared_ptr<ThermalModel> copy(
+        const std::optional<std::string>& new_name = std::nullopt,
+        bool with_thermal_data = false) const;
 
   private:
     std::string _name;
