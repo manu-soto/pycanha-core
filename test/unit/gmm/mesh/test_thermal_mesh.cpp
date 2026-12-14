@@ -167,6 +167,9 @@ TEST_CASE("ThermalMesh node_of steps each direction on its own",
     REQUIRE(mesh.node_of(2U, 1U, 1U) == 398);
 }
 
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against the test case.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("ThermalMesh node_of matches start + i * d1 + j * d2",
           "[gmm][mesh]") {
     // Every combination of signed steps, both sides, a few grid shapes, held

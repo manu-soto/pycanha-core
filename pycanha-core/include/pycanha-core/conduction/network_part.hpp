@@ -44,7 +44,7 @@ struct BulkLaw {
     };
 
     Kind kind{Kind::CONSTANT};
-    std::array<std::string, 2> tables;
+    std::array<std::string, 2> tables{};
     /// THROUGH: each layer's thickness [m] and, for a layer without a table,
     /// its conductivity [W/(m K)] (zero for a layer with one).
     std::array<double, 2> thickness{0.0, 0.0};
@@ -181,7 +181,7 @@ struct CutFacePairs {
     std::vector<Vector3D> whole_centroid;
     /// Every surviving piece of a shared edge, sorted by (face_pair_a,
     /// face_pair_b).
-    std::vector<SharedEdgePiece> shared_edges;
+    std::vector<SharedEdgePiece> shared_edges{};
 };
 
 /**
@@ -232,13 +232,22 @@ struct CutFacePairs {
     const TmmBuildOptions& options = {});
 
 /**
- * @brief Sets the node area `a` from the model's triangulation.
+ * @brief Sets the node area `a` from the model's geometry.
  *
- * The area of every triangulated face on an active side, summed per node:
- * each item's cached triangulation, or its cut one. A node of the gmm that is
- * not in the tmm is skipped and reported. This is the one place the
+ * The area of every face pair on an active side, summed per node: exact for
+ * an uncut item (the same closed-form area its capacity is built from), and
+ * what the cut leaves of the triangulation for a cut one. A node of the gmm
+ * that is not in the tmm is skipped and reported. This is the one place the
  * conduction path triangulates; build_tmm_from_gmm never sets `a`.
  */
 BulkReport assign_node_areas(ThermalModel& model);
+
+/**
+ * @brief The same, measuring the face pairs a cut leaves in part as
+ * options.cut_area_samples says (see TmmBuildOptions), so that the areas
+ * agree with the capacities of a build with the same options.
+ */
+BulkReport assign_node_areas(ThermalModel& model,
+                             const TmmBuildOptions& options);
 
 }  // namespace pycanha::conduction

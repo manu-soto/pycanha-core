@@ -25,6 +25,7 @@
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/cube.hpp"
 #include "pycanha-core/gmm/primitives/cylinder.hpp"
+#include "pycanha-core/gmm/primitives/disc.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
 #include "pycanha-core/gmm/primitives/sphere.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
@@ -57,6 +58,7 @@ using pycanha::gmm::CoordinateTransformation;
 using pycanha::gmm::Cube;
 using pycanha::gmm::CutSense;
 using pycanha::gmm::Cylinder;
+using pycanha::gmm::Disc;
 using pycanha::gmm::GeometryGroup;
 using pycanha::gmm::GeometryGroupCutted;
 using pycanha::gmm::GeometryItem;
@@ -538,7 +540,7 @@ TEST_CASE("cut items: a hole through face pairs scales and isolates them",
     }
 }
 
-TEST_CASE("node areas are the triangulated ones, on demand",
+TEST_CASE("node areas of an uncut item are exact, on demand",
           "[conduction][network_part]") {
     ThermalModel model("areas");
     ThermalMesh mesh = shared_shell(8, 3, 1);
@@ -557,10 +559,47 @@ TEST_CASE("node areas are the triangulated ones, on demand",
     const std::vector<double> areas =
         model.tmm().nodes().get_values(pycanha::NodeAttribute::A);
     const double area = std::accumulate(areas.begin(), areas.end(), 0.0);
-    // One side only, and below the exact area by the tessellation error.
+    // One side only, and exact: the triangulation would fall short of it by
+    // the tessellation error.
     const double exact = 2.0 * pi * 0.5;
-    REQUIRE(area < exact);
-    REQUIRE(area > 0.99 * exact);
+    REQUIRE(area == Catch::Approx(exact).epsilon(1e-12));
+    // Every node holds the same exact share, and matches its capacity's area.
+    for (const double share : areas) {
+        REQUIRE(share == Catch::Approx(exact / 24.0).epsilon(1e-12));
+    }
+}
+
+TEST_CASE("node areas of the bands of an annulus are exact",
+          "[conduction][network_part]") {
+    // Each node's area is the closed form of its band, which a polygonal
+    // tessellation undershoots. Direction 1 runs around, direction 2 outwards.
+    ThermalModel model("bands");
+    ThermalMesh disc_mesh({0.0, 0.5, 1.0}, {0.0, 0.25, 1.0});
+    disc_mesh.set_side1_material(aluminium());
+    disc_mesh.set_side2_material(aluminium());
+    disc_mesh.set_side1_thick(0.001);
+    disc_mesh.set_side2_thick(0.001);
+    disc_mesh.set_node1_start(1);
+    disc_mesh.set_node1_step(1);
+    disc_mesh.set_node2_start(101);
+    disc_mesh.set_node2_step(1);
+    model.gmm().add(std::make_shared<GeometryItem>(
+        "washer",
+        Disc({0, 0, 0}, {0, 0, 1}, {1, 0, 0}, 0.1, 0.5, 0.0, 2.0 * pi),
+        std::move(disc_mesh)));
+    static_cast<void>(model.build_tmm_from_gmm());
+    static_cast<void>(pycanha::conduction::assign_node_areas(model));
+    // Radii 0.1 .. 0.2 .. 0.5, half a turn per node.
+    const double inner = 0.5 * pi * ((0.2 * 0.2) - (0.1 * 0.1));
+    const double outer = 0.5 * pi * ((0.5 * 0.5) - (0.2 * 0.2));
+    for (const NodeNum node : {1, 2, 101, 102}) {
+        REQUIRE(model.tmm().nodes().get_a(node) ==
+                Catch::Approx(inner).epsilon(1e-12));
+    }
+    for (const NodeNum node : {3, 4, 103, 104}) {
+        REQUIRE(model.tmm().nodes().get_a(node) ==
+                Catch::Approx(outer).epsilon(1e-12));
+    }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
