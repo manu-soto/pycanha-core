@@ -62,6 +62,33 @@ void scatter(inout float3 origin, inout float3 dir, float3 position, float3 n,
     }
 }
 
+// The first interaction, on the sunlit face itself. In QMC mode a diffuse
+// reflection takes its direction from Sobol' dimensions 2-3 of the ray, which
+// the sun's fixed direction leaves unused (the face point uses 0-1), so the
+// first reflected rays of a face are as evenly spread as its points; the
+// event draw and every later bounce stay on the PCG stream. Face samples
+// only: a sun-plane ray keeps scatter() for its first interaction.
+void scatter_first(inout float3 origin, inout float3 dir, float3 position,
+                   float3 n, float magnitude, float s, float t, float d,
+                   inout Rng rng, uint face, uint ray_index) {
+    if (!qmc_mode()) {
+        scatter(origin, dir, position, n, magnitude, s, t, d, rng);
+        return;
+    }
+    float u_event = rng_next(rng) * (s + t + d);
+    if (u_event < s) {
+        dir = normalize(reflect(dir, n));
+        origin = offset_origin(position, n, magnitude);
+    } else if (u_event < s + t) {
+        // Thin-surface transmission: leave from the far side.
+        origin = offset_origin(position, -n, magnitude);
+    } else {
+        dir = cosine_hemisphere_from(n, qmc_sample(face, ray_index, 2u),
+                                     qmc_sample(face, ray_index, 3u));
+        origin = offset_origin(position, n, magnitude);
+    }
+}
+
 // The reflected / transmitted path after the first interaction, shared by
 // both ray sources: absorption scored into total[] at every hit.
 void follow_reflections(float3 origin, float3 dir, float energy,
@@ -234,7 +261,7 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         return;
     }
     float3 dir = sun_dir;
-    scatter(origin, dir, sample.position, sample.normal, sample.magnitude, s,
-            t, d, rng);
+    scatter_first(origin, dir, sample.position, sample.normal,
+                  sample.magnitude, s, t, d, rng, face, ray_index);
     follow_reflections(origin, dir, energy, rng);
 }

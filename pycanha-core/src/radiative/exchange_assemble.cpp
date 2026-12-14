@@ -560,6 +560,8 @@ struct NodeMerge {
     std::span<const double> unit;
     std::span<const double> node_emissive_area;
     double threshold = 0.0;
+    // Derivative cells: two's complement counts (cell_count).
+    bool signed_cells = false;
     // The upper entries gathered from the rows below: those of target row n
     // are [start[n], start[n + 1]) of lower_row and lower_value.
     std::span<const std::size_t> start;
@@ -568,6 +570,12 @@ struct NodeMerge {
     std::span<double> diagonal;
     std::span<double> lost;
 };
+
+// A cell's count: unsigned, or for derivative cells two's complement.
+[[nodiscard]] double cell_count(std::uint64_t cell, bool signed_cells) {
+    return signed_cells ? static_cast<double>(static_cast<std::int64_t>(cell))
+                        : static_cast<double>(cell);
+}
 
 [[nodiscard]] bool keep_entry(const NodeMerge& merge, double value,
                               std::size_t row, std::size_t column) {
@@ -616,13 +624,14 @@ void merge_node_row(const NodeMerge& merge, std::size_t row, const Emit& emit) {
             }
             if (column == row) {
                 merge.diagonal[row] =
-                    static_cast<double>(cell) * merge.unit[row];
+                    cell_count(cell, merge.signed_cells) * merge.unit[row];
                 return;
             }
             if (column < nodes) {
                 // Upper entries of other rows that precede this column.
                 emit_lower_before(merge, row, column, at, emit);
-                double value = static_cast<double>(cell) * merge.unit[row];
+                double value =
+                    cell_count(cell, merge.signed_cells) * merge.unit[row];
                 if (at < end && merge.lower_row[at] == column) {
                     value += merge.lower_value[at++];
                 }
@@ -634,7 +643,7 @@ void merge_node_row(const NodeMerge& merge, std::size_t row, const Emit& emit) {
             const double energy =
                 column == lost_cell
                     ? static_cast<double>(static_cast<std::int64_t>(cell))
-                    : static_cast<double>(cell);
+                    : cell_count(cell, merge.signed_cells);
             const std::size_t bucket = column == unassigned
                                            ? unassigned_bucket
                                            : column - unassigned - 1;
@@ -686,7 +695,7 @@ NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
     // What one fixed-point unit of a row is worth in H (m^2).
     std::vector<double> unit(nodes);
     for (std::size_t row = 0; row < nodes; ++row) {
-        unit[row] = in.node_scale[row] /
+        unit[row] = in.cell_multiplier * in.node_scale[row] /
                     (static_cast<double>(in.rays_per_face) * in.fp_scale);
     }
     const unsigned threads = worker_count({}, nodes, nodes * stride);
@@ -714,7 +723,8 @@ NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
                     if (column < row) {
                         const std::size_t at = next[column]++;
                         lower_row[at] = static_cast<std::uint32_t>(row);
-                        lower_value[at] = static_cast<double>(cell) * unit[row];
+                        lower_value[at] =
+                            cell_count(cell, in.signed_cells) * unit[row];
                     }
                 });
         }
@@ -727,6 +737,7 @@ NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
                           .unit = unit,
                           .node_emissive_area = in.node_emissive_area,
                           .threshold = config.sparse_threshold,
+                          .signed_cells = in.signed_cells,
                           .start = start,
                           .lower_row = lower_row,
                           .lower_value = lower_value,

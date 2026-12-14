@@ -274,7 +274,7 @@ class SceneImpl {
     // its non-zero cells into the accumulator's host rows (kernels/
     // compact.slang), instead of reading the whole block back. False when the
     // block cannot go this way (no compaction kernel, more rows than one
-    // launch takes): the caller then reads
+    // launch takes, or PYCANHA_TILED_DENSE_READBACK=1): the caller then reads
     // it back whole. The block's cells are left as they were either way.
     // `block` are the block's accumulator rows (absolute: the emitter faces,
     // or in node rows the nodes), `columns` a row's real columns; the
@@ -344,6 +344,7 @@ class SceneImpl {
     // mapped copy for both directions, and the (column, cell) output pairs
     // with their readback, grown on demand.
     VkPipeline _compact_pipeline = VK_NULL_HANDLE;
+    bool _compact_disabled = false;  // PYCANHA_TILED_DENSE_READBACK=1
     GpuBuffer _compact_counts;
     GpuBuffer _compact_counts_io;
     GpuBuffer _compact_entries;

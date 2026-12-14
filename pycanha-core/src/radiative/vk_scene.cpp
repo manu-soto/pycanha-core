@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -45,13 +47,35 @@ namespace {
 // limit by bounding the rays per dispatch. TODO(radiative): replace the
 // fixed bound with timestamp-based calibration targeting ~0.25 s chunks.
 constexpr std::uint64_t max_rays_per_chunk_total = 1U << 22U;
+// Several chunks per submission (dispatch_batch): the target wall time of one
+// submission, and a bound on the chunks it may hold.
+constexpr double target_submit_seconds = 0.25;
+constexpr std::uint64_t max_chunks_per_submit = 256;
 
 constexpr std::uint32_t workgroup_size_x = 64;
 
+// Whether an environment variable is set to "1" (std::getenv is deprecated
+// under MSVC, whose builds treat that warning as an error).
+[[nodiscard]] bool env_is_one(const char* name) {
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t length = 0;
+    const bool one = _dupenv_s(&value, &length, name) == 0 &&
+                     value != nullptr && std::string(value) == "1";
+    std::free(
+        value);  // NOLINT(cppcoreguidelines-no-malloc): _dupenv_s's buffer
+    return one;
+#else
+    const char* value = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
+    return value != nullptr && std::string(value) == "1";
+#endif
+}
+
 // Bindings 0-9 are the shared scene tables; 10-11 are the per-kernel
 // accumulator buffers (kernels that use fewer leave the rest on a dummy);
-// 12 holds the cells of the exchange kernel's escape-direction tally.
-constexpr std::uint32_t num_bindings = 13;
+// 12-13 the exchange kernel's absorptance groups and their derivative cells;
+// 14 the cells of its escape-direction tally.
+constexpr std::uint32_t num_bindings = 15;
 
 // Host mirrors of the kernel flag bits in common.slang.
 constexpr std::uint32_t flag_normal_emission = 1;
@@ -60,6 +84,12 @@ constexpr std::uint32_t flag_qmc = 4;
 constexpr std::uint32_t flag_sun_plane = 8;
 constexpr std::uint32_t flag_scene_has_planet = 16;
 constexpr std::uint32_t flag_robust_offset = 32;
+// exchange.slang's node rows (64 is compact.slang's write pass).
+constexpr std::uint32_t flag_node_rows = 128;
+constexpr std::uint32_t flag_node_forward_only = 256;
+// exchange.slang's absorptance derivatives; their count in bits 10-12.
+constexpr std::uint32_t flag_derivatives = 512;
+constexpr std::uint32_t derivative_count_shift = 10;
 
 // The escape tally reads as absorption from distant sources only through
 // reciprocity, which needs the Lambertian emission.
@@ -78,9 +108,6 @@ std::uint32_t sampler_flags(const TraceSettings& settings) {
     return (settings.sampler == Sampler::Sobol ? flag_qmc : 0U) |
            (settings.robust_offset ? flag_robust_offset : 0U);
 }
-// exchange.slang's node rows (64 is compact.slang's write pass).
-constexpr std::uint32_t flag_node_rows = 128;
-constexpr std::uint32_t flag_node_forward_only = 256;
 
 // Tolerated float slack when validating that absorptivity + specular +
 // transmission of a band does not exceed one.
@@ -1018,6 +1045,9 @@ void SceneImpl::create_pipelines() {
         build_compute_pipeline(kernels::solar_spv, "solar pipeline creation");
     _compact_pipeline = build_compute_pipeline(kernels::compact_spv,
                                                "compact pipeline creation");
+    // An escape hatch for A/B timing and diagnosis: the Tiled exchange blocks
+    // read back whole, as before the compaction kernel.
+    _compact_disabled = env_is_one("PYCANHA_TILED_DENSE_READBACK");
 
     const std::array<VkDescriptorPoolSize, 2> pool_sizes{
         VkDescriptorPoolSize{
@@ -1076,6 +1106,8 @@ void SceneImpl::create_pipelines() {
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
     write_storage_descriptor(12, _dummy_buf.buffer);
+    write_storage_descriptor(13, _dummy_buf.buffer);
+    write_storage_descriptor(14, _dummy_buf.buffer);
 }
 
 void SceneImpl::write_storage_descriptor(std::uint32_t binding,
@@ -1194,7 +1226,11 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
     write_storage_descriptor(9, acc.buffer());
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
-    write_storage_descriptor(12, acc.escape_resolution() != 0
+    // The exchange kernel reads 12-13 only with flag_derivatives; a node
+    // accumulator may have left them on its own (since freed) buffers.
+    write_storage_descriptor(12, _dummy_buf.buffer);
+    write_storage_descriptor(13, _dummy_buf.buffer);
+    write_storage_descriptor(14, acc.escape_resolution() != 0
                                      ? acc.escape_buffer()
                                      : _dummy_buf.buffer);
 
@@ -1263,6 +1299,11 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
     if (list.empty()) {
         return;
     }
+    if (acc.allocated()) {
+        // With rays_per_face, each batch is a part of the allocation traced
+        // with the rays allocated to its faces.
+        acc.check_allocation(list, settings.rays_per_face);
+    }
     const float fp_scale = acc.prepare_batch(settings.rays_per_face);
 
     KernelDispatch kernel;
@@ -1273,6 +1314,10 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
     if (settings.normal_emission) {
         kernel.flags |= flag_normal_emission;
     }
+    if (acc.derivative_count() > 0) {
+        kernel.flags |= flag_derivatives |
+                        (acc.derivative_count() << derivative_count_shift);
+    }
     kernel.fp_scale = fp_scale;
     kernel.columns = acc.columns();
     kernel.blend_exponent = acc.blend_exponent();
@@ -1282,7 +1327,12 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
         write_storage_descriptor(9, acc.buffer());
         write_storage_descriptor(10, acc.face_columns_buffer());
         write_storage_descriptor(11, acc.face_weights_buffer());
-        write_storage_descriptor(12, acc.escape_resolution() != 0
+        const bool derivatives = acc.derivative_count() > 0;
+        write_storage_descriptor(
+            12, derivatives ? acc.groups_buffer() : _dummy_buf.buffer);
+        write_storage_descriptor(
+            13, derivatives ? acc.derivative_buffer() : _dummy_buf.buffer);
+        write_storage_descriptor(14, acc.escape_resolution() != 0
                                          ? acc.escape_buffer()
                                          : _dummy_buf.buffer);
     };
@@ -1517,8 +1567,8 @@ template <class Accumulator>
 bool SceneImpl::compact_block(Accumulator& acc,
                               std::span<const std::uint32_t> block,
                               std::uint32_t row_offset, std::uint32_t columns) {
-    if (_compact_pipeline == VK_NULL_HANDLE || block.empty() ||
-        block.size() > _device.max_dispatch_emitters) {
+    if (_compact_disabled || _compact_pipeline == VK_NULL_HANDLE ||
+        block.empty() || block.size() > _device.max_dispatch_emitters) {
         return false;
     }
     const auto rows = static_cast<std::uint32_t>(block.size());
@@ -1705,27 +1755,42 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
 
     const std::uint64_t rays_per_chunk =
         std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());
+    // Several chunks go in one submission. The chunks only add to the
+    // accumulator with integer atomics, which commute, so nothing between two
+    // chunks of a submission needs ordering, and the GPU no longer drains and
+    // waits for the host after every chunk (a few milliseconds of work on a
+    // current card). The count is calibrated on the first submission's wall
+    // time to keep each submission near target_submit_seconds, far below the
+    // ~2 s Windows watchdog whatever the device.
+    std::uint64_t chunks_per_submit = 1;
     std::uint64_t done = 0;
     while (done < settings.rays_per_face) {
-        const std::uint64_t chunk =
-            std::min(rays_per_chunk, settings.rays_per_face - done);
-        push.rays_this_chunk = static_cast<std::uint32_t>(chunk);
-        push.ray_index_offset = static_cast<std::uint32_t>(done);
-        const auto groups_x = static_cast<std::uint32_t>(
-            (chunk + workgroup_size_x - 1) / workgroup_size_x);
-
-        submit_once([this, &kernel, &push, groups_x](VkCommandBuffer cmd) {
+        const auto started = std::chrono::steady_clock::now();
+        std::uint64_t chunks_here = 0;
+        submit_once([this, &kernel, &push, &done, &chunks_here, &settings,
+                     rays_per_chunk, chunks_per_submit](VkCommandBuffer cmd) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                               kernel.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     _pipeline_layout, 0, 1, &_descriptor_set, 0,
                                     nullptr);
-            vkCmdPushConstants(cmd, _pipeline_layout,
-                               VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                               sizeof(PushConstants), &push);
-            vkCmdDispatch(cmd, groups_x, push.num_emitters, 1);
+            while (chunks_here < chunks_per_submit &&
+                   done < settings.rays_per_face) {
+                const std::uint64_t chunk =
+                    std::min(rays_per_chunk, settings.rays_per_face - done);
+                push.rays_this_chunk = static_cast<std::uint32_t>(chunk);
+                push.ray_index_offset = static_cast<std::uint32_t>(done);
+                const auto groups_x = static_cast<std::uint32_t>(
+                    (chunk + workgroup_size_x - 1) / workgroup_size_x);
+                vkCmdPushConstants(cmd, _pipeline_layout,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   sizeof(PushConstants), &push);
+                vkCmdDispatch(cmd, groups_x, push.num_emitters, 1);
+                done += chunk;
+                ++chunks_here;
+            }
             // The accumulator is device-local now, so the host never reads it
-            // here; what the next chunk needs is to see this chunk's atomics.
+            // here; what the next submission needs is to see these atomics.
             // Separate submissions on one queue do not carry that dependency
             // by themselves. The readback adds its own transfer barrier.
             const VkMemoryBarrier barrier{
@@ -1739,7 +1804,14 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                                  &barrier, 0, nullptr, 0, nullptr);
         });
-        done += chunk;
+        const double seconds = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+        const double per_chunk = seconds / static_cast<double>(chunks_here);
+        chunks_per_submit = std::clamp<std::uint64_t>(
+            static_cast<std::uint64_t>(target_submit_seconds /
+                                       std::max(per_chunk, 1e-6)),
+            1, max_chunks_per_submit);
     }
 }
 

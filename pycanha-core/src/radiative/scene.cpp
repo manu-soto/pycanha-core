@@ -164,6 +164,8 @@ detail::ExchangeAccumImpl& ExchangeAccumulator::impl() noexcept {
 NodeExchangeAccumulator::NodeExchangeAccumulator(
     const RadiativeScene& /*scene*/, Band /*band*/,
     std::span<const NodeNum> /*node_numbers*/, AccumConfig /*config*/,
+    std::span<const std::int32_t> /*absorptance_groups*/,
+    std::span<const std::uint64_t> /*rays_per_face*/,
     EscapeTallyConfig /*escape*/) {
     throw_no_metal_nodes();
 }
@@ -181,9 +183,11 @@ std::uint64_t NodeExchangeAccumulator::escape_balance_error() const {
 NodeExchangeAccumulator::NodeExchangeAccumulator(
     const RadiativeScene& scene, Band band,
     std::span<const NodeNum> node_numbers, AccumConfig config,
-    EscapeTallyConfig escape)
+    std::span<const std::int32_t> absorptance_groups,
+    std::span<const std::uint64_t> rays_per_face, EscapeTallyConfig escape)
     : _impl(std::make_unique<detail::NodeExchangeAccumImpl>(
-          scene.impl(), band, node_numbers, config, escape)) {}
+          scene.impl(), band, node_numbers, config, absorptance_groups,
+          rays_per_face, escape)) {}
 
 void NodeExchangeAccumulator::reset() { _impl->reset(); }
 
