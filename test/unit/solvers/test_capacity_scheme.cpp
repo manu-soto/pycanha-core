@@ -4,14 +4,17 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "solver_test_models.hpp"
@@ -145,6 +148,50 @@ Applications applications_seen(pycanha::solvers::IterationMethod method,
     return applications;
 }
 
+// Runs make_cooling_node() for three steps with `formula_iterations` and
+// returns the largest gap between the capacity in the outputs and the
+// formula at (first) the temperature seen before iteration
+// max(formula_iterations, 1) of each step and (second) the step's end
+// temperature.
+std::pair<double, double> output_capacity_gaps(IterationMethod method,
+                                               int formula_iterations) {
+    const auto model = make_cooling_node(300.0, 200.0);
+    CrankNicolson solver(model);
+    Settings settings = converged_settings(CapacityScheme::AVERAGE_RATE);
+    settings.iteration_method = method;
+    settings.formula_iterations = formula_iterations;
+    settings.output_attributes = {pycanha::DataModelAttribute::T,
+                                  pycanha::DataModelAttribute::C};
+    solver.set_settings(settings);
+    solver.set_simulation_time(0.0, 30.0, 10.0, 10.0);
+    // The temperature before iteration formula_iterations, step by step.
+    std::vector<double> seen;
+    model->python_extern_callback_solver_loop = [&]() {
+        if (solver.iteration() == std::max(formula_iterations, 1)) {
+            seen.push_back(model->nodes().get_T(1));
+        }
+    };
+    model->python_callbacks_active = true;
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.converged());
+    const auto& output = solver.output_model();
+    const Eigen::MatrixXd temperatures = output.T().values();
+    const Eigen::MatrixXd capacities = output.C().values();
+    REQUIRE(seen.size() == 3);
+    REQUIRE(temperatures.rows() == 4);
+    double from_seen = 0.0;
+    double from_end = 0.0;
+    for (Eigen::Index step = 1; step < temperatures.rows(); ++step) {
+        const double c = capacities(step, 0);
+        const double before = seen[static_cast<std::size_t>(step - 1)];
+        from_seen = std::max(from_seen, std::abs(c - capacity(before)));
+        from_end =
+            std::max(from_end, std::abs(c - capacity(temperatures(step, 0))));
+    }
+    return {from_seen, from_end};
+}
+
 }  // namespace
 
 TEST_CASE("A temperature-dependent capacity is integrated to second order",
@@ -261,6 +308,24 @@ TEST_CASE("formula_iterations freezes the formulas after the first iterations",
     REQUIRE(std::ranges::all_of(every, [](const std::vector<int>& n) {
         return n.size() == 5 && n[4] == n[0] + 4;
     }));
+}
+
+TEST_CASE(
+    "formula_iterations keeps the formulas of the last iteration at the end "
+    "of a step",
+    "[solver][transient][capacity]") {
+    // The capacity in the outputs is the formula at the temperature the
+    // callback saw before the last iteration whose formulas ran; with 0 it is
+    // the formula at the step's own end temperature.
+    const auto method = GENERATE(pycanha::solvers::IterationMethod::DIRECT,
+                                 pycanha::solvers::IterationMethod::ESATAN);
+    INFO(pycanha::solvers::to_string(method));
+    const auto [frozen_seen, frozen_end] = output_capacity_gaps(method, 2);
+    REQUIRE(frozen_seen < 1e-12);
+    REQUIRE(frozen_end > 1e-9);
+    const auto [every_seen, every_end] = output_capacity_gaps(method, 0);
+    REQUIRE(every_end < 1e-12);
+    REQUIRE(every_seen > 1e-9);
 }
 
 TEST_CASE("ESATAN's iteration averages the rates of a changing capacity",
