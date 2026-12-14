@@ -27,6 +27,7 @@
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
@@ -43,10 +44,25 @@ constexpr std::array<DataModelAttribute, 13> dense_attributes = {
     DataModelAttribute::FZ,
 };
 
-// The output columns are labelled with node keys: the node numbers for a
-// model without submodels, and still one distinct label per node with them.
-std::vector<Index> build_node_numbers(const Nodes& nodes) {
-    return nodes.node_keys();
+// The output model, its columns labelled by node number and submodel in the
+// internal node order, with the submodel names of the model now. Without
+// submodel nodes the keys are the numbers, which skips decoding them.
+DataModel build_output_labels(const Nodes& nodes) {
+    std::vector<std::string> names;
+    for (const SubmodelId submodel : nodes.submodel_ids()) {
+        const auto id = to_sizet(std::to_underlying(submodel));
+        if (names.size() <= id) {
+            names.resize(id + 1);
+        }
+        names[id] = nodes.submodel_name(submodel);
+    }
+    if (!nodes.has_submodel_nodes()) {
+        std::vector<Index> numbers = nodes.node_keys();
+        std::vector<SubmodelId> submodels(numbers.size(), ROOT_SUBMODEL);
+        return {std::move(numbers), std::move(submodels), std::move(names)};
+    }
+    auto [numbers, submodels] = nodes.node_numbers_sm();
+    return {std::move(numbers), std::move(submodels), std::move(names)};
 }
 
 void set_dense_output(DataModel& model, DataModelAttribute attribute,
@@ -360,7 +376,7 @@ void CrankNicolson::compute_output_schedule() {
 
 void CrankNicolson::create_output_model() {
     const auto& attributes = _resolved.output_attributes;
-    DataModel model(build_node_numbers(tmm.nodes()));
+    DataModel model = build_output_labels(tmm.nodes());
     for (const auto attribute : dense_attributes) {
         if (attributes.contains(attribute)) {
             model.get_dense_attribute(attribute).resize(num_outputs, N);

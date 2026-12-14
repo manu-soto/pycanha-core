@@ -33,6 +33,7 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -501,11 +502,15 @@ void Solver::record_nonconverged(int step, double time, int iterations) {
         dTd.size() > 0 ? dTd.cwiseAbs().maxCoeff(&max_index) : 0.0;
     const auto node = tmm.nodes().get_node_num_sm_from_idx(max_index);
     const std::string label = tmm.nodes().node_label_from_idx(max_index);
-    const NonConvergedStep entry{.step = step,
-                                 .time = time,
-                                 .iterations = iterations,
-                                 .max_dT = change,
-                                 .node = node.has_value() ? node->first : -1};
+    NonConvergedStep entry{.step = step,
+                           .time = time,
+                           .iterations = iterations,
+                           .max_dT = change,
+                           .node = node.has_value() ? node->first : -1};
+    if (node.has_value() && (node->second != ROOT_SUBMODEL)) {
+        entry.submodel = node->second;
+        entry.submodel_name = tmm.nodes().submodel_name(node->second);
+    }
     ++_report.nonconverged_steps;
     if (_report.nonconverged.size() < SolverReport::max_listed_steps) {
         _report.nonconverged.push_back(entry);

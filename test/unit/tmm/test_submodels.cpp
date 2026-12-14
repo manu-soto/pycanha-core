@@ -1,8 +1,6 @@
-#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -408,15 +406,15 @@ TEST_CASE("submodels: a model with submodel nodes solves", "[submodels]") {
     solver.solve();
     REQUIRE(solver.converged());
 
-    // Output columns are labelled by node key: the ROOT nodes' numbers, and
-    // the submodel node's key.
-    const auto& labels = solver.output_model().node_numbers();
-    const auto column = std::ranges::find(labels, node_key::make(1, spare));
-    REQUIRE(column != labels.end());
-    REQUIRE(std::ranges::find(labels, NodeKey{1}) != labels.end());
-    const auto& temperatures = solver.output_model().T().values();
-    const auto index = std::distance(labels.begin(), column);
-    REQUIRE(temperatures(temperatures.rows() - 1, index) == 123.0);
+    // Output columns are labelled by node number and submodel, in the
+    // internal order: ROOT 1, 2 (diffusive), then ROOT 3 and spare 1.
+    const auto& output = solver.output_model();
+    REQUIRE(output.node_numbers() == std::vector<pycanha::Index>{1, 2, 3, 1});
+    REQUIRE(output.node_submodels() ==
+            std::vector<SubmodelId>{ROOT_SUBMODEL, ROOT_SUBMODEL, ROOT_SUBMODEL,
+                                    spare});
+    const auto& temperatures = output.T().values();
+    REQUIRE(temperatures(temperatures.rows() - 1, 3) == 123.0);
 }
 
 TEST_CASE("submodels: renaming keeps the nodes", "[submodels]") {
@@ -440,9 +438,9 @@ TEST_CASE("submodels: copies keep the submodels", "[submodels]") {
     nodes.add_node(entry, panel);
     REQUIRE(nodes.get_T(5, panel) == 50.0);  // builds the lookup tables
 
-    const pycanha::Nodes copy(nodes);
-    REQUIRE(copy.submodel_id("panel") == panel);
-    REQUIRE(copy.is_node(5, panel));
+    const pycanha::Nodes duplicate(nodes);
+    REQUIRE(duplicate.submodel_id("panel") == panel);
+    REQUIRE(duplicate.is_node(5, panel));
     pycanha::Nodes assigned;
     assigned = nodes;
     REQUIRE(assigned.is_node(5, panel));
