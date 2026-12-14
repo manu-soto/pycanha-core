@@ -25,6 +25,7 @@
 
 #include "auto_configure.hpp"
 #include "factorizer.hpp"
+#include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
@@ -35,11 +36,13 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 #include "pycanha-core/utils/thread_pool.hpp"
+#include "pycanha-core/utils/threads.hpp"
 
 namespace pycanha::solvers {
 
@@ -77,6 +80,9 @@ std::string describe_changes(const StructureVersions& before,
     }
     if (before.radiative != now.radiative) {
         parts.emplace_back("radiative couplings");
+    }
+    if (before.one_way != now.one_way) {
+        parts.emplace_back("one-way couplings");
     }
     std::string text;
     for (std::size_t part = 0; part < parts.size(); ++part) {
@@ -250,6 +256,11 @@ void Solver::initialize_common(bool log_warnings) {
     KRdb.makeCompressed();
     KRbb.makeCompressed();
 
+    OneWayCouplings& one_way = tnw.one_way_couplings();
+    _one_way = one_way.get_num_diffusive_couplings() != 0
+                   ? one_way.solver_matrices()
+                   : OneWayMatrices{};
+
     auto& nodes = tmm.nodes();
     N = nodes.num_nodes();
     nd = KLdd.cols();
@@ -260,6 +271,11 @@ void Solver::initialize_common(bool log_warnings) {
     Q = VectorXd::Zero(N);
     // Here, so that estimate_memory() counts them.
     size_relaxation();
+    // A new network has no factors yet.
+    _reuse_cubes.resize(_resolved.reuse_factors ? nd : 0);
+    _reuse_has_cubes = false;
+    _reuse_iterated = false;
+    _reuse_previous_change = 0.0;
 
     new (&T) WrappVectorXd(nodes.T_vector.data(), N);
     new (&Td) WrappVectorXd(nodes.T_vector.data(), nd);
@@ -349,8 +365,8 @@ void Solver::callback_transient_after_timestep() {
 }
 
 std::string Solver::following_formulas() const {
-    static constexpr std::array<EntityType, 3> followed{
-        EntityType::gl, EntityType::gr, EntityType::c};
+    static constexpr std::array<EntityType, 4> followed{
+        EntityType::gl, EntityType::gr, EntityType::gf, EntityType::c};
     const auto [count, example] =
         tmm.formulas().temperature_formulas_on(followed);
     if (count == 0U || !example.has_value()) {
@@ -438,9 +454,20 @@ void Solver::report_table_ranges() {
 }
 
 std::int64_t Solver::common_bytes() const noexcept {
-    return detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
-           detail::bytes_of(Q) + detail::bytes_of(_relaxation_previous) +
-           detail::bytes_of(_relaxation_difference);
+    std::int64_t bytes = detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
+                         detail::bytes_of(Q) +
+                         detail::bytes_of(_relaxation_previous) +
+                         detail::bytes_of(_relaxation_difference) +
+                         detail::bytes_of(_reuse_cubes);
+    if (has_one_way()) {
+        // The matrices and a pointer to the stored value of each entry.
+        const auto entries = static_cast<std::int64_t>(
+            _one_way.domain.nonZeros() + _one_way.boundary.nonZeros());
+        bytes += detail::bytes_of(_one_way.domain) +
+                 detail::bytes_of(_one_way.boundary) +
+                 (entries * static_cast<std::int64_t>(sizeof(double*)));
+    }
+    return bytes;
 }
 
 void Solver::sum_loads() {
@@ -635,7 +662,8 @@ std::string Solver::explain() const {
         }
         text += explain_line(field.name, field.value_text, reason);
     }
-    if (resolved.backend == Backend::PARDISO) {
+    // No factorization with iteration_method = ESATAN.
+    if (resolved.backend == Backend::PARDISO && resolved.applies("backend")) {
         const bool symmetric =
             resolved.factorization == Factorization::CHOLESKY;
         text += std::format("\nPARDISO matrix type {}, iparm (zero-based)",
@@ -790,6 +818,76 @@ void Solver::end_retracer() {
 
 bool Solver::has_radiation() const noexcept {
     return KRdd.nonZeros() != 0 || KRdb.nonZeros() != 0;
+}
+
+void Solver::warn_if_cpus_busy(int threads) const {
+    if (threads <= 1) {
+        return;
+    }
+    const std::optional<double> busy = pycanha::other_busy_cpus();
+    if (!busy.has_value()) {
+        return;
+    }
+    const int logical = pycanha::logical_cpus();
+    // Half a CPU of margin for the measurement's noise.
+    constexpr double margin = 0.5;
+    if (static_cast<double>(threads) <=
+        static_cast<double>(logical) - *busy + margin) {
+        return;
+    }
+    // Logged only, not kept in the report: it describes the machine at this
+    // moment, not the run.
+    SPDLOG_LOGGER_WARN(
+        get_logger(),
+        "{}: {} threads for the factorizations, but other processes keep "
+        "about {:.0f} of the {} logical CPUs busy. Threads that wait for a "
+        "CPU can make each factorization many times slower: set threads to "
+        "the CPUs left free, or to 1.",
+        name(), threads, *busy, logical);
+}
+
+void Solver::begin_reuse_loop() noexcept { _reuse_previous_change = 0.0; }
+
+void Solver::discard_drifted_factors(detail::LinearizedNetwork& network) {
+    if (!_resolved.reuse_factors || !_reuse_has_cubes || !has_radiation()) {
+        return;
+    }
+    // |T^3 - Tf^3| > drift Tf^3 on some node with capacity: written without
+    // a division, so a node factorized at 0 K counts as moved. A node
+    // without capacity follows its neighbours within each step, and in a
+    // Crank-Nicolson step it may swing far between steps: watched, it would
+    // renew the factors at every step for no gain in the iterations.
+    const bool drifted = ((Cd.array() > 0.0) &&
+                          ((Td.array().cube() - _reuse_cubes.array()).abs() >
+                           reuse_drift * _reuse_cubes.array()))
+                             .any();
+    if (drifted) {
+        network.discard_factors();
+        _reuse_has_cubes = false;
+    }
+}
+
+void Solver::record_reuse_solve(bool factorized, bool iterated) {
+    if (!_resolved.reuse_factors) {
+        return;
+    }
+    _reuse_iterated = iterated;
+    if (factorized) {
+        _reuse_cubes = Td.array().cube();
+        _reuse_has_cubes = true;
+    }
+}
+
+void Solver::discard_slow_factors(detail::LinearizedNetwork& network) {
+    if (!_resolved.reuse_factors) {
+        return;
+    }
+    if (_reuse_iterated && _reuse_previous_change > 0.0 &&
+        max_dT > reuse_contraction * _reuse_previous_change) {
+        network.discard_factors();
+        _reuse_has_cubes = false;
+    }
+    _reuse_previous_change = max_dT;
 }
 
 bool Solver::temperature_convergence_check() {

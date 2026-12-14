@@ -56,14 +56,14 @@ enum class Backend : std::uint8_t {
 
 /// Factorisation of the matrix.
 enum class Factorization : std::uint8_t {
-    /// Cholesky when the matrix is symmetric (no radiative couplings) and the
-    /// backend has a Cholesky factorisation it prefers: PARDISO, ACCELERATE,
-    /// LAPACK and dense Eigen. LU otherwise.
+    /// Cholesky when the matrix is symmetric (no radiative and no one-way
+    /// couplings) and the backend has a Cholesky factorisation it prefers:
+    /// PARDISO, ACCELERATE, LAPACK and dense Eigen. LU otherwise.
     AUTO,
     /// LU, for any matrix.
     LU,
     /// Cholesky: faster and smaller than LU, only for symmetric matrices
-    /// (models without radiative couplings).
+    /// (models without radiative and one-way couplings).
     CHOLESKY,
 };
 
@@ -123,6 +123,31 @@ enum class CapacityScheme : std::uint8_t {
     AVERAGE_CAPACITY,
 };
 
+/// How the iterations of a Crank-Nicolson time step reach the temperatures at
+/// its end.
+enum class IterationMethod : std::uint8_t {
+    /// Each iteration solves the whole network, linearised at the last
+    /// iterate, with a direct factorization (see storage and backend).
+    DIRECT,
+    /// ESATAN-TMS's own iteration of a Crank-Nicolson step, node by node, so
+    /// that a callback between iterations sees the temperatures ESATAN's
+    /// user logic sees at the same iteration. The first iterate is a forward
+    /// step from the start of the step: each node with capacity implicit in
+    /// itself against its neighbours at the start, linearised at the start
+    /// temperatures; then each node without capacity in balance with them.
+    /// Each iteration is then a Gauss-Seidel sweep (the nodes with capacity
+    /// in ascending node number, then those without) of
+    /// (T - T^n)/dt = (f^n/C^n + f/C)/2, with the radiation of each node
+    /// linearised at its current temperature against the cube it stored at
+    /// its last update; a node without capacity is in balance, its radiation
+    /// included exactly. Every fourth sweep is extrapolated with Aitken's
+    /// formula from the last three iterates, node by node where they rise
+    /// (its factor at most 11), without updating the cubes. The step ends
+    /// after the first sweep that changes no temperature by tolerance or
+    /// more.
+    ESATAN,
+};
+
 /// How an iteration of the steady state, or of a time step, moves the
 /// temperatures towards the solution of its linear solve:
 /// T <- T + w (T_solve - T), with the relaxation factor w in (0, 1].
@@ -179,6 +204,7 @@ enum class Origin : std::uint8_t {
 [[nodiscard]] std::string_view to_string(EigenOrdering ordering) noexcept;
 [[nodiscard]] std::string_view to_string(AccelerateOrdering ordering) noexcept;
 [[nodiscard]] std::string_view to_string(CapacityScheme scheme) noexcept;
+[[nodiscard]] std::string_view to_string(IterationMethod method) noexcept;
 [[nodiscard]] std::string_view to_string(RelaxationMode mode) noexcept;
 [[nodiscard]] std::string_view to_string(Mutability mutability) noexcept;
 [[nodiscard]] std::string_view to_string(Origin origin) noexcept;
@@ -240,6 +266,8 @@ struct Settings {
 
     std::optional<double> tolerance;
     std::optional<int> max_iterations;
+    std::optional<IterationMethod> iteration_method;
+    std::optional<int> formula_iterations;
     std::optional<double> relaxation;
     std::optional<RelaxationMode> relaxation_mode;
     std::optional<Storage> storage;
@@ -307,6 +335,9 @@ struct ResolveContext {
     /// known (factorization AUTO then stays AUTO and the Cholesky check is
     /// skipped).
     std::optional<bool> has_radiation;
+    /// Whether the model has one-way couplings, which make the matrix
+    /// unsymmetric like radiation does; unset is read as none.
+    std::optional<bool> has_one_way{};
     /// Whether this build has MKL (PARDISO and LAPACK).
     bool mkl_available = MKL_ENABLED;
     /// Whether ACCELERATE can be used (see accelerate_available()).
@@ -347,6 +378,8 @@ struct ResolvedSettings {
 
     double tolerance = 0.0;
     int max_iterations = 0;
+    IterationMethod iteration_method = IterationMethod::DIRECT;
+    int formula_iterations = 0;
     double relaxation = 1.0;
     RelaxationMode relaxation_mode = RelaxationMode::ADAPTIVE;
     Storage storage = Storage::SPARSE;
@@ -396,7 +429,8 @@ struct ResolvedSettings {
  * Eigen or ACCELERATE, minimum degree with the two-level factorisation,
  * PARDISO or ACCELERATE with dense storage), or one the build or the model
  * cannot (PARDISO or LAPACK without MKL, ACCELERATE when
- * accelerate_available() is false, Cholesky with radiation). The set
+ * accelerate_available() is false, Cholesky with radiation or one-way
+ * couplings). The set
  * fields that do not apply are listed in not_applied, for the solver to warn
  * about.
  */

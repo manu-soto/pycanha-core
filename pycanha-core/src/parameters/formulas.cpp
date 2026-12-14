@@ -34,6 +34,7 @@
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/thread_pool.hpp"
@@ -1183,6 +1184,7 @@ void Formulas::settle_network_storage() {
     _network->synchronize_structure();
     _network->conductive_matrices().compress();
     _network->radiative_matrices().compress();
+    _network->one_way_couplings().compress();
 }
 
 Formulas::Stamp Formulas::current_stamp() const noexcept {

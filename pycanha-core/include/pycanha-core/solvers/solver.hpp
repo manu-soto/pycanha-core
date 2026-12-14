@@ -14,8 +14,13 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
+
+namespace pycanha::solvers::detail {
+class LinearizedNetwork;
+}  // namespace pycanha::solvers::detail
 
 namespace pycanha::solvers {
 
@@ -194,6 +199,12 @@ class Solver {
     SpMatRow& KRdb;
     SpMatRow& KRbb;
 
+    /// The one-way couplings into the diffusive nodes, row = downstream
+    /// node, column = upstream node [W/K]: built by initialize_common(),
+    /// empty without one-way couplings. Their values are copied again by
+    /// refresh() before every linearisation.
+    OneWayMatrices _one_way;
+
     WrappVectorXd T;
     WrappVectorXd Td;
     WrappVectorXd Tb;
@@ -308,6 +319,11 @@ class Solver {
     /// takes the whole change (the factor is then 1). Records the factors
     /// used in the report.
     [[nodiscard]] double relaxation_factor(bool whole);
+    /// The previous iteration of the loop took its whole change (factor 1),
+    /// or the loop has just started.
+    [[nodiscard]] bool relaxation_undamped() const noexcept {
+        return _relaxation_applied >= 1.0;
+    }
 
     /// The retracer's begin_solve(), when there is one.
     void begin_retracer();
@@ -323,6 +339,11 @@ class Solver {
     /// The model has radiative couplings (between diffusive nodes or to
     /// boundary nodes).
     [[nodiscard]] bool has_radiation() const noexcept;
+    /// The model has one-way couplings into diffusive nodes (valid after
+    /// initialize_common()).
+    [[nodiscard]] bool has_one_way() const noexcept {
+        return !_one_way.empty();
+    }
 
     /// When active formulas that read node temperatures set couplings or
     /// capacities, which therefore follow the temperatures during a solve:
@@ -331,6 +352,39 @@ class Solver {
     /// Throws std::invalid_argument with following_formulas(), which
     /// fixed_couplings = true cannot follow.
     void refuse_following_formulas() const;
+
+    /// Logs a WARN when the factorizations will run on more threads than
+    /// the logical CPUs other processes leave free (see
+    /// pycanha::other_busy_cpus(); the first check of a process waits 0.1 s
+    /// to measure). Nothing for one thread.
+    void warn_if_cpus_busy(int threads) const;
+
+    /// The refactorization rule of reuse_factors, for the linear solves of
+    /// an iteration loop (one time step of a transient). Nothing happens
+    /// without reuse_factors.
+    /// Starts a loop.
+    void begin_reuse_loop() noexcept;
+    /// Before a linear solve at the temperatures Td: discards the factors
+    /// when, with radiative couplings, the temperature of a node with
+    /// capacity has moved since their factorization by enough to change its
+    /// cube by more than reuse_drift.
+    void discard_drifted_factors(detail::LinearizedNetwork& network);
+    /// After a linear solve at the temperatures Td: `factorized` when it
+    /// computed the factors, `iterated` when it iterated on the factors of
+    /// an earlier matrix.
+    void record_reuse_solve(bool factorized, bool iterated);
+    /// Once the change max_dT of the iteration is known: discards the
+    /// factors when its solve iterated on earlier factors and the change is
+    /// larger than reuse_contraction times the change of the previous
+    /// iteration of the loop.
+    void discard_slow_factors(detail::LinearizedNetwork& network);
+
+    /// The largest change of a cube T^3 since the factorization, relative to
+    /// it, that keeps the factors.
+    static constexpr double reuse_drift = 0.15;
+    /// The largest ratio of an iteration's change to the previous one that
+    /// keeps the factors it iterated on.
+    static constexpr double reuse_contraction = 0.25;
 
   private:
     void prepare_formulas_for_execution();
@@ -365,6 +419,15 @@ class Solver {
     VectorXd _relaxation_difference;
     double _relaxation_applied = 1.0;
     bool _relaxation_has_previous = false;
+
+    // The refactorization rule of reuse_factors: the cubes of the
+    // temperatures at which the factors in use were computed (when
+    // _reuse_has_cubes), how the last solve was made, and the change of the
+    // previous iteration of the loop (0 at its start).
+    VectorXd _reuse_cubes;
+    bool _reuse_has_cubes = false;
+    bool _reuse_iterated = false;
+    double _reuse_previous_change = 0.0;
 };
 
 }  // namespace pycanha::solvers

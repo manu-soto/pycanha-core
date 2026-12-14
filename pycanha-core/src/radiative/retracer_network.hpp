@@ -61,10 +61,11 @@ struct SplitResult {
 [[nodiscard]] SplitResult split_into_slots(const SparseMatrix& trace,
                                            CouplingMatrices& matrices);
 
-// The load [W] of the overflow couplings at the temperatures `t` [K]:
+// The load [W] of the overflow couplings at the temperatures `t` [K], with
+// the Stefan-Boltzmann constant `sigma` of the model:
 // load_i = sigma * sum_j R_ij (T_j^4 - T_i^4). `load` is resized to t.size()
 // and overwritten.
 void overflow_load(const SparseMatrix& overflow, std::span<const double> t,
-                   std::vector<double>& load);
+                   double sigma, std::vector<double>& load);
 
 }  // namespace pycanha::radiative::detail
