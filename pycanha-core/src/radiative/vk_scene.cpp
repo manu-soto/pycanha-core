@@ -503,21 +503,14 @@ void SceneImpl::upload_geometry(const std::vector<ScenePart>& parts) {
     _instances_host.resize(parts.size());
     _part_local_boxes.assign(parts.size(), Eigen::AlignedBox3d());
 
-    // World bounding box of the non-celestial parts: the self-intersection
-    // epsilon must follow the spacecraft scale, not the planet distance.
-    Eigen::AlignedBox3d world_box;
     for (std::size_t p = 0; p < parts.size(); ++p) {
-        upload_part(parts[p], p, world_box);
+        upload_part(parts[p], p);
     }
-    const double characteristic =
-        world_box.isEmpty() ? 1.0 : world_box.diagonal().norm();
-    _ray_tmin_scale = static_cast<float>(1e-4 * std::max(characteristic, 1e-6));
 
     build_face_tables(parts);
 }
 
-void SceneImpl::upload_part(const ScenePart& part, std::size_t index,
-                            Eigen::AlignedBox3d& world_box) {
+void SceneImpl::upload_part(const ScenePart& part, std::size_t index) {
     const gmm::TriMeshF& mesh = part.mesh;
     const auto num_points = static_cast<Eigen::Index>(mesh.np());
     const auto num_triangles = static_cast<Eigen::Index>(mesh.nt());
@@ -564,22 +557,10 @@ void SceneImpl::upload_part(const ScenePart& part, std::size_t index,
     instance.flags = part.kind == PartKind::CelestialBody ? 1U : 0U;
     write_transform_rows(part.transform, instance.tf_rows);
 
+    // The sun-plane source covers the parts' world boxes (a planet part is
+    // left out: its box stays empty).
     if (part.kind != PartKind::CelestialBody) {
-        constexpr std::array<Eigen::AlignedBox3d::CornerType, 8> corners = {
-            Eigen::AlignedBox3d::BottomLeftFloor,
-            Eigen::AlignedBox3d::BottomRightFloor,
-            Eigen::AlignedBox3d::TopLeftFloor,
-            Eigen::AlignedBox3d::TopRightFloor,
-            Eigen::AlignedBox3d::BottomLeftCeil,
-            Eigen::AlignedBox3d::BottomRightCeil,
-            Eigen::AlignedBox3d::TopLeftCeil,
-            Eigen::AlignedBox3d::TopRightCeil};
-        const Eigen::AlignedBox3d local_box =
-            gmm::mesh::ops::bounding_box(mesh);
-        _part_local_boxes[index] = local_box;
-        for (const auto corner : corners) {
-            world_box.extend(part.transform.apply(local_box.corner(corner)));
-        }
+        _part_local_boxes[index] = gmm::mesh::ops::bounding_box(mesh);
     }
 }
 
@@ -1389,7 +1370,7 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .energy_threshold = settings.energy_threshold,
         .fp_scale = kernel.fp_scale,
         .inv_fp_scale = 1.0F / kernel.fp_scale,
-        .ray_tmin_scale = _ray_tmin_scale,
+        .pad0 = 0.0F,
         .sun_dir = kernel.sun_dir,
         .pad = 0.0F,
         .plane_origin = kernel.plane_origin,
