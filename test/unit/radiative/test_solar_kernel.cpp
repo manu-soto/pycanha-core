@@ -142,9 +142,8 @@ void require_bit_identical(const rad::SolarResult& result,
     REQUIRE(result.total.cwiseEqual(reference.total).all());
 }
 
-// The scenes of the layers closer than the ray offset: 50 um between the
-// layers, a vertical sun. CHECK, not REQUIRE, so that a failure reports all
-// of them.
+// The scenes of close layers: 50 um between the layers, a vertical sun. CHECK,
+// not REQUIRE, so that a failure reports all of them.
 constexpr double layer_height = 0.5;
 constexpr double layer_gap = 5e-5;
 constexpr double layer_margin = 1e-3 * solar_constant;
@@ -306,16 +305,16 @@ TEST_CASE("radiative solar: overlapping occluders shade their union",
     REQUIRE(result.direct(1) == 0.0);
 }
 
-TEST_CASE("radiative solar: layers closer than the ray offset still shadow",
+TEST_CASE("radiative solar: close layers still shadow",
           "[radiative][gpu][solar]") {
     if (!rad::is_available()) {
         SUCCEED("no RT-capable GPU device: skipped");
         return;
     }
-    // Shadow rays leave a face by the ray-origin offset, 1e-4 of the scene's
-    // diagonal (times |p| past 1 m): 140-225 um in these 1.4-1.5 m scenes,
-    // three times or more the 50 um between the layers of the three scenes.
-    // A layer that close to a face must still shadow it.
+    // Three scenes with layers 50 um apart. A shadow ray leaves a face by the
+    // ray-origin offset (about 2 um in these unit scenes, 15 um or more with
+    // robust_offset), and the ray traced back along the shadow line checks
+    // the stretch it skips: a layer that close to a face must shadow it.
     check_clear_sheets_apart();
     check_clear_sheets_meeting();
     check_black_sheet_on_plate();
@@ -328,10 +327,10 @@ TEST_CASE("radiative solar: a close layer still shadows at grazing sun",
         return;
     }
     // A black sheet 5 um over a black unit plate, the sun 2e-5 rad above
-    // their plane, coming from +x. To clear a face by the ray offset (140-200
-    // um here) the shadow-ray origin would have to go 7-10 m along the shadow
-    // line; it stops at the scene's diagonal, lower than the offset, and the
-    // two rays must still cover the whole line.
+    // their plane, coming from +x. To clear a face by the ray offset (about 2
+    // um here) the shadow-ray origin would have to go about 0.1 m along the
+    // shadow line; it stops at MAX_SHADOW_LIFT offsets (about 2 cm), lower
+    // than the offset, and the two rays must still cover the whole line.
     constexpr double gap = 5e-6;
     constexpr double cos_sun = 2e-5;
     const double sin_sun = std::sqrt(1.0 - (cos_sun * cos_sun));

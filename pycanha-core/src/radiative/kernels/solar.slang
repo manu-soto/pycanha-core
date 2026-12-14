@@ -45,18 +45,20 @@ bool roulette(inout float energy, inout Rng rng) {
 }
 
 // Event selection among the non-absorbed part (1 draw + 2 when diffuse):
-// updates the outgoing direction and offsets the origin off the chosen side.
+// updates the outgoing direction and offsets the origin off the chosen side
+// (`magnitude` is the offset scale of the point, see offset_origin).
 void scatter(inout float3 origin, inout float3 dir, float3 position, float3 n,
-             float s, float t, float d, inout Rng rng) {
+             float magnitude, float s, float t, float d, inout Rng rng) {
     float u_event = rng_next(rng) * (s + t + d);
     if (u_event < s) {
         dir = normalize(reflect(dir, n));
-        origin = offset_origin(position, n);
+        origin = offset_origin(position, n, magnitude);
     } else if (u_event < s + t) {
-        origin = offset_origin(position, -n);  // thin-surface transmission
+        // Thin-surface transmission: leave from the far side.
+        origin = offset_origin(position, -n, magnitude);
     } else {
         dir = cosine_hemisphere(n, rng);
-        origin = offset_origin(position, n);
+        origin = offset_origin(position, n, magnitude);
     }
 }
 
@@ -88,7 +90,8 @@ void follow_reflections(float3 origin, float3 dir, float energy,
         if (!roulette(energy, rng)) {
             return;
         }
-        scatter(origin, dir, hit.position, hit.normal, s, t, d, rng);
+        scatter(origin, dir, hit.position, hit.normal, hit.magnitude, s, t, d,
+                rng);
     }
 }
 
@@ -149,13 +152,14 @@ void trace_from_sun_plane(uint ray_index) {
         return;
     }
     float3 dir = sun_dir;
-    scatter(origin, dir, hit.position, hit.normal, s, t, d, rng);
+    scatter(origin, dir, hit.position, hit.normal, hit.magnitude, s, t, d,
+            rng);
     follow_reflections(origin, dir, energy, rng);
 }
 
 // Longest lift of a face sample's shadow-ray origin along its shadow line, in
-// ray offsets (csMain): the scene's diagonal with the default offset, which
-// is 1e-4 of it.
+// ray offsets (csMain): with the default offset, about 2 % of the largest
+// coordinate of the point and its triangle.
 static const float MAX_SHADOW_LIFT = 1.0e4;
 
 [shader("compute")]
@@ -191,7 +195,8 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
     // shadow line instead, as high above the face as the offset (lift along
     // it), and a second ray traced back from there checks the stretch the
     // first one skips: the first face it meets must be this one.
-    float3 lifted = offset_origin(sample.position, sample.normal);
+    float3 lifted =
+        offset_origin(sample.position, sample.normal, sample.magnitude);
     float rise = dot(lifted - sample.position, sample.normal);
     // At grazing sun the shadow line gains that height only far from the
     // face: the origin then lies outside the scene, where a position has no
@@ -229,6 +234,7 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         return;
     }
     float3 dir = sun_dir;
-    scatter(origin, dir, sample.position, sample.normal, s, t, d, rng);
+    scatter(origin, dir, sample.position, sample.normal, sample.magnitude, s,
+            t, d, rng);
     follow_reflections(origin, dir, energy, rng);
 }
