@@ -250,6 +250,11 @@ TEST_CASE("Both capacity schemes give the same steps for constant capacities",
         CrankNicolson solver(model);
         Settings settings;
         settings.capacity_scheme = scheme;
+        // Direct solves: on reused factors each run is within the tolerance
+        // by a path that MKL's iteration on old factors decides (one CI
+        // runner ended the two runs 1.4e-5 K apart), so only direct solves
+        // agree this closely.
+        settings.reuse_factors = false;
         solver.set_settings(settings);
         solver.set_simulation_time(0.0, 100.0, 10.0, 10.0);
         solver.initialize();
