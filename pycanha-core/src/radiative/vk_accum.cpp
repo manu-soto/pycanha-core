@@ -547,6 +547,7 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
     }
     const VkDeviceSize cell_bytes =
         std::max<std::uint64_t>(buffer_rows, 1) * cols * sizeof(std::uint64_t);
+    check_storage_range(_scene, cell_bytes);
     // Checked before the first buffer exists, as everything above.
     const std::uint64_t escape_cell_count =
         tally_cell_count(_scene, buffer_rows, _escape_resolution);
