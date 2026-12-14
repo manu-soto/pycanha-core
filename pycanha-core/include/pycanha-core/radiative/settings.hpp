@@ -60,11 +60,11 @@ struct TraceSettings {
     Sampler sampler = Sampler::Random;
     // Solar ray origin (see SolarSource); the other kernels ignore it.
     SolarSource solar_source = SolarSource::FaceSamples;
-    // Rays leave a surface by a fixed number of float ULPs of the point
-    // (Waechter & Binder 2019; ~15 um at 1 m) instead of an epsilon of 1e-4
-    // of the scene's diagonal (0.15-0.2 mm in a 1.5 m scene), through which
-    // rays leak past sub-millimetre features. Off by default: the golden
-    // values pin the scaled epsilon.
+    // Rays leave a surface by the offset of Waechter & Binder 2019, a fixed
+    // number of float ULPs of each coordinate (15 to 30 um near 1 m), instead
+    // of the default push of 16 float steps of the largest coordinate of the
+    // point and its triangle (about 2 um near 1 m). Both follow the precision
+    // of the point, not the size of the scene.
     bool robust_offset = false;
 };
 
