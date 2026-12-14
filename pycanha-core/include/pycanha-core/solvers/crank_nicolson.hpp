@@ -159,6 +159,9 @@ class CrankNicolson : public Solver {
     // The solver_loop callback before iteration `iteration` of a step, the
     // formulas paused after formula_iterations.
     void callback_iteration(int iteration);
+    // The after_timestep callback of a step, its formulas paused when
+    // formula_iterations > 0.
+    void callback_after_step();
 
     // Whether the iteration's change max_dT, after an undamped iteration
     // whose change was `previous_change` and without reuse_factors, shrinks

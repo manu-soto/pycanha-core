@@ -795,7 +795,9 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "iterations keep the values the formulas gave last, the "
                 "temperature-dependent couplings and capacities of the step "
                 "frozen after its N-th iteration. They are always applied at "
-                "the start of a step. ESATAN-TMS refreshes its "
+                "the start of a step, and with N > 0 not at its end: its "
+                "outputs and after_timestep callback see those values. "
+                "ESATAN-TMS refreshes its "
                 "temperature-dependent data this way with N = 2, unless its "
                 "METHOD is 2 (every iteration). Default: 0.",
          .mutability = Mutability::LIVE,
