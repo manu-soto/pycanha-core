@@ -1,4 +1,5 @@
 #include <Eigen/Core>
+#include <Eigen/SparseCore>
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <map>
@@ -14,6 +15,7 @@
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "solver_test_models.hpp"
+#include "solvers/factorizer.hpp"
 
 namespace {
 
@@ -184,7 +186,112 @@ void require_warm_up_refactorized(Backend backend) {
     REQUIRE(warmed.report.factorizations < most);
 }
 
+using SparseMatrix = pycanha::solvers::detail::Factorizer::SparseMatrix;
+
+// An 8 x 8 grid with unequal couplings in each direction and its diagonal
+// times `scale` on every other node: the factors of one scale precondition
+// another well, but do not solve it.
+SparseMatrix scaled_grid(double scale) {
+    constexpr int side = 8;
+    constexpr int n = side * side;
+    SparseMatrix matrix(n, n);
+    matrix.reserve(Eigen::VectorXi::Constant(n, 5));
+    for (int row = 0; row < side; ++row) {
+        for (int col = 0; col < side; ++col) {
+            const int node = (row * side) + col;
+            if (row > 0) {
+                matrix.insert(node, node - side) = -1.2;
+            }
+            if (col > 0) {
+                matrix.insert(node, node - 1) = -0.8;
+            }
+            matrix.insert(node, node) =
+                (4.5 + (0.01 * node)) * (node % 2 == 0 ? scale : 1.0);
+            if (col + 1 < side) {
+                matrix.insert(node, node + 1) = -1.1;
+            }
+            if (row + 1 < side) {
+                matrix.insert(node, node + side) = -0.9;
+            }
+        }
+    }
+    matrix.makeCompressed();
+    return matrix;
+}
+
+double relative_residual(const SparseMatrix& matrix, const Eigen::VectorXd& x,
+                         const Eigen::VectorXd& b) {
+    return (matrix * x - b).norm() / b.norm();
+}
+
+// The factorizer's answers in the sequence below; a failed solve leaves a
+// residual of 1.
+struct ReuseSequence {
+    bool reuses = false;
+    double first = 1.0;     // direct solve of the first matrix
+    double second = 1.0;    // the worst of one and of two right-hand sides
+                            // on the second's factors
+    bool iterated = false;  // the third solved on the second's factors
+    double third = 1.0;     // that solve
+};
+
+// Factors of a first matrix and a solve on them; then the factors of a
+// second matrix and direct solves on them (the reuse rules and the
+// steady-state tangent need both: after a solve PARDISO, asked to iterate,
+// had kept the first factors in phase 22 and iterated on them in phase 33);
+// then phase 23 on a third matrix, which iterates on the second's factors.
+ReuseSequence run_reuse_sequence() {
+    const auto factorizer = pycanha::solvers::detail::make_factorizer(
+        transient_with(Settings{}), /*symmetric=*/false);
+    const SparseMatrix first = scaled_grid(1.0);
+    const SparseMatrix second = scaled_grid(1.3);
+    const SparseMatrix third = scaled_grid(1.6);
+    Eigen::VectorXd b = Eigen::VectorXd::LinSpaced(first.rows(), 1.0, 2.0);
+    Eigen::VectorXd x = Eigen::VectorXd::Zero(first.rows());
+    ReuseSequence result;
+    result.reuses = factorizer->reuses_factors();
+    factorizer->analyze_pattern(first);
+    factorizer->factorize(first);
+    factorizer->solve(first, b, x);
+    if (factorizer->succeeded()) {
+        result.first = relative_residual(first, x, b);
+    }
+    x.setZero();
+    factorizer->factorize(second);
+    factorizer->solve(second, b, x);
+    const bool one_solved = factorizer->succeeded();
+    Eigen::MatrixXd columns(first.rows(), 2);
+    columns.col(0) = b;
+    columns.col(1) = Eigen::VectorXd::Ones(first.rows());
+    Eigen::MatrixXd solutions = Eigen::MatrixXd::Zero(first.rows(), 2);
+    factorizer->solve(second, columns, solutions);
+    if (one_solved && factorizer->succeeded()) {
+        result.second =
+            std::max(relative_residual(second, x, b),
+                     (second * solutions - columns).norm() / columns.norm());
+    }
+    x.setZero();
+    factorizer->factorize_and_solve(third, b, x);
+    result.iterated =
+        factorizer->succeeded() && !factorizer->factors_recomputed();
+    result.third = relative_residual(third, x, b);
+    return result;
+}
+
 }  // namespace
+
+TEST_CASE("PARDISO computes the factors it is asked for while reusing them",
+          "[solver][reuse]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    const ReuseSequence sequence = run_reuse_sequence();
+    REQUIRE(sequence.reuses);
+    REQUIRE(sequence.first < 1e-12);
+    REQUIRE(sequence.second < 1e-12);
+    REQUIRE(sequence.iterated);
+    REQUIRE(sequence.third < 1e-3);
+}
 
 TEST_CASE("reuse_factors is true by default for a radiative transient",
           "[solver][settings][reuse]") {
