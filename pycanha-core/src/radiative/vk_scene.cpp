@@ -224,26 +224,6 @@ void validate_material_properties(const MaterialTable& materials) {
     return world;
 }
 
-// The emitters of `list` from `first` on whose node rows lie in the block of
-// `tile_rows` rows at `row_offset`: one past the last of them, their rows
-// (ascending, each once) appended to `rows`.
-[[nodiscard]] std::size_t block_end(const NodeExchangeAccumImpl& acc,
-                                    std::span<const std::uint32_t> list,
-                                    std::size_t first, std::uint32_t row_offset,
-                                    std::uint32_t tile_rows,
-                                    std::vector<std::uint32_t>& rows) {
-    std::size_t last = first;
-    while (last < list.size() &&
-           acc.row_of(list[last]) - row_offset < tile_rows) {
-        const std::uint32_t row = acc.row_of(list[last]);
-        if (rows.empty() || rows.back() != row) {
-            rows.push_back(row);
-        }
-        ++last;
-    }
-    return last;
-}
-
 }  // namespace
 
 GpuBuffer SceneImpl::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
@@ -518,11 +498,13 @@ SceneImpl::~SceneImpl() {
     }
     for (VkPipeline pipeline :
          {_vf_pipeline_qmc, _exchange_pipeline_qmc, _solar_pipeline_qmc,
-          _compact_pipeline, _exchange_escape_pipeline,
-          _exchange_escape_pipeline_qmc}) {
+          _exchange_escape_pipeline, _exchange_escape_pipeline_qmc}) {
         if (pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(_device.device, pipeline, nullptr);
         }
+    }
+    if (_compact_pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(_device.device, _compact_pipeline, nullptr);
     }
     if (_pipeline_layout != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(_device.device, _pipeline_layout, nullptr);
@@ -577,21 +559,14 @@ void SceneImpl::upload_geometry(const std::vector<ScenePart>& parts) {
     _instances_host.resize(parts.size());
     _part_local_boxes.assign(parts.size(), Eigen::AlignedBox3d());
 
-    // World bounding box of the non-celestial parts: the self-intersection
-    // epsilon must follow the spacecraft scale, not the planet distance.
-    Eigen::AlignedBox3d world_box;
     for (std::size_t p = 0; p < parts.size(); ++p) {
-        upload_part(parts[p], p, world_box);
+        upload_part(parts[p], p);
     }
-    const double characteristic =
-        world_box.isEmpty() ? 1.0 : world_box.diagonal().norm();
-    _ray_tmin_scale = static_cast<float>(1e-4 * std::max(characteristic, 1e-6));
 
     build_face_tables(parts);
 }
 
-void SceneImpl::upload_part(const ScenePart& part, std::size_t index,
-                            Eigen::AlignedBox3d& world_box) {
+void SceneImpl::upload_part(const ScenePart& part, std::size_t index) {
     const gmm::TriMeshF& mesh = part.mesh;
     const auto num_points = static_cast<Eigen::Index>(mesh.np());
     const auto num_triangles = static_cast<Eigen::Index>(mesh.nt());
@@ -638,22 +613,10 @@ void SceneImpl::upload_part(const ScenePart& part, std::size_t index,
     instance.flags = part.kind == PartKind::CelestialBody ? 1U : 0U;
     write_transform_rows(part.transform, instance.tf_rows);
 
+    // The sun-plane source covers the parts' world boxes (a planet part is
+    // left out: its box stays empty).
     if (part.kind != PartKind::CelestialBody) {
-        constexpr std::array<Eigen::AlignedBox3d::CornerType, 8> corners = {
-            Eigen::AlignedBox3d::BottomLeftFloor,
-            Eigen::AlignedBox3d::BottomRightFloor,
-            Eigen::AlignedBox3d::TopLeftFloor,
-            Eigen::AlignedBox3d::TopRightFloor,
-            Eigen::AlignedBox3d::BottomLeftCeil,
-            Eigen::AlignedBox3d::BottomRightCeil,
-            Eigen::AlignedBox3d::TopLeftCeil,
-            Eigen::AlignedBox3d::TopRightCeil};
-        const Eigen::AlignedBox3d local_box =
-            gmm::mesh::ops::bounding_box(mesh);
-        _part_local_boxes[index] = local_box;
-        for (const auto corner : corners) {
-            world_box.extend(part.transform.apply(local_box.corner(corner)));
-        }
+        _part_local_boxes[index] = gmm::mesh::ops::bounding_box(mesh);
     }
 }
 
@@ -1301,6 +1264,29 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
     acc.record_batch(list, settings.rays_per_face);
 }
 
+namespace {
+
+// The end of the run of `list` (ordered by node row) from `first` whose rows
+// fall in the block of `tile_rows` rows from `row_offset`; the block's rows,
+// ascending and once each, are added to `rows`.
+std::size_t block_end(const NodeExchangeAccumImpl& acc,
+                      std::span<const std::uint32_t> list, std::size_t first,
+                      std::uint32_t row_offset, std::uint32_t tile_rows,
+                      std::vector<std::uint32_t>& rows) {
+    std::size_t last = first;
+    while (last < list.size() &&
+           acc.row_of(list[last]) - row_offset < tile_rows) {
+        const std::uint32_t row = acc.row_of(list[last]);
+        if (rows.empty() || rows.back() != row) {
+            rows.push_back(row);
+        }
+        ++last;
+    }
+    return last;
+}
+
+}  // namespace
+
 void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
                                     const TraceSettings& settings,
                                     std::span<const std::uint32_t> emitters) {
@@ -1445,10 +1431,10 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     double hi2 = -lo1;
     double lo0 = lo1;
     double hi0 = -lo1;
-    bool has_planet = false;
+    bool any_planet = false;
     for (std::size_t p = 0; p < _part_local_boxes.size(); ++p) {
         if ((_instances_host[p].flags & 1U) != 0U) {
-            has_planet = true;
+            any_planet = true;
             continue;
         }
         const Eigen::AlignedBox3d& box = _part_local_boxes[p];
@@ -1487,7 +1473,7 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
                                    kernels::solar_qmc_spv,
                                    "solar QMC pipeline creation", settings);
     kernel.flags = flag_solar_band | flag_sun_plane | sampler_flags(settings) |
-                   (has_planet ? flag_scene_has_planet : 0U);
+                   (any_planet ? flag_scene_has_planet : 0U);
     kernel.fp_scale = setup.fp_scale;
     kernel.sun_dir = setup.sun_dir;
     kernel.plane_origin = {static_cast<float>(origin.x()),
@@ -1757,7 +1743,7 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .energy_threshold = settings.energy_threshold,
         .fp_scale = kernel.fp_scale,
         .inv_fp_scale = 1.0F / kernel.fp_scale,
-        .ray_tmin_scale = _ray_tmin_scale,
+        .pad0 = 0.0F,
         .sun_dir = kernel.sun_dir,
         .blend_exponent = kernel.blend_exponent,
         .plane_origin = kernel.plane_origin,

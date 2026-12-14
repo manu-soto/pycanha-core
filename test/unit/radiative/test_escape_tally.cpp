@@ -31,6 +31,10 @@ namespace detail = pycanha::radiative::detail;
 using radiative_fixtures::csr_bit_identical;
 using radiative_fixtures::csr_value;
 
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against every test case.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
 TEST_CASE(
     "radiative escape assembly: both layouts give one matrix, and the "
     "balance check sees a missing escape",
@@ -147,3 +151,5 @@ TEST_CASE("radiative escape tally: the Metal backend refuses a tally",
         std::invalid_argument);
 }
 #endif
+
+// NOLINTEND(readability-function-cognitive-complexity)

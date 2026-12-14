@@ -172,11 +172,14 @@ add_library(${LIB_NAME} STATIC
     # Pure-CPU radiative services, built regardless of the raytracing option.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/aggregate.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/closure_projection.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/cutoff.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/exchange_assemble.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/gebhart.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/optical_tables.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/pair_walk.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/retracer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/retracer_network.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/sphere_fold.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vf_assemble.cpp
     ${PYCANHA_RADIATIVE_SOURCES}
 )
@@ -287,16 +290,6 @@ if(PYCANHA_OPTION_RAYTRACING)
     add_dependencies(${LIB_NAME} pycanha_kernel_vf pycanha_kernel_exchange
         pycanha_kernel_solar)
     if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
-        # Tiled exchange blocks compacted on the device before the readback
-        # (vk_scene.cpp, SceneImpl::compact_block); Metal reads blocks whole.
-        pycanha_add_slang_kernel(compact
-            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/compact.slang
-            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
-            TARGET spirv
-        )
-        add_dependencies(${LIB_NAME} pycanha_kernel_compact)
-    endif()
-    if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
         # TraceSettings::sampler == Sobol: each kernel compiled again with the
         # QMC emission in (common.slang, PYCANHA_QMC), so that the default
         # kernels carry none of it. Metal selects it with a push-constant flag.
@@ -326,6 +319,16 @@ if(PYCANHA_OPTION_RAYTRACING)
         )
         add_dependencies(${LIB_NAME} pycanha_kernel_exchange_escape
             pycanha_kernel_exchange_escape_qmc)
+    endif()
+    if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
+        # Tiled exchange blocks compacted on the device before the readback
+        # (vk_scene.cpp, SceneImpl::compact_block); Metal reads blocks whole.
+        pycanha_add_slang_kernel(compact
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/compact.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            TARGET spirv
+        )
+        add_dependencies(${LIB_NAME} pycanha_kernel_compact)
     endif()
     target_include_directories(${LIB_NAME} PRIVATE ${PYCANHA_KERNEL_EMBED_DIR})
 endif()

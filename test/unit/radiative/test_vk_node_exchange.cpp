@@ -389,6 +389,11 @@ TEST_CASE("radiative vulkan: node rows refuse what they cannot reproduce",
     require_config_refused(
         bench, with_triangulation(rad::TriangulationMode::RayDensity,
                                   /*area_weights=*/false, /*keep_full=*/true));
+    rad::AccumConfig with_cutoff =
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/false, /*keep_full=*/false);
+    with_cutoff.cutoff.fraction = 0.01;
+    require_config_refused(bench, with_cutoff);
     const std::vector<NodeNum> short_nodes(num_faces - 1, 1);
     REQUIRE_THROWS_AS(
         rad::NodeExchangeAccumulator(bench.scene, rad::Band::IR, short_nodes),
@@ -892,6 +897,9 @@ TEST_CASE("radiative vulkan: rays per face refuse what they cannot trace",
     REQUIRE_NOTHROW(acc.result());
 }
 
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against the test case.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE(
     "radiative vulkan: node rows tally the escapes as the face rows summed "
     "to nodes",

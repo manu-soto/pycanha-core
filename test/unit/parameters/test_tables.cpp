@@ -318,6 +318,8 @@ TEST_CASE("Writing the values a table holds is no change", "[tables]") {
     const std::uint64_t edited = *changed;
     const std::vector<double> other_x{1.0, 2.5, 3.0};
     parameters.set_table_x("k", other_x);
+    // The table writes the counter; cppcheck does not follow the pointer.
+    // cppcheck-suppress knownConditionTrueFalse
     REQUIRE(*changed != edited);
 }
 

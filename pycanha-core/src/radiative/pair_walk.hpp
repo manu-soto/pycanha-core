@@ -46,9 +46,9 @@ namespace pycanha::radiative::detail {
 // a block's cells arrive in column order, so a new row is an append and a
 // row an earlier batch filled is a linear merge, and the row is freed as one
 // allocation. The hash map paid an allocation per entry on insert and a free
-// per entry on destruction — minutes for the 2.6e8 entries of a 107 k-face
-// scene. operator[] and erase keep the map-like use of the tests and of the
-// Metal path; iteration yields (column, cell) pairs like the map's.
+// per entry on destruction, minutes once a scene of order 1e5 faces holds a
+// few 1e8 entries. operator[] and erase keep the map-like use of the tests
+// and of the Metal path; iteration yields (column, cell) pairs like the map's.
 class HostCountRow {
   public:
     using value_type = std::pair<std::uint32_t, std::uint64_t>;

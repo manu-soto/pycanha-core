@@ -426,14 +426,14 @@ void trace_path(uint face, uint ray_index, uint row_base, float4 emitter,
         bool reflected = true;
         if (u_event < s) {
             dir = normalize(reflect(dir, hit.normal));
-            origin = offset_origin(hit.position, hit.normal);
+            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
         } else if (u_event < s + t) {
             // Thin-surface transmission: same direction, far side.
-            origin = offset_origin(hit.position, -hit.normal);
+            origin = offset_origin(hit.position, -hit.normal, hit.magnitude);
             reflected = false;
         } else {
             dir = cosine_hemisphere(hit.normal, rng);
-            origin = offset_origin(hit.position, hit.normal);
+            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
         }
         if (reflected && hit_group != NO_GROUP && s + d > 0.0) {
             score = with_component(

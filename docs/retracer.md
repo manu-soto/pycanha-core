@@ -21,7 +21,7 @@ auto paint = std::make_shared<gmm::OpticalMaterial>("paint", 0.5, 0.3);
 paint->set_emissivity_ir_table("eps_paint");   // "" removes it
 ```
 
-- Only the IR emissivity can be a table. Solar properties and the IR specular reflectance and transmissivity stay numbers.
+- The retracer reads only the IR emissivity table. The solar absorptivity may also be a table; it acts on absorbed loads, not on couplings ([Temperature-dependent absorptances and absorbed loads](optical_tables.md)). The specular reflectances and transmissivities stay numbers.
 - The material keeps its number (`emissivity_ir()`), and everything except the retracer reads it: a plain trace, the material table of the geometry model, the solar and view-factor paths. `GeometryModel::material_table()` lists the table names in `MaterialTable::emissivity_ir_tables`, one per row (empty without a table).
 - The table must extrapolate with `Constant` (the default) or `Throw`. `Linear` extrapolation is refused, because it can leave [0, 1], and so is `Periodic`.
 - At every breakpoint the emissivity must be in [0, 1] and, with the IR specular reflectance and transmissivity of the material, add up to at most 1.

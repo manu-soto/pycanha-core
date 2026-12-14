@@ -11,7 +11,7 @@ For a concise technical overview of the library itself, start with the introduct
 
 2. [Formulas](formulas.md): formula kinds, evaluation order, derivatives, and callable formulas.
 
-3. [Temperature-dependent IR emissivity](retracer.md): emissivity tables, the radiative retracer, retrace thresholds, and steady-state relaxation.
+3. [Temperature-dependent IR emissivity](retracer.md): emissivity tables, the radiative retracer, retrace thresholds, and steady-state relaxation. [Temperature-dependent absorptances and absorbed loads](optical_tables.md): solar absorptivity tables, properties at the temperatures, and rescaled loads with their error bound.
 
 4. [Temperature-dependent bulk properties](bulk_tables.md): conductivity and specific-heat tables, the formulas the conduction builder writes, and the temperature of a conductor.
 

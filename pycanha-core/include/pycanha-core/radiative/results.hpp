@@ -54,6 +54,13 @@ struct TraceStats {
     // Exchange only: energy killed below the threshold.
     double lost_energy_fraction = 0.0;
     std::chrono::nanoseconds gpu_time{0};
+    // Matrix results: what the coupling cut-off (AccumConfig::cutoff) took
+    // out. BeforeCombining: the face estimates given up and the sum of
+    // their values, each in its own face's terms (a pair both faces gave up
+    // counts twice). AfterCombining: the stored couplings removed and the
+    // sum of their values. Both stay 0 while the cut-off is off.
+    std::uint64_t cutoff_removed = 0;
+    double cutoff_removed_total = 0.0;
 };
 
 // Matrix rows are faces (global, both sides); columns are the same

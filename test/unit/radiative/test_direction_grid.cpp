@@ -66,6 +66,10 @@ namespace {
 
 }  // namespace
 
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against every test case.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
 TEST_CASE("radiative direction grid: the square map and its inverse agree",
           "[radiative][direction_grid]") {
     std::vector<Vector3D> directions = fibonacci_directions(20'000);
@@ -190,3 +194,5 @@ TEST_CASE(
     }
     REQUIRE(previous_error < 2e-3);
 }
+
+// NOLINTEND(readability-function-cognitive-complexity)

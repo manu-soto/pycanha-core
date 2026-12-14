@@ -231,35 +231,6 @@ TEST_CASE("mesh_parts: item as split target", "[gmm][parts]") {
     REQUIRE(parts[1].mesh.vertices.col(0).maxCoeff() <= 1.0F + 1e-6F);
 }
 
-TEST_CASE("mesh_parts: cut items mesh the same as the model mesh",
-          "[gmm][parts][cutting]") {
-    // Many cut groups, so their cuts run across workers, between uncut
-    // panels, inside and outside a split group: the parts must still hold the
-    // model mesh's own triangles, bit for bit, whichever worker made them.
-    constexpr int cut_groups = 24;
-    GeometryModel model("scene");
-    add_cut_plates(model, cut_groups);
-
-    const TriMeshF& full = model.mesh();
-    const auto parts = model.mesh_parts();
-    REQUIRE(parts.size() == 1);
-    REQUIRE(parts[0].mesh.vertices.rows() == full.vertices.rows());
-    REQUIRE(parts[0].mesh.triangles.rows() == full.triangles.rows());
-    REQUIRE(parts[0].mesh.vertices.cwiseEqual(full.vertices).all());
-    REQUIRE(parts[0].mesh.triangles.cwiseEqual(full.triangles).all());
-    REQUIRE(parts[0].mesh.face_ids.cwiseEqual(full.face_ids).all());
-
-    // Split off the group: the two parts partition the same faces.
-    const std::vector<std::string> split{"wing"};
-    const auto split_parts = model.mesh_parts(split);
-    REQUIRE(split_parts.size() == 2);
-    std::vector<pycanha::MeshIndex> ids = sorted_face_ids(split_parts[0].mesh);
-    const auto wing_ids = sorted_face_ids(split_parts[1].mesh);
-    ids.insert(ids.end(), wing_ids.begin(), wing_ids.end());
-    std::ranges::sort(ids);
-    REQUIRE(ids == sorted_face_ids(full));
-}
-
 // The cut group sits in the body and its target holds the split wing, so the
 // cutter reaches across the part boundary. Each part must come out trimmed
 // exactly as the model is.
@@ -303,4 +274,33 @@ TEST_CASE("mesh_parts: a trim reaches across a part boundary", "[gmm][parts]") {
             Catch::Approx(0.0).margin(1e-5));
     REQUIRE(parts[1].mesh.vertices.col(0).maxCoeff() ==
             Catch::Approx(0.25).epsilon(1e-5));
+}
+
+TEST_CASE("mesh_parts: cut items mesh the same as the model mesh",
+          "[gmm][parts][cutting]") {
+    // Many cut groups, so their cuts run across workers, between uncut
+    // panels, inside and outside a split group: the parts must still hold the
+    // model mesh's own triangles, bit for bit, whichever worker made them.
+    constexpr int cut_groups = 24;
+    GeometryModel model("scene");
+    add_cut_plates(model, cut_groups);
+
+    const TriMeshF& full = model.mesh();
+    const auto parts = model.mesh_parts();
+    REQUIRE(parts.size() == 1);
+    REQUIRE(parts[0].mesh.vertices.rows() == full.vertices.rows());
+    REQUIRE(parts[0].mesh.triangles.rows() == full.triangles.rows());
+    REQUIRE(parts[0].mesh.vertices.cwiseEqual(full.vertices).all());
+    REQUIRE(parts[0].mesh.triangles.cwiseEqual(full.triangles).all());
+    REQUIRE(parts[0].mesh.face_ids.cwiseEqual(full.face_ids).all());
+
+    // Split off the group: the two parts partition the same faces.
+    const std::vector<std::string> split{"wing"};
+    const auto split_parts = model.mesh_parts(split);
+    REQUIRE(split_parts.size() == 2);
+    std::vector<pycanha::MeshIndex> ids = sorted_face_ids(split_parts[0].mesh);
+    const auto wing_ids = sorted_face_ids(split_parts[1].mesh);
+    ids.insert(ids.end(), wing_ids.begin(), wing_ids.end());
+    std::ranges::sort(ids);
+    REQUIRE(ids == sorted_face_ids(full));
 }

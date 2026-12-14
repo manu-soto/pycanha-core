@@ -84,7 +84,7 @@ void merge_block_rows(std::span<const Cell> scratch, std::size_t cols,
 // An accumulator cell buffer is bound as one storage buffer, which a kernel
 // can address only up to the device's maxStorageBufferRange: beyond it the
 // deposits and the readback cover part of the buffer, with no error (a Dense
-// 5.3 GiB exchange buffer on a 4 GiB-range RTX 4070 lost 81 % of its
+// exchange buffer a few GiB beyond a 4 GiB range lost most of its
 // couplings). Refused here, with the way out.
 void check_storage_range(const SceneImpl& scene, VkDeviceSize bytes) {
     const std::uint64_t range = scene.device().max_storage_buffer_range;
@@ -584,6 +584,12 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
             "pycanha::radiative: keep_full_matrix is a face matrix; "
             "NodeExchangeAccumulator never holds one (use "
             "ExchangeAccumulator)");
+    }
+    if (_config.cutoff.fraction != 0.0) {
+        throw std::invalid_argument(
+            "pycanha::radiative: AccumConfig::cutoff ranks the couplings of "
+            "each face; NodeExchangeAccumulator holds node rows only (use "
+            "ExchangeAccumulator, or cut_couplings() on the node matrix)");
     }
     if (!std::isfinite(tri.exponent) || tri.exponent <= 0.0) {
         throw std::invalid_argument(

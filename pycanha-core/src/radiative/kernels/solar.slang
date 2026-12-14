@@ -45,18 +45,20 @@ bool roulette(inout float energy, inout Rng rng) {
 }
 
 // Event selection among the non-absorbed part (1 draw + 2 when diffuse):
-// updates the outgoing direction and offsets the origin off the chosen side.
+// updates the outgoing direction and offsets the origin off the chosen side
+// (`magnitude` is the offset scale of the point, see offset_origin).
 void scatter(inout float3 origin, inout float3 dir, float3 position, float3 n,
-             float s, float t, float d, inout Rng rng) {
+             float magnitude, float s, float t, float d, inout Rng rng) {
     float u_event = rng_next(rng) * (s + t + d);
     if (u_event < s) {
         dir = normalize(reflect(dir, n));
-        origin = offset_origin(position, n);
+        origin = offset_origin(position, n, magnitude);
     } else if (u_event < s + t) {
-        origin = offset_origin(position, -n);  // thin-surface transmission
+        // Thin-surface transmission: leave from the far side.
+        origin = offset_origin(position, -n, magnitude);
     } else {
         dir = cosine_hemisphere(n, rng);
-        origin = offset_origin(position, n);
+        origin = offset_origin(position, n, magnitude);
     }
 }
 
@@ -67,22 +69,23 @@ void scatter(inout float3 origin, inout float3 dir, float3 position, float3 n,
 // event draw and every later bounce stay on the PCG stream. Face samples
 // only: a sun-plane ray keeps scatter() for its first interaction.
 void scatter_first(inout float3 origin, inout float3 dir, float3 position,
-                   float3 n, float s, float t, float d, inout Rng rng,
-                   uint face, uint ray_index) {
+                   float3 n, float magnitude, float s, float t, float d,
+                   inout Rng rng, uint face, uint ray_index) {
     if (!qmc_mode()) {
-        scatter(origin, dir, position, n, s, t, d, rng);
+        scatter(origin, dir, position, n, magnitude, s, t, d, rng);
         return;
     }
     float u_event = rng_next(rng) * (s + t + d);
     if (u_event < s) {
         dir = normalize(reflect(dir, n));
-        origin = offset_origin(position, n);
+        origin = offset_origin(position, n, magnitude);
     } else if (u_event < s + t) {
-        origin = offset_origin(position, -n);  // thin-surface transmission
+        // Thin-surface transmission: leave from the far side.
+        origin = offset_origin(position, -n, magnitude);
     } else {
         dir = cosine_hemisphere_from(n, qmc_sample(face, ray_index, 2u),
                                      qmc_sample(face, ray_index, 3u));
-        origin = offset_origin(position, n);
+        origin = offset_origin(position, n, magnitude);
     }
 }
 
@@ -114,18 +117,14 @@ void follow_reflections(float3 origin, float3 dir, float energy,
         if (!roulette(energy, rng)) {
             return;
         }
-        scatter(origin, dir, hit.position, hit.normal, s, t, d, rng);
+        scatter(origin, dir, hit.position, hit.normal, hit.magnitude, s, t, d,
+                rng);
     }
 }
 
 // Stream id of the sun-plane rays (rng_init / qmc_sample take a face; no face
 // owns these rays, and no real face id reaches 2^32 - 1).
 static const uint SUN_PLANE_STREAM = 0xFFFFFFFFu;
-
-// Longest lift of a face sample's shadow-ray origin along its shadow line, in
-// ray offsets (csMain): the scene's diagonal with the default offset, which
-// is 1e-4 of it.
-static const float MAX_SHADOW_LIFT = 1.0e4;
 
 // SolarSource::SunPlane: the ray starts at a point of the source rectangle
 // (corner plane_o, sides plane_len1 / plane_len2 along onb(sun direction))
@@ -180,9 +179,15 @@ void trace_from_sun_plane(uint ray_index) {
         return;
     }
     float3 dir = sun_dir;
-    scatter(origin, dir, hit.position, hit.normal, s, t, d, rng);
+    scatter(origin, dir, hit.position, hit.normal, hit.magnitude, s, t, d,
+            rng);
     follow_reflections(origin, dir, energy, rng);
 }
+
+// Longest lift of a face sample's shadow-ray origin along its shadow line, in
+// ray offsets (csMain): with the default offset, about 2 % of the largest
+// coordinate of the point and its triangle.
+static const float MAX_SHADOW_LIFT = 1.0e4;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -217,7 +222,8 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
     // shadow line instead, as high above the face as the offset (lift along
     // it), and a second ray traced back from there checks the stretch the
     // first one skips: the first face it meets must be this one.
-    float3 lifted = offset_origin(sample.position, sample.normal);
+    float3 lifted =
+        offset_origin(sample.position, sample.normal, sample.magnitude);
     float rise = dot(lifted - sample.position, sample.normal);
     // At grazing sun the shadow line gains that height only far from the
     // face: the origin then lies outside the scene, where a position has no
@@ -232,7 +238,6 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
     if (occluded(origin, -sun_dir)) {
         return;  // occluded by other geometry (or eclipsed by the planet)
     }
-    // Back toward the face the closest hit is needed, not just any hit.
     Hit below = trace_ray(origin, sun_dir);
     if (!below.miss && below.face != face &&
         dot(below.position - origin, sun_dir) < lift) {
@@ -256,7 +261,7 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         return;
     }
     float3 dir = sun_dir;
-    scatter_first(origin, dir, sample.position, sample.normal, s, t, d, rng,
-                  face, ray_index);
+    scatter_first(origin, dir, sample.position, sample.normal,
+                  sample.magnitude, s, t, d, rng, face, ray_index);
     follow_reflections(origin, dir, energy, rng);
 }

@@ -140,7 +140,7 @@ make_plate_under_sheet() {
 
 [[nodiscard]] rad::ExchangeAccumulator tally_accumulator(
     const rad::RadiativeScene& scene, std::uint32_t resolution,
-    rad::AccumConfig config = {}, rad::Band band = rad::Band::IR) {
+    const rad::AccumConfig& config = {}, rad::Band band = rad::Band::IR) {
     return rad::ExchangeAccumulator(
         scene, band, config, rad::EscapeTallyConfig{.resolution = resolution});
 }
@@ -438,12 +438,12 @@ TEST_CASE(
     const rad::DirectionGrid grid(64);
     const std::vector<double> lambert =
         lambert_shares(grid, Vector3D(0.0, 0.0, 1.0), 16);
-    enum class Sheet : std::uint8_t { Black, Grey, Mirror, Transmitting };
+    enum class Sheet : std::uint8_t { BLACK, GREY, MIRROR, TRANSMITTING };
     const std::array<std::pair<Sheet, Row>, 4> sheets{{
-        {Sheet::Black, gray_row(1.0F)},
-        {Sheet::Grey, gray_row(0.5F)},
-        {Sheet::Mirror, Row{0.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F}},
-        {Sheet::Transmitting, Row{0.5F, 0.0F, 0.5F, 0.5F, 0.0F, 0.5F}},
+        {Sheet::BLACK, gray_row(1.0F)},
+        {Sheet::GREY, gray_row(0.5F)},
+        {Sheet::MIRROR, Row{0.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F}},
+        {Sheet::TRANSMITTING, Row{0.5F, 0.0F, 0.5F, 0.5F, 0.0F, 0.5F}},
     }};
     rad::Device device = rad::Device::create();
     rad::TraceSettings settings;
@@ -477,7 +477,7 @@ TEST_CASE(
             if (extent.high <= 0.74) {
                 hidden += share;
                 hidden_lambert += lambert[bin];
-                if (sheet == Sheet::Transmitting) {
+                if (sheet == Sheet::TRANSMITTING) {
                     // Every ray there crosses the sheet once, with half its
                     // energy.
                     const double sigma =
@@ -496,7 +496,7 @@ TEST_CASE(
                 }
             }
         }
-        if (sheet == Sheet::Transmitting) {
+        if (sheet == Sheet::TRANSMITTING) {
             const double sigma =
                 0.5 * std::sqrt(hidden_lambert * (1.0 - hidden_lambert) /
                                 static_cast<double>(rays));
@@ -506,18 +506,18 @@ TEST_CASE(
                 Catch::Approx(csr_value(result.factors, 0, space_column(scene)))
                     .epsilon(1e-12));
         switch (sheet) {
-            case Sheet::Black:
-            case Sheet::Transmitting:
+            case Sheet::BLACK:
+            case Sheet::TRANSMITTING:
                 // Nothing turns back down.
                 REQUIRE(lower == 0.0);
                 REQUIRE(row_sum(escape, 0) > 0.05 * area);
                 break;
-            case Sheet::Grey:
+            case Sheet::GREY:
                 // Diffuse reflections leave downward at every angle.
                 REQUIRE(lower > 0.05);
                 REQUIRE(grazing > 0.0);
                 break;
-            case Sheet::Mirror:
+            case Sheet::MIRROR:
                 // A mirror keeps the angle from the vertical: what it sends
                 // down stays within 80 degrees of the nadir.
                 REQUIRE(lower > 0.05);

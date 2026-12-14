@@ -27,6 +27,7 @@
 
 #include "closure_projection.hpp"
 #include "csr_assembly.hpp"
+#include "cutoff_impl.hpp"
 #include "pair_walk.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
@@ -157,7 +158,8 @@ class ExchangeEmit {
   public:
     ExchangeEmit(const SlotScales& scales, const Weighting& weighting,
                  double inv_scale, double threshold, std::size_t lost_column,
-                 std::span<RowEntries> rows, std::span<double> residual)
+                 std::span<RowEntries> rows, std::span<double> residual,
+                 const DirectionalCut& cut)
         : _scales(&scales),
           _weighting(&weighting),
           _inv_scale(inv_scale),
@@ -166,15 +168,15 @@ class ExchangeEmit {
                    TriangulationMode::ConstrainedLeastSquares),
           _lost_column(lost_column),
           _rows(rows),
-          _residual(residual) {}
+          _residual(residual),
+          _cut(&cut) {}
 
     void pair(std::size_t row, std::size_t column, std::uint64_t forward_cell,
               std::uint64_t backward_cell) const {
-        const double forward = _scales->emission[row] *
-                               (static_cast<double>(forward_cell) * _inv_scale);
-        const double backward =
-            _scales->emission[column] *
-            (static_cast<double>(backward_cell) * _inv_scale);
+        double forward = _scales->emission[row] *
+                         (static_cast<double>(forward_cell) * _inv_scale);
+        double backward = _scales->emission[column] *
+                          (static_cast<double>(backward_cell) * _inv_scale);
         // The gate is about SAMPLING, so it reads the ray-density proxy and
         // not the emission scale: a face with zero emissivity did emit rays
         // and its estimate is a perfectly good (identically zero) one.
@@ -187,6 +189,20 @@ class ExchangeEmit {
         if (has_forward && has_backward && larger > 0.0) {
             _residual[row] =
                 std::max(_residual[row], std::abs(forward - backward) / larger);
+        }
+        // The coupling cut-off (BeforeCombining): an estimate its face gave
+        // up is combined as 0, after the residual has seen the raw values.
+        const bool forward_cut = _cut->drops(row, column, forward_cell);
+        const bool backward_cut = _cut->drops(column, row, backward_cell);
+        if (forward_cut) {
+            forward = 0.0;
+        }
+        if (backward_cut) {
+            backward = 0.0;
+        }
+        if ((forward_cut || backward_cut) && forward == 0.0 &&
+            backward == 0.0) {
+            return;
         }
         if (_project) {
             // Nothing is dropped before the projection: an entry the
@@ -286,6 +302,7 @@ class ExchangeEmit {
     std::size_t _lost_column;
     std::span<RowEntries> _rows;
     std::span<double> _residual;
+    const DirectionalCut* _cut;
 };
 
 // Drops the negligible entries the projection was deliberately not allowed
@@ -386,9 +403,12 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
         .threshold = config.sparse_threshold,
         .keep_full_matrix = keep_full};
     const ScanOutputs scan_out{.stats = row_stats, .full_rows = full_rows};
+    // Filled once the cells are in hand; the emitter reads it through a
+    // pointer, so it gives up nothing until then (or ever, when off).
+    DirectionalCut cut;
     const ExchangeEmit emit(scales, weighting, scan_in.inv_scale,
                             config.sparse_threshold, scan_in.lost_column, rows,
-                            residual);
+                            residual, cut);
     const unsigned scan_threads = worker_count(tuning, faces, faces * cols);
 
     // Nothing was ever traced: no scale was chosen, so there is nothing to
@@ -398,12 +418,14 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
                 std::get_if<std::span<const std::uint64_t>>(&in.cells)) {
             const DenseCells<std::uint64_t> dense = copy_dense(*mapped, faces);
             scan_rows(dense, scan_in, scan_out, scan_threads);
+            cut = DirectionalCut(dense, faces, config.cutoff, scan_threads);
             walk_dense_pairs(dense, faces, tuning, emit);
         } else {
             const SparseCells sparse =
                 build_sparse(std::get<std::span<const HostCountRow>>(in.cells),
                              faces, scan_threads);
             scan_rows(sparse, scan_in, scan_out, scan_threads);
+            cut = DirectionalCut(sparse, faces, config.cutoff, scan_threads);
             walk_sparse_pairs(sparse, faces, tuning, emit);
         }
         if (config.triangulation.mode ==
@@ -435,6 +457,8 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
     reduce_stats(row_stats, in.rays_per_row, result.stats);
     result.stats.reciprocity_residual =
         residual.empty() ? 0.0 : *std::ranges::max_element(residual);
+    cut.record(scales.emission, scan_in.inv_scale, result.stats);
+    apply_cutoff(result.factors, config.cutoff, result.stats, scan_threads);
     return result;
 }
 
