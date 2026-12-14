@@ -622,6 +622,58 @@ void require_halves_add_up(const rad::SparseMatrix& sum,
     }
 }
 
+// Every third face traced, in two sets: `alike` gives each of them the same
+// rays, `uneven` gives the faces of `fewer` 1 000 rays and those of `more`
+// 4 000.
+struct RayAllocation {
+    std::vector<std::uint32_t> subset;
+    std::vector<std::uint32_t> fewer;
+    std::vector<std::uint32_t> more;
+    std::vector<std::uint64_t> alike = std::vector<std::uint64_t>(num_faces, 0);
+    std::vector<std::uint64_t> uneven =
+        std::vector<std::uint64_t>(num_faces, 0);
+};
+
+RayAllocation every_third_face() {
+    RayAllocation plan;
+    for (std::uint32_t face = 0; face < num_faces; face += 3) {
+        plan.subset.push_back(face);
+        plan.alike[face] = 2'000;
+        const bool few = (face / 3) % 2 == 0;
+        plan.uneven[face] = few ? 1'000 : 4'000;
+        (few ? plan.fewer : plan.more).push_back(face);
+    }
+    return plan;
+}
+
+double csr_row_sum(const rad::SparseMatrix& matrix, Eigen::Index row) {
+    double total = 0.0;
+    for (rad::SparseMatrix::InnerIterator entry(matrix, row); entry; ++entry) {
+        total += entry.value();
+    }
+    return total;
+}
+
+// Each row of an escape tally sums to its node's space column, and the
+// total escape is the uniform trace's within 2 %.
+void require_escape_rows(const rad::SparseMatrix& escape,
+                         const rad::SparseMatrix& factors,
+                         const rad::SparseMatrix& uniform_escape,
+                         Eigen::Index nodes) {
+    double uniform_total = 0.0;
+    double total = 0.0;
+    for (Eigen::Index row = 0; row < nodes; ++row) {
+        const double row_total = csr_row_sum(escape, row);
+        const double space =
+            csr_value(factors, row, nodes + rad::space_column_offset);
+        REQUIRE(std::abs(row_total - space) <= 1e-12 * std::abs(space));
+        total += row_total;
+        uniform_total += csr_row_sum(uniform_escape, row);
+    }
+    REQUIRE(uniform_total > 0.0);
+    REQUIRE(std::abs(total - uniform_total) <= 0.02 * uniform_total);
+}
+
 }  // namespace
 
 TEST_CASE(
@@ -1004,33 +1056,23 @@ TEST_CASE("radiative vulkan: node rows tally escapes with rays per face",
     const rad::AccumConfig config =
         with_triangulation(rad::TriangulationMode::RayDensity,
                            /*area_weights=*/true, /*keep_full=*/false);
-    std::vector<std::uint32_t> subset;
-    std::vector<std::uint32_t> fewer;
-    std::vector<std::uint32_t> more;
-    std::vector<std::uint64_t> alike(num_faces, 0);
-    std::vector<std::uint64_t> uneven(num_faces, 0);
-    for (std::uint32_t face = 0; face < num_faces; face += 3) {
-        subset.push_back(face);
-        alike[face] = 2'000;
-        const bool few = (face / 3) % 2 == 0;
-        uneven[face] = few ? 1'000 : 4'000;
-        (few ? fewer : more).push_back(face);
-    }
+    const RayAllocation plan = every_third_face();
     rad::TraceSettings settings;
     settings.rays_per_face = 2'000;
     settings.seed = 5;
     rad::NodeExchangeAccumulator uniform(bench.scene, rad::Band::IR,
                                          bench.nodes, config, {}, {}, tally);
-    bench.scene.accumulate_exchange(uniform, settings, subset);
+    bench.scene.accumulate_exchange(uniform, settings, plan.subset);
     rad::NodeExchangeAccumulator same(bench.scene, rad::Band::IR, bench.nodes,
-                                      config, {}, alike, tally);
-    bench.scene.accumulate_exchange(same, settings, subset);
-    rad::NodeExchangeAccumulator allocated(
-        bench.scene, rad::Band::IR, bench.nodes, config, {}, uneven, tally);
+                                      config, {}, plan.alike, tally);
+    bench.scene.accumulate_exchange(same, settings, plan.subset);
+    rad::NodeExchangeAccumulator allocated(bench.scene, rad::Band::IR,
+                                           bench.nodes, config, {}, plan.uneven,
+                                           tally);
     settings.rays_per_face = 1'000;
-    bench.scene.accumulate_exchange(allocated, settings, fewer);
+    bench.scene.accumulate_exchange(allocated, settings, plan.fewer);
     settings.rays_per_face = 4'000;
-    bench.scene.accumulate_exchange(allocated, settings, more);
+    bench.scene.accumulate_exchange(allocated, settings, plan.more);
 
     const rad::NodeExchangeResult a = uniform.result();
     const rad::NodeExchangeResult b = same.result();
@@ -1045,24 +1087,6 @@ TEST_CASE("radiative vulkan: node rows tally escapes with rays per face",
         return;  // the REQUIREs above already failed; do not dereference
     }
     REQUIRE(csr_bit_identical(*b.escape, *a.escape));
-    const auto nodes = static_cast<Eigen::Index>(c.nodes.size());
-    double uniform_total = 0.0;
-    double uneven_total = 0.0;
-    for (Eigen::Index row = 0; row < nodes; ++row) {
-        double row_total = 0.0;
-        for (rad::SparseMatrix::InnerIterator entry(*c.escape, row); entry;
-             ++entry) {
-            row_total += entry.value();
-        }
-        const double space =
-            csr_value(c.factors, row, nodes + rad::space_column_offset);
-        REQUIRE(std::abs(row_total - space) <= 1e-12 * std::abs(space));
-        uneven_total += row_total;
-        for (rad::SparseMatrix::InnerIterator entry(*a.escape, row); entry;
-             ++entry) {
-            uniform_total += entry.value();
-        }
-    }
-    REQUIRE(uniform_total > 0.0);
-    REQUIRE(std::abs(uneven_total - uniform_total) <= 0.02 * uniform_total);
+    require_escape_rows(*c.escape, c.factors, *a.escape,
+                        static_cast<Eigen::Index>(c.nodes.size()));
 }
