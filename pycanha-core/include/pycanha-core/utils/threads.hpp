@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 namespace pycanha {
 
 // pycanha has two process-wide thread counts. Each is at its default, the count
@@ -29,5 +31,13 @@ void set_application_threads(int threads);
 // (over 64 logical CPUs) every core counts. The logical CPUs when the system
 // does not tell.
 [[nodiscard]] int physical_cores() noexcept;
+// The logical CPUs of the system (at least 1).
+[[nodiscard]] int logical_cpus() noexcept;
+// The logical CPUs that other processes kept busy on average since the
+// previous call, over at least 0.1 s (the first call waits that long). On
+// Windows and Linux from the system's and this process's CPU times;
+// elsewhere the load average less this process's running threads is not
+// known, so the load average itself. Empty when the system does not tell.
+[[nodiscard]] std::optional<double> other_busy_cpus();
 
 }  // namespace pycanha

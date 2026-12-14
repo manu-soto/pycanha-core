@@ -33,17 +33,14 @@ namespace pycanha::solvers::transient {
  * per solve() and the matrix is factorized again only when the temperatures
  * change it. With reuse_factors each inner iteration solves for the
  * temperature change, so the residual of the iteration on old factors does
- * not stay in the temperatures. A step whose inner
+ * not stay in the temperatures. A step is accepted when an iteration changes
+ * no temperature by more than the tolerance, or when, after an undamped
+ * iteration and without reuse_factors, its changes shrink so fast (to at
+ * most half per iteration) that the changes still to come, estimated as a
+ * geometric series from the last two, stay below it. A step whose inner
  * iterations do not converge within max_iterations keeps its last iteration
  * and the run goes on: the first such step logs a WARN, the end of the run
  * one summary WARN, and report() lists them.
- *
- * With iteration_method = ESATAN the steps iterate as ESATAN-TMS does, node
- * by node and without a matrix (see IterationMethod). The callbacks are the
- * same: solver_loop runs at the start of each step and before each
- * iteration, where it sees the iterate that iteration starts from (the
- * first one is the forward step), time_change between the two, and
- * after_timestep once the step has converged; iteration() says which.
  *
  * A node without capacity (C = 0 at the start of the step, an arithmetic
  * node) is in balance at the end of every step, as in ESATAN's SLCRNC: with
@@ -58,6 +55,13 @@ namespace pycanha::solvers::transient {
  * and the rest is taken in one step, or in two equal steps when it is longer
  * than time_step, as ESATAN does. Outputs come every output_interval along
  * the full steps, and at the end.
+ *
+ * With iteration_method = ESATAN the steps iterate as ESATAN-TMS does, node
+ * by node and without a matrix (see IterationMethod). The callbacks are the
+ * same: solver_loop runs at the start of each step and before each
+ * iteration, where it sees the iterate that iteration starts from (the
+ * first one is the forward step), time_change between the two, and
+ * after_timestep once the step has converged; iteration() says which.
  */
 class CrankNicolson : public Solver {
   public:
@@ -155,6 +159,12 @@ class CrankNicolson : public Solver {
     // The solver_loop callback before iteration `iteration` of a step, the
     // formulas paused after formula_iterations.
     void callback_iteration(int iteration);
+
+    // Whether the iteration's change max_dT, after an undamped iteration
+    // whose change was `previous_change` and without reuse_factors, shrinks
+    // fast enough that the changes still to come, estimated as a geometric
+    // series, stay below the tolerance.
+    [[nodiscard]] bool converged_by_contraction(double previous_change) const;
 
     // Two times closer than this are the same output time [s].
     static constexpr double eps_time = 1.0e-6;

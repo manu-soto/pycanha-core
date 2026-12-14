@@ -49,9 +49,12 @@ void place_block(const SparseRowMatrix& block, Index col_offset,
             }
             const double* source = &it.value();
             if (upstream < diff_count) {
-                domain.push_back({downstream, upstream, source});
+                domain.push_back(
+                    {.row = downstream, .col = upstream, .source = source});
             } else {
-                boundary.push_back({downstream, upstream - diff_count, source});
+                boundary.push_back({.row = downstream,
+                                    .col = upstream - diff_count,
+                                    .source = source});
             }
         }
     }

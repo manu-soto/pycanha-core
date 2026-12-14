@@ -289,6 +289,9 @@ void CrankNicolson::initialize() {
         if (const auto hint = _network->hint(_resolved)) {
             warn(*hint);
         }
+        // A solver that builds no network (an iteration without a matrix)
+        // has no factorization threads to check.
+        warn_if_cpus_busy(_network->threads());
     }
     warn_about_formulas();
     create_output_model();
@@ -664,7 +667,9 @@ void CrankNicolson::begin_step() {
 CrankNicolson::StepIterations CrankNicolson::iterate_step() {
     int iterations = 0;
     bool converged = false;
+    double previous_change = 0.0;
     begin_relaxation_loop();
+    begin_reuse_loop();
     for (solver_iter = 0; solver_iter < _resolved.max_iterations;
          ++solver_iter) {
         iterations = solver_iter + 1;
@@ -675,7 +680,12 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
         solve_step();
 
         // On the whole change dTd, whatever the relaxation.
-        converged = temperature_convergence_check();
+        converged = temperature_convergence_check() ||
+                    converged_by_contraction(previous_change);
+        previous_change = max_dT;
+        if (!converged) {
+            discard_slow_factors(*_network);
+        }
 
         {
             PYCANHA_PROFILE_SCOPE("Write Td in TMM");
@@ -802,6 +812,22 @@ void CrankNicolson::store_heat_flux_at_n0() {
     _inside_step = true;
 }
 
+bool CrankNicolson::converged_by_contraction(double previous_change) const {
+    // Above it two changes say little about the next ones.
+    constexpr double largest_rate = 0.5;
+    // An iteration on earlier factors leaves a relative residual in each
+    // change, so its changes are no geometric series: on a radiative network
+    // whose nodes without capacity are weakly coupled, judging them as one
+    // left those nodes up to 20 times the tolerance off.
+    if (previous_change <= 0.0 || !relaxation_undamped() ||
+        _resolved.reuse_factors) {
+        return false;
+    }
+    const double rate = max_dT / previous_change;
+    return rate <= largest_rate &&
+           (rate / (1.0 - rate)) * max_dT < _resolved.tolerance;
+}
+
 // In both schemes an arithmetic node's row leaves out f^n, its heat flow at
 // the start of the step: it is in balance at the end of the step (see the
 // class documentation).
@@ -845,12 +871,22 @@ void CrankNicolson::solve_step() {
     }
 
     // The network holds -K + 2C/dt, with a positive diagonal.
+    discard_drifted_factors(*_network);
     const auto start = Clock::now();
-    const detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
+    detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
+    if (!outcome.succeeded && _resolved.reuse_factors) {
+        // A solve on reused factors that fails (PARDISO reports a failed
+        // iteration on old factors as error -4 at times) is tried once
+        // more on fresh factors of the current matrix.
+        _network->discard_factors();
+        Td_solver.setZero();
+        outcome = _network->solve(_rhs, Td_solver);
+    }
     if (!outcome.succeeded) {
         throw std::runtime_error(std::string(name()) + ": solve failed (" +
                                  _network->error_message() + ")");
     }
+    record_reuse_solve(outcome.factorized, outcome.iterated);
     if (_resolved.reuse_factors) {
         Td_solver += Td;
     }

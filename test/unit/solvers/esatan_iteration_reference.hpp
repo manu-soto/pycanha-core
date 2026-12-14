@@ -6,7 +6,7 @@
 
 #include <vector>
 
-namespace pycanha::esatan_reference {
+namespace pycanha::iteration_reference {
 
 struct NodeSpec {
     int number = 0;
@@ -236,4 +236,4 @@ inline Network radiation_and_node_without_capacity() {
             }};
 }
 
-}  // namespace pycanha::esatan_reference
+}  // namespace pycanha::iteration_reference

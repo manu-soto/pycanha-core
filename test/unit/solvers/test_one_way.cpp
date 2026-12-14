@@ -15,7 +15,6 @@
 #include <vector>
 
 #include "pycanha-core/config.hpp"
-#include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"

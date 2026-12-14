@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -25,8 +26,8 @@ using pycanha::BOUNDARY_NODE;
 using pycanha::Node;
 using pycanha::NodeNum;
 using pycanha::ThermalMathematicalModel;
-using pycanha::esatan_reference::Iterate;
-using pycanha::esatan_reference::Network;
+using pycanha::iteration_reference::Iterate;
+using pycanha::iteration_reference::Network;
 using pycanha::solvers::IterationMethod;
 using pycanha::solvers::Settings;
 using pycanha::solvers::SolverReport;
@@ -115,9 +116,9 @@ Trace run(const Network& network, const Settings& settings,
     const auto temperatures = [&model, &numbers]() {
         std::vector<double> t;
         t.reserve(numbers.size());
-        for (const NodeNum number : numbers) {
-            t.push_back(model->nodes().get_T(number));
-        }
+        std::ranges::transform(
+            numbers, std::back_inserter(t),
+            [&model](NodeNum number) { return model->nodes().get_T(number); });
         return t;
     };
     model->python_extern_callback_solver_loop = [&]() {
@@ -203,15 +204,15 @@ double largest_end_difference(const Trace& got, const Trace& expected) {
 
 Network network_named(const std::string& name) {
     if (name == "two capacitive nodes") {
-        return pycanha::esatan_reference::two_capacitive_nodes();
+        return pycanha::iteration_reference::two_capacitive_nodes();
     }
     if (name == "radiating node") {
-        return pycanha::esatan_reference::radiating_node();
+        return pycanha::iteration_reference::radiating_node();
     }
     if (name == "node without capacity between") {
-        return pycanha::esatan_reference::node_without_capacity_between();
+        return pycanha::iteration_reference::node_without_capacity_between();
     }
-    return pycanha::esatan_reference::radiation_and_node_without_capacity();
+    return pycanha::iteration_reference::radiation_and_node_without_capacity();
 }
 
 // Node 1 with capacity, node 2 without, both radiating to a cold boundary
@@ -250,7 +251,7 @@ double net_heat_of_node_2(const Iterate& row) {
 
 }  // namespace
 
-TEST_CASE("ESATAN's iteration reproduces the reference iterates",
+TEST_CASE("ESATAN's iteration gives the regression iterates",
           "[solver][transient][esatan]") {
     const std::string name = GENERATE(
         as<std::string>{}, "two capacitive nodes", "radiating node",
@@ -310,7 +311,7 @@ TEST_CASE("The extrapolation applies to rising iterates only",
     // fall by the same steps. A plain sweep shrinks the change by the ratio
     // l; the extrapolation makes the fifth change l / (1 - l) times the
     // fourth.
-    const Network rising = pycanha::esatan_reference::two_capacitive_nodes();
+    const Network rising = pycanha::iteration_reference::two_capacitive_nodes();
     Network falling = rising;
     for (auto& node : falling.nodes) {
         node.t = (2.0 * 273.15) - node.t;
@@ -400,7 +401,7 @@ TEST_CASE("Every fourth sweep is extrapolated", "[solver][transient][esatan]") {
 TEST_CASE("The callbacks of ESATAN's iteration see the iteration count",
           "[solver][transient][esatan]") {
     const Network network =
-        pycanha::esatan_reference::radiation_and_node_without_capacity();
+        pycanha::iteration_reference::radiation_and_node_without_capacity();
     const Trace trace =
         run(network, transient_settings(network, IterationMethod::ESATAN));
     REQUIRE(trace.loop_iterations == loop_iterations_of(network.iterates));
@@ -469,7 +470,8 @@ TEST_CASE("ESATAN's iteration takes the shortened steps at the end of a run",
           "[solver][transient][esatan]") {
     // 550 s in steps of 100 s: four full steps, then the last 150 s in two
     // equal steps. Each end matches the direct step of the same length.
-    const Network network = pycanha::esatan_reference::two_capacitive_nodes();
+    const Network network =
+        pycanha::iteration_reference::two_capacitive_nodes();
     Settings esatan_settings =
         transient_settings(network, IterationMethod::ESATAN);
     esatan_settings.end_time = 550.0;
@@ -490,7 +492,8 @@ TEST_CASE("An iteration of ESATAN's starts from what the callback leaves",
     // The first callback of a step may write the first iterate itself (a
     // forward step computed elsewhere, or anything else): the iteration
     // takes it, and the step still converges to the same end.
-    const Network network = pycanha::esatan_reference::two_capacitive_nodes();
+    const Network network =
+        pycanha::iteration_reference::two_capacitive_nodes();
     const Model model = make_model(network);
     CrankNicolson solver(model);
     solver.set_settings(transient_settings(network, IterationMethod::ESATAN));
@@ -521,7 +524,8 @@ TEST_CASE("An iteration of ESATAN's starts from what the callback leaves",
 
 TEST_CASE("ESATAN's iteration stops at max_iterations",
           "[solver][transient][esatan]") {
-    const Network network = pycanha::esatan_reference::two_capacitive_nodes();
+    const Network network =
+        pycanha::iteration_reference::two_capacitive_nodes();
     Settings settings = transient_settings(network, IterationMethod::ESATAN);
     settings.max_iterations = 3;
     const Trace trace = run(network, settings);
@@ -537,7 +541,8 @@ TEST_CASE("ESATAN's iteration stops at max_iterations",
 
 TEST_CASE("ESATAN's iteration needs no factorization",
           "[solver][transient][esatan]") {
-    const Network network = pycanha::esatan_reference::two_capacitive_nodes();
+    const Network network =
+        pycanha::iteration_reference::two_capacitive_nodes();
     const Model model = make_model(network);
     CrankNicolson solver(model);
     solver.set_settings(transient_settings(network, IterationMethod::ESATAN));
@@ -550,7 +555,7 @@ TEST_CASE("ESATAN's iteration needs no factorization",
 TEST_CASE("The default iteration is DIRECT and unchanged by the setting",
           "[solver][transient][esatan]") {
     const Network network =
-        pycanha::esatan_reference::radiation_and_node_without_capacity();
+        pycanha::iteration_reference::radiation_and_node_without_capacity();
     Settings unset = transient_settings(network, IterationMethod::DIRECT);
     unset.iteration_method.reset();
     const auto end_temperatures = [&network](const Settings& settings) {

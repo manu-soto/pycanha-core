@@ -60,6 +60,9 @@ struct SolveOutcome {
     bool succeeded = false;
     /// The factors were computed in this call (not reused).
     bool factorized = false;
+    /// Solved by iterating on the factors of an earlier matrix
+    /// (reuse_factors), not with factors of the current one.
+    bool iterated = false;
 };
 
 /// The linearized matrix of the diffusive nodes and its factorization.
@@ -119,6 +122,9 @@ class LinearizedNetwork {
 
     /// Threads and verbosity, which may change between runs.
     virtual void apply_live_settings(const ResolvedSettings& settings) = 0;
+    /// The threads of its factorizations and solves, once analyze() and
+    /// apply_live_settings() ran (1 for a single-threaded library).
+    [[nodiscard]] virtual int threads() const noexcept { return 1; }
 
     /// The last failure was a singular matrix (a zero or tiny pivot).
     [[nodiscard]] virtual bool zero_pivot() const noexcept = 0;

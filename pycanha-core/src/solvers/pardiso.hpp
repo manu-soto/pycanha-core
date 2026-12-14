@@ -52,8 +52,13 @@ class PardisoSolver : public Factorizer {
     /// iparm[3] only through the constructor (see there).
     void set_iparm(std::size_t index, MKL_INT value);
     [[nodiscard]] MKL_INT iparm(std::size_t index) const;
-    /// Threads for the PARDISO calls of this handle, 0 for MKL's setting.
+    /// Threads for the PARDISO calls of this handle; 0 for one thread on
+    /// factors below one_thread_factor_entries (known after the analysis,
+    /// which runs on pycanha::solver_threads()), solver_threads() otherwise.
     void set_threads(int threads) noexcept { _threads = threads; }
+    [[nodiscard]] int threads() const noexcept override {
+        return factor_threads(_threads, _factor_entries);
+    }
     /// PARDISO statistics printed to standard output.
     void set_verbose(bool verbose) noexcept {
         _message_level = verbose ? 1 : 0;
@@ -111,6 +116,8 @@ class PardisoSolver : public Factorizer {
     MKL_INT _last_phase = 0;
     MKL_INT _message_level = 0;
     int _threads = 0;
+    // The non-zeros of the factors the analysis predicts, -1 before it.
+    double _factor_entries = -1.0;
     bool _analyzed = false;
     // Whether the handle holds factors, and whether the last factorize() or
     // factorize_and_solve() computed them. iparm[19] cannot tell the first

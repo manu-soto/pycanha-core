@@ -337,7 +337,7 @@ struct ResolveContext {
     std::optional<bool> has_radiation;
     /// Whether the model has one-way couplings, which make the matrix
     /// unsymmetric like radiation does; unset is read as none.
-    std::optional<bool> has_one_way;
+    std::optional<bool> has_one_way{};
     /// Whether this build has MKL (PARDISO and LAPACK).
     bool mkl_available = MKL_ENABLED;
     /// Whether ACCELERATE can be used (see accelerate_available()).

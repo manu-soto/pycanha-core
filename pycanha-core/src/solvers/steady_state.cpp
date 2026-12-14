@@ -242,6 +242,11 @@ void SteadyState::initialize() {
     if (const auto hint = _network->hint(_resolved)) {
         warn(*hint);
     }
+    // A solver that builds no network (an iteration without a matrix) has
+    // no factorization threads to check.
+    if (_network) {
+        warn_if_cpus_busy(_network->threads());
+    }
     SPDLOG_LOGGER_INFO(get_logger(), "{} initializing ({})", name(),
                        detail::describe(_resolved, _symmetric));
     _prepared = false;

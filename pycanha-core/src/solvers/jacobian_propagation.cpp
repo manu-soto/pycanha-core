@@ -233,15 +233,19 @@ void JacobianPropagation::collect_parameter_names() {
         if (formula->entity().type() != EntityType::gf) {
             continue;
         }
-        for (const auto& dependency : formula->parameter_dependencies()) {
-            if (std::ranges::find(_derivative_parameter_names, dependency) !=
-                _derivative_parameter_names.end()) {
-                throw std::invalid_argument(
-                    "Derivative parameter '" + dependency +
-                    "' is read by the formula of the one-way coupling " +
-                    formula->entity().string_representation() +
-                    ", whose derivatives are not supported");
-            }
+        const auto& dependencies = formula->parameter_dependencies();
+        const auto selected =
+            std::ranges::find_if(dependencies, [this](const auto& dependency) {
+                return std::ranges::find(_derivative_parameter_names,
+                                         dependency) !=
+                       _derivative_parameter_names.end();
+            });
+        if (selected != dependencies.end()) {
+            throw std::invalid_argument(
+                "Derivative parameter '" + *selected +
+                "' is read by the formula of the one-way coupling " +
+                formula->entity().string_representation() +
+                ", whose derivatives are not supported");
         }
     }
 }

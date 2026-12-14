@@ -284,7 +284,6 @@ constexpr IterationMethod default_iteration_method = IterationMethod::DIRECT;
 constexpr int default_formula_iterations = 0;
 constexpr double default_relaxation = 1.0;
 constexpr RelaxationMode default_relaxation_mode = RelaxationMode::ADAPTIVE;
-constexpr bool default_reuse_factors = false;
 constexpr bool default_fixed_couplings = false;
 constexpr int default_threads = 0;
 constexpr double default_time = 0.0;
@@ -344,15 +343,58 @@ std::string default_output_name(const Settings& /*settings*/,
     return name;
 }
 
+// Whether pardiso.* pins a factorization that cannot iterate on earlier
+// factors (the two-level one, nested dissection) or sets the iteration or
+// the level through iparm itself.
+bool pardiso_pinned_without_reuse(const Settings& settings) {
+    constexpr int iterative_step = 3;
+    constexpr int two_level_step = 23;
+    if (settings.pardiso.level == PardisoLevel::TWO_LEVEL ||
+        settings.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION) {
+        return true;
+    }
+    return settings.pardiso.iparm.has_value() &&
+           (settings.pardiso.iparm->contains(iterative_step) ||
+            settings.pardiso.iparm->contains(two_level_step));
+}
+
+// Iterating on earlier factors pays off where the matrix changes at every
+// iteration of many time steps: a Crank-Nicolson transient with radiative
+// couplings, whose linearisation follows the temperatures. auto_configure()
+// makes the same choice for such a transient. A steady state keeps its
+// direct factorizations: a few iterations from a far start, where earlier
+// factors help little. Never when pardiso.* pins a factorization that
+// cannot iterate.
+bool default_reuse_factors(const Settings& settings,
+                           const ResolvedSettings& resolved,
+                           const ResolveContext& context) {
+    if (context.solver_type != SolverType::CRANK_NICOLSON ||
+        !context.has_radiation.value_or(false)) {
+        return false;
+    }
+    if (resolved.backend == Backend::PARDISO) {
+        return resolved.storage == Storage::SPARSE &&
+               !pardiso_pinned_without_reuse(settings);
+    }
+    return resolved.backend == Backend::LAPACK &&
+           resolved.storage == Storage::DENSE;
+}
+
 // The relative residual at which the iteration on old factors stops. It
 // stays in each change, and the loop stops on a change below the tolerance,
-// so the error it leaves scales with the tolerance whatever this value:
-// 1e-2 keeps it near 1 % of the tolerance and is the fastest such value.
-double default_reuse_tolerance(const Settings& /*settings*/,
+// so the error it leaves scales with the tolerance: 1e-2 keeps it near 1 %
+// of the tolerance on nodes with capacity and is the fastest such value.
+// Nodes without capacity that are weakly coupled carry far more of it: on a
+// radiative network with many of them, a transient at 1e-2 ended 6 times
+// the tolerance off a direct solve there, at 1e-4 within 3 % of it. When
+// reuse_factors is itself the default, the solver promises the direct
+// solve's answer, so it takes 1e-4.
+double default_reuse_tolerance(const Settings& settings,
                                const ResolvedSettings& /*resolved*/,
                                const ResolveContext& /*context*/) {
-    constexpr double relative_residual = 1e-2;
-    return relative_residual;
+    constexpr double chosen_reuse = 1e-2;
+    constexpr double default_reuse = 1e-4;
+    return settings.reuse_factors.has_value() ? chosen_reuse : default_reuse;
 }
 
 std::map<int, int> default_iparm(const Settings& /*settings*/,
@@ -479,9 +521,41 @@ std::string threads_reason(const Settings& settings,
                            const ResolvedSettings& /*resolved*/,
                            const ResolveContext& /*context*/) {
     return settings.threads.value_or(0) == 0
-               ? "0: the global setting, pycanha::solver_threads() (by "
-                 "default MKL_NUM_THREADS or the physical cores)"
+               ? "0: one thread for factors below a million entries, "
+                 "otherwise the global setting, pycanha::solver_threads() "
+                 "(by default MKL_NUM_THREADS or the physical cores)"
                : std::string{};
+}
+
+std::string reuse_factors_reason(const Settings& settings,
+                                 const ResolvedSettings& resolved,
+                                 const ResolveContext& context) {
+    if (settings.reuse_factors.has_value()) {
+        return {};
+    }
+    if (resolved.reuse_factors) {
+        return "the radiative couplings change the matrix at every "
+               "iteration: iterating on earlier factors avoids most "
+               "factorizations";
+    }
+    if (!context.has_radiation.has_value()) {
+        return "true for a transient with radiative couplings once the "
+               "model is known";
+    }
+    if (!*context.has_radiation) {
+        return "no radiative couplings: the matrix changes only when the "
+               "couplings or the capacities do";
+    }
+    if (context.solver_type == SolverType::STEADY_STATE) {
+        return "a steady state factorizes directly by default";
+    }
+    if (resolved.backend == Backend::EIGEN ||
+        resolved.backend == Backend::ACCELERATE) {
+        return std::format("{} cannot reuse factors",
+                           enum_name(resolved.backend));
+    }
+    return "pardiso.* pins a factorization that cannot iterate on earlier "
+           "factors";
 }
 
 std::string output_name_reason(const Settings& /*settings*/,
@@ -670,7 +744,12 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .group = "",
          .doc = "Convergence tolerance [K]: the iterations of the steady "
                 "state, or of a time step, stop when no diffusive temperature "
-                "changes by more than this between two iterations.",
+                "changes by more than this between two iterations. A "
+                "Crank-Nicolson step also stops when, after an undamped "
+                "iteration and without reuse_factors, the changes shrink "
+                "to at most half per iteration and the changes still to "
+                "come, estimated as a geometric series from the last two, "
+                "stay below it.",
          .mutability = Mutability::LIVE,
          .solver_types = all_types}),
     field<Path<&S::max_iterations>, Path<&R::max_iterations>,
@@ -792,31 +871,45 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .solver_types = all_types},
         &solves_directly, only_direct, &factorization_reason),
     field<Path<&S::reuse_factors>, Path<&R::reuse_factors>,
-          &constant<default_reuse_factors>, &any_value<bool>>(
+          &default_reuse_factors, &any_value<bool>>(
         {.name = "reuse_factors",
          .group = "",
          .doc = "Solve a changed matrix by iterating on the factors of an "
-                "earlier one, and refactorize only when that fails. Faster "
-                "when the matrix changes little between iterations or time "
-                "steps. Each iteration then solves for the temperature "
-                "change, A dT = b - A T, so the iteration's residual "
-                "(reuse_tolerance) stays in a change that shrinks as the "
-                "solve converges, not in the temperatures. PARDISO iterates "
-                "with CGS (iparm[3], overridden by pardiso.iparm) and needs "
-                "the one-level factorization; LAPACK with FGMRES, on 20 "
-                "iterations at most. Not with EIGEN or ACCELERATE.",
+                "earlier one. Faster when the matrix changes little between "
+                "iterations or time steps. Each iteration then solves for "
+                "the temperature change, A dT = b - A T, so the iteration's "
+                "residual (reuse_tolerance) stays in a change that shrinks "
+                "as the solve converges, not in the temperatures. PARDISO "
+                "iterates with CGS (iparm[3], overridden by pardiso.iparm) "
+                "and needs the one-level factorization; LAPACK with FGMRES, "
+                "on 20 iterations at most. Not with EIGEN or ACCELERATE. "
+                "The matrix is factorized again when that iteration fails "
+                "and, in a Crank-Nicolson transient, when an iteration on "
+                "earlier factors shrinks the temperature change by less "
+                "than a factor 4, or, with radiative couplings, when the "
+                "temperature of a node with capacity has moved since the "
+                "factorization by enough to change its cube by more than "
+                "15 %. Default: true for a Crank-Nicolson transient of a "
+                "model with radiative "
+                "couplings with PARDISO (unless pardiso.level = TWO_LEVEL, "
+                "pardiso.ordering = NESTED_DISSECTION or pardiso.iparm sets "
+                "iparm[3] or iparm[23]) or LAPACK; false otherwise.",
          .mutability = Mutability::INIT,
          .solver_types = reuse_types},
-        &solves_directly, only_direct),
+        &solves_directly, only_direct, &reuse_factors_reason),
     field<Path<&S::reuse_tolerance>, Path<&R::reuse_tolerance>,
           &default_reuse_tolerance, &below_one>(
         {.name = "reuse_tolerance",
          .group = "",
          .doc = "Relative residual at which the iteration on old factors "
                 "stops (reuse_factors). It is left in each change, so the "
-                "temperatures keep about reuse_tolerance x tolerance of it. "
-                "PARDISO stops at the decade at or below it (iparm[3] = "
-                "10 L + 1 for 1e-L); LAPACK's FGMRES at it. Default: 1e-2.",
+                "temperatures keep about reuse_tolerance x tolerance of it "
+                "on nodes with capacity, more on weakly coupled nodes "
+                "without capacity. PARDISO stops at the decade at or below "
+                "it (iparm[3] = 10 L + 1 for 1e-L); LAPACK's FGMRES at it. "
+                "Default: 1e-2 when reuse_factors is set, 1e-4 when "
+                "reuse_factors is true by default (the direct solve's "
+                "answer within the tolerance).",
          .mutability = Mutability::INIT,
          .solver_types = reuse_types},
         &reuses_factors, "only with reuse_factors = true"),
@@ -841,14 +934,21 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .solver_types = all_types},
         &solves_directly, only_direct),
     field<Path<&S::threads>, Path<&R::threads>, &constant<default_threads>,
-          &non_negative_count>({.name = "threads",
-                                .group = "",
-                                .doc = "Threads of the PARDISO and LAPACK "
-                                       "calls; 0 uses the global setting, "
-                                       "pycanha::solver_threads().",
-                                .mutability = Mutability::LIVE,
-                                .solver_types = all_types},
-                               &uses_mkl, only_mkl, &threads_reason),
+          &non_negative_count>(
+        {.name = "threads",
+         .group = "",
+         .doc = "Threads of the PARDISO and LAPACK calls. 0: one thread when "
+                "the factors hold fewer than a million entries (PARDISO's "
+                "count at the analysis, n^2 for LAPACK), where more threads "
+                "cost more than they save; the global setting, "
+                "pycanha::solver_threads(), otherwise. With more than one "
+                "thread they sleep as soon as a parallel region ends, so "
+                "that they do not take the CPUs of other processes, and "
+                "initialize() logs a warning when other processes leave "
+                "fewer CPUs free.",
+         .mutability = Mutability::LIVE,
+         .solver_types = all_types},
+        &uses_mkl, only_mkl, &threads_reason),
     field<Path<&S::start_time>, Path<&R::start_time>, &constant<default_time>,
           &finite>({.name = "start_time",
                     .group = "",
