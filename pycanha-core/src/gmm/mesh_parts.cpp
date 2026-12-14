@@ -225,11 +225,22 @@ radiative::MaterialTable GeometryModel::material_table() const {
         const auto first = static_cast<Eigen::Index>(range.first_face_id);
         const auto last = std::min(
             static_cast<Eigen::Index>(range.last_face_id), num_faces - 2);
+        const bool own_opticals = thermal_mesh.num_face_opticals() > 0U;
         for (Eigen::Index face = first; face <= last; face += 2) {
             table.face_material[face] = side1_row;
             table.face_material[face + 1] = side2_row;
             table.face_active[face] = side1_active;
             table.face_active[face + 1] = side2_active;
+            if (own_opticals) {
+                // A face side with an optical material of its own: the face
+                // pair is the item's (face - first) / 2, direction 1 fastest.
+                const auto face_pair =
+                    static_cast<pycanha::MeshIndex>((face - first) / 2);
+                table.face_material[face] =
+                    row_of(thermal_mesh.get_face_optical(face_pair, 1U));
+                table.face_material[face + 1] =
+                    row_of(thermal_mesh.get_face_optical(face_pair, 2U));
+            }
         }
     }
 

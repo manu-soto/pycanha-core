@@ -2,7 +2,10 @@
 set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/dependencies/test_conan_dependencies.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_builder.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_bulk_tables.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_capacitance.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_cut_links.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_cut_sampling.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_invariants.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_planar.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_revolution.cpp"
@@ -13,6 +16,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/materials/test_materials.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_mesh_ops.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_mesh_winding.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_node_numbering.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_thermal_mesh.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_uv_mesher_cube.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_uv_mesher_disc.cpp"

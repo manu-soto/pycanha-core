@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
@@ -258,6 +260,27 @@ TEST_CASE("JacobianPropagation needs a derivative parameter",
     solver.set_simulation_time(0.0, end_time, time_step, output_stride);
     REQUIRE_THROWS_AS(solver.initialize(), std::invalid_argument);
     REQUIRE_FALSE(solver.initialized());
+}
+
+TEST_CASE(
+    "JacobianPropagation warns about capacities that follow the "
+    "temperatures",
+    "[solver][transient][jacobian]") {
+    // dC/dT is not in the sensitivities; the model solves as before.
+    auto model = make_python_example_model();
+    model->parameters().add_parameter("c_per_kelvin", 0.01);
+    REQUIRE(model->formulas().remove_formula("C1"));
+    model->formulas().add_formula("C1", "C * (1 + c_per_kelvin * T1)");
+    static_cast<void>(
+        model->formulas().parameters_with_derivatives().remove_parameter("C"));
+    pycanha::solvers::sensitivity::JacobianPropagation solver(model);
+    solver.set_simulation_time(0.0, end_time, time_step, output_stride);
+    solver.initialize();
+    REQUIRE(solver.initialized());
+    const auto& warnings = solver.report().warnings;
+    REQUIRE(std::ranges::any_of(warnings, [](const std::string& warning) {
+        return warning.contains("C1") && warning.contains("sensitivities");
+    }));
 }
 
 TEST_CASE("JacobianPropagation refuses a parameter read with entities",
