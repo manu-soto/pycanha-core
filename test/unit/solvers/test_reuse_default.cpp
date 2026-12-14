@@ -136,7 +136,11 @@ void steep_load(ThermalMathematicalModel* model) {
 }
 
 // 10 steps of 1 s of the warming pair held near 240 K by its load, with or
-// without the steep load.
+// without the steep load, on LAPACK's factors: the iteration on them is
+// pycanha's own (FGMRES), so each factorization after the first is one the
+// rules asked for. PARDISO's iteration on old factors is MKL's, and so are
+// the factors it computes again when it judges that iteration failing (one
+// CI runner took 4 factorizations where the smooth run takes 1 elsewhere).
 Run near_balance(bool steep) {
     auto model = make_warming_pair();
     model->nodes().set_T(1, 240.0);
@@ -149,6 +153,7 @@ Run near_balance(bool steep) {
         model->c_callbacks_active = true;
     }
     Settings settings;
+    settings.backend = Backend::LAPACK;
     settings.tolerance = 1e-8;
     settings.max_iterations = 100;
     settings.relaxation_mode = pycanha::solvers::RelaxationMode::FIXED;
@@ -164,10 +169,19 @@ void require_warm_up_refactorized(Backend backend) {
                                    reference.temperatures) < 1e-6);
     // From 100 K to about 284 K the cube of node 1 grows past 1.15 times its
     // value at the last factorization at least 12 times (a step moves it by
-    // up to 12 %). A 2 x 2 matrix is solved exactly on any factors, so only
-    // the rule computes them again.
+    // up to 12 %), whoever computes the factors again.
     REQUIRE(warmed.report.factorizations >= 12);
-    REQUIRE(warmed.report.factorizations < reference.report.factorizations / 4);
+    // The iteration on LAPACK's factors is pycanha's own and solves a 2 x 2
+    // matrix exactly on any factors: only the rule computes them again (24
+    // times on one PC). With PARDISO the count also has the factors MKL
+    // computes again when it judges its iteration on old factors failing: 24
+    // times on one PC, 181 times on one CI runner. Reuse promises fewer
+    // factorizations than the direct solve, and answers within the tolerance
+    // (above).
+    const auto most = backend == Backend::LAPACK
+                          ? reference.report.factorizations / 4
+                          : reference.report.factorizations;
+    REQUIRE(warmed.report.factorizations < most);
 }
 
 }  // namespace
