@@ -636,7 +636,7 @@ void CrankNicolson::solve() {
                                step.converged);
         _inside_step = false;
 
-        callback_transient_after_timestep();
+        callback_after_step();
         outputs();
     }
 
@@ -746,6 +746,18 @@ void CrankNicolson::callback_iteration(int iteration) {
     }
     const FormulaPause pause(tmm.formulas());
     callback_solver_loop();
+}
+
+// With formula_iterations > 0 the formulas of a step ran at its start and
+// before its first formula_iterations iterations only: the values they gave
+// last are those of the step's end, in its outputs and in the callback.
+void CrankNicolson::callback_after_step() {
+    if (_resolved.formula_iterations == 0) {
+        callback_transient_after_timestep();
+        return;
+    }
+    const FormulaPause pause(tmm.formulas());
+    callback_transient_after_timestep();
 }
 
 void CrankNicolson::deinitialize() { release(); }
