@@ -104,9 +104,24 @@ void PardisoSolver::run_phase(MKL_INT phase, const SparseMatrix& matrix,
                                                            : threads());
     auto mtype = static_cast<MKL_INT>(_type);
     _last_phase = phase;
+    // With iparm[3] set, once PARDISO has solved on its factors it keeps
+    // them through phase 22, and phase 33 iterates on them down to 1e-L
+    // only (a second matrix factorized and solved so is left with a
+    // residual of about 1e-4). Phases 22 and 33 run without it, so that
+    // factorize() computes the factors and solve() solves on them; phase 23
+    // alone iterates. Left as it is with the two-level factorization, where
+    // changing iparm[3] between phases crashed MKL 2025.3 (see the
+    // constructor).
+    const MKL_INT iterative = _iparm[iparm_iterative];
+    const bool direct_phase =
+        phase == phase_factorization || phase == phase_solve;
+    if (direct_phase && _iparm[iparm_two_level] == 0) {
+        _iparm[iparm_iterative] = 0;
+    }
     pardiso(static_cast<void*>(_pt.data()), &one, &one, &mtype, &phase, &_size,
             matrix.valuePtr(), matrix.outerIndexPtr(), matrix.innerIndexPtr(),
             _perm.data(), &nrhs, _iparm.data(), &_message_level, b, x, &_error);
+    _iparm[iparm_iterative] = iterative;
 }
 
 void PardisoSolver::analyze_pattern(const SparseMatrix& matrix) {

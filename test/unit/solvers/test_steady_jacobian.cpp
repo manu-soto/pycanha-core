@@ -250,6 +250,32 @@ TEST_CASE("SteadyState jacobian is the same in every configuration",
     }
 }
 
+TEST_CASE("SteadyState jacobian is exact on reused PARDISO factors",
+          "[solver][steady][jacobian]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    // The solve iterates on old factors and stops early (reuse_tolerance
+    // 0.1); the tangent of jacobian() must still be solved on its own
+    // factors.
+    const auto model = make_parametric_radiative_model();
+    SteadyState reference_solver(model);
+    configure(reference_solver, {});
+    reference_solver.initialize();
+    solve(reference_solver, model, 250.0);
+    const Eigen::MatrixXd reference = reference_solver.jacobian();
+
+    Settings settings;
+    settings.backend = Backend::PARDISO;
+    settings.reuse_factors = true;
+    settings.reuse_tolerance = 0.1;
+    SteadyState solver(model);
+    configure(solver, settings);
+    solver.initialize();
+    solve(solver, model, 250.0);
+    REQUIRE(max_relative_difference(solver.jacobian(), reference) < 1e-9);
+}
+
 TEST_CASE("SteadyState jacobian of a conductive link is exact",
           "[solver][steady][jacobian]") {
     // One node, a load Q and a link k to a boundary at Tb: T = Tb + Q / k,
