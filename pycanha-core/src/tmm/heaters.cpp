@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -48,29 +50,26 @@ struct Neighbour {
 
 double measure(const std::vector<double>& temperatures,
                const std::vector<Index>& sensors, MeasureMethod method) {
+    const auto temperature = [&temperatures](Index index) {
+        return temperatures[to_sizet(index)];
+    };
+    const auto reduce = [&](double start, auto combine) {
+        return std::accumulate(sensors.begin(), sensors.end(), start,
+                               [&](double value, Index index) {
+                                   return combine(value, temperature(index));
+                               });
+    };
     switch (method) {
-        case MeasureMethod::MINIMUM: {
-            double value = std::numeric_limits<double>::infinity();
-            for (const Index index : sensors) {
-                value = std::min(value, temperatures[to_sizet(index)]);
-            }
-            return value;
-        }
-        case MeasureMethod::MAXIMUM: {
-            double value = -std::numeric_limits<double>::infinity();
-            for (const Index index : sensors) {
-                value = std::max(value, temperatures[to_sizet(index)]);
-            }
-            return value;
-        }
+        case MeasureMethod::MINIMUM:
+            return reduce(std::numeric_limits<double>::infinity(),
+                          [](double a, double b) { return std::min(a, b); });
+        case MeasureMethod::MAXIMUM:
+            return reduce(-std::numeric_limits<double>::infinity(),
+                          [](double a, double b) { return std::max(a, b); });
         case MeasureMethod::AVERAGE:
             break;
     }
-    double sum = 0.0;
-    for (const Index index : sensors) {
-        sum += temperatures[to_sizet(index)];
-    }
-    return sum / static_cast<double>(sensors.size());
+    return reduce(0.0, std::plus<>()) / static_cast<double>(sensors.size());
 }
 
 // The fraction of the power of the proportional law: one at or below `on`,
@@ -101,11 +100,11 @@ void check_nodes(const std::string& name, const HeaterNodes& nodes) {
     }
     for (const auto* list : {&nodes.sensors, &nodes.loads}) {
         std::unordered_set<NodeNum> seen;
-        for (const NodeNum node : *list) {
-            if (!seen.insert(node).second) {
-                throw std::invalid_argument(std::format(
-                    "heater '{}': node {} listed twice", name, node));
-            }
+        const auto twice = std::ranges::find_if(
+            *list, [&seen](NodeNum node) { return !seen.insert(node).second; });
+        if (twice != list->end()) {
+            throw std::invalid_argument(
+                std::format("heater '{}': node {} listed twice", name, *twice));
         }
     }
 }
@@ -369,10 +368,10 @@ void Heaters::Entry::resolve(ThermalMathematicalModel& tmm,
                              std::unordered_set<Index>& qr) {
     auto& model_nodes = tmm.nodes();
     const auto& heater_nodes = nodes();
-    sensor_index.clear();
-    for (const NodeNum node : heater_nodes.sensors) {
-        sensor_index.push_back(index_of(model_nodes, name, node));
-    }
+    sensor_index.resize(heater_nodes.sensors.size());
+    std::ranges::transform(
+        heater_nodes.sensors, sensor_index.begin(),
+        [&](NodeNum node) { return index_of(model_nodes, name, node); });
     load_index.clear();
     const bool writes_qi = heater_nodes.load == HeaterLoad::QI;
     for (const NodeNum node : heater_nodes.loads) {
@@ -450,12 +449,13 @@ class Heaters::Evaluation {
     }
 
     void pid(Entry& entry) const {
-        const PidHeater& pid = entry.pid;
-        const double measured = measure(_tmm->nodes().T_vector,
-                                        entry.sensor_index, pid.nodes.measure);
+        const PidHeater& controller = entry.pid;
+        const double measured =
+            measure(_tmm->nodes().T_vector, entry.sensor_index,
+                    controller.nodes.measure);
         entry.status.measured_temperature = measured;
-        double error = pid.set_point - measured;
-        if (std::abs(error) < pid.dead_band) {
+        double error = controller.set_point - measured;
+        if (std::abs(error) < controller.dead_band) {
             error = 0.0;
         }
         bool first = false;
@@ -478,16 +478,16 @@ class Heaters::Evaluation {
             integral += 0.5 * (entry.pid_error + error) * step;
             derivative = (error - entry.pid_error) / step;
         }
-        const double proportional = pid.proportional_gain * error;
-        if (winds_up(pid,
-                     proportional + (pid.integral_gain * integral) +
-                         (pid.derivative_gain * derivative),
+        const double proportional = controller.proportional_gain * error;
+        if (winds_up(controller,
+                     proportional + (controller.integral_gain * integral) +
+                         (controller.derivative_gain * derivative),
                      error)) {
             integral = entry.pid_integral;
         }
-        const double power =
-            limit_power(pid, proportional + (pid.integral_gain * integral) +
-                                 (pid.derivative_gain * derivative));
+        const double power = limit_power(
+            controller, proportional + (controller.integral_gain * integral) +
+                            (controller.derivative_gain * derivative));
         entry.trial_time = time;
         entry.trial_error = error;
         entry.trial_integral = integral;
@@ -556,20 +556,20 @@ class Heaters::Evaluation {
 
     void set_pid_status(Entry& entry, double power, double proportional,
                         double integral, double derivative) const {
-        const PidHeater& pid = entry.pid;
-        HeaterStatus& status = entry.status;
-        status.power = power;
-        status.on = power != 0.0;
-        status.proportional = proportional;
-        status.integral = pid.integral_gain * integral;
-        status.derivative = pid.derivative_gain * derivative;
+        const PidHeater& controller = entry.pid;
+        HeaterStatus& out = entry.status;
+        out.power = power;
+        out.on = power != 0.0;
+        out.proportional = proportional;
+        out.integral = controller.integral_gain * integral;
+        out.derivative = controller.derivative_gain * derivative;
         if (!_steady) {
             return;
         }
-        if (std::isfinite(pid.max_power) && pid.max_power > 0.0) {
-            status.duty_cycle = std::abs(power) / pid.max_power;
+        if (std::isfinite(controller.max_power) && controller.max_power > 0.0) {
+            out.duty_cycle = std::abs(power) / controller.max_power;
         } else {
-            status.duty_cycle = status.on ? 1.0 : 0.0;
+            out.duty_cycle = out.on ? 1.0 : 0.0;
         }
     }
 };
@@ -628,11 +628,9 @@ bool Heaters::contains(std::string_view name) const noexcept {
 std::size_t Heaters::size() const noexcept { return _entries.size(); }
 
 std::vector<std::string> Heaters::names() const {
-    std::vector<std::string> names;
-    names.reserve(_entries.size());
-    for (const auto& entry : _entries) {
-        names.push_back(entry->name);
-    }
+    std::vector<std::string> names(_entries.size());
+    std::ranges::transform(_entries, names.begin(),
+                           [](const auto& entry) { return entry->name; });
     return names;
 }
 
@@ -699,7 +697,7 @@ void Heaters::check(ThermalMathematicalModel& tmm) const {
 }
 
 void Heaters::resolve(ThermalMathematicalModel& tmm) {
-    auto& nodes = tmm.nodes();
+    const auto& nodes = tmm.nodes();
     std::unordered_set<Index> written_qi;
     std::unordered_set<Index> written_qr;
     std::unordered_map<Index, std::size_t> held;
@@ -800,22 +798,22 @@ void Heaters::end_step(const ThermalMathematicalModel& tmm) {
         if (entry->is_pid && entry->pid_started) {
             entry->keep_pid_step();
         }
-        HeaterStatus& status = entry->status;
-        if (status.on) {
+        HeaterStatus& totals = entry->status;
+        if (totals.on) {
             if (!entry->on_at_step_end) {
-                ++status.switch_ons;
+                ++totals.switch_ons;
             }
             if (!std::isnan(entry->last_step_end)) {
-                status.time_on += time - entry->last_step_end;
+                totals.time_on += time - entry->last_step_end;
             }
         }
-        entry->on_at_step_end = status.on;
+        entry->on_at_step_end = totals.on;
         entry->last_step_end = time;
         if (std::isnan(entry->reference_time)) {
             entry->reference_time = time;
         }
         const double elapsed = time - entry->reference_time;
-        status.duty_cycle = (elapsed > 0.0) ? status.time_on / elapsed : 0.0;
+        totals.duty_cycle = (elapsed > 0.0) ? totals.time_on / elapsed : 0.0;
     }
 }
 

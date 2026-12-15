@@ -120,14 +120,15 @@ struct CallbackThermostat {
             }
             ctx.tmm().nodes().set_qi(1, state ? power : 0.0);
         };
-        tm.callbacks().after_timestep = [this](pycanha::CallbackContext& ctx) {
-            if (state) {
-                switch_ons += state_at_step_end ? 0 : 1;
-                time_on += ctx.time() - last_time;
-            }
-            state_at_step_end = state;
-            last_time = ctx.time();
-        };
+        tm.callbacks().after_timestep =
+            [this](const pycanha::CallbackContext& ctx) {
+                if (state) {
+                    switch_ons += state_at_step_end ? 0 : 1;
+                    time_on += ctx.time() - last_time;
+                }
+                state_at_step_end = state;
+                last_time = ctx.time();
+            };
     }
 };
 
