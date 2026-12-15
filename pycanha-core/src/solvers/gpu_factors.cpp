@@ -30,6 +30,7 @@
 #include "pycanha-core/solvers/kernels/gj_pivot_spv.h"
 #include "pycanha-core/solvers/kernels/gj_row_spv.h"
 #include "pycanha-core/solvers/kernels/gj_update_spv.h"
+#include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
 namespace pycanha::solvers::detail {
@@ -53,6 +54,13 @@ constexpr std::uint32_t push_bytes = 128;
 constexpr double smallest_pivot = 1.0e-6;
 // Offsets inside a matrix are 32-bit in the kernels.
 constexpr Index largest_size = 65536;
+
+// The bitwise or of Vulkan flag bits, each first taken as the unsigned flags
+// type (the bits are enumerators of a signed underlying type).
+template <class Flags, class... Bits>
+[[nodiscard]] constexpr Flags flags(Bits... bits) noexcept {
+    return (static_cast<Flags>(bits) | ...);
+}
 
 void check(VkResult result, const char* what) {
     if (result != VK_SUCCESS) {
@@ -200,14 +208,14 @@ class Context {
     Context& operator=(Context&&) = delete;
 
     enum class Kernel : std::uint8_t {
-        pivot,
-        row,
-        col,
-        update,
-        apply,
-        reduce,
-        sparse32,
-        sparse64
+        PIVOT,
+        ROW,
+        COL,
+        UPDATE,
+        APPLY,
+        REDUCE,
+        SPARSE32,
+        SPARSE64
     };
 
     [[nodiscard]] const std::string& name() const noexcept { return _name; }
@@ -217,6 +225,10 @@ class Context {
     // A device-local buffer holding `bytes` of `data`.
     [[nodiscard]] Buffer upload(const void* data, std::size_t bytes) {
         Buffer staging = allocate(bytes, /*host=*/true);
+        if (staging.mapped == nullptr || data == nullptr) {
+            release(staging);
+            throw std::runtime_error("GPU shared factors: upload not mapped");
+        }
         std::memcpy(staging.mapped, data, bytes);
         flush(staging);
         Buffer out = allocate(bytes, /*host=*/false);
@@ -238,18 +250,20 @@ class Context {
             .pNext = nullptr,
             .flags = 0,
             .size = out.size,
-            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            .usage = flags<VkBufferUsageFlags>(
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT),
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr};
         VmaAllocationCreateInfo allocation{};
         allocation.usage = VMA_MEMORY_USAGE_AUTO;
         if (host) {
-            allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
-                               VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            allocation.flags = flags<VmaAllocationCreateFlags>(
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+                VMA_ALLOCATION_CREATE_MAPPED_BIT);
         }
         VmaAllocationInfo result{};
         check(vmaCreateBuffer(_allocator, &info, &allocation, &out.buffer,
@@ -318,7 +332,7 @@ class Context {
                   std::uint32_t groups_x, std::uint32_t groups_y) const {
         static_assert(sizeof(Push) <= push_bytes);
         _vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE,
-                              _pipelines[index(kernel)]);
+                              _pipelines.at(index(kernel)));
         _vk.vkCmdPushConstants(command, _layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                sizeof(Push), &push);
         _vk.vkCmdDispatch(command, groups_x, groups_y, 1);
@@ -330,18 +344,20 @@ class Context {
         const VkMemoryBarrier memory{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .pNext = nullptr,
-            .srcAccessMask =
-                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask =
-                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                VK_ACCESS_HOST_READ_BIT};
-        constexpr VkPipelineStageFlags stages =
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_TRANSFER_BIT;
-        _vk.vkCmdPipelineBarrier(command, stages,
-                                 stages | VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
-                                 &memory, 0, nullptr, 0, nullptr);
+            .srcAccessMask = flags<VkAccessFlags>(VK_ACCESS_SHADER_WRITE_BIT,
+                                                  VK_ACCESS_TRANSFER_WRITE_BIT),
+            .dstAccessMask = flags<VkAccessFlags>(
+                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_HOST_READ_BIT)};
+        constexpr auto stages =
+            flags<VkPipelineStageFlags>(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT);
+        constexpr auto after = flags<VkPipelineStageFlags>(
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+        _vk.vkCmdPipelineBarrier(command, stages, after, 0, 1, &memory, 0,
+                                 nullptr, 0, nullptr);
     }
 
     void copy(VkCommandBuffer command, const Buffer& from, const Buffer& to,
@@ -432,16 +448,16 @@ class Context {
             .pPushConstantRanges = &range};
         check(_vk.vkCreatePipelineLayout(_device, &layout, nullptr, &_layout),
               "pipeline layout creation");
-        _pipelines[index(Kernel::pivot)] = build(kernels::gj_pivot_spv);
-        _pipelines[index(Kernel::row)] = build(kernels::gj_row_spv);
-        _pipelines[index(Kernel::col)] = build(kernels::gj_col_spv);
-        _pipelines[index(Kernel::update)] = build(kernels::gj_update_spv);
-        _pipelines[index(Kernel::apply)] = build(kernels::dense_apply_spv);
-        _pipelines[index(Kernel::reduce)] = build(kernels::dense_reduce_spv);
-        _pipelines[index(Kernel::sparse32)] =
+        _pipelines.at(index(Kernel::PIVOT)) = build(kernels::gj_pivot_spv);
+        _pipelines.at(index(Kernel::ROW)) = build(kernels::gj_row_spv);
+        _pipelines.at(index(Kernel::COL)) = build(kernels::gj_col_spv);
+        _pipelines.at(index(Kernel::UPDATE)) = build(kernels::gj_update_spv);
+        _pipelines.at(index(Kernel::APPLY)) = build(kernels::dense_apply_spv);
+        _pipelines.at(index(Kernel::REDUCE)) = build(kernels::dense_reduce_spv);
+        _pipelines.at(index(Kernel::SPARSE32)) =
             build(kernels::csr_scaled_f32_spv);
         if (_float64) {
-            _pipelines[index(Kernel::sparse64)] =
+            _pipelines.at(index(Kernel::SPARSE64)) =
                 build(kernels::csr_scaled_f64_spv);
         }
     }
@@ -653,7 +669,7 @@ class GpuSharedFactors final : public SharedFactors {
                 }
             }
         }
-        for (auto row = static_cast<Index>(_size); row < _ld; ++row) {
+        for (Index row = _size; std::cmp_less(row, _ld); ++row) {
             dense[at(row, row)] = 1.0F;
         }
         _context->flush(_staging);
@@ -663,7 +679,7 @@ class GpuSharedFactors final : public SharedFactors {
     // Blocked Gauss-Jordan inversion in place, block by block.
     void invert(VkCommandBuffer command) const {
         for (std::uint32_t k = 0; k < _blocks; ++k) {
-            _context->dispatch(command, Context::Kernel::pivot,
+            _context->dispatch(command, Context::Kernel::PIVOT,
                                PivotPush{.matrix = _matrix.address,
                                          .pivots = _pivots.address,
                                          .ld = _ld,
@@ -671,12 +687,12 @@ class GpuSharedFactors final : public SharedFactors {
                                1, 1);
             _context->barrier(command);
             const BlockPush push{.matrix = _matrix.address, .ld = _ld, .k = k};
-            _context->dispatch(command, Context::Kernel::row, push, _blocks, 1);
+            _context->dispatch(command, Context::Kernel::ROW, push, _blocks, 1);
             _context->barrier(command);
-            _context->dispatch(command, Context::Kernel::update, push, _blocks,
+            _context->dispatch(command, Context::Kernel::UPDATE, push, _blocks,
                                _blocks);
             _context->barrier(command);
-            _context->dispatch(command, Context::Kernel::col, push, _blocks, 1);
+            _context->dispatch(command, Context::Kernel::COL, push, _blocks, 1);
             _context->barrier(command);
         }
     }
@@ -685,7 +701,7 @@ class GpuSharedFactors final : public SharedFactors {
     void apply(const Eigen::Ref<const Eigen::MatrixXd>& b,
                Eigen::Ref<Eigen::MatrixXd> x) {
         const auto columns = static_cast<std::uint32_t>(b.cols());
-        float* rhs = static_cast<float*>(_rhs_host.mapped);
+        auto* rhs = static_cast<float*>(_rhs_host.mapped);
         const std::span<float> host(rhs,
                                     static_cast<std::size_t>(_ld) * columns);
         std::ranges::fill(host, 0.0F);
@@ -702,7 +718,7 @@ class GpuSharedFactors final : public SharedFactors {
         _context->run([&](VkCommandBuffer command) {
             _context->copy(command, _rhs_host, _rhs, bytes);
             _context->barrier(command);
-            _context->dispatch(command, Context::Kernel::apply,
+            _context->dispatch(command, Context::Kernel::APPLY,
                                ApplyPush{.matrix = _matrix.address,
                                          .rhs = _rhs.address,
                                          .partial = _partial.address,
@@ -713,7 +729,7 @@ class GpuSharedFactors final : public SharedFactors {
                                _blocks, splits);
             _context->barrier(command);
             const std::uint32_t entries = _ld * columns;
-            _context->dispatch(command, Context::Kernel::reduce,
+            _context->dispatch(command, Context::Kernel::REDUCE,
                                ReducePush{.partial = _partial.address,
                                           .result = _result.address,
                                           .ld = _ld,
@@ -726,7 +742,7 @@ class GpuSharedFactors final : public SharedFactors {
             _context->barrier(command);
         });
         _context->invalidate(_result_host);
-        const float* result = static_cast<const float*>(_result_host.mapped);
+        const auto* result = static_cast<const float*>(_result_host.mapped);
         const std::span<const float> out(
             result, static_cast<std::size_t>(_ld) * columns);
         for (std::uint32_t col = 0; col < columns; ++col) {
@@ -876,7 +892,7 @@ class DeviceRadiation final : public GpuRadiation {
             .count = count,
             .pad = 0};
         const auto kernel =
-            exact ? Context::Kernel::sparse64 : Context::Kernel::sparse32;
+            exact ? Context::Kernel::SPARSE64 : Context::Kernel::SPARSE32;
         _context->run([&](VkCommandBuffer command) {
             _context->copy(command, _scaled_host, _scaled, bytes);
             _context->barrier(command);

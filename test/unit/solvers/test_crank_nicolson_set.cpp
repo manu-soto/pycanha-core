@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -136,6 +137,8 @@ SetComparison compare_with_single_runs(const std::vector<CaseBuilder>& builders,
     SetComparison result;
     std::vector<SingleRun> single;
     std::vector<Model> cases;
+    single.reserve(builders.size());
+    cases.reserve(builders.size());
     for (const auto& build : builders) {
         single.push_back(run_alone(build, settings));
         result.single_factorizations += single.back().factorizations;
@@ -167,6 +170,7 @@ SetComparison compare_with_single_runs(const std::vector<CaseBuilder>& builders,
 
 std::vector<CaseBuilder> plate_cases(int count) {
     std::vector<CaseBuilder> builders;
+    builders.reserve(static_cast<std::size_t>(count));
     for (int index = 0; index < count; ++index) {
         builders.emplace_back([index] { return plate_case(index); });
     }
@@ -190,6 +194,33 @@ Model plate_case_other_radiation(int index) {
     Model model = plate_case(index);
     model->radiative_couplings().set_coupling_value(1, 8, 0.004);
     return model;
+}
+
+// Four plates of 144 nodes: three blocks of the GPU inversion, with every
+// step of it.
+std::vector<CaseBuilder> larger_plate_cases() {
+    constexpr int side = 12;
+    constexpr int count = 4;
+    std::vector<CaseBuilder> builders;
+    builders.reserve(count);
+    for (int index = 0; index < count; ++index) {
+        builders.emplace_back([index] { return plate_case(index, side); });
+    }
+    return builders;
+}
+
+// The larger plates run with the shared factors on a GPU against their
+// single runs; nothing when no device can take the factors.
+std::optional<SetComparison> gpu_comparison() {
+    if (!pycanha::radiative::is_available()) {
+        return std::nullopt;
+    }
+    SetComparison result = compare_with_single_runs(
+        larger_plate_cases(), settings_for(Storage::DENSE), /*gpu=*/true);
+    if (!result.gpu && result.gpu_refusals == 0) {
+        return std::nullopt;
+    }
+    return result;
 }
 
 }  // namespace
@@ -267,6 +298,7 @@ TEST_CASE("CrankNicolsonSet shares equal radiative couplings only",
         builders[2] = [] { return plate_case_other_radiation(2); };
     }
     std::vector<Model> cases;
+    cases.reserve(builders.size());
     for (const auto& build : builders) {
         cases.push_back(build());
     }
@@ -298,28 +330,16 @@ TEST_CASE("CrankNicolsonSet stops when a shared radiative coupling changes",
 // takes each case to its own run's temperatures.
 TEST_CASE("CrankNicolsonSet shares its factors on a GPU",
           "[solver][crank_nicolson_set][gpu]") {
-    if (!pycanha::radiative::is_available()) {
-        SUCCEED("no GPU device: the factors stay on the CPU");
-        return;
-    }
-    // 144 nodes: three blocks of the inversion, with every step of it.
-    constexpr int side = 12;
-    std::vector<CaseBuilder> builders;
-    for (int index = 0; index < 4; ++index) {
-        builders.emplace_back([index] { return plate_case(index, side); });
-    }
-    const SetComparison result = compare_with_single_runs(
-        builders, settings_for(Storage::DENSE), /*gpu=*/true);
-    if (!result.gpu && result.gpu_refusals == 0) {
-        SUCCEED("no device the shared factors can use");
+    const std::optional<SetComparison> result = gpu_comparison();
+    if (!result.has_value()) {
+        SUCCEED("no GPU device the shared factors can use");
         return;
     }
     // The GPU took every factorization.
-    REQUIRE(result.gpu_refusals == 0);
-    REQUIRE(result.gpu);
-    REQUIRE(result.converged);
-    REQUIRE(result.same_outputs);
-    REQUIRE(result.largest_difference < agreement);
+    REQUIRE((result->gpu && result->gpu_refusals == 0));
+    REQUIRE(result->converged);
+    REQUIRE(result->same_outputs);
+    REQUIRE(result->largest_difference < agreement);
 }
 
 TEST_CASE("CrankNicolsonSet refuses a list it cannot run",

@@ -703,8 +703,8 @@ void CrankNicolson::prepare_iteration(int iteration) {
 
 bool CrankNicolson::accept_iteration(double& previous_change) {
     // On the whole change dTd, whatever the relaxation.
-    bool converged = temperature_convergence_check() ||
-                     converged_by_contraction(previous_change);
+    const bool converged = temperature_convergence_check() ||
+                           converged_by_contraction(previous_change);
     previous_change = max_dT;
     if (!converged) {
         discard_slow_factors(*_network);

@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <format>
 #include <memory>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,98 +35,6 @@
 
 namespace pycanha::solvers::detail {
 
-// The flexible GMRES of one linear solve (Saad's FGMRES, right
-// preconditioning, modified Gram-Schmidt, Givens rotations), its
-// preconditioner applied by the set to all cases at once.
-struct KrylovSpace {
-    // v_0 .. v_m, the orthonormal basis.
-    Eigen::MatrixXd basis;
-    // z_j = M^-1 v_j: the solution is a combination of them.
-    Eigen::MatrixXd directions;
-    // The Hessenberg matrix, reduced to upper triangular by the rotations.
-    Eigen::MatrixXd hessenberg;
-    Eigen::VectorXd cosines;
-    Eigen::VectorXd sines;
-    // beta e_1 rotated: |g(j + 1)| is the residual after step j.
-    Eigen::VectorXd rotated;
-    Eigen::VectorXd product;
-    Eigen::VectorXd direction;
-    double target = 0.0;
-    int steps = 0;
-    bool done = true;
-    bool converged = true;
-
-    void allocate(Index size, int max_steps) {
-        basis.resize(size, max_steps + 1);
-        directions.resize(size, max_steps);
-        hessenberg.setZero(max_steps + 1, max_steps);
-        cosines.resize(max_steps);
-        sines.resize(max_steps);
-        rotated.resize(max_steps + 1);
-        product.resize(size);
-        direction.resize(size);
-    }
-
-    // Starts the solve for the residual r, to a residual of
-    // relative_tolerance |r|.
-    void start(const Eigen::VectorXd& residual, double relative_tolerance) {
-        const double beta = residual.norm();
-        steps = 0;
-        rotated.setZero();
-        rotated(0) = beta;
-        target = relative_tolerance * beta;
-        done = !(beta > 0.0);
-        converged = done;
-        if (!done) {
-            basis.col(0) = residual / beta;
-        }
-    }
-
-    // Step `j` once directions.col(j) holds M^-1 v_j and product the
-    // matrix times it.
-    void step(int j) {
-        for (int k = 0; k <= j; ++k) {
-            const double h = product.dot(basis.col(k));
-            hessenberg(k, j) = h;
-            product -= h * basis.col(k);
-        }
-        const double next = product.norm();
-        hessenberg(j + 1, j) = next;
-        if (next > 0.0) {
-            basis.col(j + 1) = product / next;
-        }
-        for (int k = 0; k < j; ++k) {
-            const double upper = hessenberg(k, j);
-            const double lower = hessenberg(k + 1, j);
-            hessenberg(k, j) = (cosines(k) * upper) + (sines(k) * lower);
-            hessenberg(k + 1, j) = (-sines(k) * upper) + (cosines(k) * lower);
-        }
-        const double radius = std::hypot(hessenberg(j, j), next);
-        cosines(j) = radius > 0.0 ? hessenberg(j, j) / radius : 1.0;
-        sines(j) = radius > 0.0 ? next / radius : 0.0;
-        hessenberg(j, j) = radius;
-        hessenberg(j + 1, j) = 0.0;
-        rotated(j + 1) = -sines(j) * rotated(j);
-        rotated(j) = cosines(j) * rotated(j);
-        steps = j + 1;
-        // A zero `next` is the exact solution in the space built so far.
-        converged = std::abs(rotated(j + 1)) <= target || !(next > 0.0);
-        done = converged;
-    }
-
-    // The solution of the steps taken: Z y, with H y = g.
-    void solution(Eigen::VectorXd& change) const {
-        change.setZero(basis.rows());
-        if (steps == 0) {
-            return;
-        }
-        const Eigen::VectorXd y = hessenberg.topLeftCorner(steps, steps)
-                                      .triangularView<Eigen::Upper>()
-                                      .solve(rotated.head(steps));
-        change.noalias() = directions.leftCols(steps) * y;
-    }
-};
-
 // One case of a CrankNicolsonSet: a CrankNicolson whose network builds its
 // matrix only (its radiative part shared with the other cases when they all
 // have the same radiative couplings), and whose solve the set drives step by
@@ -140,6 +47,99 @@ class SetMember final : public transient::CrankNicolson {
     }
 
     using Clock = Solver::Clock;
+
+    // The flexible GMRES of one linear solve (Saad's FGMRES, right
+    // preconditioning, modified Gram-Schmidt, Givens rotations), its
+    // preconditioner applied by the set to all cases at once.
+    struct KrylovSpace {
+        // v_0 .. v_m, the orthonormal basis.
+        Eigen::MatrixXd basis;
+        // z_j = M^-1 v_j: the solution is a combination of them.
+        Eigen::MatrixXd directions;
+        // The Hessenberg matrix, reduced to upper triangular by the rotations.
+        Eigen::MatrixXd hessenberg;
+        Eigen::VectorXd cosines;
+        Eigen::VectorXd sines;
+        // beta e_1 rotated: |g(j + 1)| is the residual after step j.
+        Eigen::VectorXd rotated;
+        Eigen::VectorXd product;
+        Eigen::VectorXd direction;
+        double target = 0.0;
+        int steps = 0;
+        bool done = true;
+        bool converged = true;
+
+        void allocate(Index size, int max_steps) {
+            basis.resize(size, max_steps + 1);
+            directions.resize(size, max_steps);
+            hessenberg.setZero(max_steps + 1, max_steps);
+            cosines.resize(max_steps);
+            sines.resize(max_steps);
+            rotated.resize(max_steps + 1);
+            product.resize(size);
+            direction.resize(size);
+        }
+
+        // Starts the solve for the residual r, to a residual of
+        // relative_tolerance |r|.
+        void start(const Eigen::VectorXd& residual, double relative_tolerance) {
+            const double beta = residual.norm();
+            steps = 0;
+            rotated.setZero();
+            rotated(0) = beta;
+            target = relative_tolerance * beta;
+            done = !(beta > 0.0);
+            converged = done;
+            if (!done) {
+                basis.col(0) = residual / beta;
+            }
+        }
+
+        // Step `j` once directions.col(j) holds M^-1 v_j and product the
+        // matrix times it.
+        void step(int j) {
+            for (int k = 0; k <= j; ++k) {
+                const double h = product.dot(basis.col(k));
+                hessenberg(k, j) = h;
+                product -= h * basis.col(k);
+            }
+            const double next = product.norm();
+            hessenberg(j + 1, j) = next;
+            if (next > 0.0) {
+                basis.col(j + 1) = product / next;
+            }
+            for (int k = 0; k < j; ++k) {
+                const double upper = hessenberg(k, j);
+                const double lower = hessenberg(k + 1, j);
+                hessenberg(k, j) = (cosines(k) * upper) + (sines(k) * lower);
+                hessenberg(k + 1, j) =
+                    (-sines(k) * upper) + (cosines(k) * lower);
+            }
+            const double radius = std::hypot(hessenberg(j, j), next);
+            cosines(j) = radius > 0.0 ? hessenberg(j, j) / radius : 1.0;
+            sines(j) = radius > 0.0 ? next / radius : 0.0;
+            hessenberg(j, j) = radius;
+            hessenberg(j + 1, j) = 0.0;
+            rotated(j + 1) = -sines(j) * rotated(j);
+            rotated(j) = cosines(j) * rotated(j);
+            steps = j + 1;
+            // A zero `next` is the exact solution in the space built so far.
+            converged = std::abs(rotated(j + 1)) <= target || !(next > 0.0);
+            done = converged;
+        }
+
+        // The solution of the steps taken: Z y, with H y = g.
+        void solution(Eigen::VectorXd& change) const {
+            change.setZero(basis.rows());
+            if (steps == 0) {
+                return;
+            }
+            const Eigen::VectorXd y = hessenberg.topLeftCorner(steps, steps)
+                                          .triangularView<Eigen::Upper>()
+                                          .solve(rotated.head(steps));
+            change.noalias() = directions.leftCols(steps) * y;
+        }
+    };
 
     KrylovSpace krylov;
 
@@ -516,12 +516,10 @@ void CrankNicolsonSet::initialize() {
 // its own.
 namespace {
 [[nodiscard]] bool formulas_set_radiation(ThermalMathematicalModel& model) {
-    for (const auto& formula : model.formulas().formulas()) {
-        if (formula->entity().type() == EntityType::gr) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(
+        model.formulas().formulas(), [](const auto& formula) {
+            return formula->entity().type() == EntityType::gr;
+        });
 }
 }  // namespace
 
@@ -729,7 +727,9 @@ void CrankNicolsonSet::solve() {
 void CrankNicolsonSet::run_steps() {
     const int steps = member(0).time_steps();
     std::vector<std::size_t> every(_members.size());
-    std::iota(every.begin(), every.end(), std::size_t{0});
+    for (std::size_t index = 0; index < every.size(); ++index) {
+        every[index] = index;
+    }
     for (int step = 0; step < steps; ++step) {
         for (auto& case_solver : _members) {
             case_solver->begin_set_step(step);
