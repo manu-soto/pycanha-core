@@ -1,0 +1,486 @@
+#include <Eigen/Core>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/solvers/callback_registry.hpp"
+#include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/solvers/solver_registry.hpp"
+#include "pycanha-core/solvers/steady_state.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
+#include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalmodel.hpp"
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
+namespace {
+
+using pycanha::HeaterLoad;
+using pycanha::HeaterStatus;
+using pycanha::MeasureMethod;
+using pycanha::PidHeater;
+using pycanha::PowerDependence;
+using pycanha::SteadyMode;
+using pycanha::ThermalModel;
+using pycanha::ThermostatHeater;
+using pycanha::TransientMode;
+
+constexpr double sink_temperature = 270.0;
+
+void add_diffusive(ThermalModel& tm, int number, double temperature,
+                   double capacity) {
+    pycanha::Node node(number);
+    node.set_T(temperature);
+    node.set_C(capacity);
+    tm.tmm().add_node(node);
+}
+
+void add_boundary(ThermalModel& tm, int number, double temperature) {
+    pycanha::Node node(number);
+    node.set_type(pycanha::BOUNDARY_NODE);
+    node.set_T(temperature);
+    tm.tmm().add_node(node);
+}
+
+// Node 1 (100 J/K) coupled by 1 W/K to the sink, node 2.
+void plate_and_sink(ThermalModel& tm, double start_temperature) {
+    add_diffusive(tm, 1, start_temperature, 100.0);
+    add_boundary(tm, 2, sink_temperature);
+    tm.tmm().add_conductive_coupling(1, 2, 1.0);
+}
+
+ThermostatHeater thermostat(std::vector<int> sensors, std::vector<int> loads,
+                            double on, double off, double power) {
+    ThermostatHeater heater;
+    heater.nodes.sensors = std::move(sensors);
+    heater.nodes.loads = std::move(loads);
+    heater.on_temperature = on;
+    heater.off_temperature = off;
+    heater.power = power;
+    return heater;
+}
+
+void solve_steady(ThermalModel& tm) {
+    auto& solver = tm.solvers().steady().steady_state();
+    pycanha::solvers::Settings settings;
+    settings.max_iterations = 5000;
+    settings.tolerance = 1.0e-10;
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    solver.deinitialize();
+}
+
+void solve_transient(ThermalModel& tm, double end_time, double time_step) {
+    auto& solver = tm.solvers().transient().crank_nicolson();
+    pycanha::solvers::Settings settings;
+    settings.max_iterations = 50;
+    settings.tolerance = 1.0e-10;
+    solver.set_settings(settings);
+    solver.set_simulation_time(0.0, end_time, time_step, end_time);
+    solver.initialize();
+    solver.solve();
+    solver.deinitialize();
+}
+
+double temperature(ThermalModel& tm, int node) {
+    return tm.tmm().nodes().get_T(node);
+}
+
+// The on/off law written as a callback, for comparison with the native one:
+// the same rule at the same points of the solve, and the same totals.
+struct CallbackThermostat {
+    double on = 0.0;
+    double off = 0.0;
+    double power = 0.0;
+    bool state = false;
+    bool state_at_step_end = false;
+    int switch_ons = 0;
+    double time_on = 0.0;
+    double last_time = 0.0;
+
+    void attach(ThermalModel& tm) {
+        tm.callbacks().solver_loop = [this](pycanha::CallbackContext& ctx) {
+            const double measured = ctx.tmm().nodes().get_T(1);
+            if (measured <= on) {
+                state = true;
+            } else if (measured >= off) {
+                state = false;
+            }
+            ctx.tmm().nodes().set_qi(1, state ? power : 0.0);
+        };
+        tm.callbacks().after_timestep = [this](pycanha::CallbackContext& ctx) {
+            if (state) {
+                switch_ons += state_at_step_end ? 0 : 1;
+                time_on += ctx.time() - last_time;
+            }
+            state_at_step_end = state;
+            last_time = ctx.time();
+        };
+    }
+};
+
+}  // namespace
+
+TEST_CASE(
+    "A native on/off thermostat does what the same law as a callback "
+    "does",
+    "[api][heaters]") {
+    ThermalModel native("native");
+    plate_and_sink(native, 300.0);
+    native.heaters().define("h", thermostat({1}, {1}, 280.0, 285.0, 40.0));
+    solve_transient(native, 2000.0, 1.0);
+
+    ThermalModel callback("callback");
+    plate_and_sink(callback, 300.0);
+    CallbackThermostat law{.on = 280.0, .off = 285.0, .power = 40.0};
+    law.attach(callback);
+    solve_transient(callback, 2000.0, 1.0);
+
+    const HeaterStatus status = native.heaters().status("h");
+    REQUIRE(temperature(native, 1) ==
+            Catch::Approx(temperature(callback, 1)).margin(1.0e-12));
+    REQUIRE(status.switch_ons == law.switch_ons);
+    REQUIRE(status.switch_ons > 3);
+    REQUIRE(status.time_on == Catch::Approx(law.time_on).margin(1.0e-9));
+    REQUIRE(status.duty_cycle ==
+            Catch::Approx(law.time_on / 2000.0).margin(1.0e-12));
+    REQUIRE(status.on == law.state);
+    REQUIRE(native.tmm().nodes().get_qi(1) == (law.state ? 40.0 : 0.0));
+    // Kept in its band once it reached it.
+    REQUIRE(temperature(native, 1) > 279.0);
+    REQUIRE(temperature(native, 1) < 286.0);
+}
+
+TEST_CASE("Proportional thermostats reach the law's fixed point",
+          "[api][heaters]") {
+    // 20 W over a 40 K band on 1 W/K: G (T - 270) = 20 (320 - T) / 40.
+    const double expected = (20.0 * 320.0 / 40.0 + sink_temperature) / 1.5;
+    auto heater = thermostat({1}, {1}, 280.0, 320.0, 20.0);
+    heater.transient_mode = TransientMode::PROPORTIONAL;
+
+    SECTION("transient") {
+        ThermalModel tm("transient");
+        plate_and_sink(tm, 300.0);
+        tm.heaters().define("h", heater);
+        solve_transient(tm, 6000.0, 10.0);
+        REQUIRE(temperature(tm, 1) == Catch::Approx(expected).margin(1e-6));
+        REQUIRE(tm.heaters().status("h").on);
+    }
+    SECTION("steady state, undamped and damped") {
+        for (const double damping : {1.0, 0.3}) {
+            ThermalModel tm("steady");
+            plate_and_sink(tm, 300.0);
+            heater.steady_damping = damping;
+            tm.heaters().define("h", heater);
+            solve_steady(tm);
+            REQUIRE(temperature(tm, 1) == Catch::Approx(expected).margin(1e-7));
+            const HeaterStatus status = tm.heaters().status("h");
+            REQUIRE(status.power ==
+                    Catch::Approx(expected - sink_temperature).margin(1e-6));
+            REQUIRE(status.duty_cycle ==
+                    Catch::Approx(status.power / 20.0).margin(1e-12));
+        }
+    }
+}
+
+TEST_CASE("A steady fixed fraction ignores the temperatures",
+          "[api][heaters]") {
+    ThermalModel tm("fixed");
+    plate_and_sink(tm, 300.0);
+    auto heater = thermostat({1}, {1}, 100.0, 101.0, 20.0);
+    heater.steady_mode = SteadyMode::FIXED;
+    heater.steady_fraction = 0.25;
+    tm.heaters().define("h", heater);
+    solve_steady(tm);
+    REQUIRE(temperature(tm, 1) == Catch::Approx(275.0).margin(1e-9));
+    REQUIRE(tm.heaters().status("h").duty_cycle == Catch::Approx(0.25));
+}
+
+TEST_CASE("A steady set point holds the load node and gives what it needs",
+          "[api][heaters]") {
+    ThermalModel tm("set_point");
+    plate_and_sink(tm, 300.0);
+    add_diffusive(tm, 4, 290.0, 50.0);
+    add_boundary(tm, 3, 3.0);
+    tm.tmm().add_conductive_coupling(1, 4, 0.5);
+    tm.tmm().add_conductive_coupling(4, 2, 0.5);
+    tm.tmm().add_radiative_coupling(1, 3, 0.01);
+    tm.tmm().nodes().set_qs(1, 2.0);
+    auto heater = thermostat({4}, {1}, 280.0, 285.0, 10.0);
+    heater.steady_mode = SteadyMode::SET_POINT;
+    heater.steady_set_point = 300.0;
+    tm.heaters().define("h", heater);
+    solve_steady(tm);
+
+    // Node 4 settles half-way between node 1 and the sink.
+    const double lost = (300.0 - sink_temperature) + (0.5 * (300.0 - 285.0)) +
+                        (pycanha::STF_BOLTZ * 0.01 *
+                         (std::pow(300.0, 4.0) - std::pow(3.0, 4.0)));
+    const HeaterStatus status = tm.heaters().status("h");
+    REQUIRE(temperature(tm, 1) == 300.0);
+    REQUIRE(temperature(tm, 4) == Catch::Approx(285.0).margin(1e-8));
+    REQUIRE(status.measured_temperature == Catch::Approx(285.0).margin(1e-8));
+    // Above the nominal power: a set point is not limited by it.
+    REQUIRE(status.power == Catch::Approx(lost - 2.0).margin(1e-7));
+    REQUIRE(tm.tmm().nodes().get_qi(1) == Catch::Approx(lost - 2.0));
+    REQUIRE(status.on);
+
+    SECTION("a node that gains more than it loses takes a negative load") {
+        tm.tmm().nodes().set_qs(1, 60.0);
+        solve_steady(tm);
+        REQUIRE(tm.heaters().status("h").power ==
+                Catch::Approx(lost - 60.0).margin(1e-7));
+        REQUIRE_FALSE(tm.heaters().status("h").on);
+    }
+}
+
+TEST_CASE("Heaters measure the mean, the minimum or the maximum",
+          "[api][heaters]") {
+    ThermalModel tm("measure");
+    plate_and_sink(tm, 300.0);
+    add_diffusive(tm, 5, 300.0, 1.0e4);
+    add_boundary(tm, 6, 280.0);
+    add_boundary(tm, 7, 300.0);
+    tm.tmm().add_conductive_coupling(5, 2, 1.0);
+    const std::vector<int> sensors{2, 6, 7};
+    for (const auto method : {MeasureMethod::AVERAGE, MeasureMethod::MINIMUM,
+                              MeasureMethod::MAXIMUM}) {
+        auto heater = thermostat(sensors, {5}, 100.0, 101.0, 1.0);
+        heater.nodes.measure = method;
+        tm.heaters().define("h", heater);
+        solve_steady(tm);
+        const double measured = tm.heaters().status("h").measured_temperature;
+        if (method == MeasureMethod::AVERAGE) {
+            // Not weighted: the sensors are boundary nodes, with no capacity.
+            REQUIRE(measured == Catch::Approx(850.0 / 3.0));
+        } else if (method == MeasureMethod::MINIMUM) {
+            REQUIRE(measured == sink_temperature);
+        } else {
+            REQUIRE(measured == 300.0);
+        }
+    }
+}
+
+TEST_CASE(
+    "Heaters overwrite their loads, add on a shared node and follow "
+    "their factors",
+    "[api][heaters]") {
+    ThermalModel tm("loads");
+    plate_and_sink(tm, 300.0);
+    add_diffusive(tm, 5, 300.0, 100.0);
+    tm.tmm().add_conductive_coupling(5, 2, 1.0);
+    tm.tmm().nodes().set_qi(1, 5.0);
+    tm.tmm().nodes().set_qi(5, 7.0);
+    auto split = thermostat({1}, {1, 5}, 1000.0, 1001.0, 40.0);
+    split.nodes.factors = {0.25, 0.75};
+    split.steady_mode = SteadyMode::FIXED;
+    auto single = thermostat({1}, {5}, 1000.0, 1001.0, 4.0);
+    single.steady_mode = SteadyMode::FIXED;
+    auto other = thermostat({1}, {1}, 1000.0, 1001.0, 3.0);
+    other.steady_mode = SteadyMode::FIXED;
+    other.nodes.load = HeaterLoad::QR;
+    tm.heaters().define("split", split);
+    tm.heaters().define("single", single);
+    tm.heaters().define("other", other);
+    solve_steady(tm);
+
+    const auto& nodes = tm.tmm().nodes();
+    REQUIRE(tm.tmm().nodes().get_qi(1) == Catch::Approx(10.0));
+    REQUIRE(tm.tmm().nodes().get_qi(5) == Catch::Approx(34.0));
+    REQUIRE(tm.tmm().nodes().get_qr(1) == Catch::Approx(3.0));
+    REQUIRE(nodes.qr_vector.size() == nodes.qi_vector.size());
+    REQUIRE(temperature(tm, 1) ==
+            Catch::Approx(sink_temperature + 13.0).margin(1e-9));
+    REQUIRE(temperature(tm, 5) ==
+            Catch::Approx(sink_temperature + 34.0).margin(1e-9));
+    REQUIRE(tm.heaters().status("split").power == Catch::Approx(40.0));
+}
+
+TEST_CASE("A heater's power can follow a table", "[api][heaters]") {
+    SECTION("of each load node's temperature") {
+        ThermalModel tm("table_temperature");
+        plate_and_sink(tm, 300.0);
+        Eigen::VectorXd x(2);
+        Eigen::VectorXd y(2);
+        x << 200.0, 400.0;
+        y << 10.0, 30.0;
+        tm.tmm().parameters().add_table("law", pycanha::LookupTable1D(x, y));
+        auto heater = thermostat({2}, {1}, 1000.0, 1001.0, 0.0);
+        heater.power_dependence = PowerDependence::LOAD_TEMPERATURE;
+        heater.power_table = "law";
+        heater.steady_mode = SteadyMode::FIXED;
+        tm.heaters().define("h", heater);
+        solve_steady(tm);
+        // T - 270 = -10 + 0.1 T.
+        REQUIRE(temperature(tm, 1) == Catch::Approx(260.0 / 0.9).margin(1e-8));
+    }
+    SECTION("of the time, cyclic") {
+        ThermalModel tm("table_time");
+        plate_and_sink(tm, 300.0);
+        Eigen::VectorXd x(2);
+        Eigen::VectorXd y(2);
+        x << 0.0, 100.0;
+        y << 10.0, 30.0;
+        tm.tmm().parameters().add_table("schedule",
+                                        pycanha::LookupTable1D(x, y));
+        auto heater = thermostat({1}, {1}, 1000.0, 1001.0, 0.0);
+        heater.power_dependence = PowerDependence::TIME;
+        heater.power_table = "schedule";
+        heater.power_period = 100.0;
+        heater.multiplier = 2.0;
+        tm.heaters().define("h", heater);
+        solve_transient(tm, 250.0, 10.0);
+        REQUIRE(tm.heaters().status("h").power == Catch::Approx(40.0));
+    }
+}
+
+TEST_CASE("The initial state applies inside the band only", "[api][heaters]") {
+    ThermalModel tm("initial");
+    add_diffusive(tm, 1, 282.0, 1.0e6);
+    add_diffusive(tm, 3, 282.0, 1.0e6);
+    add_diffusive(tm, 4, 290.0, 1.0e6);
+    add_boundary(tm, 2, sink_temperature);
+    for (const int node : {1, 3, 4}) {
+        tm.tmm().add_conductive_coupling(node, 2, 1.0e-3);
+    }
+    auto off = thermostat({1}, {1}, 280.0, 285.0, 1.0);
+    auto on = thermostat({3}, {3}, 280.0, 285.0, 1.0);
+    on.initially_on = true;
+    auto above = thermostat({4}, {4}, 280.0, 285.0, 1.0);
+    above.initially_on = true;
+    tm.heaters().define("off", off);
+    tm.heaters().define("on", on);
+    tm.heaters().define("above", above);
+    solve_transient(tm, 10.0, 10.0);
+    REQUIRE_FALSE(tm.heaters().status("off").on);
+    REQUIRE(tm.heaters().status("on").on);
+    REQUIRE(tm.heaters().status("on").switch_ons == 1);
+    REQUIRE_FALSE(tm.heaters().status("above").on);
+
+    tm.heaters().reset("on", tm.tmm().time);
+    REQUIRE(tm.heaters().status("on").switch_ons == 0);
+    REQUIRE(tm.heaters().status("on").time_on == 0.0);
+}
+
+TEST_CASE("A PID heater holds its set point", "[api][heaters]") {
+    PidHeater pid;
+    pid.nodes.sensors = {1};
+    pid.nodes.loads = {1};
+    pid.set_point = 290.0;
+
+    SECTION("transient, proportional-integral") {
+        ThermalModel tm("pid_transient");
+        plate_and_sink(tm, 300.0);
+        pid.proportional_gain = 5.0;
+        pid.integral_gain = 0.2;
+        pid.max_power = 100.0;
+        tm.heaters().define("pid", pid);
+        solve_transient(tm, 3000.0, 1.0);
+        const HeaterStatus status = tm.heaters().status("pid");
+        REQUIRE(temperature(tm, 1) == Catch::Approx(290.0).margin(1e-4));
+        REQUIRE(status.power == Catch::Approx(20.0).margin(1e-3));
+        REQUIRE(status.integral == Catch::Approx(20.0).margin(1e-2));
+    }
+    SECTION("transient, saturated: no windup") {
+        ThermalModel tm("pid_saturated");
+        plate_and_sink(tm, 250.0);
+        pid.proportional_gain = 5.0;
+        pid.integral_gain = 0.2;
+        pid.max_power = 10.0;
+        tm.heaters().define("pid", pid);
+        solve_transient(tm, 3000.0, 1.0);
+        const HeaterStatus status = tm.heaters().status("pid");
+        REQUIRE(temperature(tm, 1) == Catch::Approx(280.0).margin(1e-6));
+        REQUIRE(status.power == 10.0);
+        // The integral stopped growing at saturation.
+        REQUIRE(status.integral < 10.0);
+    }
+    SECTION("steady state, in pseudo-time") {
+        ThermalModel tm("pid_steady");
+        plate_and_sink(tm, 300.0);
+        pid.proportional_gain = 0.3;
+        pid.integral_gain = 0.3;
+        tm.heaters().define("pid", pid);
+        solve_steady(tm);
+        REQUIRE(temperature(tm, 1) == Catch::Approx(290.0).margin(1e-7));
+    }
+}
+
+TEST_CASE("Inactive heaters leave their loads as they were", "[api][heaters]") {
+    ThermalModel tm("inactive");
+    plate_and_sink(tm, 300.0);
+    tm.tmm().nodes().set_qi(1, 5.0);
+    auto heater = thermostat({1}, {1}, 100.0, 101.0, 20.0);
+    heater.steady_mode = SteadyMode::FIXED;
+    // Damping is read in PROPORTIONAL only.
+    heater.steady_damping = 0.0;
+    tm.heaters().define("h", heater);
+    REQUIRE_FALSE(tm.heaters().status("h").evaluated);
+
+    tm.heaters().active = false;
+    solve_steady(tm);
+    REQUIRE(temperature(tm, 1) == Catch::Approx(275.0).margin(1e-9));
+    REQUIRE_FALSE(tm.heaters().status("h").evaluated);
+
+    tm.heaters().active = true;
+    solve_steady(tm);
+    REQUIRE(temperature(tm, 1) == Catch::Approx(290.0).margin(1e-9));
+    REQUIRE(tm.heaters().status("h").evaluated);
+}
+
+TEST_CASE("Heaters refuse what they cannot do", "[api][heaters]") {
+    ThermalModel tm("refusals");
+    plate_and_sink(tm, 300.0);
+    auto& heaters = tm.heaters();
+
+    REQUIRE_THROWS_AS(heaters.define("h", thermostat({}, {1}, 1.0, 2.0, 1.0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(heaters.define("h", thermostat({1}, {1}, 3.0, 2.0, 1.0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        heaters.define("h", thermostat({1}, {1, 1}, 1.0, 2.0, 1.0)),
+        std::invalid_argument);
+    auto factors = thermostat({1}, {1}, 1.0, 2.0, 1.0);
+    factors.nodes.factors = {0.5, 0.5};
+    REQUIRE_THROWS_AS(heaters.define("h", factors), std::invalid_argument);
+    REQUIRE(heaters.empty());
+    REQUIRE_THROWS_AS(static_cast<void>(heaters.status("h")),
+                      std::out_of_range);
+
+    SECTION("a node that does not exist") {
+        heaters.define("h", thermostat({1}, {9}, 1.0, 2.0, 1.0));
+        REQUIRE_THROWS_AS(solve_steady(tm), std::invalid_argument);
+    }
+    SECTION("a load a formula also gives") {
+        tm.tmm().formulas().add_formula("QI1", 3.0);
+        heaters.define("h", thermostat({1}, {1}, 1.0, 2.0, 1.0));
+        REQUIRE_THROWS_AS(solve_steady(tm), std::invalid_argument);
+    }
+    SECTION("a set point on a boundary node") {
+        auto held = thermostat({1}, {2}, 1.0, 2.0, 1.0);
+        held.steady_mode = SteadyMode::SET_POINT;
+        heaters.define("h", held);
+        REQUIRE_THROWS_AS(solve_steady(tm), std::invalid_argument);
+    }
+    SECTION("a table that does not exist") {
+        auto missing = thermostat({1}, {1}, 1.0, 2.0, 1.0);
+        missing.power_dependence = PowerDependence::TIME;
+        missing.power_table = "nowhere";
+        heaters.define("h", missing);
+        REQUIRE_THROWS_AS(solve_steady(tm), std::invalid_argument);
+    }
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)

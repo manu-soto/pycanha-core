@@ -94,6 +94,12 @@ const ThermalData& ThermalModel::thermal_data() const noexcept {
     return *_thermal_data;
 }
 
+Heaters& ThermalModel::heaters() noexcept { return _tmm->heaters(); }
+
+const Heaters& ThermalModel::heaters() const noexcept {
+    return _tmm->heaters();
+}
+
 solvers::SolverRegistry& ThermalModel::solvers() noexcept { return *_solvers; }
 
 const solvers::SolverRegistry& ThermalModel::solvers() const noexcept {
