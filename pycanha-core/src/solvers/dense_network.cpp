@@ -552,12 +552,72 @@ class DenseNetwork final : public LinearizedNetwork {
     bool _rewrite = false;
 };
 
+// The sparse matrix of a network written into a dense array (both triangles
+// from the upper one in the Cholesky form), which the factorization then
+// takes over or copies.
+class DenseSharedFactors final : public SharedFactors {
+  public:
+    DenseSharedFactors(const ResolvedSettings& settings, bool symmetric,
+                       Index size)
+        : _symmetric(symmetric),
+          _size(size),
+          _factors(make_factors(settings, symmetric)) {
+        _factors->allocate(size);
+        apply_live_settings(settings);
+    }
+
+    bool factorize(const SparseMatrix& matrix) override {
+        _dense.setZero(_size, _size);
+        for (Index row = 0; row < matrix.outerSize(); ++row) {
+            for (SparseMatrix::InnerIterator entry(matrix, row); entry;
+                 ++entry) {
+                _dense(row, entry.col()) = entry.value();
+                if (_symmetric) {
+                    _dense(entry.col(), row) = entry.value();
+                }
+            }
+        }
+        return _factors->factorize(_dense, /*keep_matrix=*/false);
+    }
+
+    void solve(const Eigen::MatrixXd& b, Eigen::MatrixXd& x) override {
+        _factors->solve(b, x);
+    }
+
+    void apply_live_settings(const ResolvedSettings& settings) override {
+        // A factor of n^2 entries.
+        const auto size = static_cast<double>(_size);
+        _factors->set_threads(factor_threads(settings.threads, size * size));
+    }
+
+    [[nodiscard]] std::string error_message() const override {
+        return std::format(
+            "{} found a pivot below {} of the largest diagonal entry",
+            _factors->name(), singular_pivot);
+    }
+
+    [[nodiscard]] std::int64_t bytes() const noexcept override {
+        return _factors->bytes(_size) + square_bytes(_size);
+    }
+
+  private:
+    bool _symmetric;
+    Index _size;
+    std::unique_ptr<DenseFactors> _factors;
+    DenseMatrix _dense;
+};
+
 }  // namespace
 
 std::unique_ptr<LinearizedNetwork> make_dense_network(
     const ResolvedSettings& settings, const NetworkCouplings& couplings,
     const NetworkOptions& options) {
     return std::make_unique<DenseNetwork>(settings, couplings, options);
+}
+
+std::unique_ptr<SharedFactors> make_dense_shared_factors(
+    const ResolvedSettings& settings, bool symmetric, Index size) {
+    return std::make_unique<DenseSharedFactors>(settings, symmetric, size);
 }
 
 }  // namespace pycanha::solvers::detail

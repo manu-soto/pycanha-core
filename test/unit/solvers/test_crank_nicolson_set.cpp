@@ -1,0 +1,270 @@
+#include <Eigen/Core>
+#include <algorithm>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+#include "pycanha-core/config.hpp"
+#include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/crank_nicolson_set.hpp"
+#include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/thermaldata/data_model.hpp"
+#include "pycanha-core/thermaldata/dense_time_series.hpp"
+#include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "solver_test_models.hpp"
+
+// A CrankNicolsonSet steps several models of the same nodes together on
+// shared factors: each case must end where its own CrankNicolson run ends.
+
+namespace {
+
+using pycanha::solvers::Backend;
+using pycanha::solvers::IterationMethod;
+using pycanha::solvers::Settings;
+using pycanha::solvers::Storage;
+using pycanha::solvers::transient::CrankNicolson;
+using pycanha::solvers::transient::CrankNicolsonSet;
+using pycanha::test_models::Model;
+
+constexpr int plate_side = 6;
+constexpr double end_time = 600.0;
+constexpr double time_step = 10.0;
+constexpr double output_interval = 100.0;
+constexpr double tolerance = 1.0e-8;
+// Each step of either run stops within the tolerance of its own solution.
+constexpr double agreement = 1.0e-6;
+
+Settings settings_for(Storage storage) {
+    Settings settings;
+    settings.storage = storage;
+    if (storage == Storage::DENSE) {
+        settings.backend =
+            pycanha::MKL_ENABLED ? Backend::LAPACK : Backend::EIGEN;
+    } else {
+        settings.backend = pycanha::test_models::default_sparse_backend();
+    }
+    settings.tolerance = tolerance;
+    settings.max_iterations = 100;
+    settings.start_time = 0.0;
+    settings.end_time = end_time;
+    settings.time_step = time_step;
+    settings.output_interval = output_interval;
+    return settings;
+}
+
+// The radiative plate with case `index`'s loads and start: the cases differ
+// in dissipation, start temperature and edge temperature.
+Model plate_case(int index) {
+    Model model =
+        pycanha::test_models::make_plate(plate_side, /*radiation=*/true);
+    auto& nodes = model->nodes();
+    const double scale = 1.0 + (0.5 * index);
+    for (int node = 1; node <= plate_side * plate_side; ++node) {
+        nodes.set_qi(node, 2.0 * scale);
+    }
+    pycanha::test_models::reset_temperatures(model, 250.0 + (15.0 * index));
+    nodes.set_T(pycanha::test_models::boundary_node, 200.0 - (20.0 * index));
+    return model;
+}
+
+// Node 1 (C = 50) - GL 2 - node 2 (C = 0, radiating to space) - GL 1 -
+// node 3 at 200 K; `dissipation` on node 1.
+Model arithmetic_case(double dissipation) {
+    auto model = std::make_shared<pycanha::ThermalMathematicalModel>("arith");
+    pycanha::Node diffusive(1);
+    diffusive.set_T(300.0);
+    diffusive.set_C(50.0);
+    diffusive.set_qi(dissipation);
+    pycanha::Node arithmetic(2);
+    arithmetic.set_T(250.0);
+    arithmetic.set_C(0.0);
+    pycanha::Node sink(3);
+    sink.set_type(pycanha::BOUNDARY_NODE);
+    sink.set_T(200.0);
+    pycanha::Node space(4);
+    space.set_type(pycanha::BOUNDARY_NODE);
+    space.set_T(3.0);
+    model->add_node(diffusive);
+    model->add_node(arithmetic);
+    model->add_node(sink);
+    model->add_node(space);
+    model->add_conductive_coupling(1, 2, 2.0);
+    model->add_conductive_coupling(2, 3, 1.0);
+    model->add_radiative_coupling(2, 4, 0.05);
+    return model;
+}
+
+struct SingleRun {
+    Eigen::MatrixXd temperatures;
+    int factorizations = 0;
+};
+
+// A case: builds its model (twice, once for each run).
+using CaseBuilder = std::function<Model()>;
+
+// The case run alone by CrankNicolson.
+SingleRun run_alone(const CaseBuilder& build, const Settings& settings) {
+    CrankNicolson solver(build());
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    return {.temperatures = solver.output_model().T().values(),
+            .factorizations = solver.report().factorizations};
+}
+
+struct SetComparison {
+    double largest_difference = 0.0;
+    int single_factorizations = 0;
+    int set_factorizations = 0;
+    bool converged = false;
+    bool same_outputs = true;
+};
+
+// The cases run by a set and each alone.
+SetComparison compare_with_single_runs(const std::vector<CaseBuilder>& builders,
+                                       const Settings& settings) {
+    SetComparison result;
+    std::vector<SingleRun> single;
+    std::vector<Model> cases;
+    for (const auto& build : builders) {
+        single.push_back(run_alone(build, settings));
+        result.single_factorizations += single.back().factorizations;
+        cases.push_back(build());
+    }
+    CrankNicolsonSet set(cases);
+    set.set_settings(settings);
+    set.initialize();
+    set.solve();
+    result.converged = set.converged();
+    result.set_factorizations = set.set_report().factorizations;
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        const Eigen::MatrixXd& together = set.output_model(index).T().values();
+        const Eigen::MatrixXd& alone = single[index].temperatures;
+        if (together.rows() != alone.rows() ||
+            together.cols() != alone.cols()) {
+            result.same_outputs = false;
+            continue;
+        }
+        result.largest_difference =
+            std::max(result.largest_difference,
+                     (together - alone).cwiseAbs().maxCoeff());
+    }
+    return result;
+}
+
+std::vector<CaseBuilder> plate_cases(int count) {
+    std::vector<CaseBuilder> builders;
+    for (int index = 0; index < count; ++index) {
+        builders.emplace_back([index] { return plate_case(index); });
+    }
+    return builders;
+}
+
+void heater_after_50_s(pycanha::ThermalMathematicalModel* model) {
+    static_cast<void>(
+        model->nodes().set_qi(1, model->time > 50.0 ? 20.0 : 0.0));
+}
+
+}  // namespace
+
+TEST_CASE("CrankNicolsonSet ends each case where its own run ends",
+          "[solver][crank_nicolson_set]") {
+    const Storage storage = GENERATE(Storage::DENSE, Storage::SPARSE);
+    const SetComparison result =
+        compare_with_single_runs(plate_cases(4), settings_for(storage));
+    REQUIRE(result.converged);
+    REQUIRE(result.same_outputs);
+    REQUIRE(result.largest_difference < agreement);
+    // One factorization serves the four cases for many steps.
+    REQUIRE(result.set_factorizations < result.single_factorizations);
+}
+
+TEST_CASE("CrankNicolsonSet keeps nodes without capacity in balance",
+          "[solver][crank_nicolson_set]") {
+    const Storage storage = GENERATE(Storage::DENSE, Storage::SPARSE);
+    const std::vector<CaseBuilder> builders{
+        [] { return arithmetic_case(5.0); },
+        [] { return arithmetic_case(40.0); }};
+    const SetComparison result =
+        compare_with_single_runs(builders, settings_for(storage));
+    REQUIRE(result.converged);
+    REQUIRE(result.same_outputs);
+    REQUIRE(result.largest_difference < agreement);
+}
+
+TEST_CASE("CrankNicolsonSet runs the callbacks of each case",
+          "[solver][crank_nicolson_set]") {
+    const std::vector<CaseBuilder> builders{
+        [] { return plate_case(0); },
+        [] {
+            Model model = plate_case(1);
+            model->c_extern_callback_solver_loop = &heater_after_50_s;
+            model->c_callbacks_active = true;
+            return model;
+        }};
+    const SetComparison result =
+        compare_with_single_runs(builders, settings_for(Storage::DENSE));
+    REQUIRE(result.converged);
+    REQUIRE(result.largest_difference < agreement);
+}
+
+// The solves of several right-hand sides may round each column a little
+// differently, so equal cases agree to round-off, not bit for bit.
+TEST_CASE("CrankNicolsonSet gives equal cases equal results",
+          "[solver][crank_nicolson_set]") {
+    constexpr double round_off = 1.0e-9;
+    const std::vector<Model> cases{plate_case(1), plate_case(1), plate_case(1)};
+    CrankNicolsonSet set(cases);
+    set.set_settings(settings_for(Storage::DENSE));
+    set.initialize();
+    set.solve();
+    REQUIRE(set.converged());
+    const Eigen::MatrixXd& first = set.output_model(0).T().values();
+    const double second =
+        (set.output_model(1).T().values() - first).cwiseAbs().maxCoeff();
+    const double third =
+        (set.output_model(2).T().values() - first).cwiseAbs().maxCoeff();
+    REQUIRE(second < round_off);
+    REQUIRE(third < round_off);
+    // The three cases go through each application together.
+    const auto& report = set.set_report();
+    REQUIRE(report.applications > 0);
+    REQUIRE(report.right_hand_sides > 2 * report.applications);
+}
+
+TEST_CASE("CrankNicolsonSet refuses what it cannot share",
+          "[solver][crank_nicolson_set]") {
+    using Cases = std::vector<Model>;
+    REQUIRE_THROWS_AS(CrankNicolsonSet(Cases{}), std::invalid_argument);
+    const Model model = plate_case(0);
+    REQUIRE_THROWS_AS(CrankNicolsonSet(Cases{model, model}),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(CrankNicolsonSet(Cases{model, nullptr}),
+                      std::invalid_argument);
+
+    SECTION("other nodes") {
+        const Model larger =
+            pycanha::test_models::make_plate(plate_side + 1,
+                                             /*radiation=*/true);
+        CrankNicolsonSet set(Cases{model, larger});
+        set.set_settings(settings_for(Storage::SPARSE));
+        REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
+    }
+    SECTION("ESATAN's iteration") {
+        CrankNicolsonSet set(Cases{model, plate_case(1)});
+        Settings settings = settings_for(Storage::SPARSE);
+        settings.iteration_method = IterationMethod::ESATAN;
+        set.set_settings(settings);
+        REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
+    }
+    SECTION("solve before initialize") {
+        CrankNicolsonSet set(Cases{model, plate_case(1)});
+        REQUIRE_THROWS_AS(set.solve(), std::invalid_argument);
+    }
+}

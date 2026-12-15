@@ -53,6 +53,10 @@ struct NetworkOptions {
     /// at the first linearize() of each solve(): the user's promise, trusted
     /// and never checked.
     bool fixed_couplings = false;
+    /// The network builds and multiplies its matrix and never factorizes it:
+    /// its solves go through SharedFactors (CrankNicolsonSet). Always sparse
+    /// storage; analyze() does nothing and solve() fails.
+    bool matrix_only = false;
 };
 
 /// What solve() did.
@@ -143,11 +147,60 @@ class LinearizedNetwork {
     [[nodiscard]] virtual bool factor_bytes_exact() const noexcept = 0;
     /// Memory of the matrix and of everything else the network holds.
     [[nodiscard]] virtual std::int64_t matrix_bytes() const noexcept = 0;
+
+    /// A + D in compressed row-major storage (the upper triangle in the
+    /// Cholesky form) as the last linearize() left it; null for a network
+    /// that does not store it so.
+    [[nodiscard]] virtual const SparseMatrix* sparse_matrix() const noexcept {
+        return nullptr;
+    }
 };
 
+/// The factors of one matrix, applied to the right-hand sides of other
+/// matrices of the same size: the preconditioner CrankNicolsonSet shares
+/// between its cases.
+/**
+ * factorize() takes the matrix of any one network (sparse_matrix()); solve()
+ * applies the inverse of the matrix last factorized to every column of b.
+ * The networks whose solves it preconditions need not have the same pattern:
+ * a sparse factorization analyses a new pattern again.
+ */
+class SharedFactors {
+  public:
+    SharedFactors() = default;
+    virtual ~SharedFactors() = default;
+    SharedFactors(const SharedFactors&) = delete;
+    SharedFactors& operator=(const SharedFactors&) = delete;
+    SharedFactors(SharedFactors&&) = delete;
+    SharedFactors& operator=(SharedFactors&&) = delete;
+
+    /// Factorizes `matrix`; false when it fails (a singular matrix).
+    [[nodiscard]] virtual bool factorize(const SparseMatrix& matrix) = 0;
+    /// x = M^-1 b, column by column, with the last factors.
+    virtual void solve(const Eigen::MatrixXd& b, Eigen::MatrixXd& x) = 0;
+    /// Threads and verbosity, which may change between runs.
+    virtual void apply_live_settings(const ResolvedSettings& settings) = 0;
+    [[nodiscard]] virtual std::string error_message() const = 0;
+    /// Memory of the factors and of the copies they keep [bytes].
+    [[nodiscard]] virtual std::int64_t bytes() const noexcept = 0;
+};
+
+/// The shared factors of the resolved settings (storage, backend,
+/// factorization) for matrices of `size` rows; the Cholesky form with
+/// `symmetric`. Never iterates on earlier factors: each factorize() computes
+/// new ones. Throws std::invalid_argument for a configuration the build
+/// cannot run.
+[[nodiscard]] std::unique_ptr<SharedFactors> make_shared_factors(
+    const ResolvedSettings& settings, bool symmetric, Index size);
+
+/// Dense storage (LAPACK or Eigen's dense solvers).
+[[nodiscard]] std::unique_ptr<SharedFactors> make_dense_shared_factors(
+    const ResolvedSettings& settings, bool symmetric, Index size);
+
 /// The network the resolved settings select (storage, backend,
-/// factorization, reuse). Throws std::invalid_argument for a configuration
-/// the build cannot run.
+/// factorization, reuse), or a sparse one without factors when
+/// options.matrix_only. Throws std::invalid_argument for a configuration the
+/// build cannot run.
 [[nodiscard]] std::unique_ptr<LinearizedNetwork> make_network(
     const ResolvedSettings& settings, const NetworkCouplings& couplings,
     const NetworkOptions& options);

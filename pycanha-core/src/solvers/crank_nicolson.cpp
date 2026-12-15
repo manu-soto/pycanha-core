@@ -345,14 +345,15 @@ void CrankNicolson::prepare(bool log_warnings) {
     if (iterates_as_esatan()) {
         _esatan = std::make_unique<detail::EsatanIteration>(couplings, nd);
     } else {
-        _network = detail::make_network(
-            _resolved, couplings,
-            {.symmetric = _symmetric,
-             .radiation = has_radiation(),
-             .one_way = one_way,
-             .skip_unchanged = false,
-             .keep_matrix = keeps_matrix_after_solve(),
-             .fixed_couplings = _resolved.fixed_couplings});
+        _network =
+            detail::make_network(_resolved, couplings,
+                                 {.symmetric = _symmetric,
+                                  .radiation = has_radiation(),
+                                  .one_way = one_way,
+                                  .skip_unchanged = false,
+                                  .keep_matrix = keeps_matrix_after_solve(),
+                                  .fixed_couplings = _resolved.fixed_couplings,
+                                  .matrix_only = _matrix_only});
     }
 
     _rhs = VectorXd::Zero(nd);
@@ -622,22 +623,10 @@ void CrankNicolson::solve() {
     outputs_first_last();
 
     for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
-        _iteration = 0;
-        set_step_length();
-        callback_solver_loop();
-        begin_step();
-
-        advance_time();
-        callback_transient_time_change();
-
+        start_step();
         const StepIterations step =
             iterates_as_esatan() ? iterate_step_esatan() : iterate_step();
-        record_step_iterations(time_iter, time, step.iterations,
-                               step.converged);
-        _inside_step = false;
-
-        callback_after_step();
-        outputs();
+        finish_step(step);
     }
 
     outputs_first_last();
@@ -648,6 +637,24 @@ void CrankNicolson::solve() {
 
 bool CrankNicolson::iterates_as_esatan() const noexcept {
     return _resolved.iteration_method == IterationMethod::ESATAN;
+}
+
+void CrankNicolson::start_step() {
+    _iteration = 0;
+    set_step_length();
+    callback_solver_loop();
+    begin_step();
+
+    advance_time();
+    callback_transient_time_change();
+}
+
+void CrankNicolson::finish_step(const StepIterations& step) {
+    record_step_iterations(time_iter, time, step.iterations, step.converged);
+    _inside_step = false;
+
+    callback_after_step();
+    outputs();
 }
 
 void CrankNicolson::begin_step() {
@@ -673,38 +680,44 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
     for (solver_iter = 0; solver_iter < _resolved.max_iterations;
          ++solver_iter) {
         iterations = solver_iter + 1;
-        _iteration = iterations;
-        callback_iteration(iterations);
-        build_conductance_matrix();
-        build_heat_flux();
+        prepare_iteration(iterations);
         solve_step();
-
-        // On the whole change dTd, whatever the relaxation.
-        converged = temperature_convergence_check() ||
-                    converged_by_contraction(previous_change);
-        previous_change = max_dT;
-        if (!converged) {
-            discard_slow_factors(*_network);
-        }
-
-        {
-            PYCANHA_PROFILE_SCOPE("Write Td in TMM");
-            const double factor = relaxation_factor(converged);
-            if (factor < 1.0) {
-                Td += factor * dTd;
-            } else {
-                Td = Td_solver;
-            }
-        }
-        // The retracer judges the temperatures this solve produced
-        // against the trace whose couplings it used.
-        converged = converged && retracer_accepts();
-
+        converged = accept_iteration(previous_change);
         if (converged) {
             break;
         }
     }
     return {.iterations = iterations, .converged = converged};
+}
+
+void CrankNicolson::prepare_iteration(int iteration) {
+    _iteration = iteration;
+    callback_iteration(iteration);
+    build_conductance_matrix();
+    build_heat_flux();
+}
+
+bool CrankNicolson::accept_iteration(double& previous_change) {
+    // On the whole change dTd, whatever the relaxation.
+    bool converged = temperature_convergence_check() ||
+                     converged_by_contraction(previous_change);
+    previous_change = max_dT;
+    if (!converged) {
+        discard_slow_factors(*_network);
+    }
+
+    {
+        PYCANHA_PROFILE_SCOPE("Write Td in TMM");
+        const double factor = relaxation_factor(converged);
+        if (factor < 1.0) {
+            Td += factor * dTd;
+        } else {
+            Td = Td_solver;
+        }
+    }
+    // The retracer judges the temperatures this solve produced against the
+    // trace whose couplings it used.
+    return converged && retracer_accepts();
 }
 
 // The first iterate is the forward step; a solver_loop callback before each
@@ -832,7 +845,7 @@ bool CrankNicolson::converged_by_contraction(double previous_change) const {
     // whose nodes without capacity are weakly coupled, judging them as one
     // left those nodes up to 20 times the tolerance off.
     if (previous_change <= 0.0 || !relaxation_undamped() ||
-        _resolved.reuse_factors) {
+        _resolved.reuse_factors || _solves_inexactly) {
         return false;
     }
     const double rate = max_dT / previous_change;
