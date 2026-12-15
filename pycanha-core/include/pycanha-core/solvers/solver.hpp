@@ -355,8 +355,8 @@ class Solver {
 
     /// Logs a WARN when the factorizations will run on more threads than
     /// the logical CPUs other processes leave free (see
-    /// pycanha::other_busy_cpus(); the first check of a process waits 0.1 s
-    /// to measure). Nothing for one thread.
+    /// pycanha::other_busy_cpus(), which never waits: nothing when the
+    /// previous measurement is too recent). Nothing for one thread.
     void warn_if_cpus_busy(int threads) const;
 
     /// The refactorization rule of reuse_factors, for the linear solves of

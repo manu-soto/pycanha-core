@@ -53,10 +53,14 @@ class PardisoSolver : public Factorizer {
     void set_iparm(std::size_t index, MKL_INT value);
     [[nodiscard]] MKL_INT iparm(std::size_t index) const;
     /// Threads for the PARDISO calls of this handle; 0 for one thread on
-    /// factors below one_thread_factor_entries (known after the analysis,
-    /// which runs on pycanha::solver_threads()), solver_threads() otherwise.
+    /// factors below one_thread_factor_entries (known after an analysis on
+    /// pycanha::solver_threads(); such a factor is analysed again on one
+    /// thread, see analyze_pattern()), solver_threads() otherwise.
     void set_threads(int threads) noexcept { _threads = threads; }
     [[nodiscard]] int threads() const noexcept override {
+        if (_threads == 0 && _analyzed) {
+            return _analysis_threads;
+        }
         return factor_threads(_threads, _factor_entries);
     }
     /// PARDISO statistics printed to standard output.
@@ -116,6 +120,9 @@ class PardisoSolver : public Factorizer {
     MKL_INT _last_phase = 0;
     MKL_INT _message_level = 0;
     int _threads = 0;
+    // The threads the last analysis ran on, which the later phases keep
+    // when _threads is 0.
+    int _analysis_threads = 1;
     // The non-zeros of the factors the analysis predicts, -1 before it.
     double _factor_entries = -1.0;
     bool _analyzed = false;
@@ -128,6 +135,9 @@ class PardisoSolver : public Factorizer {
 
     void run_phase(MKL_INT phase, const SparseMatrix& matrix, MKL_INT nrhs,
                    double* b, double* x);
+    // Phase 11 on thread_count threads, after releasing what the handle
+    // holds.
+    void analyze(const SparseMatrix& matrix, int thread_count);
 };
 
 }  // namespace pycanha::solvers::detail
