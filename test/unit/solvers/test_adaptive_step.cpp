@@ -197,13 +197,14 @@ EclipseRun run_eclipse_adaptive(double step_tolerance) {
     EclipseRun run;
     pycanha::ThermalModel tm("eclipse_adaptive");
     build_eclipse_model(tm.tmm());
-    tm.callbacks().time_change = [&run](pycanha::CallbackContext&) {
+    tm.callbacks().time_change = [&run](const pycanha::CallbackContext&) {
         ++run.time_changes;
     };
-    tm.callbacks().after_timestep = [&run](pycanha::CallbackContext& context) {
-        ++run.after_timesteps;
-        run.step_ends.push_back(context.time());
-    };
+    tm.callbacks().after_timestep =
+        [&run](const pycanha::CallbackContext& context) {
+            ++run.after_timesteps;
+            run.step_ends.push_back(context.time());
+        };
     auto& solver = tm.solvers().transient().crank_nicolson();
     Settings settings = eclipse_settings(100.0, 100.0);
     settings.time_step_mode = TimeStepMode::ADAPTIVE;
