@@ -20,6 +20,13 @@ namespace pycanha::solvers::detail {
 
 namespace {
 
+// The same bytes in `count` elements; nothing to compare for none (an empty
+// matrix or vector may hold null pointers, which memcmp must not get).
+template <class T>
+[[nodiscard]] bool same_bytes(const T* lhs, const T* rhs, std::size_t count) {
+    return count == 0 || std::memcmp(lhs, rhs, count * sizeof(T)) == 0;
+}
+
 // Bit for bit: the same pattern and the same value bits (memcmp tells -0.0
 // from 0.0, as a change of sign must count).
 [[nodiscard]] bool same_matrix(const SparseMatrix& lhs,
@@ -31,19 +38,15 @@ namespace {
     }
     const auto entries = to_sizet(lhs.nonZeros());
     const auto outer = to_sizet(lhs.outerSize() + 1);
-    return std::memcmp(lhs.outerIndexPtr(), rhs.outerIndexPtr(),
-                       outer * sizeof(*lhs.outerIndexPtr())) == 0 &&
-           std::memcmp(lhs.innerIndexPtr(), rhs.innerIndexPtr(),
-                       entries * sizeof(*lhs.innerIndexPtr())) == 0 &&
-           std::memcmp(lhs.valuePtr(), rhs.valuePtr(),
-                       entries * sizeof(*lhs.valuePtr())) == 0;
+    return same_bytes(lhs.outerIndexPtr(), rhs.outerIndexPtr(), outer) &&
+           same_bytes(lhs.innerIndexPtr(), rhs.innerIndexPtr(), entries) &&
+           same_bytes(lhs.valuePtr(), rhs.valuePtr(), entries);
 }
 
 [[nodiscard]] bool same_vector(const Eigen::VectorXd& lhs,
                                const Eigen::VectorXd& rhs) {
     return lhs.size() == rhs.size() &&
-           std::memcmp(lhs.data(), rhs.data(),
-                       to_sizet(lhs.size()) * sizeof(double)) == 0;
+           same_bytes(lhs.data(), rhs.data(), to_sizet(lhs.size()));
 }
 
 // -GR off the diagonal in both triangles and, on it, the sums of each row's
