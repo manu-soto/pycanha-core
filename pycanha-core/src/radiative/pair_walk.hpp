@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -192,21 +193,53 @@ struct DenseCells {
     }
 };
 
+// A fixed-size array whose elements start uninitialized. The entry arrays
+// of SparseCells are written in full right after they are made, by the
+// workers that fill them; a std::vector would first zero them in one serial
+// pass on the calling thread (and fault every page in there), which on
+// scenes of 1e4 faces and more took about a tenth of the assembly.
+template <typename T>
+class UninitArray {
+  public:
+    UninitArray() = default;
+    explicit UninitArray(std::size_t size)
+        // NOLINTNEXTLINE(hicpp-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        : _data(std::make_unique_for_overwrite<T[]>(size)), _size(size) {}
+
+    [[nodiscard]] T& operator[](std::size_t index) noexcept {
+        return _data[index];
+    }
+    [[nodiscard]] const T& operator[](std::size_t index) const noexcept {
+        return _data[index];
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return _size; }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+    [[nodiscard]] std::span<T> span() noexcept { return {_data.get(), _size}; }
+    [[nodiscard]] std::span<const T> span() const noexcept {
+        return {_data.get(), _size};
+    }
+
+  private:
+    // NOLINTNEXTLINE(hicpp-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+    std::unique_ptr<T[]> _data;
+    std::size_t _size = 0;
+};
+
 // Row-major CSR of the tiled layout's per-row maps, plus the transpose of
 // its real-column block. Building the transpose once as a counting sort is
 // linear in the stored entries; the alternative those hash maps invite — one
 // lookup per column of every row — is quadratic in the face count.
 struct SparseCells {
     std::vector<std::size_t> row_start;  // faces + 1
-    std::vector<std::uint32_t> column;
-    std::vector<std::uint64_t> value;
+    UninitArray<std::uint32_t> column;
+    UninitArray<std::uint64_t> value;
     // Transpose of the real-column block only; bucket columns have no
     // transpose partner and are never combined. `transposed_row` holds the
     // SOURCE row of each entry, so transposed row i lists every j with a
     // nonzero cell from j to i.
     std::vector<std::size_t> transposed_start;
-    std::vector<std::uint32_t> transposed_row;
-    std::vector<std::uint64_t> transposed_value;
+    UninitArray<std::uint32_t> transposed_row;
+    UninitArray<std::uint64_t> transposed_value;
 };
 
 [[nodiscard]] SparseCells build_sparse(std::span<const HostCountRow> host_rows,

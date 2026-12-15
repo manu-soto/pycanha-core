@@ -188,14 +188,27 @@ void sort_sparse_rows(SparseCells& cells,
     for (std::size_t row = 0; row < faces; ++row) {
         cells.row_start[row + 1] = cells.row_start[row] + host_rows[row].size();
     }
-    cells.column.resize(cells.row_start[faces]);
-    cells.value.resize(cells.row_start[faces]);
+    cells.column = UninitArray<std::uint32_t>(cells.row_start[faces]);
+    cells.value = UninitArray<std::uint64_t>(cells.row_start[faces]);
     parallel_for_index(faces, threads, [&](std::size_t row) {
+        const std::size_t first = cells.row_start[row];
+        const std::size_t size = cells.row_start[row + 1] - first;
+        std::size_t at = first;
+        for (const auto& [column, cell] : host_rows[row]) {
+            cells.column[at] = column;
+            cells.value[at] = cell;
+            ++at;
+        }
+        // A row that comes in column order (a sorted row store) is done; one
+        // that does not (a hash map) is sorted by column.
+        if (std::ranges::is_sorted(cells.column.span().subspan(first, size))) {
+            return;
+        }
         using Entry = std::pair<std::uint32_t, std::uint64_t>;
         std::vector<Entry> entries(host_rows[row].begin(),
                                    host_rows[row].end());
         std::ranges::sort(entries, {}, &Entry::first);
-        std::size_t at = cells.row_start[row];
+        at = first;
         for (const auto& [column, cell] : entries) {
             cells.column[at] = column;
             cells.value[at] = cell;
@@ -268,8 +281,8 @@ void transpose_sparse_rows(SparseCells& cells, std::size_t faces,
         }
     }
     cells.transposed_start[faces] = next;
-    cells.transposed_row.resize(next);
-    cells.transposed_value.resize(next);
+    cells.transposed_row = UninitArray<std::uint32_t>(next);
+    cells.transposed_value = UninitArray<std::uint64_t>(next);
     parallel_for_index(parts, workers, [&](std::size_t part) {
         const std::span<std::size_t> cursor =
             std::span<std::size_t>(slot).subspan(part * faces, faces);

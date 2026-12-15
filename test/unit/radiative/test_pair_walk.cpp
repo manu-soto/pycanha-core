@@ -6,6 +6,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/SparseCore>
+#include <algorithm>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
@@ -82,14 +83,29 @@ struct Transposed {
 [[nodiscard]] bool transposes_as(const detail::SparseCells& cells,
                                  const Transposed& expected) {
     return cells.transposed_start == expected.start &&
-           cells.transposed_row == expected.row &&
-           cells.transposed_value == expected.value;
+           std::ranges::equal(cells.transposed_row.span(), expected.row) &&
+           std::ranges::equal(cells.transposed_value.span(), expected.value);
 }
 
 [[nodiscard]] bool same_rows(const detail::SparseCells& lhs,
                              const detail::SparseCells& rhs) {
-    return lhs.row_start == rhs.row_start && lhs.column == rhs.column &&
-           lhs.value == rhs.value;
+    return lhs.row_start == rhs.row_start &&
+           std::ranges::equal(lhs.column.span(), rhs.column.span()) &&
+           std::ranges::equal(lhs.value.span(), rhs.value.span());
+}
+
+// A hash map of a row lists its cells in no particular order; the rows the
+// tests build are maps or sorted stores alike, and must come out sorted.
+[[nodiscard]] bool rows_sorted(const detail::SparseCells& cells,
+                               std::size_t faces) {
+    for (std::size_t row = 0; row < faces; ++row) {
+        const std::size_t first = cells.row_start[row];
+        if (!std::ranges::is_sorted(cells.column.span().subspan(
+                first, cells.row_start[row + 1] - first))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // The worker counts whose build of `faces` random rows differs from the
@@ -102,7 +118,8 @@ struct Transposed {
     for (const unsigned threads : {1U, 2U, 3U, 7U, 16U, 1000U}) {
         const detail::SparseCells cells =
             detail::build_sparse(rows, faces, threads);
-        if (!same_rows(cells, serial) || !transposes_as(cells, expected)) {
+        if (!same_rows(cells, serial) || !transposes_as(cells, expected) ||
+            !rows_sorted(cells, faces)) {
             differ.push_back(threads);
         }
     }
