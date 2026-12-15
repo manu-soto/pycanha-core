@@ -107,15 +107,16 @@ struct Neighbour {
 
 // The next neighbours (conductive), the second along each axis and the
 // diagonal ones in each plane (radiative), after a node.
-constexpr std::array<Neighbour, 9> neighbours{{{1, 0, 0, true},
-                                               {0, 1, 0, true},
-                                               {0, 0, 1, true},
-                                               {2, 0, 0, false},
-                                               {0, 2, 0, false},
-                                               {0, 0, 2, false},
-                                               {1, 1, 0, false},
-                                               {1, 0, 1, false},
-                                               {0, 1, 1, false}}};
+constexpr std::array<Neighbour, 9> neighbours{
+    {{.dx = 1, .dy = 0, .dz = 0, .conductive = true},
+     {.dx = 0, .dy = 1, .dz = 0, .conductive = true},
+     {.dx = 0, .dy = 0, .dz = 1, .conductive = true},
+     {.dx = 2, .dy = 0, .dz = 0, .conductive = false},
+     {.dx = 0, .dy = 2, .dz = 0, .conductive = false},
+     {.dx = 0, .dy = 0, .dz = 2, .conductive = false},
+     {.dx = 1, .dy = 1, .dz = 0, .conductive = false},
+     {.dx = 1, .dy = 0, .dz = 1, .conductive = false},
+     {.dx = 0, .dy = 1, .dz = 1, .conductive = false}}};
 
 struct Pairs {
     std::vector<pycanha::NodeNum> first;
