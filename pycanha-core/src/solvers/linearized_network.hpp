@@ -208,6 +208,8 @@ class SharedFactors {
     /// Threads and verbosity, which may change between runs.
     virtual void apply_live_settings(const ResolvedSettings& settings) = 0;
     [[nodiscard]] virtual std::string error_message() const = 0;
+    /// Where the factors are: "CPU", or the name of a GPU.
+    [[nodiscard]] virtual std::string device() const { return "CPU"; }
     /// Memory of the factors and of the copies they keep [bytes].
     [[nodiscard]] virtual std::int64_t bytes() const noexcept = 0;
 };

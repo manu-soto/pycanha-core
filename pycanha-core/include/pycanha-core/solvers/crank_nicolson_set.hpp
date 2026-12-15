@@ -46,6 +46,10 @@ struct CrankNicolsonSetReport {
     std::int64_t factor_bytes = 0;
     /// The shared factors are on a GPU (see CrankNicolsonSet::use_gpu()).
     bool gpu = false;
+    /// Where the shared factors were at initialize(): "CPU" or a GPU's name.
+    std::string factor_device;
+    /// Factorizations the GPU refused (the factors then moved to the CPU).
+    int gpu_refusals = 0;
     /// The shared radiative products are computed on that GPU: the Krylov
     /// directions' in FP32 and, with gpu_exact_products, the linearisations'
     /// in FP64 (otherwise those on the CPU).
@@ -152,9 +156,10 @@ class CrankNicolsonSet {
     /// nothing). `device` is a position in
     /// pycanha::radiative::enumerate_devices(), or -1 for the best hardware
     /// device. Without a usable device the factors stay on the CPU, with a
-    /// WARN. A factorization the GPU refuses (a pivot below 1e-6 of the
-    /// largest diagonal entry: the matrix needs row exchanges) is done on
-    /// the CPU instead, with a WARN, for the rest of the run.
+    /// WARN. A factorization the GPU refuses (with every column divided by
+    /// its diagonal entry, a pivot below 1e-6: the matrix needs row
+    /// exchanges) is done on the CPU instead, with a WARN, for the rest of
+    /// the run.
     void use_gpu(bool enabled, std::int32_t device = -1);
 
     [[nodiscard]] bool initialized() const noexcept;

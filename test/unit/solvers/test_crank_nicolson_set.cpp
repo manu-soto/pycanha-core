@@ -126,6 +126,7 @@ struct SetComparison {
     bool converged = false;
     bool same_outputs = true;
     bool gpu = false;
+    int gpu_refusals = 0;
 };
 
 // The cases run by a set and each alone.
@@ -148,6 +149,7 @@ SetComparison compare_with_single_runs(const std::vector<CaseBuilder>& builders,
     result.converged = set.converged();
     result.set_factorizations = set.set_report().factorizations;
     result.gpu = set.set_report().gpu;
+    result.gpu_refusals = set.set_report().gpu_refusals;
     for (std::size_t index = 0; index < cases.size(); ++index) {
         const Eigen::MatrixXd& together = set.output_model(index).T().values();
         const Eigen::MatrixXd& alone = single[index].temperatures;
@@ -308,10 +310,13 @@ TEST_CASE("CrankNicolsonSet shares its factors on a GPU",
     }
     const SetComparison result = compare_with_single_runs(
         builders, settings_for(Storage::DENSE), /*gpu=*/true);
-    if (!result.gpu) {
+    if (!result.gpu && result.gpu_refusals == 0) {
         SUCCEED("no device the shared factors can use");
         return;
     }
+    // The GPU took every factorization.
+    REQUIRE(result.gpu_refusals == 0);
+    REQUIRE(result.gpu);
     REQUIRE(result.converged);
     REQUIRE(result.same_outputs);
     REQUIRE(result.largest_difference < agreement);

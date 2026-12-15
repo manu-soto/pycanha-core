@@ -10,13 +10,15 @@
 
 namespace pycanha::solvers::detail {
 
-/// Shared factors on a GPU (Vulkan compute): the matrix in FP32, inverted in
-/// place by blocked Gauss-Jordan elimination without row exchanges, and the
-/// inverse applied to up to 32 right-hand sides per pass. The matrices of a
-/// Crank-Nicolson step are diagonally dominant by columns, which keeps the
-/// elimination without exchanges stable; a pivot below 1e-6 of the largest
-/// diagonal entry fails factorize(). FP32 is enough for a preconditioner:
-/// the Krylov iteration it serves works in FP64.
+/// Shared factors on a GPU (Vulkan compute): the matrix in FP32 with each
+/// column divided by its diagonal entry, inverted in place by blocked
+/// Gauss-Jordan elimination without row exchanges, and the inverse applied
+/// to up to 32 right-hand sides per pass. The matrices of a Crank-Nicolson
+/// step are diagonally dominant by columns, which the scaling keeps and
+/// which keeps the elimination without exchanges stable; a scaled pivot
+/// below 1e-6, or a diagonal entry that is not positive, fails factorize().
+/// FP32 is enough for a preconditioner: the Krylov iteration it serves works
+/// in FP64.
 ///
 /// `device` is a position in pycanha::radiative::enumerate_devices(), or -1
 /// for the best hardware device. Returns null, and says why in `why`, when

@@ -48,7 +48,7 @@ constexpr std::uint32_t max_columns = 32;
 constexpr std::uint32_t splits = 8;
 // Every kernel's push constants fit in the 128 bytes Vulkan guarantees.
 constexpr std::uint32_t push_bytes = 128;
-// A pivot below this fraction of the largest diagonal entry fails the
+// A pivot below this of the matrix scaled to a unit diagonal fails the
 // inversion: FP32 elimination without row exchanges is not trusted past it.
 constexpr double smallest_pivot = 1.0e-6;
 // Offsets inside a matrix are 32-bit in the kernels.
@@ -563,7 +563,13 @@ class GpuSharedFactors final : public SharedFactors {
     GpuSharedFactors& operator=(GpuSharedFactors&&) = delete;
 
     bool factorize(const SparseMatrix& matrix) override {
-        const double largest = write_dense(matrix);
+        if (!write_dense(matrix)) {
+            _error = std::format(
+                "the matrix has a diagonal entry that is not positive, which "
+                "the FP32 inversion on '{}' does not take",
+                _context->name());
+            return false;
+        }
         _context->run([this](VkCommandBuffer command) {
             _context->copy(command, _staging, _matrix, _staging.size);
             _context->barrier(command);
@@ -574,12 +580,12 @@ class GpuSharedFactors final : public SharedFactors {
             static_cast<const float*>(_pivots.mapped), _blocks);
         const float smallest = std::ranges::min(pivots);
         if (!std::isfinite(smallest) ||
-            static_cast<double>(smallest) <= smallest_pivot * largest) {
+            static_cast<double>(smallest) <= smallest_pivot) {
             _error = std::format(
-                "a pivot of the FP32 inversion on '{}' was {:.3g}, below {} "
-                "of the largest diagonal entry {:.3g}: the matrix needs row "
-                "exchanges",
-                _context->name(), smallest, smallest_pivot, largest);
+                "a pivot of the FP32 inversion on '{}' was {:.3g} with every "
+                "column divided by its diagonal entry, below {}: the matrix "
+                "needs row exchanges",
+                _context->name(), smallest, smallest_pivot);
             return false;
         }
         return true;
@@ -597,6 +603,10 @@ class GpuSharedFactors final : public SharedFactors {
 
     [[nodiscard]] std::string error_message() const override { return _error; }
 
+    [[nodiscard]] std::string device() const override {
+        return _context->name();
+    }
+
     [[nodiscard]] const std::shared_ptr<Context>& context() const noexcept {
         return _context;
     }
@@ -608,9 +618,13 @@ class GpuSharedFactors final : public SharedFactors {
     }
 
   private:
-    // The matrix in FP32, column major, padded with an identity, into the
-    // staging buffer; returns its largest diagonal entry in magnitude.
-    double write_dense(const SparseMatrix& matrix) {
+    // The matrix in FP32, column major, each column divided by its diagonal
+    // entry, padded with an identity, into the staging buffer: S = A D^-1,
+    // whose inverse D A^-1 apply() turns back into A^-1. Dividing columns
+    // keeps a matrix diagonally dominant by columns so, and makes every
+    // pivot comparable with 1. False for a diagonal entry that is not
+    // positive.
+    bool write_dense(const SparseMatrix& matrix) {
         const auto bytes = static_cast<VkDeviceSize>(_ld) * _ld * sizeof(float);
         if (_staging.buffer == VK_NULL_HANDLE) {
             _staging = _context->allocate(bytes, /*host=*/true);
@@ -622,17 +636,20 @@ class GpuSharedFactors final : public SharedFactors {
             return (static_cast<std::size_t>(col) * _ld) +
                    static_cast<std::size_t>(row);
         };
-        double largest = 0.0;
+        _inverse_diagonal = Eigen::VectorXd(matrix.diagonal()).cwiseInverse();
+        if (!(_inverse_diagonal.array() > 0.0).all() ||
+            !_inverse_diagonal.allFinite()) {
+            return false;
+        }
         for (Index row = 0; row < matrix.outerSize(); ++row) {
             for (SparseMatrix::InnerIterator entry(matrix, row); entry;
                  ++entry) {
-                const auto value = static_cast<float>(entry.value());
-                dense[at(row, entry.col())] = value;
+                const Index col = entry.col();
+                dense[at(row, col)] =
+                    static_cast<float>(entry.value() * _inverse_diagonal(col));
                 if (_symmetric) {
-                    dense[at(entry.col(), row)] = value;
-                }
-                if (entry.col() == row) {
-                    largest = std::max(largest, std::abs(entry.value()));
+                    dense[at(col, row)] = static_cast<float>(
+                        entry.value() * _inverse_diagonal(row));
                 }
             }
         }
@@ -640,7 +657,7 @@ class GpuSharedFactors final : public SharedFactors {
             dense[at(row, row)] = 1.0F;
         }
         _context->flush(_staging);
-        return largest;
+        return true;
     }
 
     // Blocked Gauss-Jordan inversion in place, block by block.
@@ -715,8 +732,9 @@ class GpuSharedFactors final : public SharedFactors {
         for (std::uint32_t col = 0; col < columns; ++col) {
             for (Index row = 0; row < _size; ++row) {
                 x(row, col) = static_cast<double>(
-                    out[(static_cast<std::size_t>(col) * _ld) +
-                        static_cast<std::size_t>(row)]);
+                                  out[(static_cast<std::size_t>(col) * _ld) +
+                                      static_cast<std::size_t>(row)]) *
+                              _inverse_diagonal(row);
             }
         }
     }
@@ -734,6 +752,8 @@ class GpuSharedFactors final : public SharedFactors {
     Buffer _rhs_host;
     Buffer _result_host;
     Buffer _staging;
+    // 1 / the diagonal entries of the matrix last factorized.
+    Eigen::VectorXd _inverse_diagonal;
     std::string _error;
 };
 

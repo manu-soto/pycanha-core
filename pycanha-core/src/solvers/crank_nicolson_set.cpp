@@ -352,7 +352,9 @@ std::string CrankNicolsonSetReport::to_string() const {
     line("application time", std::format("{:.3f} s", application_time));
     line("solve time", std::format("{:.3f} s", solve_time));
     line("factor memory", format_bytes(factor_bytes));
+    line("factors on", factor_device);
     line("GPU factors", gpu ? "yes" : "no");
+    line("GPU refusals", std::to_string(gpu_refusals));
     line("shared radiation", shared_radiation ? "yes" : "no");
     if (gpu_radiation) {
         line("GPU products",
@@ -498,6 +500,7 @@ void CrankNicolsonSet::initialize() {
     _report = CrankNicolsonSetReport{};
     _report.factor_bytes = _factors->bytes();
     _report.gpu = gpu;
+    _report.factor_device = _factors->device();
     _gpu_factors = gpu;
     set_gpu_radiation_report();
     _report.shared_radiation = _radiation != nullptr;
@@ -686,8 +689,10 @@ void CrankNicolsonSet::solve() {
     }
     const auto start = Clock::now();
     const std::int64_t factor_bytes = _report.factor_bytes;
+    const std::string factor_device = _report.factor_device;
     _report = CrankNicolsonSetReport{};
     _report.gpu = _gpu_factors;
+    _report.factor_device = factor_device;
     set_gpu_radiation_report();
     _converged = false;
     SPDLOG_LOGGER_INFO(get_logger(), "CrankNicolsonSet solving {} cases...",
@@ -773,6 +778,7 @@ void CrankNicolsonSet::refactorize(std::size_t index) {
         _factors->apply_live_settings(first.resolved());
         _gpu_factors = false;
         _report.gpu = false;
+        ++_report.gpu_refusals;
         factorized = _factors->factorize(matrix);
     }
     if (!factorized) {
