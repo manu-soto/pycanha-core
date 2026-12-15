@@ -374,3 +374,13 @@ TEST_CASE("CrankNicolsonSet refuses ESATAN's iteration",
     set.set_settings(settings);
     REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
 }
+
+TEST_CASE("CrankNicolsonSet refuses adaptive time steps",
+          "[solver][crank_nicolson_set]") {
+    using Cases = std::vector<Model>;
+    CrankNicolsonSet set(Cases{plate_case(0), plate_case(1)});
+    Settings settings = settings_for(Storage::SPARSE);
+    settings.time_step_mode = pycanha::solvers::TimeStepMode::ADAPTIVE;
+    set.set_settings(settings);
+    REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
+}

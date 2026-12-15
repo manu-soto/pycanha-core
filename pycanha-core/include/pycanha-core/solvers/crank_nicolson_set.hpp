@@ -99,7 +99,8 @@ struct CrankNicolsonSetReport {
  * keeps its matrix in sparse storage. The cases must have the same node
  * numbers in the same order, with the same diffusive and boundary nodes;
  * their couplings may differ. Not available: iteration_method = ESATAN,
- * which builds no matrix, and a retracer.
+ * which builds no matrix, time_step_mode = ADAPTIVE, since the cases step
+ * together, and a retracer.
  *
  * When every case has the same radiative couplings, bit for bit, and no
  * formula sets one, the cases share them: the radiative part of the

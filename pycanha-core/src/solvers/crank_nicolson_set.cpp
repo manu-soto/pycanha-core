@@ -467,6 +467,12 @@ void CrankNicolsonSet::initialize() {
             "CrankNicolsonSet: iteration_method = ESATAN builds no matrix to "
             "share; use DIRECT");
     }
+    if (member(0).resolved_settings().time_step_mode ==
+        TimeStepMode::ADAPTIVE) {
+        throw std::invalid_argument(
+            "CrankNicolsonSet: time_step_mode = ADAPTIVE is not available; "
+            "the cases step together, in steps of time_step");
+    }
     const bool all_cholesky =
         std::ranges::all_of(_members, [](const auto& case_solver) {
             return case_solver->resolved_settings().factorization ==
