@@ -1,10 +1,17 @@
 #include <Eigen/Core>
 #include <Eigen/SparseCore>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
+#include <vector>
 
 #include "pycanha-core/config.hpp"
+#include "pycanha-core/globals.hpp"
+#include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/solvers/steady_state.hpp"
+#include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/utils/threads.hpp"
 #include "solvers/factorizer.hpp"
 
@@ -91,6 +98,94 @@ Eigen::VectorXd solve_small(Factorizer& factorizer) {
     return x;
 }
 
+struct Neighbour {
+    int dx;
+    int dy;
+    int dz;
+    bool conductive;
+};
+
+// The next neighbours (conductive), the second along each axis and the
+// diagonal ones in each plane (radiative), after a node.
+constexpr std::array<Neighbour, 9> neighbours{{{1, 0, 0, true},
+                                               {0, 1, 0, true},
+                                               {0, 0, 1, true},
+                                               {2, 0, 0, false},
+                                               {0, 2, 0, false},
+                                               {0, 0, 2, false},
+                                               {1, 1, 0, false},
+                                               {1, 0, 1, false},
+                                               {0, 1, 1, false}}};
+
+struct Pairs {
+    std::vector<pycanha::NodeNum> first;
+    std::vector<pycanha::NodeNum> second;
+};
+
+struct LatticeCouplings {
+    Pairs conductive;
+    Pairs radiative;
+};
+
+pycanha::NodeNum lattice_number(int side, int x, int y, int z) {
+    return 1 + x + (side * (y + (side * z)));
+}
+
+// The couplings of node (x, y, z) to its neighbours after it, and to the
+// boundary `space` when it is on a face.
+void add_couplings_of(int side, int x, int y, int z, pycanha::NodeNum space,
+                      LatticeCouplings& couplings) {
+    for (const Neighbour& n : neighbours) {
+        if (x + n.dx >= side || y + n.dy >= side || z + n.dz >= side) {
+            continue;
+        }
+        Pairs& pairs =
+            n.conductive ? couplings.conductive : couplings.radiative;
+        pairs.first.push_back(lattice_number(side, x, y, z));
+        pairs.second.push_back(
+            lattice_number(side, x + n.dx, y + n.dy, z + n.dz));
+    }
+    const int last = side - 1;
+    if (x == 0 || y == 0 || z == 0 || x == last || y == last || z == last) {
+        couplings.radiative.first.push_back(lattice_number(side, x, y, z));
+        couplings.radiative.second.push_back(space);
+    }
+}
+
+// side^3 diffusive nodes, a fifth of them with a load, coupled to their
+// neighbours; the nodes of the faces radiate to a boundary at 3 K.
+std::shared_ptr<pycanha::ThermalMathematicalModel> radiative_lattice(int side) {
+    auto model = std::make_shared<pycanha::ThermalMathematicalModel>("lattice");
+    const int count = side * side * side;
+    for (int k = 0; k < count; ++k) {
+        pycanha::Node node(k + 1);
+        node.set_T(270.0 + static_cast<double>(k % 20));
+        node.set_qi(k % 5 == 1 ? 0.5 : 0.0);
+        model->add_node(node);
+    }
+    const pycanha::NodeNum space = count + 1;
+    pycanha::Node space_node(space);
+    space_node.set_type(pycanha::BOUNDARY_NODE);
+    space_node.set_T(3.0);
+    model->add_node(space_node);
+    LatticeCouplings couplings;
+    for (int z = 0; z < side; ++z) {
+        for (int y = 0; y < side; ++y) {
+            for (int x = 0; x < side; ++x) {
+                add_couplings_of(side, x, y, z, space, couplings);
+            }
+        }
+    }
+    const std::vector<double> conductances(couplings.conductive.first.size(),
+                                           0.3);
+    const std::vector<double> exchanges(couplings.radiative.first.size(), 2e-3);
+    static_cast<void>(model->add_conductive_couplings(
+        couplings.conductive.first, couplings.conductive.second, conductances));
+    static_cast<void>(model->add_radiative_couplings(
+        couplings.radiative.first, couplings.radiative.second, exchanges));
+    return model;
+}
+
 }  // namespace
 
 TEST_CASE("Small factors run on one thread unless threads says otherwise",
@@ -155,6 +250,28 @@ TEST_CASE("One thread solves as several do", "[solver][threads]") {
     const Eigen::VectorXd two = solve_small(*chosen);
     REQUIRE((automatic->succeeded() && chosen->succeeded()));
     REQUIRE((one - two).cwiseAbs().maxCoeff() < 1e-12);
+}
+
+TEST_CASE(
+    "A factor analysed on more threads than it runs on is analysed "
+    "again",
+    "[solver][threads]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    // With threads = 0 the analysis runs on the solver threads, and this
+    // lattice of 1728 nodes has a factor small enough for one. The first
+    // factorization on one thread of the pattern analysed on all of them
+    // never ended (MKL 2025.3); the analysis is made again on one.
+    const auto model = radiative_lattice(12);
+    pycanha::solvers::steady::SteadyState solver(model);
+    Settings settings;
+    settings.backend = Backend::PARDISO;
+    settings.threads = 0;
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.report().converged());
 }
 
 #if PYCANHA_USE_MKL
