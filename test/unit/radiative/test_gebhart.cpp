@@ -299,26 +299,38 @@ TEST_CASE("radiative gebhart: diffuse sources are spread by the exchange",
             Catch::Approx((2.0 * 0.05 / 0.9) + (4.0 * 0.1 / 1.8)));
 }
 
+namespace {
+
+// Whether spreading `sources` with `exchange` is refused as an invalid
+// argument.
+[[nodiscard]] bool spreading_refused(const DiffuseFixture& fixture,
+                                     const rad::ExchangeResult& exchange,
+                                     const Eigen::VectorXd& sources) {
+    try {
+        static_cast<void>(rad::absorb_diffuse_sources(
+            exchange, fixture.materials, fixture.areas, sources));
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
 TEST_CASE("radiative gebhart: diffuse sources refuse what cannot be spread",
           "[radiative][gebhart]") {
     const DiffuseFixture fixture = make_diffuse_fixture();
-    const auto spread = [&fixture](const rad::ExchangeResult& exchange,
-                                   const Eigen::VectorXd& sources) {
-        return rad::absorb_diffuse_sources(exchange, fixture.materials,
-                                           fixture.areas, sources);
-    };
     // Light from the face that absorbs nothing: its row is empty.
-    REQUIRE_THROWS_AS(spread(fixture.exchange, Eigen::Vector3d(0.0, 0.0, 1.0)),
-                      std::invalid_argument);
+    REQUIRE(spreading_refused(fixture, fixture.exchange,
+                              Eigen::Vector3d(0.0, 0.0, 1.0)));
     // A negative source, and one of the wrong size.
-    REQUIRE_THROWS_AS(spread(fixture.exchange, Eigen::Vector3d(-1.0, 0.0, 0.0)),
-                      std::invalid_argument);
-    REQUIRE_THROWS_AS(spread(fixture.exchange, Eigen::VectorXd::Ones(2)),
-                      std::invalid_argument);
+    REQUIRE(spreading_refused(fixture, fixture.exchange,
+                              Eigen::Vector3d(-1.0, 0.0, 0.0)));
+    REQUIRE(
+        spreading_refused(fixture, fixture.exchange, Eigen::VectorXd::Ones(2)));
     // An entry below the diagonal.
     rad::ExchangeResult lower = fixture.exchange;
     lower.factors.coeffRef(1, 0) = 0.1;
     lower.factors.makeCompressed();
-    REQUIRE_THROWS_AS(spread(lower, Eigen::Vector3d(1.0, 1.0, 0.0)),
-                      std::invalid_argument);
+    REQUIRE(spreading_refused(fixture, lower, Eigen::Vector3d(1.0, 1.0, 0.0)));
 }
