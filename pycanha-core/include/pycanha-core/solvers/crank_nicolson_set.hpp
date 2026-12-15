@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Eigen/Core>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@ class ThermalMathematicalModel;
 namespace pycanha::solvers::detail {
 class SetMember;
 class SharedFactors;
+class SharedRadiation;
 }  // namespace pycanha::solvers::detail
 
 namespace pycanha::solvers::transient {
@@ -41,6 +43,13 @@ struct CrankNicolsonSetReport {
     double solve_time = 0.0;          ///< [s] the whole solve()
     /// Memory of the shared factors [bytes].
     std::int64_t factor_bytes = 0;
+    /// The cases share their radiative couplings (see CrankNicolsonSet).
+    bool shared_radiation = false;
+    /// Products of the shared radiative matrix, each for every case at once,
+    /// their time [s] and the matrix's memory [bytes].
+    std::int64_t radiation_products = 0;
+    double radiation_time = 0.0;
+    std::int64_t radiation_bytes = 0;
 
     /// One line per figure.
     [[nodiscard]] std::string to_string() const;
@@ -79,6 +88,16 @@ struct CrankNicolsonSetReport {
  * numbers in the same order, with the same diffusive and boundary nodes;
  * their couplings may differ. Not available: iteration_method = ESATAN,
  * which builds no matrix, and a retracer.
+ *
+ * When every case has the same radiative couplings, bit for bit, and no
+ * formula sets one, the cases share them: the radiative part of the
+ * linearised matrix, K0 diag(4 sigma T^3), is kept once, never assembled per
+ * case, and its products with the vectors of all cases are one sparse x dense
+ * product (on several threads with threads > 1). Each case still assembles
+ * its conductive part, which formulas and callbacks may change. A callback
+ * that changes a shared radiative coupling is found when the cases write
+ * their outputs and at the end of the run, and the run then throws
+ * std::runtime_error.
  *
  * The callbacks of the cases run case by case, in the order of the cases, at
  * each point where CrankNicolson runs them.
@@ -149,13 +168,27 @@ class CrankNicolsonSet {
     // The changes of `active` to their cases, and whether to refactorize.
     void finish_iterations(const std::vector<std::size_t>& active,
                            std::chrono::steady_clock::time_point start);
+    // The new Krylov directions of `live` (columns of `preconditioned`) and
+    // their products with each case's matrix.
+    void multiply_directions(const std::vector<std::size_t>& live, int j,
+                             const Eigen::MatrixXd& preconditioned);
     void refactorize(std::size_t index);
+    // Shares the radiative couplings when every case has the same ones and
+    // no formula sets them.
+    void share_radiation_if_equal();
+    // The shared radiative products K0 (t3 .* T) of `cases` at their next
+    // linearisation, offered to their networks.
+    void offer_radiation_products(const std::vector<std::size_t>& cases);
+    // Throws when a case's radiative couplings left the shared ones.
+    void check_shared_radiation() const;
 
     std::vector<std::unique_ptr<detail::SetMember>> _members;
     // As set; the cases take them with factorization = LU when they do not
     // all resolve to Cholesky.
     Settings _settings;
     std::unique_ptr<detail::SharedFactors> _factors;
+    // The radiative part of every case, when they share it; null otherwise.
+    std::unique_ptr<detail::SharedRadiation> _radiation;
     CrankNicolsonSetReport _report;
     bool _initialized = false;
     bool _converged = false;

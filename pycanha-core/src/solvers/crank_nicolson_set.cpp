@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,13 +20,18 @@
 #include "factorizer.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
+#include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
+#include "shared_radiation.hpp"
 
 namespace pycanha::solvers::detail {
 
@@ -122,19 +128,29 @@ struct KrylovSpace {
 };
 
 // One case of a CrankNicolsonSet: a CrankNicolson whose network builds its
-// matrix only, and whose solve the set drives step by step and iteration by
-// iteration.
+// matrix only (its radiative part shared with the other cases when they all
+// have the same radiative couplings), and whose solve the set drives step by
+// step and iteration by iteration.
 class SetMember final : public transient::CrankNicolson {
   public:
     explicit SetMember(std::shared_ptr<ThermalMathematicalModel> tmm_shptr)
         : CrankNicolson(std::move(tmm_shptr)) {
-        _matrix_only = true;
         _solves_inexactly = true;
     }
 
     using Clock = Solver::Clock;
 
     KrylovSpace krylov;
+
+    // Before initialize(): the radiative part the case's network takes from
+    // the set (null: its own).
+    void share_radiation(const SharedRadiation* radiation) noexcept {
+        _radiation = radiation;
+    }
+    // The network's radiative part is the set's.
+    [[nodiscard]] bool shares_radiation() const noexcept {
+        return _network && _network->shared_radiation() != nullptr;
+    }
 
     [[nodiscard]] const ResolvedSettings& resolved() const noexcept {
         return _resolved;
@@ -147,6 +163,26 @@ class SetMember final : public transient::CrankNicolson {
     [[nodiscard]] double current_step() const noexcept { return _step; }
     [[nodiscard]] bool symmetric() const noexcept { return _symmetric; }
     [[nodiscard]] bool step_done() const noexcept { return _step_done; }
+    // The step just solved ends at an output time.
+    [[nodiscard]] bool at_output() const noexcept { return output_due(); }
+    // 4 sigma T^3 of the last linearisation.
+    [[nodiscard]] const Eigen::VectorXd& cubes() const noexcept {
+        return _t3_domain;
+    }
+
+    // The arguments the next linearisation takes, computed as
+    // build_conductance_matrix() computes them: t3 = 4 sigma Td^3, t = Td.
+    void radiation_arguments(Eigen::VectorXd& t3, Eigen::VectorXd& t) const {
+        const double sigma = tnw.stefan_boltzmann();
+        t3 = (4.0 * sigma) * Td.array().cube();
+        t = Td;
+    }
+    // The shared radiative product at those arguments, computed by the set.
+    void offer_radiation_product(const Eigen::VectorXd& t3,
+                                 const Eigen::VectorXd& t,
+                                 const Eigen::VectorXd& product) {
+        _network->offer_radiation_product(t3, t, product);
+    }
 
     // solve() up to its first step.
     void begin_set_solve() {
@@ -166,10 +202,21 @@ class SetMember final : public transient::CrankNicolson {
         outputs_first_last();
     }
 
-    // Step `step` up to its iterations.
+    // Step `step` up to the linearisation at its start (CrankNicolson's
+    // start_step() in two parts, so that the set can compute the shared
+    // products of every case in between).
     void begin_set_step(int step) {
         time_iter = step;
-        start_step();
+        _iteration = 0;
+        set_step_length();
+        callback_solver_loop();
+    }
+    // The rest of the step's start: its linearisation, the time moved to
+    // its end and the callback there.
+    void continue_set_step() {
+        begin_step();
+        advance_time();
+        callback_transient_time_change();
         begin_relaxation_loop();
         _previous_change = 0.0;
         _step_iterations = 0;
@@ -177,12 +224,18 @@ class SetMember final : public transient::CrankNicolson {
         _step_done = false;
     }
 
-    // The next iteration up to its linear solve: residual() is then the
-    // right-hand side of the change of the temperatures, (A + D) dT = r.
+    // The next iteration up to its linearisation: its callback.
     void begin_set_iteration() {
         ++_step_iterations;
         solver_iter = _step_iterations - 1;
-        prepare_iteration(_step_iterations);
+        _iteration = _step_iterations;
+        callback_iteration(_step_iterations);
+    }
+    // The iteration's linearisation: residual() is then the right-hand side
+    // of the change of the temperatures, (A + D) dT = r.
+    void linearize_set_iteration() {
+        build_conductance_matrix();
+        build_heat_flux();
         build_rhs();
         _network->multiply(Td, _a_times_t);
         _rhs -= _a_times_t;
@@ -191,12 +244,19 @@ class SetMember final : public transient::CrankNicolson {
     [[nodiscard]] const Eigen::VectorXd& residual() const noexcept {
         return _rhs;
     }
-    [[nodiscard]] const SparseMatrix& matrix() const {
-        return *_network->sparse_matrix();
+    // A + D as the last linearisation left it, for the shared factors.
+    [[nodiscard]] SparseMatrix matrix() const {
+        return _network->full_matrix();
     }
-    // product = (A + D) direction, for the Krylov space.
-    void multiply_direction() {
-        _network->multiply(krylov.direction, krylov.product);
+    // product = (A + D) direction, for the Krylov space; with
+    // `shared_product` = K0 (t3 .* direction) computed by the set, the rest.
+    void multiply_direction(const Eigen::VectorXd* shared_product) {
+        if (shared_product == nullptr) {
+            _network->multiply(krylov.direction, krylov.product);
+            return;
+        }
+        _network->multiply_unshared(krylov.direction, krylov.product);
+        krylov.product += *shared_product;
     }
 
     // The iteration's change of the temperatures, solved by the set since
@@ -238,7 +298,21 @@ class SetMember final : public transient::CrankNicolson {
         }
     }
 
+  protected:
+    [[nodiscard]] std::unique_ptr<LinearizedNetwork> build_network(
+        const NetworkCouplings& couplings,
+        const NetworkOptions& options) const override {
+        NetworkOptions matrix_only = options;
+        matrix_only.matrix_only = true;
+        if (_radiation != nullptr && options.radiation) {
+            return make_shared_radiation_network(_resolved, couplings,
+                                                 matrix_only, *_radiation);
+        }
+        return make_network(_resolved, couplings, matrix_only);
+    }
+
   private:
+    const SharedRadiation* _radiation = nullptr;
     std::unique_ptr<FormulaExecutionGuard> _formulas;
     Clock::time_point _solve_start;
     double _previous_change = 0.0;
@@ -277,6 +351,12 @@ std::string CrankNicolsonSetReport::to_string() const {
     line("application time", std::format("{:.3f} s", application_time));
     line("solve time", std::format("{:.3f} s", solve_time));
     line("factor memory", format_bytes(factor_bytes));
+    line("shared radiation", shared_radiation ? "yes" : "no");
+    if (shared_radiation) {
+        line("radiation products", std::to_string(radiation_products));
+        line("radiation time", std::format("{:.3f} s", radiation_time));
+        line("radiation memory", format_bytes(radiation_bytes));
+    }
     return text;
 }
 
@@ -362,6 +442,7 @@ void CrankNicolsonSet::initialize() {
             case_solver->set_settings(settings);
         }
     }
+    share_radiation_if_equal();
     for (auto& case_solver : _members) {
         case_solver->initialize();
     }
@@ -383,10 +464,105 @@ void CrankNicolsonSet::initialize() {
     }
     _report = CrankNicolsonSetReport{};
     _report.factor_bytes = _factors->bytes();
+    _report.shared_radiation = _radiation != nullptr;
+    _report.radiation_bytes = _radiation ? _radiation->bytes() : 0;
     SPDLOG_LOGGER_INFO(
-        get_logger(), "CrankNicolsonSet initializing: {} cases, shared {}",
-        _members.size(), detail::describe(first.resolved(), first.symmetric()));
+        get_logger(), "CrankNicolsonSet initializing: {} cases, shared {}{}",
+        _members.size(), detail::describe(first.resolved(), first.symmetric()),
+        _radiation ? ", shared radiative couplings" : "");
     _initialized = true;
+}
+
+// A formula may change a radiative coupling at any time: such a case keeps
+// its own.
+namespace {
+[[nodiscard]] bool formulas_set_radiation(ThermalMathematicalModel& model) {
+    for (const auto& formula : model.formulas().formulas()) {
+        if (formula->entity().type() == EntityType::gr) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+void CrankNicolsonSet::share_radiation_if_equal() {
+    _radiation.reset();
+    for (auto& case_solver : _members) {
+        case_solver->share_radiation(nullptr);
+    }
+    for (auto& case_solver : _members) {
+        auto& network = case_solver->model().network();
+        network.synchronize_structure();
+        auto& radiative = network.radiative_matrices();
+        radiative.sparse_dd.makeCompressed();
+        radiative.sparse_db.makeCompressed();
+        if (radiative.sparse_dd.nonZeros() + radiative.sparse_db.nonZeros() ==
+                0 ||
+            formulas_set_radiation(case_solver->model())) {
+            return;
+        }
+    }
+    const auto& first = member(0).model().network().radiative_matrices();
+    auto shared = std::make_unique<detail::SharedRadiation>(first.sparse_dd,
+                                                            first.sparse_db);
+    for (std::size_t index = 1; index < _members.size(); ++index) {
+        const auto& radiative =
+            member(index).model().network().radiative_matrices();
+        if (!shared->matches(radiative.sparse_dd, radiative.sparse_db)) {
+            return;
+        }
+    }
+    _radiation = std::move(shared);
+    for (auto& case_solver : _members) {
+        case_solver->share_radiation(_radiation.get());
+    }
+}
+
+void CrankNicolsonSet::check_shared_radiation() const {
+    if (!_radiation) {
+        return;
+    }
+    for (std::size_t index = 0; index < _members.size(); ++index) {
+        const auto& radiative =
+            member(index).model().network().radiative_matrices();
+        if (!_radiation->matches(radiative.sparse_dd, radiative.sparse_db)) {
+            throw std::runtime_error(std::format(
+                "CrankNicolsonSet: the radiative couplings of case {} changed "
+                "during the run; the cases share them, so they must stay as "
+                "they were at initialize() (run that case alone)",
+                index));
+        }
+    }
+}
+
+void CrankNicolsonSet::offer_radiation_products(
+    const std::vector<std::size_t>& cases) {
+    if (!_radiation) {
+        return;
+    }
+    const Index size = member(0).diffusive_nodes();
+    const auto count = static_cast<Index>(cases.size());
+    Eigen::MatrixXd cubes(size, count);
+    Eigen::MatrixXd temperatures(size, count);
+    Eigen::VectorXd t3;
+    Eigen::VectorXd t;
+    for (Index col = 0; col < count; ++col) {
+        member(cases[to_sizet(col)]).radiation_arguments(t3, t);
+        cubes.col(col) = t3;
+        temperatures.col(col) = t;
+    }
+    Eigen::MatrixXd products;
+    const auto start = Clock::now();
+    _radiation->multiply(cubes, temperatures, products,
+                         member(0).resolved().threads);
+    _report.radiation_time += seconds_since(start);
+    ++_report.radiation_products;
+    for (Index col = 0; col < count; ++col) {
+        member(cases[to_sizet(col)])
+            .offer_radiation_product(cubes.col(col), temperatures.col(col),
+                                     products.col(col));
+    }
 }
 
 void CrankNicolsonSet::check_same_nodes() const {
@@ -423,6 +599,10 @@ void CrankNicolsonSet::deinitialize() {
         case_solver->deinitialize();
     }
     _factors.reset();
+    _radiation.reset();
+    for (auto& case_solver : _members) {
+        case_solver->share_radiation(nullptr);
+    }
     _initialized = false;
     _converged = false;
 }
@@ -468,6 +648,7 @@ void CrankNicolsonSet::solve() {
         _refactor_at = 0;
         _factored_step = 0.0;
         run_steps();
+        check_shared_radiation();
         for (auto& case_solver : _members) {
             case_solver->end_set_solve();
         }
@@ -482,14 +663,22 @@ void CrankNicolsonSet::solve() {
         return case_solver->converged();
     });
     _report.factor_bytes = std::max(factor_bytes, _factors->bytes());
+    _report.shared_radiation = _radiation != nullptr;
+    _report.radiation_bytes = _radiation ? _radiation->bytes() : 0;
     _report.solve_time = seconds_since(start);
 }
 
 void CrankNicolsonSet::run_steps() {
     const int steps = member(0).time_steps();
+    std::vector<std::size_t> every(_members.size());
+    std::iota(every.begin(), every.end(), std::size_t{0});
     for (int step = 0; step < steps; ++step) {
         for (auto& case_solver : _members) {
             case_solver->begin_set_step(step);
+        }
+        offer_radiation_products(every);
+        for (auto& case_solver : _members) {
+            case_solver->continue_set_step();
         }
         // 2C/dt changed: the factors of the last step length are far off.
         if (member(0).current_step() != _factored_step) {
@@ -501,8 +690,14 @@ void CrankNicolsonSet::run_steps() {
         })) {
             iterate_together();
         }
+        // A callback may have written a radiative coupling: looked at when
+        // the cases write their outputs, and at the end.
+        const bool output = member(0).at_output();
         for (auto& case_solver : _members) {
             case_solver->end_set_step();
+        }
+        if (output) {
+            check_shared_radiation();
         }
     }
 }
@@ -533,6 +728,10 @@ void CrankNicolsonSet::iterate_together() {
     }
     for (const std::size_t index : active) {
         member(index).begin_set_iteration();
+    }
+    offer_radiation_products(active);
+    for (const std::size_t index : active) {
+        member(index).linearize_set_iteration();
     }
     if (_refactor) {
         const bool asked_active =
@@ -573,14 +772,44 @@ void CrankNicolsonSet::solve_together(const std::vector<std::size_t>& active) {
         _report.application_time += seconds_since(apply_start);
         ++_report.applications;
         _report.right_hand_sides += static_cast<std::int64_t>(live.size());
-        for (std::size_t col = 0; col < live.size(); ++col) {
-            auto& case_solver = member(live[col]);
-            auto& space = case_solver.krylov;
-            space.direction = preconditioned.col(static_cast<Index>(col));
-            space.directions.col(j) = space.direction;
-            case_solver.multiply_direction();
-            space.step(j);
+        multiply_directions(live, j, preconditioned);
+    }
+}
+
+// Each Krylov space's new direction z_j (column `col` of `preconditioned`)
+// and the product (A + D) z_j, the shared radiative part of every case
+// computed together.
+void CrankNicolsonSet::multiply_directions(
+    const std::vector<std::size_t>& live, int j,
+    const Eigen::MatrixXd& preconditioned) {
+    const auto count = static_cast<Index>(live.size());
+    for (Index col = 0; col < count; ++col) {
+        auto& space = member(live[to_sizet(col)]).krylov;
+        space.direction = preconditioned.col(col);
+        space.directions.col(j) = space.direction;
+    }
+    Eigen::MatrixXd shared;
+    if (_radiation) {
+        Eigen::MatrixXd cubes(preconditioned.rows(), count);
+        for (Index col = 0; col < count; ++col) {
+            cubes.col(col) = member(live[to_sizet(col)]).cubes();
         }
+        const auto start = Clock::now();
+        _radiation->multiply(cubes, preconditioned, shared,
+                             member(0).resolved().threads);
+        _report.radiation_time += seconds_since(start);
+        ++_report.radiation_products;
+    }
+    Eigen::VectorXd column;
+    for (Index col = 0; col < count; ++col) {
+        auto& case_solver = member(live[to_sizet(col)]);
+        if (_radiation && case_solver.shares_radiation()) {
+            column = shared.col(col);
+            case_solver.multiply_direction(&column);
+        } else {
+            case_solver.multiply_direction(nullptr);
+        }
+        case_solver.krylov.step(j);
     }
 }
 

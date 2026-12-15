@@ -15,6 +15,8 @@ class DataModel;
 namespace pycanha::solvers::detail {
 class EsatanIteration;
 class LinearizedNetwork;
+struct NetworkCouplings;
+struct NetworkOptions;
 }  // namespace pycanha::solvers::detail
 
 namespace pycanha::solvers::transient {
@@ -107,6 +109,12 @@ class CrankNicolson : public Solver {
     [[nodiscard]] virtual bool keeps_matrix_after_solve() const noexcept {
         return false;
     }
+    // The network prepare() builds: the one the resolved settings select.
+    // A derived solver may build another kind (a CrankNicolsonSet's cases
+    // build theirs without factors).
+    [[nodiscard]] virtual std::unique_ptr<detail::LinearizedNetwork>
+    build_network(const detail::NetworkCouplings& couplings,
+                  const detail::NetworkOptions& options) const;
 
     // Time steps and outputs from the resolved settings.
     void compute_output_schedule();
@@ -203,9 +211,6 @@ class CrankNicolson : public Solver {
     // -K + 2C/dt and its factors; null with iteration_method = ESATAN,
     // which iterates with _esatan instead.
     std::unique_ptr<detail::LinearizedNetwork> _network;
-    // Set before prepare(): the network builds its matrix without factors
-    // (a case of a CrankNicolsonSet, solved on shared factors).
-    bool _matrix_only = false;
     // The linear solves stop at a relative residual (reuse_tolerance), as
     // with reuse_factors: a step is never accepted on the contraction of its
     // changes.

@@ -345,15 +345,13 @@ void CrankNicolson::prepare(bool log_warnings) {
     if (iterates_as_esatan()) {
         _esatan = std::make_unique<detail::EsatanIteration>(couplings, nd);
     } else {
-        _network =
-            detail::make_network(_resolved, couplings,
-                                 {.symmetric = _symmetric,
-                                  .radiation = has_radiation(),
-                                  .one_way = one_way,
-                                  .skip_unchanged = false,
-                                  .keep_matrix = keeps_matrix_after_solve(),
-                                  .fixed_couplings = _resolved.fixed_couplings,
-                                  .matrix_only = _matrix_only});
+        _network = build_network(
+            couplings, {.symmetric = _symmetric,
+                        .radiation = has_radiation(),
+                        .one_way = one_way,
+                        .skip_unchanged = false,
+                        .keep_matrix = keeps_matrix_after_solve(),
+                        .fixed_couplings = _resolved.fixed_couplings});
     }
 
     _rhs = VectorXd::Zero(nd);
@@ -377,6 +375,12 @@ void CrankNicolson::prepare(bool log_warnings) {
                                  _network->error_message() + ")");
     }
     mark_prepared();
+}
+
+std::unique_ptr<detail::LinearizedNetwork> CrankNicolson::build_network(
+    const detail::NetworkCouplings& couplings,
+    const detail::NetworkOptions& options) const {
+    return detail::make_network(_resolved, couplings, options);
 }
 
 SolverMemory CrankNicolson::memory_now() const {

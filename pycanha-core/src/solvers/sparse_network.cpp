@@ -272,6 +272,15 @@ class SparseSharedFactors final : public SharedFactors {
 
 }  // namespace
 
+SparseMatrix LinearizedNetwork::full_matrix() const {
+    const SparseMatrix* matrix = sparse_matrix();
+    if (matrix == nullptr) {
+        throw std::logic_error(
+            "this network keeps no sparse matrix to factorize elsewhere");
+    }
+    return *matrix;
+}
+
 std::unique_ptr<SharedFactors> make_shared_factors(
     const ResolvedSettings& settings, bool symmetric, Index size) {
     if (settings.storage == Storage::DENSE) {

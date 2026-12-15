@@ -14,6 +14,8 @@ namespace pycanha::solvers::detail {
 
 using SparseMatrix = Eigen::SparseMatrix<double, Eigen::RowMajor>;
 
+class SharedRadiation;
+
 /// The couplings of the diffusive nodes (not owned, never null), read again
 /// at every linearize(): formulas and callbacks may change their values at
 /// any time.
@@ -154,6 +156,31 @@ class LinearizedNetwork {
     [[nodiscard]] virtual const SparseMatrix* sparse_matrix() const noexcept {
         return nullptr;
     }
+    /// A + D as the last linearize() left it, as a matrix of its own in the
+    /// storage of sparse_matrix(): what a factorization elsewhere
+    /// (SharedFactors) takes. Throws std::logic_error for a network without
+    /// one.
+    [[nodiscard]] virtual SparseMatrix full_matrix() const;
+
+    /// The radiative part this network shares with others, or null when it
+    /// assembles its own.
+    [[nodiscard]] virtual const SharedRadiation* shared_radiation()
+        const noexcept {
+        return nullptr;
+    }
+    /// y = (A + D) x without the shared radiative part, which the owner of
+    /// several networks adds for all of them at once; multiply() for a
+    /// network without one.
+    virtual void multiply_unshared(const Eigen::VectorXd& x,
+                                   Eigen::VectorXd& y) const {
+        multiply(x, y);
+    }
+    /// The shared radiative product K0 (t3 .* t) for a linearize() at t3 and
+    /// t, computed beforehand with those of other networks; a network
+    /// without a shared radiative part ignores it.
+    virtual void offer_radiation_product(const Eigen::VectorXd& /*t3*/,
+                                         const Eigen::VectorXd& /*t*/,
+                                         const Eigen::VectorXd& /*product*/) {}
 };
 
 /// The factors of one matrix, applied to the right-hand sides of other

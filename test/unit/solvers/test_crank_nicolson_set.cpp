@@ -171,6 +171,20 @@ void heater_after_50_s(pycanha::ThermalMathematicalModel* model) {
         model->nodes().set_qi(1, model->time > 50.0 ? 20.0 : 0.0));
 }
 
+// Halves the exchange of nodes 1 and 8 after 100 s.
+void shade_after_100_s(pycanha::ThermalMathematicalModel* model) {
+    if (model->time > 100.0) {
+        model->radiative_couplings().set_coupling_value(1, 8, 0.001);
+    }
+}
+
+// The plate of case `index` with the exchange of nodes 1 and 8 doubled.
+Model plate_case_other_radiation(int index) {
+    Model model = plate_case(index);
+    model->radiative_couplings().set_coupling_value(1, 8, 0.004);
+    return model;
+}
+
 }  // namespace
 
 TEST_CASE("CrankNicolsonSet ends each case where its own run ends",
@@ -236,6 +250,41 @@ TEST_CASE("CrankNicolsonSet gives equal cases equal results",
     const auto& report = set.set_report();
     REQUIRE(report.applications > 0);
     REQUIRE(report.right_hand_sides > 2 * report.applications);
+}
+
+TEST_CASE("CrankNicolsonSet shares equal radiative couplings only",
+          "[solver][crank_nicolson_set]") {
+    const bool equal = GENERATE(true, false);
+    std::vector<CaseBuilder> builders = plate_cases(3);
+    if (!equal) {
+        builders[2] = [] { return plate_case_other_radiation(2); };
+    }
+    std::vector<Model> cases;
+    for (const auto& build : builders) {
+        cases.push_back(build());
+    }
+    CrankNicolsonSet set(cases);
+    set.set_settings(settings_for(Storage::DENSE));
+    set.initialize();
+    REQUIRE(set.set_report().shared_radiation == equal);
+    // Either way each case ends where its own run ends.
+    const SetComparison result =
+        compare_with_single_runs(builders, settings_for(Storage::DENSE));
+    REQUIRE(result.converged);
+    REQUIRE(result.largest_difference < agreement);
+}
+
+TEST_CASE("CrankNicolsonSet stops when a shared radiative coupling changes",
+          "[solver][crank_nicolson_set]") {
+    std::vector<Model> cases{plate_case(0), plate_case(1)};
+    cases[1]->c_extern_callback_solver_loop = &shade_after_100_s;
+    cases[1]->c_callbacks_active = true;
+    CrankNicolsonSet set(cases);
+    set.set_settings(settings_for(Storage::SPARSE));
+    set.initialize();
+    REQUIRE(set.set_report().shared_radiation);
+    REQUIRE_THROWS_AS(set.solve(), std::runtime_error);
+    REQUIRE_FALSE(set.converged());
 }
 
 TEST_CASE("CrankNicolsonSet refuses what it cannot share",
