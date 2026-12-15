@@ -100,7 +100,8 @@ struct PushConstants {
     float plane_area;
     // Exchange kernel with the escape tally: cells per side of its grid.
     std::uint32_t escape_resolution;
-    float pad2;
+    // Solar kernel, SolarSource::SunGrid: cells along the plane's first side.
+    std::uint32_t sun_grid_cols;
 };
 static_assert(sizeof(PushConstants) == 96);
 
@@ -251,12 +252,22 @@ class SceneImpl {
         float blend_exponent = 0.0F;
         // Exchange with the escape tally only: cells per side of its grid.
         std::uint32_t escape_resolution = 0;
+        // SolarSource::SunGrid only: cells along the plane's first side.
+        std::uint32_t sun_grid_cols = 0;
     };
     // The exchange pipeline for a trace: the sampler's build, with or
     // without the escape tally. The tally's builds are created on first use,
     // so a scene that never tallies never compiles them.
     [[nodiscard]] VkPipeline exchange_pipeline(const TraceSettings& settings,
                                                bool escape);
+    // The solar pipeline for a trace: the sampler's build, with diffuse
+    // reflections followed or tallied (SolarDiffuse). The tallied builds are
+    // created on first use.
+    [[nodiscard]] VkPipeline solar_pipeline(const TraceSettings& settings);
+    // Points descriptors 9-12 at a solar accumulator's buffers (12: its
+    // diffuse cells when the settings tally them, else the dummy).
+    void write_solar_descriptors(const SolarAccumImpl& acc,
+                                 const TraceSettings& settings) const;
     // Traces settings.rays_per_face rays for `emitters` (all within
     // [row_offset, row_offset + accumulator rows)), in batches of at most
     // the device's max_dispatch_emitters.
@@ -339,6 +350,10 @@ class SceneImpl {
     // the first trace that asks for them.
     VkPipeline _exchange_escape_pipeline = VK_NULL_HANDLE;
     VkPipeline _exchange_escape_pipeline_qmc = VK_NULL_HANDLE;
+    // The solar kernel with the diffuse tally (SolarDiffuse::Tally), for each
+    // sampler; built on the first trace that asks for them.
+    VkPipeline _solar_tally_pipeline = VK_NULL_HANDLE;
+    VkPipeline _solar_tally_pipeline_qmc = VK_NULL_HANDLE;
     // Tiled block compaction (compact_block): the kernel, a u32 per block row
     // (counts, then each row's first output pair) on the device and its
     // mapped copy for both directions, and the (column, cell) output pairs

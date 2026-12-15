@@ -814,10 +814,14 @@ SolarAccumImpl::SolarAccumImpl(SceneImpl& scene) : _scene(scene) {
                                    BufferMemory::DeviceLocal);
     _total = _scene.create_buffer(cell_bytes, accum_usage,
                                   BufferMemory::DeviceLocal);
+    _diffuse = _scene.create_buffer(cell_bytes, accum_usage,
+                                    BufferMemory::DeviceLocal);
     _direct_readback = _scene.create_buffer(cell_bytes, readback_usage,
                                             BufferMemory::HostReadback);
     _total_readback = _scene.create_buffer(cell_bytes, readback_usage,
                                            BufferMemory::HostReadback);
+    _diffuse_readback = _scene.create_buffer(cell_bytes, readback_usage,
+                                             BufferMemory::HostReadback);
     const std::span<const double> areas = _scene.face_areas();
     // A sun sample carries at most cos * A of the face it is drawn on, and
     // only the default emitters draw samples (a planet's faces never do), so
@@ -836,13 +840,17 @@ SolarAccumImpl::SolarAccumImpl(SceneImpl& scene) : _scene(scene) {
 SolarAccumImpl::~SolarAccumImpl() {
     _scene.destroy_buffer(_direct);
     _scene.destroy_buffer(_total);
+    _scene.destroy_buffer(_diffuse);
     _scene.destroy_buffer(_direct_readback);
     _scene.destroy_buffer(_total_readback);
+    _scene.destroy_buffer(_diffuse_readback);
 }
 
 void SolarAccumImpl::reset() {
     _scene.clear_buffer(_direct);
     _scene.clear_buffer(_total);
+    _scene.clear_buffer(_diffuse);
+    _diffuse_mode = SolarDiffuse::Trace;
     _sun_recorded = false;
     _fp_scale = 0.0;
     _rays_per_face = 0;
@@ -850,7 +858,8 @@ void SolarAccumImpl::reset() {
 }
 
 SolarAccumImpl::BatchSetup SolarAccumImpl::prepare_batch(
-    const SolarState& sun, std::uint64_t rays_per_face, double ray_area) {
+    const SolarState& sun, SolarDiffuse diffuse, std::uint64_t rays_per_face,
+    double ray_area) {
     const double norm = sun.direction.norm();
     if (!(norm > 0.0)) {
         throw std::invalid_argument(
@@ -864,12 +873,18 @@ SolarAccumImpl::BatchSetup SolarAccumImpl::prepare_batch(
     if (!_sun_recorded) {
         _sun.direction = direction;
         _sun.irradiance = sun.irradiance;
+        _diffuse_mode = diffuse;
         _sun_recorded = true;
     } else if (!(_sun.direction.array() == direction.array()).all() ||
                _sun.irradiance != sun.irradiance) {
         throw std::invalid_argument(
             "pycanha::radiative: all batches of a solar accumulator must use "
             "the same SolarState; use a fresh accumulator per sun snapshot");
+    } else if (diffuse != _diffuse_mode) {
+        throw std::invalid_argument(
+            "pycanha::radiative: all batches of a solar accumulator must use "
+            "the same solar_diffuse (a traced total holds the diffuse light a "
+            "tallied one leaves out); use a fresh accumulator");
     }
     // A sun-plane ray carries its rectangle's area, which can exceed the
     // emitters' total: the deposit units then follow it.
@@ -906,6 +921,10 @@ SolarResult SolarAccumImpl::build_result() const {
     SolarResult result;
     result.direct = Eigen::VectorXd::Zero(faces);
     result.total = Eigen::VectorXd::Zero(faces);
+    const bool tallied = _sun_recorded && _diffuse_mode == SolarDiffuse::Tally;
+    if (tallied) {
+        result.diffuse = Eigen::VectorXd::Zero(faces);
+    }
     result.stats.total_rays = _total_rays;
     result.stats.rays_per_face = _rays_per_face;
     if (_rays_per_face == 0 || _fp_scale <= 0.0) {
@@ -920,10 +939,23 @@ SolarResult SolarAccumImpl::build_result() const {
     const std::span<const std::uint64_t> total(
         static_cast<const std::uint64_t*>(checked_mapped(_total_readback)),
         static_cast<std::size_t>(faces));
-
     const std::span<const double> areas = _scene.face_areas();
     const auto rays = static_cast<double>(_rays_per_face);
     const double norm = (1.0 / _fp_scale) / rays;
+    if (tallied) {
+        // The same fixed-point scale and normalisation as the absorbed cells.
+        _scene.read_back(_diffuse, _diffuse_readback);
+        const std::span<const std::uint64_t> diffuse(
+            static_cast<const std::uint64_t*>(
+                checked_mapped(_diffuse_readback)),
+            static_cast<std::size_t>(faces));
+        for (Eigen::Index face = 0; face < faces; ++face) {
+            result.diffuse(face) =
+                _sun.irradiance *
+                static_cast<double>(diffuse[static_cast<std::size_t>(face)]) *
+                norm;
+        }
+    }
     double stderr_sum = 0.0;
     double stderr_max = 0.0;
     std::size_t stderr_entries = 0;

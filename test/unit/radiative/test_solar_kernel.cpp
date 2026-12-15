@@ -16,6 +16,8 @@
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
+#include "pycanha-core/radiative/gebhart.hpp"
+#include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/settings.hpp"
@@ -622,4 +624,231 @@ TEST_CASE("radiative solar plane: determinism and additivity",
         scene.accumulate_solar(sun, first, settings);
         REQUIRE(first.result().stats.rays_per_face == 2U * (1U << 18U));
     }
+}
+
+// ---- SolarSource::SunGrid and SolarDiffuse::Tally --------------------------
+
+namespace {
+
+[[nodiscard]] rad::TraceSettings sun_grid_settings(
+    std::uint64_t rays, std::uint32_t seed,
+    rad::SolarDiffuse diffuse = rad::SolarDiffuse::Trace) {
+    rad::TraceSettings settings;
+    settings.rays_per_face = rays;  // at least this many cells on the plane
+    settings.seed = seed;
+    settings.solar_source = rad::SolarSource::SunGrid;
+    settings.solar_diffuse = diffuse;
+    return settings;
+}
+
+[[nodiscard]] rad::SolarResult trace_once(rad::RadiativeScene& scene,
+                                          const rad::SolarState& sun,
+                                          const rad::TraceSettings& settings) {
+    rad::SolarAccumulator acc(scene);
+    scene.accumulate_solar(sun, acc, settings);
+    return acc.result();
+}
+
+// A unit floor at z = 0 (faces 0/1, side 1 up) and a unit wall standing on
+// its edge x = 1 (faces 2/3, side 2 facing the floor). Under a sun that
+// travels toward +x the floor is lit whole and the wall's inner side is lit
+// directly and by what the floor reflects; the two see each other with the
+// view factor of perpendicular unit squares on a common edge, 0.20004.
+[[nodiscard]] std::unique_ptr<pycanha::gmm::GeometryModel>
+make_floor_and_wall() {
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    auto model = std::make_unique<pycanha::gmm::GeometryModel>("floor_wall");
+    model->add(std::make_shared<GeometryItem>(
+        "floor", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+        ThermalMesh{}));
+    model->add(std::make_shared<GeometryItem>(
+        "wall", Rectangle({1.0, 0.0, 0.0}, {1.0, 1.0, 0.0}, {1.0, 0.0, 1.0}),
+        ThermalMesh{}));
+    return model;
+}
+
+constexpr double floor_to_wall = 0.20004;
+
+// Grey diffuse floor (absorptance 0.5), black wall.
+[[nodiscard]] rad::MaterialTable floor_and_wall_materials() {
+    const std::array<std::array<float, 6>, 2> rows{gray_row(0.5F),
+                                                   gray_row(1.0F)};
+    const std::array<int, 2> pair_rows{0, 1};
+    return make_materials(rows, pair_rows);
+}
+
+[[nodiscard]] rad::SolarState floor_sun() {
+    return rad::SolarState{.direction = {0.3, 0.0, -1.0},
+                           .irradiance = solar_constant};
+}
+
+}  // namespace
+
+TEST_CASE("radiative solar grid: direct flux follows the cosine law",
+          "[radiative][gpu][solar][sun_grid]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_single_plate();
+    const std::array<std::array<float, 6>, 1> rows{gray_row(1.0F)};
+    const std::array<int, 1> pair_rows{0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    // About 2 000 cells across the plate's projected rectangle: an edge
+    // aligned with the grid takes or leaves at most one row of cells, under
+    // the tolerance, centred or shifted.
+    for (const double angle_deg : {0.0, 45.0, 60.0}) {
+        check_cosine_angle(scene, sun_grid_settings(1U << 22U, 0), angle_deg);
+        check_cosine_angle(scene, sun_grid_settings(1U << 22U, 7), angle_deg);
+    }
+}
+
+TEST_CASE("radiative solar grid: one ray per cell, the same on every run",
+          "[radiative][gpu][solar][sun_grid]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_parallel_plates(1.0);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.5F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    const rad::SolarState sun{.direction = {0.3, -0.2, -1.0},
+                              .irradiance = solar_constant};
+    const rad::TraceSettings settings = sun_grid_settings(1U << 18U, 0);
+    const rad::SolarResult run_a = trace_once(scene, sun, settings);
+    require_bit_identical(trace_once(scene, sun, settings), run_a);
+    // The sides are rounded up to whole cells: a few more rays, never fewer.
+    REQUIRE(run_a.stats.rays_per_face >= settings.rays_per_face);
+    REQUIRE(run_a.stats.rays_per_face < settings.rays_per_face * 101U / 100U);
+
+    // A shifted grid, and the face samples, give the same fluxes.
+    require_same_fluxes(
+        trace_once(scene, sun, sun_grid_settings(1U << 21U, 3)),
+        trace_once(scene, sun, sun_grid_settings(1U << 21U, 0)));
+    rad::TraceSettings faces;
+    faces.rays_per_face = 200'000;
+    faces.seed = 23;
+    require_same_fluxes(trace_once(scene, sun, sun_grid_settings(1U << 21U, 0)),
+                        trace_once(scene, sun, faces));
+    // More rays than one batch can index.
+    REQUIRE_THROWS_AS(
+        trace_once(scene, sun, sun_grid_settings(std::uint64_t{1} << 33U, 0)),
+        std::invalid_argument);
+}
+
+TEST_CASE("radiative solar tally: diffuse light is counted, not followed",
+          "[radiative][gpu][solar][solar_tally]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_floor_and_wall();
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              floor_and_wall_materials());
+    const rad::TraceSettings settings =
+        sun_grid_settings(1U << 20U, 0, rad::SolarDiffuse::Tally);
+    const rad::SolarResult tallied = trace_once(scene, floor_sun(), settings);
+    REQUIRE(tallied.diffuse.size() == 4);
+    // The floor absorbs half of its sun and sends the other half out.
+    REQUIRE(tallied.diffuse(0) ==
+            Catch::Approx(tallied.direct(0)).epsilon(1e-12));
+    REQUIRE(tallied.total(0) == tallied.direct(0));
+    // The black wall absorbs its own sun only: the floor's light stopped.
+    REQUIRE(tallied.total(3) == tallied.direct(3));
+    REQUIRE(tallied.diffuse(3) == 0.0);
+}
+
+TEST_CASE("radiative solar tally: an accumulator does not mix the modes",
+          "[radiative][gpu][solar][solar_tally]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_floor_and_wall();
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              floor_and_wall_materials());
+    const rad::TraceSettings settings =
+        sun_grid_settings(1U << 16U, 0, rad::SolarDiffuse::Tally);
+    // A traced result has no diffuse vector, and a tallied batch is refused
+    // after a traced one (a traced total already holds the light a tallied
+    // one leaves out).
+    rad::SolarAccumulator acc(scene);
+    scene.accumulate_solar(floor_sun(), acc, sun_grid_settings(1U << 16U, 0));
+    REQUIRE(acc.result().diffuse.size() == 0);
+    REQUIRE_THROWS_AS(scene.accumulate_solar(floor_sun(), acc, settings),
+                      std::invalid_argument);
+}
+
+TEST_CASE("radiative solar tally: mirrors are followed without a draw",
+          "[radiative][gpu][solar][solar_tally]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // The mirror bench: the source is edge-on to the sun and lit only by the
+    // 45-degree mirror's reflection, which a tallied trace still follows.
+    const auto model = make_source_and_mirror();
+    const std::array<std::array<float, 6>, 2> rows{
+        gray_row(1.0F),
+        std::array<float, 6>{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F}};
+    const std::array<int, 2> pair_rows{0, 1};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    const rad::SolarState sun{.direction = {-1.0, 0.0, 0.0},
+                              .irradiance = solar_constant};
+    const rad::SolarResult result = trace_once(
+        scene, sun, sun_grid_settings(1U << 22U, 0, rad::SolarDiffuse::Tally));
+    REQUIRE(result.direct(0) == 0.0);
+    // The source's edges cut the reflected grid (cells of 1.6 mm).
+    REQUIRE(result.total(0) ==
+            Catch::Approx(solar_constant).margin(5e-3 * solar_constant));
+    REQUIRE(result.total(2) == 0.0);
+    REQUIRE(result.diffuse.cwiseAbs().maxCoeff() == 0.0);
+}
+
+TEST_CASE("radiative solar tally: the exchange spreads it as the trace does",
+          "[radiative][gpu][solar][solar_tally]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_floor_and_wall();
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              floor_and_wall_materials());
+    rad::ExchangeAccumulator exchange(scene, rad::Band::Solar);
+    rad::TraceSettings exchange_settings;
+    exchange_settings.rays_per_face = 1'000'000;
+    exchange_settings.seed = 5;
+    scene.accumulate_exchange(exchange, exchange_settings);
+
+    const rad::SolarResult tallied =
+        trace_once(scene, floor_sun(),
+                   sun_grid_settings(1U << 20U, 0, rad::SolarDiffuse::Tally));
+    const Eigen::VectorXd spread =
+        rad::absorb_diffuse_sources(exchange.result(), scene.materials(),
+                                    scene.face_areas(), tallied.diffuse);
+    // The floor, lit whole, sends its light out evenly: the wall's share is
+    // the view factor, and nothing comes back to the floor.
+    REQUIRE(spread(3) ==
+            Catch::Approx(floor_to_wall * tallied.diffuse(0)).epsilon(0.01));
+    REQUIRE(spread(0) == Catch::Approx(0.0).margin(1e-9));
+    // The same as following every reflected ray (the same grid, so the same
+    // direct light), within both traces' noise (a few tenths of a watt).
+    const rad::SolarResult traced = trace_once(
+        scene, floor_sun(), sun_grid_settings(std::uint64_t{1} << 22U, 0));
+    REQUIRE(tallied.total(3) + spread(3) ==
+            Catch::Approx(traced.total(3)).margin(2.0));
+    REQUIRE(tallied.total(0) + spread(0) ==
+            Catch::Approx(traced.total(0)).margin(2.0));
 }

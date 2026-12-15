@@ -242,3 +242,83 @@ TEST_CASE("radiative gebhart: matrix path agrees with the MCRT kernel",
     REQUIRE(csr_value(mcrt.factors, 0, 0) / emissive ==
             Catch::Approx(csr_value(gebhart, 0, 0)).epsilon(0.1));
 }
+
+// ---- absorb_diffuse_sources: diffuse light spread by an exchange result ----
+
+namespace {
+
+// Three faces of areas 1, 2 and 0.5 with solar absorptances 0.5, 0.25 and 0
+// (A a = 0.5, 0.5 and 0; IR emissivity 0.9 everywhere), and a solar-band
+// exchange result whose upper triangle gives B_00 = 0.1, B_01 = B_10 = 0.2
+// and B_11 = 0.04, the rest of each row going to space.
+struct DiffuseFixture {
+    rad::ExchangeResult exchange;
+    rad::MaterialTable materials;
+    std::array<double, 3> areas{1.0, 2.0, 0.5};
+};
+
+[[nodiscard]] DiffuseFixture make_diffuse_fixture() {
+    DiffuseFixture fixture;
+    fixture.exchange.band = rad::Band::Solar;
+    fixture.exchange.factors.resize(3, 3 + rad::num_virtual_columns);
+    const std::vector<Eigen::Triplet<double>> entries{
+        {0, 0, 0.05}, {0, 1, 0.1}, {1, 1, 0.02}, {0, 3, 0.35}, {1, 3, 0.38}};
+    fixture.exchange.factors.setFromTriplets(entries.begin(), entries.end());
+    fixture.materials.properties.resize(3, 6);
+    fixture.materials.properties << 0.9F, 0.0F, 0.0F, 0.5F, 0.0F, 0.0F,  //
+        0.9F, 0.0F, 0.0F, 0.25F, 0.0F, 0.0F,                             //
+        0.9F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F;
+    fixture.materials.face_material.resize(3);
+    fixture.materials.face_material << 0, 1, 2;
+    fixture.materials.face_active.setConstant(3, true);
+    return fixture;
+}
+
+}  // namespace
+
+TEST_CASE("radiative gebhart: diffuse sources are spread by the exchange",
+          "[radiative][gebhart]") {
+    const DiffuseFixture fixture = make_diffuse_fixture();
+    Eigen::VectorXd sources(3);
+    sources << 2.0, 4.0, 0.0;
+    const Eigen::VectorXd absorbed = rad::absorb_diffuse_sources(
+        fixture.exchange, fixture.materials, fixture.areas, sources);
+    // Q_0 = 2 B_00 + 4 B_10, Q_1 = 2 B_01 + 4 B_11; the space column and the
+    // face that absorbs nothing take no share.
+    REQUIRE(absorbed(0) == Catch::Approx(1.0).epsilon(1e-12));
+    REQUIRE(absorbed(1) == Catch::Approx(0.56).epsilon(1e-12));
+    REQUIRE(absorbed(2) == 0.0);
+
+    // The band picks the absorptance: in the IR band the same matrix means
+    // weights A eps = 0.9, 1.8 and 0.45.
+    rad::ExchangeResult infrared = fixture.exchange;
+    infrared.band = rad::Band::IR;
+    const Eigen::VectorXd absorbed_ir = rad::absorb_diffuse_sources(
+        infrared, fixture.materials, fixture.areas, sources);
+    REQUIRE(absorbed_ir(0) ==
+            Catch::Approx((2.0 * 0.05 / 0.9) + (4.0 * 0.1 / 1.8)));
+}
+
+TEST_CASE("radiative gebhart: diffuse sources refuse what cannot be spread",
+          "[radiative][gebhart]") {
+    const DiffuseFixture fixture = make_diffuse_fixture();
+    const auto spread = [&fixture](const rad::ExchangeResult& exchange,
+                                   const Eigen::VectorXd& sources) {
+        return rad::absorb_diffuse_sources(exchange, fixture.materials,
+                                           fixture.areas, sources);
+    };
+    // Light from the face that absorbs nothing: its row is empty.
+    REQUIRE_THROWS_AS(spread(fixture.exchange, Eigen::Vector3d(0.0, 0.0, 1.0)),
+                      std::invalid_argument);
+    // A negative source, and one of the wrong size.
+    REQUIRE_THROWS_AS(spread(fixture.exchange, Eigen::Vector3d(-1.0, 0.0, 0.0)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(spread(fixture.exchange, Eigen::VectorXd::Ones(2)),
+                      std::invalid_argument);
+    // An entry below the diagonal.
+    rad::ExchangeResult lower = fixture.exchange;
+    lower.factors.coeffRef(1, 0) = 0.1;
+    lower.factors.makeCompressed();
+    REQUIRE_THROWS_AS(spread(lower, Eigen::Vector3d(1.0, 1.0, 0.0)),
+                      std::invalid_argument);
+}

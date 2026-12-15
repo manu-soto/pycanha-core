@@ -216,6 +216,11 @@ struct NodeExchangeResult {
 struct SolarResult {
     Eigen::VectorXd direct;  // W absorbed, direct illumination
     Eigen::VectorXd total;   // W absorbed incl. reflections
+    // SolarDiffuse::Tally only (empty otherwise): W each face reflects
+    // diffusely, which the trace did not follow. `total` then leaves it out;
+    // the faces' share of it is absorb_diffuse_sources (gebhart.hpp) of this
+    // vector with a solar-band exchange result of the same scene.
+    Eigen::VectorXd diffuse;
     TraceStats stats;
 };
 
