@@ -202,12 +202,16 @@ class Heaters {
     /// The same for every heater.
     void reset_all(double time);
 
-    /// Called by a solver at the start of a solve: checks the heaters
-    /// against the model (throws std::invalid_argument naming the heater),
-    /// starts the PID terms and the steady damping again, and in a steady
-    /// state evaluates the heaters once.
+    // The solvers call the three below; a driver that runs operations of
+    // its own outside a solve (a deck's blocks) may call them too.
+
+    /// At the start of a solve: checks the heaters against the model
+    /// (throws std::invalid_argument naming the heater), starts the PID terms
+    /// and the steady damping again, and in a steady state evaluates the
+    /// heaters once.
     void begin_solve(ThermalMathematicalModel& tmm, bool steady);
-    /// Evaluates every heater and writes the loads.
+    /// Evaluates every heater at the model's temperatures and time, as the
+    /// kind of solve begin_solve() last named, and writes the loads.
     void update(ThermalMathematicalModel& tmm);
     /// Adds the time step that ends at the model time to the totals.
     void end_step(const ThermalMathematicalModel& tmm);
