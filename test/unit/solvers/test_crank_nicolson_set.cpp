@@ -17,6 +17,7 @@
 #include "pycanha-core/thermaldata/dense_time_series.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "solver_test_models.hpp"
 
@@ -316,7 +317,7 @@ TEST_CASE("CrankNicolsonSet shares its factors on a GPU",
     REQUIRE(result.largest_difference < agreement);
 }
 
-TEST_CASE("CrankNicolsonSet refuses what it cannot share",
+TEST_CASE("CrankNicolsonSet refuses a list it cannot run",
           "[solver][crank_nicolson_set]") {
     using Cases = std::vector<Model>;
     REQUIRE_THROWS_AS(CrankNicolsonSet(Cases{}), std::invalid_argument);
@@ -325,24 +326,26 @@ TEST_CASE("CrankNicolsonSet refuses what it cannot share",
                       std::invalid_argument);
     REQUIRE_THROWS_AS(CrankNicolsonSet(Cases{model, nullptr}),
                       std::invalid_argument);
+    CrankNicolsonSet set(Cases{model, plate_case(1)});
+    REQUIRE_THROWS_AS(set.solve(), std::invalid_argument);
+}
 
-    SECTION("other nodes") {
-        const Model larger =
-            pycanha::test_models::make_plate(plate_side + 1,
-                                             /*radiation=*/true);
-        CrankNicolsonSet set(Cases{model, larger});
-        set.set_settings(settings_for(Storage::SPARSE));
-        REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
-    }
-    SECTION("ESATAN's iteration") {
-        CrankNicolsonSet set(Cases{model, plate_case(1)});
-        Settings settings = settings_for(Storage::SPARSE);
-        settings.iteration_method = IterationMethod::ESATAN;
-        set.set_settings(settings);
-        REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
-    }
-    SECTION("solve before initialize") {
-        CrankNicolsonSet set(Cases{model, plate_case(1)});
-        REQUIRE_THROWS_AS(set.solve(), std::invalid_argument);
-    }
+TEST_CASE("CrankNicolsonSet refuses cases with other nodes",
+          "[solver][crank_nicolson_set]") {
+    using Cases = std::vector<Model>;
+    const Model larger = pycanha::test_models::make_plate(plate_side + 1,
+                                                          /*radiation=*/true);
+    CrankNicolsonSet set(Cases{plate_case(0), larger});
+    set.set_settings(settings_for(Storage::SPARSE));
+    REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
+}
+
+TEST_CASE("CrankNicolsonSet refuses ESATAN's iteration",
+          "[solver][crank_nicolson_set]") {
+    using Cases = std::vector<Model>;
+    CrankNicolsonSet set(Cases{plate_case(0), plate_case(1)});
+    Settings settings = settings_for(Storage::SPARSE);
+    settings.iteration_method = IterationMethod::ESATAN;
+    set.set_settings(settings);
+    REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
 }
