@@ -55,9 +55,10 @@ enum class SolarDiffuse : std::uint8_t {
     // per face (SolarResult::diffuse) and the path's diffuse share stops
     // there. The specular and transmitted shares go on, each surface they
     // meet absorbing its share and tallying its diffuse share in turn, along
-    // one ray (a draw chooses the way only on a surface that both reflects
-    // specularly and transmits). total then holds the direct light and what
-    // arrives through specular reflections and transmissions; the diffuse
+    // one ray (a draw chooses the way only where more than one is open). A
+    // surface that absorbs nothing in the band keeps its diffuse share on the
+    // path as well (an exchange result holds no row for it). total then
+    // holds the direct light and what arrives along those paths; the diffuse
     // light's share of every face comes from a solar-band exchange result
     // (absorb_diffuse_sources, gebhart.hpp), traced once for any number of
     // suns. Its one assumption is that a face sends what it reflects

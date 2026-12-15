@@ -109,9 +109,12 @@ void follow_reflections(float3 origin, float3 dir, float energy,
 // as the traced kernel's event draw splits it on average (shares s, t, d of
 // s + t + d). The diffuse share is added to the face's diffuse cell and not
 // followed. The specular and transmitted shares go on as one ray with their
-// sum; a draw picks the way only where a surface has both, so a path through
-// mirrors or through clear sheets alone is followed without any draw.
-// Russian roulette as in the traced kernel. False when nothing goes on.
+// sum. A face that absorbs nothing in the band (a = 0) has no row in an
+// exchange result to spread its diffuse light with, so there the diffuse
+// share goes on with the path too, in a cosine-weighted direction. A draw
+// picks the way only where more than one is open: a path through mirrors or
+// through clear sheets alone is followed without any. Russian roulette as in
+// the traced kernel. False when nothing goes on.
 bool tally_interaction(inout float3 origin, inout float3 dir,
                        inout float energy, uint face, float3 position,
                        float3 n, float magnitude, float a, float s, float t,
@@ -121,10 +124,14 @@ bool tally_interaction(inout float3 origin, inout float3 dir,
     if (!(rest > 0.0) || !(shares > 0.0)) {
         return false;
     }
-    if (d > 0.0) {
-        fp_add(diffuse_acc, face, rest * (d / shares));
+    float kept = d;  // the diffuse share that goes on with the path
+    if (a > 0.0) {
+        kept = 0.0;
+        if (d > 0.0) {
+            fp_add(diffuse_acc, face, rest * (d / shares));
+        }
     }
-    float onward = s + t;
+    float onward = s + t + kept;
     if (!(onward > 0.0)) {
         return false;
     }
@@ -132,21 +139,33 @@ bool tally_interaction(inout float3 origin, inout float3 dir,
     if (!roulette(energy, rng)) {
         return false;
     }
-    // Written out so that the draw is taken only where both ways are open
-    // (no short-circuit is assumed of the shader's || and &&).
-    bool specular = true;
-    if (t > 0.0) {
-        specular = false;
-        if (s > 0.0) {
-            specular = rng_next(rng) * onward < s;
-        }
+    // Written out so that the draw is taken only where two or more ways are
+    // open (no short-circuit is assumed of the shader's || and &&).
+    uint ways = 0u;
+    if (s > 0.0) {
+        ways += 1u;
     }
-    if (specular) {
+    if (t > 0.0) {
+        ways += 1u;
+    }
+    if (kept > 0.0) {
+        ways += 1u;
+    }
+    // Where in [0, onward) the path goes: s, then t, then kept. With one way
+    // open, 0 lands in it (the shares before it are zero).
+    float pick = 0.0;
+    if (ways > 1u) {
+        pick = rng_next(rng) * onward;
+    }
+    if (pick < s) {
         dir = normalize(reflect(dir, n));
         origin = offset_origin(position, n, magnitude);
-    } else {
+    } else if (pick < s + t) {
         // Thin-surface transmission: leave from the far side.
         origin = offset_origin(position, -n, magnitude);
+    } else {
+        dir = cosine_hemisphere(n, rng);
+        origin = offset_origin(position, n, magnitude);
     }
     return true;
 }

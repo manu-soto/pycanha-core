@@ -897,3 +897,32 @@ TEST_CASE("radiative solar grid: one point per cell does not alias a grating",
                 Catch::Approx(0.5 * solar_constant).epsilon(0.05));
     }
 }
+
+TEST_CASE("radiative solar tally: a surface that absorbs nothing passes it on",
+          "[radiative][gpu][solar][solar_tally]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A white floor that absorbs nothing in the solar band (an exchange
+    // result has no row for it) and the black wall: the floor's light is
+    // followed, so the wall gets its view factor's share of the floor's sun.
+    const auto model = make_floor_and_wall();
+    const std::array<std::array<float, 6>, 2> rows{
+        std::array<float, 6>{0.9F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F},
+        gray_row(1.0F)};
+    const std::array<int, 2> pair_rows{0, 1};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    const rad::SolarResult tallied =
+        trace_once(scene, floor_sun(),
+                   sun_grid_settings(1U << 20U, 0, rad::SolarDiffuse::Tally));
+    REQUIRE(tallied.diffuse.cwiseAbs().maxCoeff() == 0.0);
+    const double floor_sun_watts = solar_constant / std::hypot(0.3, 1.0);
+    REQUIRE(tallied.total(3) - tallied.direct(3) ==
+            Catch::Approx(floor_to_wall * floor_sun_watts).epsilon(0.01));
+    const rad::SolarResult traced = trace_once(
+        scene, floor_sun(), sun_grid_settings(std::uint64_t{1} << 22U, 0));
+    REQUIRE(tallied.total(3) == Catch::Approx(traced.total(3)).margin(3.0));
+}
