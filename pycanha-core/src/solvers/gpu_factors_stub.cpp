@@ -18,4 +18,11 @@ std::unique_ptr<SharedFactors> make_gpu_shared_factors(Index /*size*/,
     return nullptr;
 }
 
+std::unique_ptr<GpuRadiation> make_gpu_radiation(
+    SharedFactors& /*factors*/, const SparseMatrix& /*laplacian*/,
+    std::string& why) {
+    why = "this build of pycanha-core has no Vulkan backend";
+    return nullptr;
+}
+
 }  // namespace pycanha::solvers::detail

@@ -46,6 +46,10 @@ class SharedRadiation {
                                       const Eigen::VectorXd& t3) const;
 
     [[nodiscard]] Index size() const noexcept { return _laplacian.rows(); }
+    /// K0, both triangles, compressed.
+    [[nodiscard]] const SparseMatrix& laplacian() const noexcept {
+        return _laplacian;
+    }
     [[nodiscard]] std::int64_t bytes() const noexcept;
 
   private:

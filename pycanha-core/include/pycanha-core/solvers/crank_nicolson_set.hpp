@@ -17,6 +17,7 @@ class ThermalMathematicalModel;
 }  // namespace pycanha
 
 namespace pycanha::solvers::detail {
+class GpuRadiation;
 class SetMember;
 class SharedFactors;
 class SharedRadiation;
@@ -45,6 +46,11 @@ struct CrankNicolsonSetReport {
     std::int64_t factor_bytes = 0;
     /// The shared factors are on a GPU (see CrankNicolsonSet::use_gpu()).
     bool gpu = false;
+    /// The shared radiative products are computed on that GPU: the Krylov
+    /// directions' in FP32 and, with gpu_exact_products, the linearisations'
+    /// in FP64 (otherwise those on the CPU).
+    bool gpu_radiation = false;
+    bool gpu_exact_products = false;
     /// The cases share their radiative couplings (see CrankNicolsonSet).
     bool shared_radiation = false;
     /// Products of the shared radiative matrix, each for every case at once,
@@ -195,6 +201,8 @@ class CrankNicolsonSet {
     void offer_radiation_products(const std::vector<std::size_t>& cases);
     // Throws when a case's radiative couplings left the shared ones.
     void check_shared_radiation() const;
+    // The report's account of where the shared radiative products run.
+    void set_gpu_radiation_report() noexcept;
 
     std::vector<std::unique_ptr<detail::SetMember>> _members;
     // As set; the cases take them with factorization = LU when they do not
@@ -203,6 +211,8 @@ class CrankNicolsonSet {
     std::unique_ptr<detail::SharedFactors> _factors;
     // The radiative part of every case, when they share it; null otherwise.
     std::unique_ptr<detail::SharedRadiation> _radiation;
+    // Its products on the GPU of the shared factors, when they are there.
+    std::unique_ptr<detail::GpuRadiation> _gpu_radiation;
     CrankNicolsonSetReport _report;
     bool _initialized = false;
     bool _converged = false;

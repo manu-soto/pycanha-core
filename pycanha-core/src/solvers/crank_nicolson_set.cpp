@@ -352,7 +352,12 @@ std::string CrankNicolsonSetReport::to_string() const {
     line("application time", std::format("{:.3f} s", application_time));
     line("solve time", std::format("{:.3f} s", solve_time));
     line("factor memory", format_bytes(factor_bytes));
+    line("GPU factors", gpu ? "yes" : "no");
     line("shared radiation", shared_radiation ? "yes" : "no");
+    if (gpu_radiation) {
+        line("GPU products",
+             gpu_exact_products ? "FP32 and FP64" : "FP32 (FP64 on the CPU)");
+    }
     if (shared_radiation) {
         line("radiation products", std::to_string(radiation_products));
         line("radiation time", std::format("{:.3f} s", radiation_time));
@@ -478,10 +483,23 @@ void CrankNicolsonSet::initialize() {
         case_solver->krylov.allocate(case_solver->diffusive_nodes(),
                                      max_inner_steps);
     }
+    _gpu_radiation.reset();
+    if (gpu && _radiation) {
+        std::string why;
+        _gpu_radiation =
+            detail::make_gpu_radiation(*_factors, _radiation->laplacian(), why);
+        if (!_gpu_radiation) {
+            SPDLOG_LOGGER_WARN(get_logger(),
+                               "CrankNicolsonSet: the shared radiative "
+                               "products stay on the CPU ({})",
+                               why);
+        }
+    }
     _report = CrankNicolsonSetReport{};
     _report.factor_bytes = _factors->bytes();
     _report.gpu = gpu;
     _gpu_factors = gpu;
+    set_gpu_radiation_report();
     _report.shared_radiation = _radiation != nullptr;
     _report.radiation_bytes = _radiation ? _radiation->bytes() : 0;
     SPDLOG_LOGGER_INFO(
@@ -537,6 +555,11 @@ void CrankNicolsonSet::share_radiation_if_equal() {
     }
 }
 
+void CrankNicolsonSet::set_gpu_radiation_report() noexcept {
+    _report.gpu_radiation = _gpu_radiation != nullptr;
+    _report.gpu_exact_products = _gpu_radiation && _gpu_radiation->exact();
+}
+
 void CrankNicolsonSet::check_shared_radiation() const {
     if (!_radiation) {
         return;
@@ -572,8 +595,12 @@ void CrankNicolsonSet::offer_radiation_products(
     }
     Eigen::MatrixXd products;
     const auto start = Clock::now();
-    _radiation->multiply(cubes, temperatures, products,
-                         member(0).resolved().threads);
+    if (_gpu_radiation && _gpu_radiation->exact()) {
+        _gpu_radiation->multiply_exact(cubes, temperatures, products);
+    } else {
+        _radiation->multiply(cubes, temperatures, products,
+                             member(0).resolved().threads);
+    }
     _report.radiation_time += seconds_since(start);
     ++_report.radiation_products;
     for (Index col = 0; col < count; ++col) {
@@ -616,6 +643,7 @@ void CrankNicolsonSet::deinitialize() {
     for (auto& case_solver : _members) {
         case_solver->deinitialize();
     }
+    _gpu_radiation.reset();
     _factors.reset();
     _radiation.reset();
     for (auto& case_solver : _members) {
@@ -660,6 +688,7 @@ void CrankNicolsonSet::solve() {
     const std::int64_t factor_bytes = _report.factor_bytes;
     _report = CrankNicolsonSetReport{};
     _report.gpu = _gpu_factors;
+    set_gpu_radiation_report();
     _converged = false;
     SPDLOG_LOGGER_INFO(get_logger(), "CrankNicolsonSet solving {} cases...",
                        _members.size());
@@ -836,8 +865,12 @@ void CrankNicolsonSet::multiply_directions(
             cubes.col(col) = member(live[to_sizet(col)]).cubes();
         }
         const auto start = Clock::now();
-        _radiation->multiply(cubes, preconditioned, shared,
-                             member(0).resolved().threads);
+        if (_gpu_radiation) {
+            _gpu_radiation->multiply(cubes, preconditioned, shared);
+        } else {
+            _radiation->multiply(cubes, preconditioned, shared,
+                                 member(0).resolved().threads);
+        }
         _report.radiation_time += seconds_since(start);
         ++_report.radiation_products;
     }

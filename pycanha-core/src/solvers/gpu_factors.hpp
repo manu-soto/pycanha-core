@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Eigen/Core>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,5 +25,35 @@ namespace pycanha::solvers::detail {
 /// 32-bit offsets (more than 65 536 rows).
 [[nodiscard]] std::unique_ptr<SharedFactors> make_gpu_shared_factors(
     Index size, bool symmetric, std::int32_t device, std::string& why);
+
+/// The radiative matrix K0 that the cases of a set share (SharedRadiation),
+/// on the GPU of their shared factors: its products with the scaled vectors
+/// of up to 32 cases per pass, in FP32 for the Krylov directions and, where
+/// the device runs FP64 kernels, in FP64 for the linearisations.
+class GpuRadiation {
+  public:
+    GpuRadiation() = default;
+    virtual ~GpuRadiation() = default;
+    GpuRadiation(const GpuRadiation&) = delete;
+    GpuRadiation& operator=(const GpuRadiation&) = delete;
+    GpuRadiation(GpuRadiation&&) = delete;
+    GpuRadiation& operator=(GpuRadiation&&) = delete;
+
+    /// y = K0 (t3 .* x), column by column, in FP32.
+    virtual void multiply(const Eigen::MatrixXd& t3, const Eigen::MatrixXd& x,
+                          Eigen::MatrixXd& y) = 0;
+    /// The same in FP64; only when exact().
+    virtual void multiply_exact(const Eigen::MatrixXd& t3,
+                                const Eigen::MatrixXd& x,
+                                Eigen::MatrixXd& y) = 0;
+    /// The device runs the FP64 products.
+    [[nodiscard]] virtual bool exact() const noexcept = 0;
+};
+
+/// K0 (`laplacian`, SharedRadiation::laplacian()) on the GPU of `factors`;
+/// null, saying why in `why`, when `factors` are not on a GPU or the upload
+/// fails.
+[[nodiscard]] std::unique_ptr<GpuRadiation> make_gpu_radiation(
+    SharedFactors& factors, const SparseMatrix& laplacian, std::string& why);
 
 }  // namespace pycanha::solvers::detail

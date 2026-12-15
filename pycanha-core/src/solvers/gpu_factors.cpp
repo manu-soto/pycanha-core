@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <memory>
@@ -21,6 +22,8 @@
 #include "../radiative/vk_device.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/solvers/kernels/csr_scaled_f32_spv.h"
+#include "pycanha-core/solvers/kernels/csr_scaled_f64_spv.h"
 #include "pycanha-core/solvers/kernels/dense_apply_spv.h"
 #include "pycanha-core/solvers/kernels/dense_reduce_spv.h"
 #include "pycanha-core/solvers/kernels/gj_col_spv.h"
@@ -102,6 +105,7 @@ struct Buffer {
 struct Support {
     bool usable = false;
     bool int64 = false;
+    bool float64 = false;
 };
 
 [[nodiscard]] Support support_of(VkPhysicalDevice device) {
@@ -116,7 +120,8 @@ struct Support {
     return {.usable = properties.apiVersion >= VK_API_VERSION_1_2 &&
                       vk12.bufferDeviceAddress == VK_TRUE &&
                       vk12.scalarBlockLayout == VK_TRUE,
-            .int64 = features.features.shaderInt64 == VK_TRUE};
+            .int64 = features.features.shaderInt64 == VK_TRUE,
+            .float64 = features.features.shaderFloat64 == VK_TRUE};
 }
 
 // The device at `index`, or the best hardware one that fits.
@@ -162,7 +167,9 @@ class Context {
   public:
     explicit Context(const PhysicalDeviceCheck& picked)
         : _name(picked.info.name), _physical(picked.physical_device) {
-        create_device(support_of(_physical).int64);
+        const Support support = support_of(_physical);
+        _float64 = support.float64;
+        create_device(support.int64);
         create_allocator();
         create_pipelines();
         create_commands();
@@ -176,7 +183,9 @@ class Context {
         _vk.vkDestroyFence(_device, _fence, nullptr);
         _vk.vkDestroyCommandPool(_device, _pool, nullptr);
         for (VkPipeline pipeline : _pipelines) {
-            _vk.vkDestroyPipeline(_device, pipeline, nullptr);
+            if (pipeline != VK_NULL_HANDLE) {
+                _vk.vkDestroyPipeline(_device, pipeline, nullptr);
+            }
         }
         _vk.vkDestroyPipelineLayout(_device, _layout, nullptr);
         if (_allocator != VK_NULL_HANDLE) {
@@ -190,9 +199,34 @@ class Context {
     Context(Context&&) = delete;
     Context& operator=(Context&&) = delete;
 
-    enum class Kernel : std::uint8_t { pivot, row, col, update, apply, reduce };
+    enum class Kernel : std::uint8_t {
+        pivot,
+        row,
+        col,
+        update,
+        apply,
+        reduce,
+        sparse32,
+        sparse64
+    };
 
     [[nodiscard]] const std::string& name() const noexcept { return _name; }
+    // The device runs FP64 kernels (shaderFloat64).
+    [[nodiscard]] bool float64() const noexcept { return _float64; }
+
+    // A device-local buffer holding `bytes` of `data`.
+    [[nodiscard]] Buffer upload(const void* data, std::size_t bytes) {
+        Buffer staging = allocate(bytes, /*host=*/true);
+        std::memcpy(staging.mapped, data, bytes);
+        flush(staging);
+        Buffer out = allocate(bytes, /*host=*/false);
+        run([&](VkCommandBuffer command) {
+            copy(command, staging, out, bytes);
+            barrier(command);
+        });
+        release(staging);
+        return out;
+    }
 
     // A buffer the kernels reach by address: device-local, or host-visible
     // and mapped.
@@ -349,6 +383,7 @@ class Context {
         features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         features.pNext = &vk12;
         features.features.shaderInt64 = int64 ? VK_TRUE : VK_FALSE;
+        features.features.shaderFloat64 = _float64 ? VK_TRUE : VK_FALSE;
         const VkDeviceCreateInfo info{
             .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .pNext = &features,
@@ -403,6 +438,12 @@ class Context {
         _pipelines[index(Kernel::update)] = build(kernels::gj_update_spv);
         _pipelines[index(Kernel::apply)] = build(kernels::dense_apply_spv);
         _pipelines[index(Kernel::reduce)] = build(kernels::dense_reduce_spv);
+        _pipelines[index(Kernel::sparse32)] =
+            build(kernels::csr_scaled_f32_spv);
+        if (_float64) {
+            _pipelines[index(Kernel::sparse64)] =
+                build(kernels::csr_scaled_f64_spv);
+        }
     }
 
     [[nodiscard]] VkPipeline build(std::span<const std::uint32_t> spirv) {
@@ -474,7 +515,8 @@ class Context {
     VkQueue _queue = VK_NULL_HANDLE;
     VmaAllocator _allocator = VK_NULL_HANDLE;
     VkPipelineLayout _layout = VK_NULL_HANDLE;
-    std::array<VkPipeline, 6> _pipelines{};
+    std::array<VkPipeline, 8> _pipelines{};
+    bool _float64 = false;
     VkCommandPool _pool = VK_NULL_HANDLE;
     VkCommandBuffer _command = VK_NULL_HANDLE;
     VkFence _fence = VK_NULL_HANDLE;
@@ -488,7 +530,7 @@ class Context {
 
 class GpuSharedFactors final : public SharedFactors {
   public:
-    GpuSharedFactors(std::unique_ptr<Context> context, Index size,
+    GpuSharedFactors(std::shared_ptr<Context> context, Index size,
                      bool symmetric)
         : _context(std::move(context)),
           _size(size),
@@ -554,6 +596,10 @@ class GpuSharedFactors final : public SharedFactors {
     void apply_live_settings(const ResolvedSettings& /*settings*/) override {}
 
     [[nodiscard]] std::string error_message() const override { return _error; }
+
+    [[nodiscard]] const std::shared_ptr<Context>& context() const noexcept {
+        return _context;
+    }
 
     [[nodiscard]] std::int64_t bytes() const noexcept override {
         return static_cast<std::int64_t>(
@@ -675,7 +721,7 @@ class GpuSharedFactors final : public SharedFactors {
         }
     }
 
-    std::unique_ptr<Context> _context;
+    std::shared_ptr<Context> _context;
     Index _size;
     std::uint32_t _ld;
     std::uint32_t _blocks;
@@ -691,7 +737,174 @@ class GpuSharedFactors final : public SharedFactors {
     std::string _error;
 };
 
+struct SparsePush {
+    VkDeviceAddress values;
+    VkDeviceAddress columns;
+    VkDeviceAddress offsets;
+    VkDeviceAddress scaled;
+    VkDeviceAddress result;
+    std::uint32_t rows;
+    std::uint32_t ld;
+    std::uint32_t count;
+    std::uint32_t pad;
+};
+
+// K0 on the device of the shared factors: values in FP32 (and FP64 where the
+// device has it), the column indices and row offsets as 32-bit integers.
+class DeviceRadiation final : public GpuRadiation {
+  public:
+    DeviceRadiation(std::shared_ptr<Context> context,
+                    const SparseMatrix& laplacian)
+        : _context(std::move(context)),
+          _rows(static_cast<std::uint32_t>(laplacian.rows())) {
+        const auto entries = static_cast<std::size_t>(laplacian.nonZeros());
+        const std::span<const double> values(laplacian.valuePtr(), entries);
+        std::vector<float> single(entries);
+        std::ranges::transform(values, single.begin(), [](double value) {
+            return static_cast<float>(value);
+        });
+        _values = _context->upload(single.data(), entries * sizeof(float));
+        if (_context->float64()) {
+            _values64 =
+                _context->upload(values.data(), entries * sizeof(double));
+        }
+        static_assert(sizeof(*laplacian.innerIndexPtr()) ==
+                      sizeof(std::uint32_t));
+        _columns = _context->upload(laplacian.innerIndexPtr(),
+                                    entries * sizeof(std::uint32_t));
+        _offsets = _context->upload(
+            laplacian.outerIndexPtr(),
+            (static_cast<std::size_t>(_rows) + 1) * sizeof(std::uint32_t));
+        const auto columns =
+            static_cast<VkDeviceSize>(_rows) * max_columns * sizeof(double);
+        _scaled = _context->allocate(columns, /*host=*/false);
+        _result = _context->allocate(columns, /*host=*/false);
+        _scaled_host = _context->allocate(columns, /*host=*/true);
+        _result_host = _context->allocate(columns, /*host=*/true);
+    }
+
+    ~DeviceRadiation() override {
+        for (Buffer* buffer :
+             {&_values, &_values64, &_columns, &_offsets, &_scaled, &_result,
+              &_scaled_host, &_result_host}) {
+            _context->release(*buffer);
+        }
+    }
+
+    DeviceRadiation(const DeviceRadiation&) = delete;
+    DeviceRadiation& operator=(const DeviceRadiation&) = delete;
+    DeviceRadiation(DeviceRadiation&&) = delete;
+    DeviceRadiation& operator=(DeviceRadiation&&) = delete;
+
+    void multiply(const Eigen::MatrixXd& t3, const Eigen::MatrixXd& x,
+                  Eigen::MatrixXd& y) override {
+        product<float>(t3, x, y);
+    }
+
+    void multiply_exact(const Eigen::MatrixXd& t3, const Eigen::MatrixXd& x,
+                        Eigen::MatrixXd& y) override {
+        if (!_context->float64()) {
+            throw std::logic_error(
+                "GPU radiation: the device has no FP64 kernels");
+        }
+        product<double>(t3, x, y);
+    }
+
+    [[nodiscard]] bool exact() const noexcept override {
+        return _context->float64();
+    }
+
+  private:
+    // y = K0 (t3 .* x) in Scalar, max_columns columns per pass.
+    template <class Scalar>
+    void product(const Eigen::MatrixXd& t3, const Eigen::MatrixXd& x,
+                 Eigen::MatrixXd& y) {
+        y.resize(x.rows(), x.cols());
+        for (Index first = 0; first < x.cols(); first += max_columns) {
+            const Index count = std::min<Index>(max_columns, x.cols() - first);
+            pass<Scalar>(t3.middleCols(first, count),
+                         x.middleCols(first, count),
+                         y.middleCols(first, count));
+        }
+    }
+
+    template <class Scalar>
+    void pass(const Eigen::Ref<const Eigen::MatrixXd>& t3,
+              const Eigen::Ref<const Eigen::MatrixXd>& x,
+              Eigen::Ref<Eigen::MatrixXd> y) {
+        constexpr bool exact = sizeof(Scalar) == sizeof(double);
+        const auto count = static_cast<std::uint32_t>(x.cols());
+        const std::size_t entries = static_cast<std::size_t>(_rows) * count;
+        const std::span<Scalar> scaled(
+            static_cast<Scalar*>(_scaled_host.mapped), entries);
+        for (std::uint32_t col = 0; col < count; ++col) {
+            for (std::uint32_t row = 0; row < _rows; ++row) {
+                scaled[(static_cast<std::size_t>(col) * _rows) + row] =
+                    static_cast<Scalar>(t3(row, col) * x(row, col));
+            }
+        }
+        _context->flush(_scaled_host);
+        const VkDeviceSize bytes = entries * sizeof(Scalar);
+        const SparsePush push{
+            .values = exact ? _values64.address : _values.address,
+            .columns = _columns.address,
+            .offsets = _offsets.address,
+            .scaled = _scaled.address,
+            .result = _result.address,
+            .rows = _rows,
+            .ld = _rows,
+            .count = count,
+            .pad = 0};
+        const auto kernel =
+            exact ? Context::Kernel::sparse64 : Context::Kernel::sparse32;
+        _context->run([&](VkCommandBuffer command) {
+            _context->copy(command, _scaled_host, _scaled, bytes);
+            _context->barrier(command);
+            _context->dispatch(command, kernel, push, _rows, 1);
+            _context->barrier(command);
+            _context->copy(command, _result, _result_host, bytes);
+            _context->barrier(command);
+        });
+        _context->invalidate(_result_host);
+        const std::span<const Scalar> result(
+            static_cast<const Scalar*>(_result_host.mapped), entries);
+        for (std::uint32_t col = 0; col < count; ++col) {
+            for (std::uint32_t row = 0; row < _rows; ++row) {
+                y(row, col) = static_cast<double>(
+                    result[(static_cast<std::size_t>(col) * _rows) + row]);
+            }
+        }
+    }
+
+    std::shared_ptr<Context> _context;
+    std::uint32_t _rows;
+    Buffer _values;
+    Buffer _values64;
+    Buffer _columns;
+    Buffer _offsets;
+    Buffer _scaled;
+    Buffer _result;
+    Buffer _scaled_host;
+    Buffer _result_host;
+};
+
 }  // namespace
+
+std::unique_ptr<GpuRadiation> make_gpu_radiation(SharedFactors& factors,
+                                                 const SparseMatrix& laplacian,
+                                                 std::string& why) {
+    auto* gpu = dynamic_cast<GpuSharedFactors*>(&factors);
+    if (gpu == nullptr) {
+        why = "the shared factors are not on a GPU";
+        return nullptr;
+    }
+    try {
+        return std::make_unique<DeviceRadiation>(gpu->context(), laplacian);
+    } catch (const std::runtime_error& error) {
+        why = error.what();
+        return nullptr;
+    }
+}
 
 std::unique_ptr<SharedFactors> make_gpu_shared_factors(Index size,
                                                        bool symmetric,
@@ -708,7 +921,7 @@ std::unique_ptr<SharedFactors> make_gpu_shared_factors(Index size,
         return nullptr;
     }
     try {
-        auto context = std::make_unique<Context>(*picked);
+        auto context = std::make_shared<Context>(*picked);
         SPDLOG_LOGGER_INFO(pycanha::get_logger(),
                            "CrankNicolsonSet: shared factors on '{}'",
                            context->name());

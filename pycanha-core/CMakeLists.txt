@@ -295,7 +295,7 @@ if(PYCANHA_OPTION_RAYTRACING)
     # The solvers' dense linear algebra on the GPU (CrankNicolsonSet's shared
     # factors): Vulkan only, Apple builds keep those factors on the CPU.
     set(PYCANHA_SOLVER_KERNELS gj_pivot gj_row gj_col gj_update dense_apply
-        dense_reduce)
+        dense_reduce csr_scaled_f32 csr_scaled_f64)
     if(NOT APPLE)
         foreach(_kernel IN LISTS PYCANHA_SOLVER_KERNELS)
             pycanha_add_compute_kernel(${_kernel}
