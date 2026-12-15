@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -152,24 +151,31 @@ unsigned worker_count(const AssemblyTuning& tuning, std::size_t work_items,
 
 SparseMatrix pack_rows(std::span<const RowEntries> rows, Eigen::Index cols,
                        unsigned threads) {
-    std::vector<SparseIndex> row_starts;
-    row_starts.reserve(rows.size() + 1);
-    row_starts.push_back(0);
+    // The rows go straight into the matrix's own arrays: no intermediate
+    // copy of the whole result.
+    SparseMatrix matrix(static_cast<Eigen::Index>(rows.size()), cols);
+    const std::span<SparseIndex> row_starts(matrix.outerIndexPtr(),
+                                            rows.size() + 1);
+    row_starts[0] = 0;
     std::size_t total = 0;
-    for (const RowEntries& row : rows) {
-        total += row.columns.size();
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        total += rows[row].columns.size();
         check_sparse_capacity(total);
-        row_starts.push_back(static_cast<SparseIndex>(total));
+        row_starts[row + 1] = static_cast<SparseIndex>(total);
     }
-    std::vector<SparseIndex> columns(total);
-    std::vector<double> values(total);
+    if (total == 0) {
+        return matrix;
+    }
+    matrix.resizeNonZeros(static_cast<Eigen::Index>(total));
+    const std::span<SparseIndex> columns(matrix.innerIndexPtr(), total);
+    const std::span<double> values(matrix.valuePtr(), total);
     parallel_for_index(rows.size(), threads, [&](std::size_t row) {
-        const auto at = static_cast<std::ptrdiff_t>(row_starts[row]);
-        std::ranges::copy(rows[row].columns, columns.begin() + at);
-        std::ranges::copy(rows[row].values, values.begin() + at);
+        const auto at = static_cast<std::size_t>(row_starts[row]);
+        const std::size_t size = rows[row].columns.size();
+        std::ranges::copy(rows[row].columns, columns.subspan(at, size).begin());
+        std::ranges::copy(rows[row].values, values.subspan(at, size).begin());
     });
-    return make_csr(static_cast<Eigen::Index>(rows.size()), cols, row_starts,
-                    columns, values);
+    return matrix;
 }
 
 namespace {
@@ -198,34 +204,88 @@ void sort_sparse_rows(SparseCells& cells,
     });
 }
 
-void transpose_sparse_rows(SparseCells& cells, std::size_t faces) {
-    std::vector<std::size_t> per_column(faces + 1, 0);
-    for (const std::uint32_t column : cells.column) {
-        if (column < faces) {
-            ++per_column[static_cast<std::size_t>(column) + 1];
-        }
+// Bounds of `parts` runs of consecutive rows holding about the same number of
+// stored entries (parts + 1 ascending rows from 0 to faces; a run may be
+// empty).
+std::vector<std::size_t> row_runs(std::span<const std::size_t> row_start,
+                                  std::size_t faces, std::size_t parts) {
+    std::vector<std::size_t> bounds(parts + 1, faces);
+    bounds[0] = 0;
+    const std::size_t total = row_start[faces];
+    const auto starts = row_start.first(faces + 1);
+    for (std::size_t part = 1; part < parts; ++part) {
+        const std::size_t target = total / parts * part;
+        const auto row = static_cast<std::size_t>(
+            std::ranges::lower_bound(starts, target) - starts.begin());
+        bounds[part] = std::clamp(row, bounds[part - 1], faces);
     }
-    cells.transposed_start.assign(faces + 1, 0);
-    std::inclusive_scan(per_column.begin() + 1, per_column.end(),
-                        cells.transposed_start.begin() + 1);
-    cells.transposed_row.resize(cells.transposed_start[faces]);
-    cells.transposed_value.resize(cells.transposed_start[faces]);
-    std::vector<std::size_t> cursor(cells.transposed_start.begin(),
-                                    cells.transposed_start.end() - 1);
-    // Rows are visited in ascending order, so every transposed row comes out
-    // sorted by source row without a second sort.
-    for (std::size_t row = 0; row < faces; ++row) {
-        for (std::size_t at = cells.row_start[row];
-             at < cells.row_start[row + 1]; ++at) {
+    return bounds;
+}
+
+// Counting sort of the real-column block by column. The rows are cut into
+// one run per worker; each run counts its columns, the runs' slots in every
+// transposed row are laid out run after run, and each run then scatters its
+// own rows in ascending order. Every transposed row therefore lists its
+// source rows in ascending order, exactly as one pass over all rows would:
+// the worker count cannot change the result.
+void transpose_sparse_rows(SparseCells& cells, std::size_t faces,
+                           unsigned threads) {
+    // A run keeps one counter per column; the runs are capped so the
+    // counters stay within about 64 MiB however large the scene.
+    constexpr std::size_t counter_budget =
+        (std::size_t{64} << 20U) / sizeof(std::size_t);
+    const std::size_t parts = std::clamp<std::size_t>(
+        std::min<std::size_t>(threads,
+                              counter_budget / std::max<std::size_t>(faces, 1)),
+        1, std::max<std::size_t>(faces, 1));
+    const std::vector<std::size_t> bounds =
+        row_runs(cells.row_start, faces, parts);
+
+    // slot[part * faces + column]: first the run's count of the column, then
+    // the position its next entry of that column goes to.
+    std::vector<std::size_t> slot(parts * faces, 0);
+    const auto workers = static_cast<unsigned>(parts);
+    parallel_for_index(parts, workers, [&](std::size_t part) {
+        const std::span<std::size_t> count =
+            std::span<std::size_t>(slot).subspan(part * faces, faces);
+        for (std::size_t at = cells.row_start[bounds[part]];
+             at < cells.row_start[bounds[part + 1]]; ++at) {
             const std::uint32_t column = cells.column[at];
-            if (column >= faces) {
-                continue;
+            if (column < faces) {
+                ++count[column];
             }
-            const std::size_t target = cursor[column]++;
-            cells.transposed_row[target] = static_cast<std::uint32_t>(row);
-            cells.transposed_value[target] = cells.value[at];
+        }
+    });
+    cells.transposed_start.assign(faces + 1, 0);
+    std::size_t next = 0;
+    for (std::size_t column = 0; column < faces; ++column) {
+        cells.transposed_start[column] = next;
+        for (std::size_t part = 0; part < parts; ++part) {
+            std::size_t& here = slot[(part * faces) + column];
+            const std::size_t count = here;
+            here = next;
+            next += count;
         }
     }
+    cells.transposed_start[faces] = next;
+    cells.transposed_row.resize(next);
+    cells.transposed_value.resize(next);
+    parallel_for_index(parts, workers, [&](std::size_t part) {
+        const std::span<std::size_t> cursor =
+            std::span<std::size_t>(slot).subspan(part * faces, faces);
+        for (std::size_t row = bounds[part]; row < bounds[part + 1]; ++row) {
+            for (std::size_t at = cells.row_start[row];
+                 at < cells.row_start[row + 1]; ++at) {
+                const std::uint32_t column = cells.column[at];
+                if (column >= faces) {
+                    continue;
+                }
+                const std::size_t target = cursor[column]++;
+                cells.transposed_row[target] = static_cast<std::uint32_t>(row);
+                cells.transposed_value[target] = cells.value[at];
+            }
+        }
+    });
 }
 
 }  // namespace
@@ -239,7 +299,7 @@ SparseCells build_sparse(std::span<const HostCountRow> host_rows,
     }
     SparseCells cells;
     sort_sparse_rows(cells, host_rows, threads);
-    transpose_sparse_rows(cells, faces);
+    transpose_sparse_rows(cells, faces, threads);
     return cells;
 }
 
