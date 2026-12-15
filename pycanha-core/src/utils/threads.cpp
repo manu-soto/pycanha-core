@@ -234,6 +234,20 @@ struct CpuTimes {
 [[nodiscard]] int count_physical_cores() { return logical_cpus(); }
 #endif
 
+#if defined(_WIN32) || defined(__linux__)
+[[nodiscard]] std::optional<CpuTimes> cpu_times_at_load() noexcept {
+    try {
+        return read_cpu_times();
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+// The first measurement of other_busy_cpus() starts when the library is
+// loaded, so that no call has to wait for an interval to measure over.
+const std::optional<CpuTimes> loaded_cpu_times = cpu_times_at_load();
+#endif
+
 }  // namespace
 
 int logical_cpus() noexcept {
@@ -243,25 +257,25 @@ int logical_cpus() noexcept {
 std::optional<double> other_busy_cpus() {
 #if defined(_WIN32) || defined(__linux__)
     static std::mutex mutex;
-    static std::optional<CpuTimes> last;
+    static std::optional<CpuTimes> last = loaded_cpu_times;
     const std::scoped_lock lock(mutex);
     constexpr double shortest = 0.1;  // [s]
-    std::optional<CpuTimes> now = read_cpu_times();
+    const std::optional<CpuTimes> now = read_cpu_times();
     if (!now.has_value()) {
         return std::nullopt;
     }
     if (!last.has_value()) {
+        // The reading at load failed: the measurement starts here.
         last = now;
+        return std::nullopt;
     }
-    if (const double waited = now->wall - last->wall; waited < shortest) {
-        std::this_thread::sleep_for(
-            std::chrono::duration<double>(shortest - waited));
-        now = read_cpu_times();
-        if (!now.has_value()) {
-            return std::nullopt;
-        }
-    }
+    // Over a shorter interval the system's clock ticks tell too little. No
+    // waiting (a solve would pay it): the next call measures from the same
+    // start.
     const double wall = now->wall - last->wall;
+    if (wall < shortest) {
+        return std::nullopt;
+    }
     const double other =
         ((now->busy - last->busy) - (now->own - last->own)) / wall;
     last = now;
