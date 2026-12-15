@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -402,20 +403,24 @@ CrankNicolsonSet::CrankNicolsonSet(
             throw std::invalid_argument(
                 std::format("CrankNicolsonSet: case {} is null", index));
         }
-        for (std::size_t other = 0; other < index; ++other) {
-            if (cases[other] == cases[index]) {
-                throw std::invalid_argument(std::format(
-                    "CrankNicolsonSet: cases {} and {} are the same model; "
-                    "each case needs a model of its own",
-                    other, index));
-            }
+        const auto earlier = std::ranges::find(
+            cases.begin(),
+            std::next(cases.begin(), static_cast<std::ptrdiff_t>(index)),
+            cases[index]);
+        if (earlier !=
+            std::next(cases.begin(), static_cast<std::ptrdiff_t>(index))) {
+            throw std::invalid_argument(std::format(
+                "CrankNicolsonSet: cases {} and {} are the same model; each "
+                "case needs a model of its own",
+                std::distance(cases.begin(), earlier), index));
         }
     }
     _members.reserve(cases.size());
-    for (auto& model : cases) {
-        _members.push_back(
-            std::make_unique<detail::SetMember>(std::move(model)));
-    }
+    std::ranges::transform(
+        cases, std::back_inserter(_members),
+        [](std::shared_ptr<ThermalMathematicalModel>& model) {
+            return std::make_unique<detail::SetMember>(std::move(model));
+        });
     _settings = member(0).settings();
 }
 
@@ -452,9 +457,9 @@ void CrankNicolsonSet::set_simulation_time(double start_time, double end_time,
 
 void CrankNicolsonSet::initialize() {
     deinitialize();
-    Settings settings = _settings;
+    Settings chosen = _settings;
     for (auto& case_solver : _members) {
-        case_solver->set_settings(settings);
+        case_solver->set_settings(chosen);
     }
     if (member(0).resolved_settings().iteration_method ==
         IterationMethod::ESATAN) {
@@ -467,11 +472,11 @@ void CrankNicolsonSet::initialize() {
             return case_solver->resolved_settings().factorization ==
                    Factorization::CHOLESKY;
         });
-    if (!all_cholesky && (!settings.factorization.has_value() ||
-                          *settings.factorization == Factorization::AUTO)) {
-        settings.factorization = Factorization::LU;
+    if (!all_cholesky && (!chosen.factorization.has_value() ||
+                          *chosen.factorization == Factorization::AUTO)) {
+        chosen.factorization = Factorization::LU;
         for (auto& case_solver : _members) {
-            case_solver->set_settings(settings);
+            case_solver->set_settings(chosen);
         }
     }
     share_radiation_if_equal();
@@ -505,7 +510,7 @@ void CrankNicolsonSet::initialize() {
         _factors = detail::make_shared_factors(
             first.resolved(), first.symmetric(), first.diffusive_nodes());
     }
-    for (auto& case_solver : _members) {
+    for (const auto& case_solver : _members) {
         case_solver->krylov.allocate(case_solver->diffusive_nodes(),
                                      max_inner_steps);
     }
@@ -607,10 +612,10 @@ void CrankNicolsonSet::offer_radiation_products(
     if (!_radiation) {
         return;
     }
-    const Index size = member(0).diffusive_nodes();
+    const Index rows = member(0).diffusive_nodes();
     const auto count = static_cast<Index>(cases.size());
-    Eigen::MatrixXd cubes(size, count);
-    Eigen::MatrixXd temperatures(size, count);
+    Eigen::MatrixXd cubes(rows, count);
+    Eigen::MatrixXd temperatures(rows, count);
     Eigen::VectorXd t3;
     Eigen::VectorXd t;
     for (Index col = 0; col < count; ++col) {
@@ -637,11 +642,11 @@ void CrankNicolsonSet::offer_radiation_products(
 
 void CrankNicolsonSet::check_same_nodes() const {
     const auto& first = member(0);
-    auto& reference = first.model().nodes();
+    const auto& reference = first.model().nodes();
     const Index count = reference.num_nodes();
     for (std::size_t index = 1; index < _members.size(); ++index) {
         const auto& other = member(index);
-        auto& nodes = other.model().nodes();
+        const auto& nodes = other.model().nodes();
         if (nodes.num_nodes() != count ||
             other.diffusive_nodes() != first.diffusive_nodes()) {
             throw std::invalid_argument(std::format(
@@ -791,7 +796,7 @@ int CrankNicolsonSet::threads() const { return member(0).resolved().threads; }
 
 void CrankNicolsonSet::refactorize(std::size_t index) {
     const auto start = Clock::now();
-    auto& source = member(index);
+    const auto& source = member(index);
     const auto matrix = source.matrix();
     bool factorized = _factors->factorize(matrix);
     if (!factorized && _gpu_factors) {

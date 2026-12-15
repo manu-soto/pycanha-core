@@ -4,6 +4,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstddef>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -299,9 +300,8 @@ TEST_CASE("CrankNicolsonSet shares equal radiative couplings only",
     }
     std::vector<Model> cases;
     cases.reserve(builders.size());
-    for (const auto& build : builders) {
-        cases.push_back(build());
-    }
+    std::ranges::transform(builders, std::back_inserter(cases),
+                           [](const CaseBuilder& build) { return build(); });
     CrankNicolsonSet set(cases);
     set.set_settings(settings_for(Storage::DENSE));
     set.initialize();

@@ -641,9 +641,10 @@ class GpuSharedFactors final : public SharedFactors {
     // pivot comparable with 1. False for a diagonal entry that is not
     // positive.
     bool write_dense(const SparseMatrix& matrix) {
-        const auto bytes = static_cast<VkDeviceSize>(_ld) * _ld * sizeof(float);
+        const auto square =
+            static_cast<VkDeviceSize>(_ld) * _ld * sizeof(float);
         if (_staging.buffer == VK_NULL_HANDLE) {
-            _staging = _context->allocate(bytes, /*host=*/true);
+            _staging = _context->allocate(square, /*host=*/true);
         }
         const std::span<float> dense(static_cast<float*>(_staging.mapped),
                                      static_cast<std::size_t>(_ld) * _ld);
@@ -714,10 +715,10 @@ class GpuSharedFactors final : public SharedFactors {
             }
         }
         _context->flush(_rhs_host);
-        const VkDeviceSize bytes =
+        const VkDeviceSize moved =
             static_cast<VkDeviceSize>(_ld) * columns * sizeof(float);
         _context->run([&](VkCommandBuffer command) {
-            _context->copy(command, _rhs_host, _rhs, bytes);
+            _context->copy(command, _rhs_host, _rhs, moved);
             _context->barrier(command);
             _context->dispatch(command, Context::Kernel::APPLY,
                                ApplyPush{.matrix = _matrix.address,
@@ -739,7 +740,7 @@ class GpuSharedFactors final : public SharedFactors {
                                           .pad = 0},
                                (entries + workgroup - 1) / workgroup, 1);
             _context->barrier(command);
-            _context->copy(command, _result, _result_host, bytes);
+            _context->copy(command, _result, _result_host, moved);
             _context->barrier(command);
         });
         _context->invalidate(_result_host);
@@ -930,7 +931,7 @@ class DeviceRadiation final : public GpuRadiation {
 std::unique_ptr<GpuRadiation> make_gpu_radiation(SharedFactors& factors,
                                                  const SparseMatrix& laplacian,
                                                  std::string& why) {
-    auto* gpu = dynamic_cast<GpuSharedFactors*>(&factors);
+    const auto* gpu = dynamic_cast<const GpuSharedFactors*>(&factors);
     if (gpu == nullptr) {
         why = "the shared factors are not on a GPU";
         return nullptr;
