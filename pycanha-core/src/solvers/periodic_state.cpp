@@ -396,6 +396,14 @@ void PeriodicState::release_operator() noexcept {
 
 void PeriodicState::prepare(bool log_warnings) {
     release_operator();
+    // The periods, their operator and the settling all take whole numbers of
+    // steps of one length.
+    if (resolved_settings().time_step_mode == TimeStepMode::ADAPTIVE) {
+        throw std::invalid_argument(
+            std::string(name()) +
+            ": time_step_mode = ADAPTIVE is not available; the periodic "
+            "state integrates whole periods in steps of time_step");
+    }
     CrankNicolson::prepare(log_warnings);
     // The operator is factorised once per period, always anew.
     ResolvedSettings settings = _resolved;
