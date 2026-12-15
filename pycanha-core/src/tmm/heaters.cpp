@@ -110,6 +110,11 @@ void check_nodes(const std::string& name, const HeaterNodes& nodes) {
     }
 }
 
+// In (0, 1]; false for a NaN.
+bool in_unit_interval(double value) { return value > 0.0 && value <= 1.0; }
+
+bool negative_or_nan(double value) { return std::isnan(value) || value < 0.0; }
+
 void check_thermostat(const std::string& name, const ThermostatHeater& h) {
     check_nodes(name, h.nodes);
     if (!(h.off_temperature >= h.on_temperature)) {
@@ -123,7 +128,7 @@ void check_thermostat(const std::string& name, const ThermostatHeater& h) {
             "heater '{}': the power follows a table but none is named", name));
     }
     if (h.steady_mode == SteadyMode::PROPORTIONAL &&
-        !(h.steady_damping > 0.0 && h.steady_damping <= 1.0)) {
+        !in_unit_interval(h.steady_damping)) {
         throw std::invalid_argument(
             std::format("heater '{}': steady damping {} outside (0, 1]", name,
                         h.steady_damping));
@@ -132,8 +137,8 @@ void check_thermostat(const std::string& name, const ThermostatHeater& h) {
 
 void check_pid(const std::string& name, const PidHeater& h) {
     check_nodes(name, h.nodes);
-    // Written so that a NaN is refused too.
-    if (!(h.min_power >= 0.0 && h.max_power >= 0.0 && h.dead_band >= 0.0)) {
+    if (negative_or_nan(h.min_power) || negative_or_nan(h.max_power) ||
+        negative_or_nan(h.dead_band)) {
         throw std::invalid_argument(
             std::format("heater '{}': min_power, max_power and dead_band "
                         "must not be negative",
