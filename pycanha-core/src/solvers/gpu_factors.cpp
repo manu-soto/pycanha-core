@@ -648,9 +648,10 @@ class GpuSharedFactors final : public SharedFactors {
         const std::span<float> dense(static_cast<float*>(_staging.mapped),
                                      static_cast<std::size_t>(_ld) * _ld);
         std::ranges::fill(dense, 0.0F);
-        const auto at = [this](Index row, Index col) {
-            return (static_cast<std::size_t>(col) * _ld) +
-                   static_cast<std::size_t>(row);
+        // The offset of entry (i, j), column major.
+        const auto at = [this](Index i, Index j) {
+            return (static_cast<std::size_t>(j) * _ld) +
+                   static_cast<std::size_t>(i);
         };
         _inverse_diagonal = Eigen::VectorXd(matrix.diagonal()).cwiseInverse();
         if (!(_inverse_diagonal.array() > 0.0).all() ||
