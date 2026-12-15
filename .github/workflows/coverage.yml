@@ -26,6 +26,14 @@ jobs:
         # with -fuse-ld=lld.
         sudo apt-get install -y libc++-22-dev libc++abi-22-dev lld-22 llvm-22
 
+    - name: Install Mesa lavapipe (software Vulkan for the radiative tests)
+      run: |
+        # Same step as ci.yml: lavapipe runs the [gpu] cases on this CPU-only
+        # runner. Without a capable device they pass as skipped, and the
+        # raytracing backend they drive is left out of the report.
+        sudo apt-get install -y mesa-vulkan-drivers
+        echo "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)" >> $GITHUB_ENV
+
     - name: Install Conan and CMake
       run: pip install conan cmake
 
