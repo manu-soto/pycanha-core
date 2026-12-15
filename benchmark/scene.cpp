@@ -253,10 +253,12 @@ void check_closure(const rad::VfResult& result) {
     rad::SolarState sun;
     sun.direction = sun_direction();
     sun.irradiance = solar_constant;
-    // One batch per call, as an iteration to a noise target adds them.
+    // One batch per call into an emptied accumulator: its fixed-point cells
+    // hold a bounded number of rays, so the batches cannot pile up in it.
     rad::TraceSettings settings = trace_settings(sizes.rays_per_face);
     const auto [seconds, iterations] = time_repeated(
         [&] {
+            accumulator.reset();
             scene.accumulate_solar(sun, accumulator, settings);
             ++settings.seed;
         },

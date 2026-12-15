@@ -10,7 +10,8 @@ other build's damp the drift of a shared machine); their times are pooled and
 each case is judged on the shortest time of each side, the least disturbed run.
 A case is slower when head / base exceeds the threshold, faster when it is below
 its inverse. Cases shorter than --min-time on both sides are listed but not
-judged (timer and scheduler noise). A case that ran in base and failed in head
+judged (timer and scheduler noise), unless both sides timed them over several
+executions (their "iterations"). A case that ran in base and failed in head
 also fails the comparison; a changed result (the checksum of the work) is
 reported, since a time is only comparable for the same work.
 
@@ -40,6 +41,7 @@ class Side:
     size: float | None = None
     result: float | None = None
     note: str = ""
+    repeated: bool = False  # timed over several executions (the report's "iterations")
 
     @property
     def best(self) -> float | None:
@@ -60,6 +62,7 @@ def load(paths: list[str]) -> tuple[dict[str, Side], list[dict]]:
             status = case.get("status", "ok")
             if status == "ok":
                 side.times.extend(float(t) for t in case.get("times", []))
+                side.repeated = side.repeated or any(n > 1 for n in case.get("iterations", []))
                 side.status = "ok"
                 side.size = case.get("size")
                 side.result = case.get("result")
@@ -104,7 +107,7 @@ def judge(name: str, base: Side, head: Side, args: argparse.Namespace) -> Row:
     row = Row(name, base.best, head.best, "same")
     if row.base is None or row.head is None:
         row.verdict = "no times"
-    elif max(row.base, row.head) < args.min_time:
+    elif max(row.base, row.head) < args.min_time and not (base.repeated and head.repeated):
         row.verdict = "too short"
     elif row.ratio > args.threshold:
         row.verdict = "SLOWER"

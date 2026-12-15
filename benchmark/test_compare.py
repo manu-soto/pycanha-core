@@ -26,13 +26,19 @@ def report(cases: list[dict], device: str = "test") -> dict:
 
 
 def case(
-    name: str, times: list[float], status: str = "ok", size: float = 100, result: float = 1.0
+    name: str,
+    times: list[float],
+    status: str = "ok",
+    size: float = 100,
+    result: float = 1.0,
+    iterations: int = 1,
 ) -> dict:
     return {
         "name": name,
         "status": status,
         "size": size,
         "times": times,
+        "iterations": [iterations] * len(times),
         "result": result,
         "note": "",
     }
@@ -88,6 +94,15 @@ def main() -> None:
 
         code, out = run(folder, [case("network.build", [0.001])], [case("network.build", [0.01])])
         expect(code == 0 and "too short" in out, "cases under --min-time are not judged", out)
+
+        code, out = run(
+            folder,
+            [case("network.build", [0.001], iterations=200)],
+            [case("network.build", [0.002], iterations=100)],
+        )
+        expect(
+            code == 1 and "SLOWER" in out, "a short case timed over many executions is judged", out
+        )
 
         code, out = run(
             folder, [case("scene.solar", [1.0])], [case("scene.solar", [], status="skipped")]
