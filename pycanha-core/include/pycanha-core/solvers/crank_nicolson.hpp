@@ -15,6 +15,8 @@ class DataModel;
 namespace pycanha::solvers::detail {
 class EsatanIteration;
 class LinearizedNetwork;
+struct NetworkCouplings;
+struct NetworkOptions;
 }  // namespace pycanha::solvers::detail
 
 namespace pycanha::solvers::transient {
@@ -107,6 +109,12 @@ class CrankNicolson : public Solver {
     [[nodiscard]] virtual bool keeps_matrix_after_solve() const noexcept {
         return false;
     }
+    // The network prepare() builds: the one the resolved settings select.
+    // A derived solver may build another kind (a CrankNicolsonSet's cases
+    // build theirs without factors).
+    [[nodiscard]] virtual std::unique_ptr<detail::LinearizedNetwork>
+    build_network(const detail::NetworkCouplings& couplings,
+                  const detail::NetworkOptions& options) const;
 
     // Time steps and outputs from the resolved settings.
     void compute_output_schedule();
@@ -151,9 +159,23 @@ class CrankNicolson : public Solver {
         bool converged = false;
     };
     [[nodiscard]] bool iterates_as_esatan() const noexcept;
+    // Step time_iter up to its iterations: its length, the callbacks at its
+    // start, begin_step(), the time moved to its end and its callback.
+    void start_step();
+    // A step whose iterations ended: the report, the after_timestep callback
+    // and the outputs.
+    void finish_step(const StepIterations& step);
     // What a step needs from its start, before the time moves on.
     void begin_step();
     [[nodiscard]] StepIterations iterate_step();
+    // Iteration `iteration` of a step up to its linear solve: its callback,
+    // the matrix and the heat flows at the current temperatures.
+    void prepare_iteration(int iteration);
+    // After the linear solve of an iteration, with its result in Td_solver:
+    // whether the step converged; moves Td (relaxed when it did not).
+    // `previous_change` is the change of the iteration before (0 for the
+    // first one), and takes this one's.
+    [[nodiscard]] bool accept_iteration(double& previous_change);
     [[nodiscard]] StepIterations iterate_step_esatan();
     void refresh_esatan_couplings();
     // The solver_loop callback before iteration `iteration` of a step, the
@@ -189,6 +211,10 @@ class CrankNicolson : public Solver {
     // -K + 2C/dt and its factors; null with iteration_method = ESATAN,
     // which iterates with _esatan instead.
     std::unique_ptr<detail::LinearizedNetwork> _network;
+    // The linear solves stop at a relative residual (reuse_tolerance), as
+    // with reuse_factors: a step is never accepted on the contraction of its
+    // changes.
+    bool _solves_inexactly = false;
     std::unique_ptr<detail::EsatanIteration> _esatan;
     bool _symmetric = false;
     VectorXd _rhs;

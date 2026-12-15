@@ -384,11 +384,11 @@ bool default_reuse_factors(const Settings& settings,
 // stays in each change, and the loop stops on a change below the tolerance,
 // so the error it leaves scales with the tolerance: 1e-2 keeps it near 1 %
 // of the tolerance on nodes with capacity and is the fastest such value.
-// Nodes without capacity that are weakly coupled carry far more of it: on a
-// radiative network with many of them, a transient at 1e-2 ended 6 times
-// the tolerance off a direct solve there, at 1e-4 within 3 % of it. When
+// Nodes without capacity that are weakly coupled can carry more of it. When
 // reuse_factors is itself the default, the solver promises the direct
-// solve's answer, so it takes 1e-4.
+// solve's answer, so it takes 1e-4, which costs little more than 1e-2: in
+// 60-step transients of a random radiative network of 2 000 nodes and of a
+// 10 000-node grid, 13 % and under 1 % more time.
 double default_reuse_tolerance(const Settings& settings,
                                const ResolvedSettings& /*resolved*/,
                                const ResolveContext& /*context*/) {

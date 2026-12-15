@@ -45,6 +45,7 @@ if(PYCANHA_OPTION_RAYTRACING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_accum.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_device.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_scene.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors_stub.cpp
         )
     else()
         find_package(volk REQUIRED CONFIG)
@@ -57,11 +58,13 @@ if(PYCANHA_OPTION_RAYTRACING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vk_device.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vk_scene.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vma_impl.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors.cpp
         )
     endif()
 else()
     set(PYCANHA_RADIATIVE_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/radiative_stub.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors_stub.cpp
     )
 endif()
 
@@ -167,6 +170,8 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/steady_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson_set.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/shared_radiation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/esatan_iteration.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/jacobian_propagation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/periodic_state.cpp
@@ -332,6 +337,19 @@ if(PYCANHA_OPTION_RAYTRACING)
         )
         add_dependencies(${LIB_NAME} pycanha_kernel_compact)
     endif()
+    # The solvers' dense linear algebra on the GPU (CrankNicolsonSet's shared
+    # factors): Vulkan only, Apple builds keep those factors on the CPU.
+    set(PYCANHA_SOLVER_KERNELS gj_pivot gj_row gj_col gj_update dense_apply
+        dense_reduce csr_scaled_f32 csr_scaled_f64)
+    if(NOT APPLE)
+        foreach(_kernel IN LISTS PYCANHA_SOLVER_KERNELS)
+            pycanha_add_compute_kernel(${_kernel}
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/kernels/${_kernel}.slang
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/kernels/dense_common.slang
+            )
+            add_dependencies(${LIB_NAME} pycanha_kernel_${_kernel})
+        endforeach()
+    endif()
     target_include_directories(${LIB_NAME} PRIVATE ${PYCANHA_KERNEL_EMBED_DIR})
 endif()
 
@@ -481,6 +499,11 @@ if (PYCANHA_OPTION_CLANG_TIDY)
         add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel})
       endif()
     endforeach()
+    if (NOT APPLE)
+      foreach(_kernel IN LISTS PYCANHA_SOLVER_KERNELS)
+        add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel})
+      endforeach()
+    endif()
   endif()
 endif()
 

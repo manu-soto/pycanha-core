@@ -255,7 +255,12 @@ TEST_CASE("The constant is read at every solve and leaves no trace",
     SECTION("transient") {
         const Model model = make_small_model(1.0);
         CrankNicolson solver(model);
-        solver.set_settings(tight_settings());
+        // Direct solves: on reused factors each solve() is within the
+        // tolerance by a path that MKL's iteration on old factors decides,
+        // so only direct solves can be compared bit for bit.
+        Settings settings = tight_settings();
+        settings.reuse_factors = false;
+        solver.set_settings(settings);
         solver.set_simulation_time(0.0, 20000.0, 1000.0, 10000.0);
         solver.initialize();
         solver.solve();
