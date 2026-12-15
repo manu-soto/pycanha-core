@@ -5,6 +5,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -25,6 +26,7 @@ using pycanha::solvers::Backend;
 using pycanha::solvers::CapacityScheme;
 using pycanha::solvers::EigenOrdering;
 using pycanha::solvers::Factorization;
+using pycanha::solvers::IterationMethod;
 using pycanha::solvers::Mutability;
 using pycanha::solvers::NotApplied;
 using pycanha::solvers::Origin;
@@ -128,6 +130,8 @@ Settings fully_set() {
     settings.solver_type = SolverType::CRANK_NICOLSON;
     settings.tolerance = 1e-4;
     settings.max_iterations = 20;
+    settings.iteration_method = IterationMethod::ESATAN;
+    settings.formula_iterations = 2;
     settings.relaxation = 0.5;
     settings.relaxation_mode = RelaxationMode::FIXED;
     settings.storage = Storage::DENSE;
@@ -546,6 +550,89 @@ TEST_CASE("Set fields that do not apply are ignored with the reason",
     REQUIRE(listed);
     REQUIRE_FALSE(resolved.applies(test_case.field));
     REQUIRE(resolved.origin(test_case.field) == Origin::DEFAULT);
+}
+
+TEST_CASE("ESATAN's iteration leaves out the settings of the factorization",
+          "[solver][settings]") {
+    Settings settings = with_time_step();
+    settings.iteration_method = IterationMethod::ESATAN;
+    settings.relaxation = 0.5;
+    settings.relaxation_mode = RelaxationMode::FIXED;
+    settings.storage = Storage::DENSE;
+    settings.backend = Backend::LAPACK;
+    settings.reuse_factors = true;
+    settings.fixed_couplings = true;
+    settings.threads = 2;
+    settings.capacity_delta = 1e-6;
+    settings.capacity_scheme = CapacityScheme::AVERAGE_CAPACITY;
+    settings.pardiso.level = PardisoLevel::ONE_LEVEL;
+    settings.eigen.ordering = EigenOrdering::AMD;
+    // Contradictions that no longer matter: LAPACK without MKL, Cholesky
+    // with radiation.
+    ResolveContext radiative = crank_nicolson_with_radiation();
+    radiative.mkl_available = false;
+    settings.factorization = Factorization::CHOLESKY;
+    const ResolvedSettings resolved = solvers::resolve(settings, radiative);
+    REQUIRE(resolved.iteration_method == IterationMethod::ESATAN);
+    REQUIRE(resolved.applies("iteration_method"));
+    const std::vector<std::string> left_out{
+        "backend",        "capacity_delta", "capacity_scheme",
+        "eigen.ordering", "factorization",  "fixed_couplings",
+        "pardiso.level",  "relaxation",     "relaxation_mode",
+        "reuse_factors",  "storage",        "threads"};
+    std::vector<std::string> listed;
+    std::ranges::transform(resolved.not_applied, std::back_inserter(listed),
+                           &NotApplied::name);
+    std::ranges::sort(listed);
+    REQUIRE(listed == left_out);
+    REQUIRE(std::ranges::none_of(left_out, [&resolved](const auto& name) {
+        return resolved.applies(name);
+    }));
+    const std::vector<std::string> kept{"tolerance", "max_iterations",
+                                        "time_step"};
+    REQUIRE(std::ranges::all_of(kept, [&resolved](const auto& name) {
+        return resolved.applies(name);
+    }));
+}
+
+TEST_CASE("Only the Crank-Nicolson transient has iteration_method",
+          "[solver][settings]") {
+    REQUIRE(
+        solvers::resolve(with_time_step(), crank_nicolson()).iteration_method ==
+        IterationMethod::DIRECT);
+    REQUIRE(solvers::setting_field("iteration_method").mutability ==
+            Mutability::INIT);
+    REQUIRE(solvers::to_string(IterationMethod::ESATAN) == "ESATAN");
+
+    const auto type =
+        GENERATE(SolverType::STEADY_STATE, SolverType::JACOBIAN_PROPAGATION);
+    INFO(solvers::to_string(type));
+    Settings settings = with_time_step();
+    settings.iteration_method = IterationMethod::ESATAN;
+    const ResolvedSettings other = solvers::resolve(settings, context(type));
+    REQUIRE(other.iteration_method == IterationMethod::DIRECT);
+    REQUIRE_FALSE(other.applies("iteration_method"));
+    REQUIRE(other.applies("storage"));
+}
+
+TEST_CASE("formula_iterations is a count of the Crank-Nicolson transient",
+          "[solver][settings]") {
+    REQUIRE(solvers::resolve(with_time_step(), crank_nicolson())
+                .formula_iterations == 0);
+    Settings settings = with_time_step();
+    settings.formula_iterations = 2;
+    // With either iteration method.
+    settings.iteration_method = IterationMethod::ESATAN;
+    const ResolvedSettings esatan =
+        solvers::resolve(settings, crank_nicolson());
+    REQUIRE(esatan.formula_iterations == 2);
+    REQUIRE(esatan.applies("formula_iterations"));
+    REQUIRE_FALSE(
+        solvers::resolve(settings, context(SolverType::JACOBIAN_PROPAGATION))
+            .applies("formula_iterations"));
+    REQUIRE_THROWS_AS(
+        settings.set("formula_iterations", SettingValue{std::int64_t{-1}}),
+        std::invalid_argument);
 }
 
 TEST_CASE("Settings are read and written by name", "[solver][settings]") {

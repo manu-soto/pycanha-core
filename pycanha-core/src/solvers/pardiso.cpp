@@ -98,12 +98,30 @@ void PardisoSolver::run_phase(MKL_INT phase, const SparseMatrix& matrix,
         phase == phase_analysis || matrix.nonZeros() == _analyzed_non_zeros,
         "The matrix pattern changed after analyze_pattern()");
 
-    const ThreadScope thread_scope(_threads);
+    // The analysis tells the size of the factors, which sets the threads of
+    // the later phases.
+    const ThreadScope thread_scope(phase == phase_analysis ? _threads
+                                                           : threads());
     auto mtype = static_cast<MKL_INT>(_type);
     _last_phase = phase;
+    // With iparm[3] set, once PARDISO has solved on its factors it keeps
+    // them through phase 22, and phase 33 iterates on them down to 1e-L
+    // only (a second matrix factorized and solved so is left with a
+    // residual of about 1e-4). Phases 22 and 33 run without it, so that
+    // factorize() computes the factors and solve() solves on them; phase 23
+    // alone iterates. Left as it is with the two-level factorization, where
+    // changing iparm[3] between phases crashed MKL 2025.3 (see the
+    // constructor).
+    const MKL_INT iterative = _iparm[iparm_iterative];
+    const bool direct_phase =
+        phase == phase_factorization || phase == phase_solve;
+    if (direct_phase && _iparm[iparm_two_level] == 0) {
+        _iparm[iparm_iterative] = 0;
+    }
     pardiso(static_cast<void*>(_pt.data()), &one, &one, &mtype, &phase, &_size,
             matrix.valuePtr(), matrix.outerIndexPtr(), matrix.innerIndexPtr(),
             _perm.data(), &nrhs, _iparm.data(), &_message_level, b, x, &_error);
+    _iparm[iparm_iterative] = iterative;
 }
 
 void PardisoSolver::analyze_pattern(const SparseMatrix& matrix) {
@@ -111,8 +129,16 @@ void PardisoSolver::analyze_pattern(const SparseMatrix& matrix) {
     _size = static_cast<MKL_INT>(matrix.rows());
     _perm.assign(to_sizet(matrix.rows()), 0);
     _analyzed_non_zeros = matrix.nonZeros();
+    _factor_entries = -1.0;
+    // PARDISO reports the factor's non-zeros in iparm[17] only when it is
+    // negative on entry, and the report overwrites it: ask again at every
+    // analysis.
+    _iparm.at(iparm_factor_nnz) = report_on;
     run_phase(phase_analysis, matrix, one, nullptr, nullptr);
     _analyzed = _error == 0;
+    if (_analyzed) {
+        _factor_entries = static_cast<double>(_iparm[iparm_factor_nnz]);
+    }
 }
 
 void PardisoSolver::factorize(const SparseMatrix& matrix) {
@@ -157,6 +183,7 @@ void PardisoSolver::release() noexcept {
             &release_error);
     _analyzed = false;
     _analyzed_non_zeros = 0;
+    _factor_entries = -1.0;
     _last_phase = 0;
     _has_factors = false;
     _recomputed = true;
