@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "pycanha-core/config.hpp"
+#include "pycanha-core/radiative/device.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/crank_nicolson_set.hpp"
 #include "pycanha-core/solvers/settings.hpp"
@@ -60,12 +61,11 @@ Settings settings_for(Storage storage) {
 
 // The radiative plate with case `index`'s loads and start: the cases differ
 // in dissipation, start temperature and edge temperature.
-Model plate_case(int index) {
-    Model model =
-        pycanha::test_models::make_plate(plate_side, /*radiation=*/true);
+Model plate_case(int index, int side = plate_side) {
+    Model model = pycanha::test_models::make_plate(side, /*radiation=*/true);
     auto& nodes = model->nodes();
     const double scale = 1.0 + (0.5 * index);
-    for (int node = 1; node <= plate_side * plate_side; ++node) {
+    for (int node = 1; node <= side * side; ++node) {
         nodes.set_qi(node, 2.0 * scale);
     }
     pycanha::test_models::reset_temperatures(model, 250.0 + (15.0 * index));
@@ -124,11 +124,13 @@ struct SetComparison {
     int set_factorizations = 0;
     bool converged = false;
     bool same_outputs = true;
+    bool gpu = false;
 };
 
 // The cases run by a set and each alone.
 SetComparison compare_with_single_runs(const std::vector<CaseBuilder>& builders,
-                                       const Settings& settings) {
+                                       const Settings& settings,
+                                       bool gpu = false) {
     SetComparison result;
     std::vector<SingleRun> single;
     std::vector<Model> cases;
@@ -139,10 +141,12 @@ SetComparison compare_with_single_runs(const std::vector<CaseBuilder>& builders,
     }
     CrankNicolsonSet set(cases);
     set.set_settings(settings);
+    set.use_gpu(gpu);
     set.initialize();
     set.solve();
     result.converged = set.converged();
     result.set_factorizations = set.set_report().factorizations;
+    result.gpu = set.set_report().gpu;
     for (std::size_t index = 0; index < cases.size(); ++index) {
         const Eigen::MatrixXd& together = set.output_model(index).T().values();
         const Eigen::MatrixXd& alone = single[index].temperatures;
@@ -285,6 +289,31 @@ TEST_CASE("CrankNicolsonSet stops when a shared radiative coupling changes",
     REQUIRE(set.set_report().shared_radiation);
     REQUIRE_THROWS_AS(set.solve(), std::runtime_error);
     REQUIRE_FALSE(set.converged());
+}
+
+// The shared factors in FP32 on a GPU: the Krylov iteration, in FP64, still
+// takes each case to its own run's temperatures.
+TEST_CASE("CrankNicolsonSet shares its factors on a GPU",
+          "[solver][crank_nicolson_set][gpu]") {
+    if (!pycanha::radiative::is_available()) {
+        SUCCEED("no GPU device: the factors stay on the CPU");
+        return;
+    }
+    // 144 nodes: three blocks of the inversion, with every step of it.
+    constexpr int side = 12;
+    std::vector<CaseBuilder> builders;
+    for (int index = 0; index < 4; ++index) {
+        builders.emplace_back([index] { return plate_case(index, side); });
+    }
+    const SetComparison result = compare_with_single_runs(
+        builders, settings_for(Storage::DENSE), /*gpu=*/true);
+    if (!result.gpu) {
+        SUCCEED("no device the shared factors can use");
+        return;
+    }
+    REQUIRE(result.converged);
+    REQUIRE(result.same_outputs);
+    REQUIRE(result.largest_difference < agreement);
 }
 
 TEST_CASE("CrankNicolsonSet refuses what it cannot share",

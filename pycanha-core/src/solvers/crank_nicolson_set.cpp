@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "factorizer.hpp"
+#include "gpu_factors.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
@@ -456,14 +457,31 @@ void CrankNicolsonSet::initialize() {
             "CrankNicolsonSet: the cases resolve to different factorizations "
             "(LU and Cholesky); set factorization = LU");
     }
-    _factors = detail::make_shared_factors(first.resolved(), first.symmetric(),
-                                           first.diffusive_nodes());
+    _factors.reset();
+    if (_use_gpu) {
+        std::string why;
+        _factors = detail::make_gpu_shared_factors(
+            first.diffusive_nodes(), first.symmetric(), _gpu_device, why);
+        if (!_factors) {
+            SPDLOG_LOGGER_WARN(get_logger(),
+                               "CrankNicolsonSet: no GPU for the shared "
+                               "factors ({}); they stay on the CPU",
+                               why);
+        }
+    }
+    const bool gpu = _factors != nullptr;
+    if (!gpu) {
+        _factors = detail::make_shared_factors(
+            first.resolved(), first.symmetric(), first.diffusive_nodes());
+    }
     for (auto& case_solver : _members) {
         case_solver->krylov.allocate(case_solver->diffusive_nodes(),
                                      max_inner_steps);
     }
     _report = CrankNicolsonSetReport{};
     _report.factor_bytes = _factors->bytes();
+    _report.gpu = gpu;
+    _gpu_factors = gpu;
     _report.shared_radiation = _radiation != nullptr;
     _report.radiation_bytes = _radiation ? _radiation->bytes() : 0;
     SPDLOG_LOGGER_INFO(
@@ -607,6 +625,11 @@ void CrankNicolsonSet::deinitialize() {
     _converged = false;
 }
 
+void CrankNicolsonSet::use_gpu(bool enabled, std::int32_t device) {
+    _use_gpu = enabled;
+    _gpu_device = device;
+}
+
 bool CrankNicolsonSet::initialized() const noexcept { return _initialized; }
 
 bool CrankNicolsonSet::converged() const noexcept { return _converged; }
@@ -636,6 +659,7 @@ void CrankNicolsonSet::solve() {
     const auto start = Clock::now();
     const std::int64_t factor_bytes = _report.factor_bytes;
     _report = CrankNicolsonSetReport{};
+    _report.gpu = _gpu_factors;
     _converged = false;
     SPDLOG_LOGGER_INFO(get_logger(), "CrankNicolsonSet solving {} cases...",
                        _members.size());
@@ -705,7 +729,24 @@ void CrankNicolsonSet::run_steps() {
 void CrankNicolsonSet::refactorize(std::size_t index) {
     const auto start = Clock::now();
     auto& source = member(index);
-    if (!_factors->factorize(source.matrix())) {
+    const auto matrix = source.matrix();
+    bool factorized = _factors->factorize(matrix);
+    if (!factorized && _gpu_factors) {
+        // The FP32 inversion without row exchanges refused this matrix: the
+        // CPU's factorization pivots.
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "CrankNicolsonSet: {}; the shared factors move to "
+                           "the CPU for the rest of the run",
+                           _factors->error_message());
+        const auto& first = member(0);
+        _factors = detail::make_shared_factors(
+            first.resolved(), first.symmetric(), first.diffusive_nodes());
+        _factors->apply_live_settings(first.resolved());
+        _gpu_factors = false;
+        _report.gpu = false;
+        factorized = _factors->factorize(matrix);
+    }
+    if (!factorized) {
         throw std::runtime_error(std::format(
             "CrankNicolsonSet: the factorization at the matrix of case {} "
             "failed ({})",

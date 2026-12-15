@@ -45,6 +45,7 @@ if(PYCANHA_OPTION_RAYTRACING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_accum.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_device.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_scene.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors_stub.cpp
         )
     else()
         find_package(volk REQUIRED CONFIG)
@@ -57,11 +58,13 @@ if(PYCANHA_OPTION_RAYTRACING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vk_device.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vk_scene.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vma_impl.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors.cpp
         )
     endif()
 else()
     set(PYCANHA_RADIATIVE_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/radiative_stub.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors_stub.cpp
     )
 endif()
 
@@ -289,6 +292,19 @@ if(PYCANHA_OPTION_RAYTRACING)
     )
     add_dependencies(${LIB_NAME} pycanha_kernel_vf pycanha_kernel_exchange
         pycanha_kernel_solar)
+    # The solvers' dense linear algebra on the GPU (CrankNicolsonSet's shared
+    # factors): Vulkan only, Apple builds keep those factors on the CPU.
+    set(PYCANHA_SOLVER_KERNELS gj_pivot gj_row gj_col gj_update dense_apply
+        dense_reduce)
+    if(NOT APPLE)
+        foreach(_kernel IN LISTS PYCANHA_SOLVER_KERNELS)
+            pycanha_add_compute_kernel(${_kernel}
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/kernels/${_kernel}.slang
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/kernels/dense_common.slang
+            )
+            add_dependencies(${LIB_NAME} pycanha_kernel_${_kernel})
+        endforeach()
+    endif()
     target_include_directories(${LIB_NAME} PRIVATE ${PYCANHA_KERNEL_EMBED_DIR})
 endif()
 
@@ -423,6 +439,11 @@ if (PYCANHA_OPTION_CLANG_TIDY)
   if (PYCANHA_OPTION_RAYTRACING AND TARGET ${LIB_NAME}_clangtidy)
     add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_vf
         pycanha_kernel_exchange pycanha_kernel_solar)
+    if (NOT APPLE)
+      foreach(_kernel IN LISTS PYCANHA_SOLVER_KERNELS)
+        add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel})
+      endforeach()
+    endif()
   endif()
 endif()
 

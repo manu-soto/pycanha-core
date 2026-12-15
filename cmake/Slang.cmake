@@ -220,3 +220,61 @@ function(pycanha_add_slang_kernel _name)
     add_custom_target(pycanha_kernel_${_name} DEPENDS "${_header}")
     set(PYCANHA_KERNEL_EMBED_DIR "${_embed_root}" PARENT_SCOPE)
 endfunction()
+
+# pycanha_add_compute_kernel(<name>
+#     SOURCE <kernel.slang>
+#     DEPENDS <module.slang> ...)
+#
+# A compute kernel of the solvers (dense linear algebra on the GPU): compiled
+# to SPIR-V for Vulkan 1.2 without the ray-query and 64-bit-atomic
+# capabilities the radiative kernels declare, since the solvers' device does
+# not enable them; buffers are reached through device addresses (pointers in
+# the push constants). Validated by spirv-val when available, and embedded as
+# ${PYCANHA_KERNEL_EMBED_DIR}/pycanha-core/solvers/kernels/<name>_spv.h
+# defining pycanha::solvers::kernels::<name>_spv. Creates the custom target
+# pycanha_kernel_<name>; the caller wires it into the library. Vulkan only.
+function(pycanha_add_compute_kernel _name)
+    cmake_parse_arguments(PARSE_ARGV 1 _kernel "" "SOURCE" "DEPENDS")
+    if(NOT _kernel_SOURCE)
+        message(FATAL_ERROR "pycanha_add_compute_kernel: SOURCE is required")
+    endif()
+    if(NOT PYCANHA_SLANGC)
+        message(FATAL_ERROR "pycanha_add_compute_kernel: call pycanha_fetch_slang() first")
+    endif()
+    set(_embed_root "${CMAKE_BINARY_DIR}/kernel_embed")
+    set(_embed_dir "${_embed_root}/pycanha-core/solvers/kernels")
+    set(_spv "${CMAKE_CURRENT_BINARY_DIR}/kernels/${_name}.spv")
+    set(_header "${_embed_dir}/${_name}_spv.h")
+    get_filename_component(_kernel_dir "${_kernel_SOURCE}" DIRECTORY)
+
+    set(_commands
+        COMMAND "${CMAKE_COMMAND}" -E make_directory
+                "${CMAKE_CURRENT_BINARY_DIR}/kernels" "${_embed_dir}"
+        COMMAND "${PYCANHA_SLANGC}" "${_kernel_SOURCE}"
+                -I "${_kernel_dir}"
+                -profile spirv_1_5
+                -target spirv -O2 -fvk-use-scalar-layout
+                -entry csMain -o "${_spv}")
+    if(PYCANHA_SPIRV_VAL)
+        list(APPEND _commands
+             COMMAND "${PYCANHA_SPIRV_VAL}" --target-env vulkan1.2 "${_spv}")
+    endif()
+    list(APPEND _commands
+         COMMAND "${CMAKE_COMMAND}"
+                 -DSPV_INPUT=${_spv}
+                 -DHEADER_OUTPUT=${_header}
+                 -DVARIABLE_NAME=${_name}_spv
+                 -DNAMESPACE=pycanha::solvers::kernels
+                 -P "${PROJECT_SOURCE_DIR}/cmake/EmbedSpirv.cmake")
+
+    add_custom_command(
+        OUTPUT "${_spv}" "${_header}"
+        ${_commands}
+        DEPENDS "${_kernel_SOURCE}" ${_kernel_DEPENDS}
+                "${PROJECT_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
+        COMMENT "Compiling Slang kernel ${_name}"
+        VERBATIM)
+
+    add_custom_target(pycanha_kernel_${_name} DEPENDS "${_header}")
+    set(PYCANHA_KERNEL_EMBED_DIR "${_embed_root}" PARENT_SCOPE)
+endfunction()

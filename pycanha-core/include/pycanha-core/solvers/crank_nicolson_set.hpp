@@ -43,6 +43,8 @@ struct CrankNicolsonSetReport {
     double solve_time = 0.0;          ///< [s] the whole solve()
     /// Memory of the shared factors [bytes].
     std::int64_t factor_bytes = 0;
+    /// The shared factors are on a GPU (see CrankNicolsonSet::use_gpu()).
+    bool gpu = false;
     /// The cases share their radiative couplings (see CrankNicolsonSet).
     bool shared_radiation = false;
     /// Products of the shared radiative matrix, each for every case at once,
@@ -137,6 +139,18 @@ class CrankNicolsonSet {
     void solve();
     void deinitialize();
 
+    /// Keeps the shared factors on a GPU from the next initialize(): the
+    /// matrix in FP32, inverted in place by blocked Gauss-Jordan elimination
+    /// without row exchanges, the inverse applied to the right-hand sides of
+    /// all cases at once (Vulkan compute; storage and backend then apply to
+    /// nothing). `device` is a position in
+    /// pycanha::radiative::enumerate_devices(), or -1 for the best hardware
+    /// device. Without a usable device the factors stay on the CPU, with a
+    /// WARN. A factorization the GPU refuses (a pivot below 1e-6 of the
+    /// largest diagonal entry: the matrix needs row exchanges) is done on
+    /// the CPU instead, with a WARN, for the rest of the run.
+    void use_gpu(bool enabled, std::int32_t device = -1);
+
     [[nodiscard]] bool initialized() const noexcept;
     /// The last solve() converged in every step of every case.
     [[nodiscard]] bool converged() const noexcept;
@@ -192,6 +206,10 @@ class CrankNicolsonSet {
     CrankNicolsonSetReport _report;
     bool _initialized = false;
     bool _converged = false;
+    bool _use_gpu = false;
+    std::int32_t _gpu_device = -1;
+    // The shared factors in use are on the GPU.
+    bool _gpu_factors = false;
     // The step length the factors were computed for (0 before any).
     double _factored_step = 0.0;
     // The case whose matrix the next factorization takes, when the last
