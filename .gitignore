@@ -13,6 +13,7 @@
 # Source/config directories that must stay tracked
 !/.conan/
 !/.github/
+!/benchmark/
 !/cmake/
 !/docs/
 !/examples/
