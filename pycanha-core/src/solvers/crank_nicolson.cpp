@@ -30,6 +30,7 @@
 #include "pycanha-core/thermaldata/sparse_time_series.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -227,15 +228,24 @@ constexpr double kept_growth = 1.2;
 // The cut of a step whose iterations did not converge.
 constexpr double nonconverged_cut = 0.5;
 
-// Switches the formulas off for its lifetime, then puts their switch back as
-// it was, whatever happens in between.
+// Switches the formulas and the heaters off for its lifetime, then puts their
+// switches back as they were, whatever happens in between: the heaters are
+// evaluated when the formulas are, as ESATAN-TMS updates both with
+// $VARIABLES1.
 class FormulaPause {
   public:
-    explicit FormulaPause(Formulas& formulas) noexcept
-        : _formulas(&formulas), _active(formulas.active) {
+    explicit FormulaPause(ThermalMathematicalModel& tmm) noexcept
+        : _formulas(&tmm.formulas()),
+          _heaters(&tmm.heaters()),
+          _active(_formulas->active),
+          _heaters_active(_heaters->active) {
         _formulas->active = false;
+        _heaters->active = false;
     }
-    ~FormulaPause() { _formulas->active = _active; }
+    ~FormulaPause() {
+        _formulas->active = _active;
+        _heaters->active = _heaters_active;
+    }
 
     FormulaPause(const FormulaPause&) = delete;
     FormulaPause& operator=(const FormulaPause&) = delete;
@@ -244,7 +254,9 @@ class FormulaPause {
 
   private:
     Formulas* _formulas;
+    Heaters* _heaters;
     bool _active;
+    bool _heaters_active;
 };
 
 }  // namespace
@@ -789,6 +801,7 @@ CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start,
 
     // The first half from the same start, which begin_step() prepared.
     Td = _kept_t_n0;
+    tmm.heaters().restore_step_start();
     const double middle = start + (0.5 * (end - start));
     set_step_length(middle - start);
     const StepIterations first = iterate_to(middle);
@@ -834,6 +847,8 @@ void CrankNicolson::keep_step_start() {
     _kept_kt_q_n0 = _kt_q_n0;
     _kept_capacities_n0 = _capacities_n0;
     _kept_start_rate_weight = _start_rate_weight;
+    // The heaters' switches too: every attempt starts from the same ones.
+    tmm.heaters().keep_step_start();
 }
 
 // begin_step() needs callbacks at the start of the step; what it computed
@@ -847,6 +862,7 @@ void CrankNicolson::restore_step_start(double start) {
     _kt_q_n0 = _kept_kt_q_n0;
     _capacities_n0 = _kept_capacities_n0;
     _start_rate_weight = _kept_start_rate_weight;
+    tmm.heaters().restore_step_start();
     _inside_step = true;
 }
 
@@ -1019,7 +1035,7 @@ void CrankNicolson::callback_iteration(int iteration) {
         callback_solver_loop();
         return;
     }
-    const FormulaPause pause(tmm.formulas());
+    const FormulaPause pause(tmm);
     callback_solver_loop();
 }
 
@@ -1031,7 +1047,7 @@ void CrankNicolson::callback_after_step() {
         callback_transient_after_timestep();
         return;
     }
-    const FormulaPause pause(tmm.formulas());
+    const FormulaPause pause(tmm);
     callback_transient_after_timestep();
 }
 

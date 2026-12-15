@@ -23,6 +23,7 @@ class Coupling;
 class ConductiveCouplings;
 class Entity;
 class Formulas;
+class Heaters;
 class Node;
 class Nodes;
 class OneWayCouplings;
@@ -101,6 +102,9 @@ class ThermalMathematicalModel {
     [[nodiscard]] const Formulas& formulas() const noexcept;
     [[nodiscard]] ThermalData& thermal_data() noexcept;
     [[nodiscard]] const ThermalData& thermal_data() const noexcept;
+    /// The native heaters, evaluated by the solvers (see Heaters).
+    [[nodiscard]] Heaters& heaters() noexcept;
+    [[nodiscard]] const Heaters& heaters() const noexcept;
 
     [[nodiscard]] ConductiveCouplings& conductive_couplings() noexcept;
     [[nodiscard]] const ConductiveCouplings& conductive_couplings()
@@ -158,9 +162,9 @@ class ThermalMathematicalModel {
     [[nodiscard]] double stefan_boltzmann() const noexcept;
     /// See ThermalNetwork::set_stefan_boltzmann.
     void set_stefan_boltzmann(double value);
-    // Turns the user callbacks (C and Python) on or off. The model time and
-    // the formulas are updated in every callback regardless; the formulas
-    // have their own switch, Formulas::active.
+    // Turns the user callbacks (C and Python) on or off. The model time, the
+    // formulas and the heaters are updated in every callback regardless; the
+    // formulas have their own switch, Formulas::active.
     bool callbacks_active = true;
     bool c_callbacks_active = false;
     bool python_callbacks_active = false;
@@ -202,6 +206,7 @@ class ThermalMathematicalModel {
     std::shared_ptr<Parameters> _parameters_shptr;
     std::shared_ptr<Formulas> _formulas_shptr;
     std::shared_ptr<ThermalData> _thermal_data_shptr;
+    std::shared_ptr<Heaters> _heaters;
     solvers::SolverRegistry* _solvers{nullptr};
     solvers::Solver* _current_callback_solver{nullptr};
     EntitiesHelper _entities{*this};

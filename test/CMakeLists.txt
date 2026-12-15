@@ -149,6 +149,7 @@ set(API_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/api/test_formulas.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/api/test_solvers.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/api/test_callbacks.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/api/test_heaters.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/api/test_thermaldata.cpp"
 )
 

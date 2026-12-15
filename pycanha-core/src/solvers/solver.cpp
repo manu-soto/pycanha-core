@@ -35,6 +35,7 @@
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
@@ -394,6 +395,8 @@ void Solver::prepare_formulas_for_execution() {
     tmm.formulas().validate_for_execution();
     tmm.formulas().compile_formulas();
     warn_overwritten_targets();
+    // Before the lock: a heater refused here leaves the parameters free.
+    tmm.heaters().begin_solve(tmm, _solver_type == SolverType::STEADY_STATE);
     tmm.formulas().lock_parameters_for_execution();
 }
 

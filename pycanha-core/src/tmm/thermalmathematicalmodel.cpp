@@ -20,6 +20,7 @@
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/coupling.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
@@ -77,6 +78,7 @@ ThermalMathematicalModel::ThermalMathematicalModel(std::string model_name)
       _parameters_shptr(std::make_shared<Parameters>()),
       _formulas_shptr(std::make_shared<Formulas>()),
       _thermal_data_shptr(std::make_shared<ThermalData>()),
+      _heaters(std::make_shared<Heaters>()),
       name(std::move(model_name)) {
     associate_resources();
     initialize_internal_time_parameter();
@@ -94,6 +96,7 @@ ThermalMathematicalModel::ThermalMathematicalModel(
       _parameters_shptr(require_parameters(std::move(parameters))),
       _formulas_shptr(require_formulas(std::move(formulas))),
       _thermal_data_shptr(require_thermal_data(std::move(thermal_data))),
+      _heaters(std::make_shared<Heaters>()),
       name(std::move(model_name)) {
     associate_resources();
     initialize_internal_time_parameter();
@@ -192,6 +195,12 @@ ThermalData& ThermalMathematicalModel::thermal_data() noexcept {
 
 const ThermalData& ThermalMathematicalModel::thermal_data() const noexcept {
     return *_thermal_data_shptr;
+}
+
+Heaters& ThermalMathematicalModel::heaters() noexcept { return *_heaters; }
+
+const Heaters& ThermalMathematicalModel::heaters() const noexcept {
+    return *_heaters;
 }
 
 StructureVersions ThermalMathematicalModel::structure_versions()
@@ -439,6 +448,8 @@ void ThermalMathematicalModel::internal_callback_common() {
 
 void ThermalMathematicalModel::internal_callback_solver_loop() {
     internal_callback_common();
+    // After the formulas: a heater overwrites the loads it heats.
+    _heaters->update(*this);
 }
 
 void ThermalMathematicalModel::internal_callback_transient_time_change() {
@@ -455,6 +466,7 @@ void ThermalMathematicalModel::internal_callback_transient_after_timestep() {
                         "ThermalMathematicalModel: internal after timestep");
 
     internal_callback_common();
+    _heaters->end_step(*this);
 }
 
 void ThermalMathematicalModel::associate_resources() {
