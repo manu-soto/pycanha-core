@@ -257,6 +257,37 @@ void check_no_formula(const Formulas& formulas, const Entity& entity,
     }
 }
 
+// The nodes of one heater exist, no formula gives a load it writes, and a
+// node it holds at a set point is diffusive with no formula on its T.
+void check_heater_nodes(ThermalMathematicalModel& tmm, const std::string& name,
+                        const HeaterNodes& heater_nodes, bool holds) {
+    auto& network = tmm.network();
+    auto& nodes = tmm.nodes();
+    const auto& formulas = tmm.formulas();
+    const bool qi = heater_nodes.load == HeaterLoad::QI;
+    for (const NodeNum node : heater_nodes.sensors) {
+        static_cast<void>(index_of(nodes, name, node));
+    }
+    for (const NodeNum node : heater_nodes.loads) {
+        static_cast<void>(index_of(nodes, name, node));
+        check_no_formula(
+            formulas,
+            qi ? Entity::qi(network, node) : Entity::qr(network, node), name,
+            std::format("{}{}", qi ? "QI" : "QR", node));
+        if (!holds) {
+            continue;
+        }
+        check_no_formula(formulas, Entity::t(network, node), name,
+                         std::format("T{}", node));
+        if (nodes.get_type(node) != DIFFUSIVE_NODE) {
+            throw std::invalid_argument(
+                std::format("heater '{}': node {} is held at a set point "
+                            "but is not diffusive",
+                            name, node));
+        }
+    }
+}
+
 }  // namespace
 
 struct Heaters::Entry {
@@ -310,7 +341,48 @@ struct Heaters::Entry {
         pid_integral = trial_integral;
         pid_derivative = trial_derivative;
     }
+
+    // The internal indexes of the nodes, the shares, the table; the loads it
+    // writes are made dense and added to `written`.
+    void resolve(ThermalMathematicalModel& tmm, std::unordered_set<Index>& qi,
+                 std::unordered_set<Index>& qr);
 };
+
+void Heaters::Entry::resolve(ThermalMathematicalModel& tmm,
+                             std::unordered_set<Index>& qi,
+                             std::unordered_set<Index>& qr) {
+    auto& model_nodes = tmm.nodes();
+    const auto& heater_nodes = nodes();
+    sensor_index.clear();
+    for (const NodeNum node : heater_nodes.sensors) {
+        sensor_index.push_back(index_of(model_nodes, name, node));
+    }
+    load_index.clear();
+    const bool writes_qi = heater_nodes.load == HeaterLoad::QI;
+    for (const NodeNum node : heater_nodes.loads) {
+        const Index index = index_of(model_nodes, name, node);
+        // Makes the load dense: its values are then written in place.
+        static_cast<void>(writes_qi ? model_nodes.get_qi_value_ref(node)
+                                    : model_nodes.get_qr_value_ref(node));
+        load_index.push_back(index);
+        (writes_qi ? qi : qr).insert(index);
+    }
+    const std::size_t count = heater_nodes.loads.size();
+    shares = heater_nodes.factors.empty()
+                 ? std::vector<double>(count, 1.0 / static_cast<double>(count))
+                 : heater_nodes.factors;
+    loads.resize(count, 0.0);
+    neighbours.assign(count, {});
+    table = nullptr;
+    if (is_pid || thermostat.power_dependence == PowerDependence::CONSTANT) {
+        return;
+    }
+    table = tmm.parameters().find_table(thermostat.power_table);
+    if (table == nullptr) {
+        throw std::invalid_argument(std::format("heater '{}': no table '{}'",
+                                                name, thermostat.power_table));
+    }
+}
 
 // The evaluation of the heaters at the model's temperatures and time.
 class Heaters::Evaluation {
@@ -585,35 +657,14 @@ void Heaters::reset_all(double time) {
 }
 
 void Heaters::check(ThermalMathematicalModel& tmm) const {
-    auto& network = tmm.network();
-    auto& nodes = tmm.nodes();
-    const auto& formulas = tmm.formulas();
     std::unordered_map<NodeNum, const Entry*> held;
     for (const auto& entry : _entries) {
-        const auto& heater_nodes = entry->nodes();
-        const bool qi = heater_nodes.load == HeaterLoad::QI;
         const bool holds = _steady && entry->holds_set_point();
-        for (const NodeNum node : heater_nodes.sensors) {
-            static_cast<void>(index_of(nodes, entry->name, node));
-        }
-        for (const NodeNum node : heater_nodes.loads) {
-            static_cast<void>(index_of(nodes, entry->name, node));
-            check_no_formula(
-                formulas,
-                qi ? Entity::qi(network, node) : Entity::qr(network, node),
-                entry->name, std::format("{}{}", qi ? "QI" : "QR", node));
-            if (!holds) {
-                continue;
+        check_heater_nodes(tmm, entry->name, entry->nodes(), holds);
+        if (holds) {
+            for (const NodeNum node : entry->nodes().loads) {
+                held.emplace(node, entry.get());
             }
-            check_no_formula(formulas, Entity::t(network, node), entry->name,
-                             std::format("T{}", node));
-            if (nodes.get_type(node) != DIFFUSIVE_NODE) {
-                throw std::invalid_argument(
-                    std::format("heater '{}': node {} is held at a set point "
-                                "but is not diffusive",
-                                entry->name, node));
-            }
-            held.emplace(node, entry.get());
         }
     }
     // A node held at a set point takes the load it needs: no other heater
@@ -638,41 +689,9 @@ void Heaters::resolve(ThermalMathematicalModel& tmm) {
     std::unordered_map<Index, std::size_t> held;
     std::vector<std::pair<Entry*, std::size_t>> held_slots;
     for (const auto& entry : _entries) {
-        const auto& heater_nodes = entry->nodes();
-        entry->sensor_index.clear();
-        for (const NodeNum node : heater_nodes.sensors) {
-            entry->sensor_index.push_back(index_of(nodes, entry->name, node));
-        }
-        entry->load_index.clear();
-        const bool qi = heater_nodes.load == HeaterLoad::QI;
-        for (const NodeNum node : heater_nodes.loads) {
-            const Index index = index_of(nodes, entry->name, node);
-            // Makes the load dense: its values are then written in place.
-            static_cast<void>(qi ? nodes.get_qi_value_ref(node)
-                                 : nodes.get_qr_value_ref(node));
-            entry->load_index.push_back(index);
-            (qi ? written_qi : written_qr).insert(index);
-        }
-        const std::size_t count = heater_nodes.loads.size();
-        entry->shares =
-            heater_nodes.factors.empty()
-                ? std::vector<double>(count, 1.0 / static_cast<double>(count))
-                : heater_nodes.factors;
-        entry->loads.resize(count, 0.0);
-        entry->neighbours.assign(count, {});
-        entry->table = nullptr;
-        if (!entry->is_pid &&
-            entry->thermostat.power_dependence != PowerDependence::CONSTANT) {
-            entry->table =
-                tmm.parameters().find_table(entry->thermostat.power_table);
-            if (entry->table == nullptr) {
-                throw std::invalid_argument(
-                    std::format("heater '{}': no table '{}'", entry->name,
-                                entry->thermostat.power_table));
-            }
-        }
+        entry->resolve(tmm, written_qi, written_qr);
         if (entry->holds_set_point()) {
-            for (std::size_t i = 0; i < count; ++i) {
+            for (std::size_t i = 0; i < entry->load_index.size(); ++i) {
                 held.emplace(entry->load_index[i], held_slots.size());
                 held_slots.emplace_back(entry.get(), i);
             }
