@@ -32,6 +32,40 @@ enum class SolarSource : std::uint8_t {
     // reaches: a face receives rays in proportion to its sunlit projected
     // area, and the shadowed or back-facing faces cost nothing.
     SunPlane,
+    // The same plane cut into square cells of equal size, at least
+    // rays_per_face of them (the sides are rounded up to whole cells, so the
+    // batch traces cols x rows rays, which the result's ray count reports),
+    // and one ray per cell, at a point drawn for that cell (stratified
+    // sampling; the same rays for the same seed). The sun reaches every part
+    // of the plane with exactly one ray per cell, so only the cells that an
+    // edge of the lit area crosses carry error. The points are not the cell
+    // centres: a grid of centres aliases with edges that run along its rows,
+    // which measured several percent on single faces of a spacecraft model
+    // and did not shrink with more cells. The sampler does not apply to it;
+    // the Sobol' SunPlane converges as fast.
+    SunGrid,
+};
+
+// What the solar kernel does with the light a surface reflects diffusely.
+enum class SolarDiffuse : std::uint8_t {
+    // Follows it ray by ray through every later reflection — the default,
+    // the stream every golden value pins.
+    Trace,
+    // Does not follow it: the power each face reflects diffusely is added up
+    // per face (SolarResult::diffuse) and the path's diffuse share stops
+    // there. The specular and transmitted shares go on, each surface they
+    // meet absorbing its share and tallying its diffuse share in turn, along
+    // one ray (a draw chooses the way only where more than one is open). A
+    // surface that absorbs nothing in the band keeps its diffuse share on the
+    // path as well (an exchange result holds no row for it). total then
+    // holds the direct light and what arrives along those paths; the diffuse
+    // light's share of every face comes from a solar-band exchange result
+    // (absorb_diffuse_sources, gebhart.hpp), traced once for any number of
+    // suns. Its one assumption is that a face sends what it reflects
+    // diffusely out from its whole area evenly, as its diffuse emission
+    // leaves it; on a face partly in shade that differs from the traced
+    // result, more the larger the face. Vulkan only.
+    Tally,
 };
 
 // Monte-Carlo trace control: a fixed ray count plus a seed make every run
@@ -60,6 +94,9 @@ struct TraceSettings {
     Sampler sampler = Sampler::Random;
     // Solar ray origin (see SolarSource); the other kernels ignore it.
     SolarSource solar_source = SolarSource::FaceSamples;
+    // Solar kernel: diffuse reflections followed or tallied (see
+    // SolarDiffuse); the other kernels ignore it.
+    SolarDiffuse solar_diffuse = SolarDiffuse::Trace;
     // Rays leave a surface by the offset of Waechter & Binder 2019, a fixed
     // number of float ULPs of each coordinate (15 to 30 um near 1 m), instead
     // of the default push of 16 float steps of the largest coordinate of the

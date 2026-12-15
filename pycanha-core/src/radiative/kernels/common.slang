@@ -56,7 +56,10 @@ public struct Push {
     // the tally's direction grid (exchange.slang). The Metal host mirror
     // still calls this word padding and writes zero, the same bytes.
     public uint escape_resolution;
-    public float _pad2;
+    // Solar kernel, SolarSource::SunGrid only: cells along the source
+    // rectangle's first side (solar.slang). Padding on Metal, which refuses
+    // the grid: zero there.
+    public uint sun_grid_cols;
 };
 
 [[vk::push_constant]]
@@ -83,6 +86,10 @@ public static const uint FLAG_SCENE_HAS_PLANET = 16u;
 // Every kernel: rays leave surfaces by offset_robust (TraceSettings::
 // robust_offset) instead of the scene-scaled epsilon. Dispatch-uniform.
 public static const uint FLAG_ROBUST_OFFSET = 32u;
+// Solar kernel, sun plane: rays on the regular grid of SolarSource::SunGrid
+// (pc.sun_grid_cols) instead of sampled points. Dispatch-uniform. Bit 13,
+// clear of the bits the other kernels give their own flags.
+public static const uint FLAG_SUN_GRID = 8192u;
 
 // ---------------------------------------------------------------------------
 // Shared scene bindings (set 0, bindings 0-9). Kernel-specific accumulator

@@ -348,10 +348,16 @@ class SolarAccumImpl {
     [[nodiscard]] VkBuffer total_buffer() const noexcept {
         return _total.buffer;
     }
-    // Records the sun on the first batch (later batches must match — summing
-    // different suns is meaningless), fixes the fixed-point scale and guards
-    // the cumulative ray budget. Returns the normalized sun direction and
-    // the scale for the push constants.
+    // SolarDiffuse::Tally: the diffusely reflected power per face.
+    [[nodiscard]] VkBuffer diffuse_buffer() const noexcept {
+        return _diffuse.buffer;
+    }
+    // Records the sun and the SolarDiffuse mode on the first batch (later
+    // batches must match — summing different suns is meaningless, and a
+    // traced total already holds the diffuse light a tallied one leaves
+    // out), fixes the fixed-point scale and guards the cumulative ray budget.
+    // Returns the normalized sun direction and the scale for the push
+    // constants.
     struct BatchSetup {
         std::array<float, 3> sun_dir;
         float fp_scale;
@@ -360,6 +366,7 @@ class SolarAccumImpl {
     // collector (0 = a face sample's, bounded by the emitter area; the
     // sun-plane source passes its rectangle's area).
     [[nodiscard]] BatchSetup prepare_batch(const SolarState& sun,
+                                           SolarDiffuse diffuse,
                                            std::uint64_t rays_per_face,
                                            double ray_area = 0.0);
     void record_batch(std::uint64_t rays_per_face, std::size_t num_emitters);
@@ -369,9 +376,13 @@ class SolarAccumImpl {
     SceneImpl& _scene;
     GpuBuffer _direct;  // u64 fixed-point absorbed direct energy per face
     GpuBuffer _total;   // u64 fixed-point absorbed total energy per face
+    // u64 fixed-point diffusely reflected energy per face (Tally batches)
+    GpuBuffer _diffuse;
     GpuBuffer _direct_readback;  // host-visible mirrors, filled per read
     GpuBuffer _total_readback;
+    GpuBuffer _diffuse_readback;
     SolarState _sun{};
+    SolarDiffuse _diffuse_mode = SolarDiffuse::Trace;
     bool _sun_recorded = false;
     double _fp_scale = 0.0;
     // Deposits carry the emitting face's area, so the fixed-point budget

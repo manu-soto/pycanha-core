@@ -327,6 +327,23 @@ if(PYCANHA_OPTION_RAYTRACING)
         )
         add_dependencies(${LIB_NAME} pycanha_kernel_exchange_escape
             pycanha_kernel_exchange_escape_qmc)
+        # The solar kernel once more with the diffuse tally
+        # (SolarDiffuse::Tally), for each sampler; the Metal backend refuses
+        # the tally.
+        pycanha_add_slang_kernel(solar_tally
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/solar.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_SOLAR_TALLY
+            TARGET spirv
+        )
+        pycanha_add_slang_kernel(solar_tally_qmc
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/solar.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_QMC PYCANHA_SOLAR_TALLY
+            TARGET spirv
+        )
+        add_dependencies(${LIB_NAME} pycanha_kernel_solar_tally
+            pycanha_kernel_solar_tally_qmc)
     endif()
     if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
         # Tiled exchange blocks compacted on the device before the readback
@@ -489,13 +506,15 @@ if (PYCANHA_OPTION_CLANG_TIDY)
       add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_compact)
     endif()
     # The QMC builds of the kernels (SPIR-V only) have headers of their own,
-    # and so have the escape-tally builds of the exchange kernel.
+    # and so have the escape-tally builds of the exchange kernel and the
+    # diffuse-tally builds of the solar kernel.
     foreach(_kernel IN ITEMS vf exchange solar)
       if (TARGET pycanha_kernel_${_kernel}_qmc)
         add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel}_qmc)
       endif()
     endforeach()
-    foreach(_kernel IN ITEMS exchange_escape exchange_escape_qmc)
+    foreach(_kernel IN ITEMS exchange_escape exchange_escape_qmc solar_tally
+            solar_tally_qmc)
       if (TARGET pycanha_kernel_${_kernel})
         add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel})
       endif()

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +30,8 @@
 #include "pycanha-core/radiative/kernels/exchange_spv.h"
 #include "pycanha-core/radiative/kernels/solar_qmc_spv.h"
 #include "pycanha-core/radiative/kernels/solar_spv.h"
+#include "pycanha-core/radiative/kernels/solar_tally_qmc_spv.h"
+#include "pycanha-core/radiative/kernels/solar_tally_spv.h"
 #include "pycanha-core/radiative/kernels/vf_qmc_spv.h"
 #include "pycanha-core/radiative/kernels/vf_spv.h"
 #include "pycanha-core/radiative/materials.hpp"
@@ -90,6 +93,9 @@ constexpr std::uint32_t flag_node_forward_only = 256;
 // exchange.slang's absorptance derivatives; their count in bits 10-12.
 constexpr std::uint32_t flag_derivatives = 512;
 constexpr std::uint32_t derivative_count_shift = 10;
+// Solar kernel, sun plane: SolarSource::SunGrid (bit 13, clear of the bits
+// the other kernels use).
+constexpr std::uint32_t flag_sun_grid = 8192;
 
 // The escape tally reads as absorption from distant sources only through
 // reciprocity, which needs the Lambertian emission.
@@ -498,7 +504,8 @@ SceneImpl::~SceneImpl() {
     }
     for (VkPipeline pipeline :
          {_vf_pipeline_qmc, _exchange_pipeline_qmc, _solar_pipeline_qmc,
-          _exchange_escape_pipeline, _exchange_escape_pipeline_qmc}) {
+          _exchange_escape_pipeline, _exchange_escape_pipeline_qmc,
+          _solar_tally_pipeline, _solar_tally_pipeline_qmc}) {
         if (pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(_device.device, pipeline, nullptr);
         }
@@ -996,6 +1003,26 @@ VkPipeline SceneImpl::exchange_pipeline(const TraceSettings& settings,
     return pipeline;
 }
 
+VkPipeline SceneImpl::solar_pipeline(const TraceSettings& settings) {
+    if (settings.solar_diffuse != SolarDiffuse::Tally) {
+        return pipeline_for(_solar_pipeline, _solar_pipeline_qmc,
+                            kernels::solar_qmc_spv,
+                            "solar QMC pipeline creation", settings);
+    }
+    const bool sobol = settings.sampler == Sampler::Sobol;
+    VkPipeline& pipeline =
+        sobol ? _solar_tally_pipeline_qmc : _solar_tally_pipeline;
+    if (pipeline == VK_NULL_HANDLE) {
+        pipeline = sobol ? build_compute_pipeline(
+                               kernels::solar_tally_qmc_spv,
+                               "solar diffuse-tally QMC pipeline creation")
+                         : build_compute_pipeline(
+                               kernels::solar_tally_spv,
+                               "solar diffuse-tally pipeline creation");
+    }
+    return pipeline;
+}
+
 void SceneImpl::create_pipelines() {
     std::array<VkDescriptorSetLayoutBinding, num_bindings> bindings{};
     std::uint32_t binding_index = 0;
@@ -1372,7 +1399,7 @@ void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
 
 void SceneImpl::accumulate_solar(const SolarState& sun, SolarAccumImpl& acc,
                                  const TraceSettings& settings) {
-    if (settings.solar_source == SolarSource::SunPlane) {
+    if (settings.solar_source != SolarSource::FaceSamples) {
         accumulate_solar_plane(sun, acc, settings);
         return;
     }
@@ -1383,21 +1410,27 @@ void SceneImpl::accumulate_solar(const SolarState& sun, SolarAccumImpl& acc,
         return;
     }
     const SolarAccumImpl::BatchSetup setup =
-        acc.prepare_batch(sun, settings.rays_per_face);
+        acc.prepare_batch(sun, settings.solar_diffuse, settings.rays_per_face);
 
     KernelDispatch kernel;
-    kernel.pipeline = pipeline_for(_solar_pipeline, _solar_pipeline_qmc,
-                                   kernels::solar_qmc_spv,
-                                   "solar QMC pipeline creation", settings);
+    kernel.pipeline = solar_pipeline(settings);
     kernel.flags = flag_solar_band | sampler_flags(settings);
     kernel.fp_scale = setup.fp_scale;
     kernel.sun_dir = setup.sun_dir;
-    write_storage_descriptor(9, acc.direct_buffer());
-    write_storage_descriptor(10, acc.total_buffer());
-    write_storage_descriptor(11, _face_areas_buf.buffer);
+    write_solar_descriptors(acc, settings);
     dispatch_rows(kernel, list, settings);
 
     acc.record_batch(settings.rays_per_face, list.size());
+}
+
+void SceneImpl::write_solar_descriptors(const SolarAccumImpl& acc,
+                                        const TraceSettings& settings) const {
+    write_storage_descriptor(9, acc.direct_buffer());
+    write_storage_descriptor(10, acc.total_buffer());
+    write_storage_descriptor(11, _face_areas_buf.buffer);
+    write_storage_descriptor(12, settings.solar_diffuse == SolarDiffuse::Tally
+                                     ? acc.diffuse_buffer()
+                                     : _dummy_buf.buffer);
 }
 
 void SceneImpl::accumulate_solar_plane(const SolarState& sun,
@@ -1459,21 +1492,44 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     // float basis of the kernel and the float transforms stay inside.
     const double extent = std::max({hi1 - lo1, hi2 - lo2, hi0 - lo0, 1e-6});
     const double margin = 1e-3 * extent;
-    const double len1 = (hi1 - lo1) + (2.0 * margin);
-    const double len2 = (hi2 - lo2) + (2.0 * margin);
-    const Vector3D origin =
+    double len1 = (hi1 - lo1) + (2.0 * margin);
+    double len2 = (hi2 - lo2) + (2.0 * margin);
+    Vector3D origin =
         (lo1 - margin) * e1 + (lo2 - margin) * e2 + (lo0 - margin) * d;
+
+    // SolarSource::SunGrid: square cells of the size that gives
+    // rays_per_face of them, the sides rounded up to whole cells about the
+    // same centre; one ray per cell, so the batch traces cols x rows rays.
+    TraceSettings batch = settings;
+    std::uint32_t grid_cols = 0;
+    if (settings.solar_source == SolarSource::SunGrid) {
+        const double cell = std::sqrt(
+            len1 * len2 / static_cast<double>(settings.rays_per_face));
+        const double cols = std::max(1.0, std::ceil(len1 / cell));
+        const double rows = std::max(1.0, std::ceil(len2 / cell));
+        if (cols * rows >
+            static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+            throw std::invalid_argument(
+                "pycanha::radiative: a SunGrid batch takes at most 2^32 - 1 "
+                "rays; split it into batches with different seeds");
+        }
+        origin -= (0.5 * ((cols * cell) - len1) * e1) +
+                  (0.5 * ((rows * cell) - len2) * e2);
+        len1 = cols * cell;
+        len2 = rows * cell;
+        grid_cols = static_cast<std::uint32_t>(cols);
+        batch.rays_per_face = static_cast<std::uint64_t>(cols * rows);
+    }
     const double area = len1 * len2;
 
-    const SolarAccumImpl::BatchSetup setup =
-        acc.prepare_batch(sun, settings.rays_per_face, area);
+    const SolarAccumImpl::BatchSetup setup = acc.prepare_batch(
+        sun, settings.solar_diffuse, batch.rays_per_face, area);
 
     KernelDispatch kernel;
-    kernel.pipeline = pipeline_for(_solar_pipeline, _solar_pipeline_qmc,
-                                   kernels::solar_qmc_spv,
-                                   "solar QMC pipeline creation", settings);
+    kernel.pipeline = solar_pipeline(settings);
     kernel.flags = flag_solar_band | flag_sun_plane | sampler_flags(settings) |
-                   (any_planet ? flag_scene_has_planet : 0U);
+                   (any_planet ? flag_scene_has_planet : 0U) |
+                   (grid_cols != 0 ? flag_sun_grid : 0U);
     kernel.fp_scale = setup.fp_scale;
     kernel.sun_dir = setup.sun_dir;
     kernel.plane_origin = {static_cast<float>(origin.x()),
@@ -1482,14 +1538,13 @@ void SceneImpl::accumulate_solar_plane(const SolarState& sun,
     kernel.plane_len1 = static_cast<float>(len1);
     kernel.plane_len2 = static_cast<float>(len2);
     kernel.plane_area = static_cast<float>(area);
-    write_storage_descriptor(9, acc.direct_buffer());
-    write_storage_descriptor(10, acc.total_buffer());
-    write_storage_descriptor(11, _face_areas_buf.buffer);
+    kernel.sun_grid_cols = grid_cols;
+    write_solar_descriptors(acc, settings);
     // One virtual emitter: the kernel places each ray by its index alone.
     const std::array<std::uint32_t, 1> one_emitter = {0U};
-    dispatch_rows(kernel, one_emitter, settings);
+    dispatch_rows(kernel, one_emitter, batch);
 
-    acc.record_batch(settings.rays_per_face, 1);
+    acc.record_batch(batch.rays_per_face, 1);
 }
 
 void SceneImpl::update_materials(const MaterialTable& materials) {
@@ -1751,7 +1806,7 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .plane_len2 = kernel.plane_len2,
         .plane_area = kernel.plane_area,
         .escape_resolution = kernel.escape_resolution,
-        .pad2 = 0.0F};
+        .sun_grid_cols = kernel.sun_grid_cols};
 
     const std::uint64_t rays_per_chunk =
         std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());
