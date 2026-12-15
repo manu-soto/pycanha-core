@@ -59,6 +59,9 @@ constexpr std::array<std::string_view, 2> names_of(EigenOrdering /*tag*/) {
 constexpr std::array<std::string_view, 2> names_of(AccelerateOrdering /*tag*/) {
     return {"METIS", "AMD"};
 }
+constexpr std::array<std::string_view, 2> names_of(TimeStepMode /*tag*/) {
+    return {"FIXED", "ADAPTIVE"};
+}
 constexpr std::array<std::string_view, 2> names_of(CapacityScheme /*tag*/) {
     return {"AVERAGE_RATE", "AVERAGE_CAPACITY"};
 }
@@ -289,6 +292,10 @@ constexpr int default_threads = 0;
 constexpr double default_time = 0.0;
 constexpr double default_capacity_delta = 1e-7;
 constexpr CapacityScheme default_capacity_scheme = CapacityScheme::AVERAGE_RATE;
+constexpr TimeStepMode default_time_step_mode = TimeStepMode::FIXED;
+constexpr double default_step_tolerance = 1e-2;
+// min_time_step = time_step / min_step_divisor by default.
+constexpr double min_step_divisor = 1e6;
 constexpr bool default_verbose = false;
 constexpr Factorization default_factorization = Factorization::AUTO;
 constexpr EigenOrdering default_eigen_ordering = EigenOrdering::COLAMD;
@@ -397,6 +404,21 @@ double default_reuse_tolerance(const Settings& settings,
     return settings.reuse_factors.has_value() ? chosen_reuse : default_reuse;
 }
 
+// A millionth of the first step.
+double default_min_time_step(const Settings& /*settings*/,
+                             const ResolvedSettings& resolved,
+                             const ResolveContext& /*context*/) {
+    return resolved.time_step / min_step_divisor;
+}
+
+// The whole run, and at least the first step.
+double default_max_time_step(const Settings& /*settings*/,
+                             const ResolvedSettings& resolved,
+                             const ResolveContext& /*context*/) {
+    return std::max(resolved.end_time - resolved.start_time,
+                    resolved.time_step);
+}
+
 std::map<int, int> default_iparm(const Settings& /*settings*/,
                                  const ResolvedSettings& /*resolved*/,
                                  const ResolveContext& /*context*/) {
@@ -456,6 +478,9 @@ bool solves_directly(const ResolvedSettings& resolved) {
 }
 bool reuses_factors(const ResolvedSettings& resolved) {
     return resolved.reuse_factors;
+}
+bool adapts_step(const ResolvedSettings& resolved) {
+    return resolved.time_step_mode == TimeStepMode::ADAPTIVE;
 }
 bool uses_pardiso(const ResolvedSettings& resolved) {
     return solves_directly(resolved) && resolved.backend == Backend::PARDISO;
@@ -562,6 +587,22 @@ std::string output_name_reason(const Settings& /*settings*/,
                                const ResolvedSettings& /*resolved*/,
                                const ResolveContext& /*context*/) {
     return "the solver type in lower case";
+}
+
+std::string min_time_step_reason(const Settings& settings,
+                                 const ResolvedSettings& /*resolved*/,
+                                 const ResolveContext& /*context*/) {
+    return settings.min_time_step.has_value() ? std::string{}
+                                              : "time_step / 1e6";
+}
+
+std::string max_time_step_reason(const Settings& settings,
+                                 const ResolvedSettings& /*resolved*/,
+                                 const ResolveContext& /*context*/) {
+    return settings.max_time_step.has_value()
+               ? std::string{}
+               : "the whole run (end_time - start_time), at least time_step; "
+                 "the output times also end steps";
 }
 
 // Why the one-level factorization is needed, empty when nothing needs it.
@@ -730,13 +771,17 @@ constexpr auto relaxation_types = reuse_types;
 constexpr std::string_view only_pardiso = "only with backend = PARDISO";
 constexpr std::string_view only_mkl = "only with backend = PARDISO or LAPACK";
 constexpr std::string_view only_direct = "only with iteration_method = DIRECT";
+constexpr std::string_view only_adaptive =
+    "only with time_step_mode = ADAPTIVE";
+constexpr auto crank_nicolson_type =
+    static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON));
 
 using S = Settings;
 using R = ResolvedSettings;
 
 // Resolution walks the table in order: a default or an applicability rule
 // may only read fields above it.
-constexpr std::size_t field_count = 27;
+constexpr std::size_t field_count = 31;
 constexpr std::array<FieldEntry, field_count> field_table{
     field<Path<&S::tolerance>, Path<&R::tolerance>,
           &constant<default_tolerance>, &positive>(
@@ -969,9 +1014,70 @@ constexpr std::array<FieldEntry, field_count> field_table{
                       .doc = "Time step [s]. Required. When the run is not "
                              "a whole number of steps, its last one or two "
                              "steps are shorter, so that it ends at "
-                             "end_time.",
+                             "end_time. With time_step_mode = ADAPTIVE, the "
+                             "length of the first step.",
                       .mutability = Mutability::INIT,
                       .solver_types = transient_types}),
+    field<Path<&S::time_step_mode>, Path<&R::time_step_mode>,
+          &constant<default_time_step_mode>, &any_value<TimeStepMode>>(
+        {.name = "time_step_mode",
+         .group = "",
+         .doc = "FIXED: every step is time_step long. ADAPTIVE: the length "
+                "of each step follows an estimate of its local error: each "
+                "step is solved whole and again as two halves, which are "
+                "kept, and a third of their difference estimates their "
+                "error (about three solves per step). The steps grow where "
+                "the temperatures change smoothly and shorten where they "
+                "change fast, as at the entry to and the exit from an "
+                "eclipse. A step whose estimate exceeds step_tolerance on a "
+                "node with capacity, or whose iterations stop at "
+                "max_iterations, is taken again from its start with a "
+                "shorter length; the callbacks before its iterations then "
+                "run again, after_timestep and the outputs only once the "
+                "step is accepted. Steps stay within [min_time_step, "
+                "max_time_step] and end exactly at every output time and at "
+                "end_time. The report gives the shortest and the longest "
+                "step and the rejected ones. Default: FIXED.",
+         .mutability = Mutability::INIT,
+         .solver_types = crank_nicolson_type},
+        &solves_directly, only_direct),
+    field<Path<&S::step_tolerance>, Path<&R::step_tolerance>,
+          &constant<default_step_tolerance>, &positive>(
+        {.name = "step_tolerance",
+         .group = "",
+         .doc = "Largest estimated local error of a time step [K] on any node "
+                "with capacity (time_step_mode = ADAPTIVE). The error over a "
+                "run adds up from these and from the iterations' own error "
+                "(tolerance), which the estimate also reads: keep it ten "
+                "times the tolerance or more. Default: 0.01.",
+         .mutability = Mutability::LIVE,
+         .solver_types = crank_nicolson_type},
+        &adapts_step, only_adaptive),
+    field<Path<&S::min_time_step>, Path<&R::min_time_step>,
+          &default_min_time_step, &positive>(
+        {.name = "min_time_step",
+         .group = "",
+         .doc = "Shortest time step [s] (time_step_mode = ADAPTIVE). A step "
+                "of this length is accepted whatever its error estimate; the "
+                "report counts those steps and the first one logs a WARN. "
+                "Only an output time or end_time closer than it ends a "
+                "step sooner. Default: time_step / 1e6.",
+         .mutability = Mutability::LIVE,
+         .solver_types = crank_nicolson_type},
+        &adapts_step, only_adaptive, &min_time_step_reason),
+    field<Path<&S::max_time_step>, Path<&R::max_time_step>,
+          &default_max_time_step, &positive>(
+        {.name = "max_time_step",
+         .group = "",
+         .doc = "Longest time step [s] (time_step_mode = ADAPTIVE). The "
+                "callbacks see the temperatures only at the ends of the "
+                "steps and of their iterations: bound the step when a "
+                "callback switches heaters or other logic. Default: the "
+                "whole run, at least time_step; the output times also end "
+                "steps.",
+         .mutability = Mutability::LIVE,
+         .solver_types = crank_nicolson_type},
+        &adapts_step, only_adaptive, &max_time_step_reason),
     field<Path<&S::output_interval>, Path<&R::output_interval>,
           &constant<default_time>, &non_negative>(
         {.name = "output_interval",
@@ -1206,6 +1312,26 @@ void check_transient(const Settings& settings, const ResolvedSettings& resolved,
     }
 }
 
+// The step bounds of time_step_mode = ADAPTIVE, and a step tolerance that
+// the iterations' own error would blur.
+void check_adaptive_step(Resolution& out) {
+    ResolvedSettings& resolved = out.resolved;
+    if (resolved.time_step_mode != TimeStepMode::ADAPTIVE) {
+        return;
+    }
+    if (resolved.min_time_step > resolved.max_time_step) {
+        out.contradictions.emplace_back("min_time_step is above max_time_step");
+    }
+    constexpr double tolerance_ratio = 10.0;
+    if (resolved.step_tolerance < tolerance_ratio * resolved.tolerance) {
+        resolved.warnings.push_back(std::format(
+            "step_tolerance = {} is below ten times tolerance = {}: the error "
+            "estimate of a step also reads the error its iterations leave, "
+            "which may then shorten the steps",
+            resolved.step_tolerance, resolved.tolerance));
+    }
+}
+
 void check_combinations(const Settings& settings, const ResolveContext& context,
                         Resolution& out) {
     const ResolvedSettings& resolved = out.resolved;
@@ -1242,6 +1368,7 @@ void check_combinations(const Settings& settings, const ResolveContext& context,
     }
     if (context.solver_type != SolverType::STEADY_STATE) {
         check_transient(settings, resolved, context, contradictions);
+        check_adaptive_step(out);
     }
     if (resolved.backend == Backend::PARDISO &&
         resolved.pardiso.level == PardisoLevel::ONE_LEVEL &&
@@ -1415,6 +1542,9 @@ std::string_view to_string(EigenOrdering ordering) noexcept {
 }
 std::string_view to_string(AccelerateOrdering ordering) noexcept {
     return enum_name(ordering);
+}
+std::string_view to_string(TimeStepMode mode) noexcept {
+    return enum_name(mode);
 }
 std::string_view to_string(CapacityScheme scheme) noexcept {
     return enum_name(scheme);

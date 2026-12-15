@@ -39,6 +39,7 @@ using pycanha::solvers::Settings;
 using pycanha::solvers::SettingValue;
 using pycanha::solvers::SolverType;
 using pycanha::solvers::Storage;
+using pycanha::solvers::TimeStepMode;
 namespace solvers = pycanha::solvers;
 
 // Contexts that do not depend on how the library was built or where it runs:
@@ -144,6 +145,10 @@ Settings fully_set() {
     settings.start_time = 10.0;
     settings.end_time = 100.0;
     settings.time_step = 5.0;
+    settings.time_step_mode = TimeStepMode::ADAPTIVE;
+    settings.step_tolerance = 0.05;
+    settings.min_time_step = 0.01;
+    settings.max_time_step = 50.0;
     settings.output_interval = 20.0;
     settings.output_attributes =
         std::set{DataModelAttribute::T, DataModelAttribute::QI};

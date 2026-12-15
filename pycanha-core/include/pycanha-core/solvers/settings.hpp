@@ -105,6 +105,23 @@ enum class AccelerateOrdering : std::uint8_t {
     AMD,
 };
 
+/// How a Crank-Nicolson transient chooses the length of its time steps.
+enum class TimeStepMode : std::uint8_t {
+    /// Every step is time_step long, except that when the run is not a whole
+    /// number of steps its last one or two steps are shorter, so that it
+    /// ends at end_time.
+    FIXED,
+    /// Each step is as long as an estimate of its local error allows: the
+    /// steps grow where the temperatures change smoothly and shorten where
+    /// they change fast, such as at the entry to and the exit from an
+    /// eclipse. A step whose estimate exceeds step_tolerance, or whose
+    /// iterations do not converge, is taken again from its start with a
+    /// shorter length. time_step is the length of the first step; the steps
+    /// stay within [min_time_step, max_time_step] and end exactly at every
+    /// output time.
+    ADAPTIVE,
+};
+
 /// How a transient integrates a capacity that changes over a time step (a
 /// formula or a callback that sets it). Both give the same steps when the
 /// capacities are constant.
@@ -203,6 +220,7 @@ enum class Origin : std::uint8_t {
 [[nodiscard]] std::string_view to_string(PardisoLevel level) noexcept;
 [[nodiscard]] std::string_view to_string(EigenOrdering ordering) noexcept;
 [[nodiscard]] std::string_view to_string(AccelerateOrdering ordering) noexcept;
+[[nodiscard]] std::string_view to_string(TimeStepMode mode) noexcept;
 [[nodiscard]] std::string_view to_string(CapacityScheme scheme) noexcept;
 [[nodiscard]] std::string_view to_string(IterationMethod method) noexcept;
 [[nodiscard]] std::string_view to_string(RelaxationMode mode) noexcept;
@@ -280,6 +298,10 @@ struct Settings {
     std::optional<double> start_time;
     std::optional<double> end_time;
     std::optional<double> time_step;
+    std::optional<TimeStepMode> time_step_mode;
+    std::optional<double> step_tolerance;
+    std::optional<double> min_time_step;
+    std::optional<double> max_time_step;
     std::optional<double> output_interval;
     std::optional<std::set<DataModelAttribute>> output_attributes;
     std::optional<std::string> output_name;
@@ -392,6 +414,10 @@ struct ResolvedSettings {
     double start_time = 0.0;
     double end_time = 0.0;
     double time_step = 0.0;
+    TimeStepMode time_step_mode = TimeStepMode::FIXED;
+    double step_tolerance = 0.0;
+    double min_time_step = 0.0;
+    double max_time_step = 0.0;
     double output_interval = 0.0;
     std::set<DataModelAttribute> output_attributes;
     std::string output_name;

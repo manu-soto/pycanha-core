@@ -58,6 +58,32 @@ namespace pycanha::solvers::transient {
  * than time_step, as ESATAN does. Outputs come every output_interval along
  * the full steps, and at the end.
  *
+ * With time_step_mode = ADAPTIVE the length of each step follows an estimate
+ * of its local error, by step doubling: the step is solved whole, then again
+ * from the same start as two half steps, which are kept. The local error of
+ * the trapezoidal rule grows as h^3, so the halves differ from the whole step
+ * by about three times their own error: the estimate is a third of that
+ * difference, the largest over the nodes with capacity at the start of the
+ * step. It also sees what the end values of a step cannot show, such as a
+ * load that changes slope inside the step (a table of time with linear
+ * interpolation at the entry to or the exit from an eclipse), and it needs no
+ * earlier steps, so a load or a heater that switches between two steps costs
+ * nothing. A step costs about three solves of one. A step whose estimate
+ * exceeds step_tolerance, or whose iterations stop at max_iterations, is
+ * rejected: the temperatures and the time go back to its start and it is
+ * taken again shorter, by the factor 0.9 (step_tolerance / estimate)^(1/3)
+ * within [0.2, 0.9], or by half when its iterations did not converge. An
+ * accepted step proposes the next one by the same factor, at most twice as
+ * long (not longer after a rejection), and keeps its length when the factor
+ * is between 1 and 1.2. A step never ends past the next output time or
+ * end_time: it ends there when it reaches it, and when less than two steps
+ * remain the rest is taken in two equal steps. Outputs come at start_time +
+ * k output_interval and at the end. The time_change callback runs at the end
+ * of the whole step and at the middle and the end of the halves, solver_loop
+ * at the start of each half and before each iteration; a rejected attempt
+ * runs them again. after_timestep and the outputs run once per accepted
+ * step, at its end.
+ *
  * With iteration_method = ESATAN the steps iterate as ESATAN-TMS does, node
  * by node and without a matrix (see IterationMethod). The callbacks are the
  * same: solver_loop runs at the start of each step and before each
@@ -125,6 +151,8 @@ class CrankNicolson : public Solver {
     [[nodiscard]] bool output_due() const noexcept;
     // Sets the length of step time_iter before its matrix is built.
     void set_step_length();
+    // Sets the length of the current step to `step` [s].
+    void set_step_length(double step);
     // Moves the time to the end of step time_iter.
     void advance_time();
     // Creates the output model in the thermal data.
@@ -191,6 +219,48 @@ class CrankNicolson : public Solver {
     // series, stay below the tolerance.
     [[nodiscard]] bool converged_by_contraction(double previous_change) const;
 
+    // The steps of a run of time_step_mode = FIXED, and of ADAPTIVE (see
+    // the class documentation).
+    void solve_fixed();
+    void solve_adaptive();
+    [[nodiscard]] bool adapts_step() const noexcept;
+    // The next output time after the current time, or end_time.
+    [[nodiscard]] double next_stop() const noexcept;
+    // Sets the length of the next step from `proposal` for the stop at
+    // `stop`, and whether the step ends there.
+    void choose_step(double proposal, double stop);
+    // Takes the step set from the current time, after its begin_step(),
+    // rejected and taken again shorter until it is accepted; returns the
+    // length proposed for the next step.
+    [[nodiscard]] double take_adaptive_step(double stop);
+    // One attempt of an adaptive step from `start` to `end`: whole, then as
+    // two halves, which are kept. `error` estimates the local error of the
+    // halves [K] (0 when an iteration loop did not converge, after which
+    // the attempt stops).
+    struct StepAttempt {
+        // The iterations of its loops, and of the longest one.
+        int iterations = 0;
+        int longest = 0;
+        bool converged = false;
+        double error = 0.0;
+    };
+    [[nodiscard]] StepAttempt attempt_step(double start, double end);
+    // Moves the time to `end` and iterates the step there.
+    [[nodiscard]] StepIterations iterate_to(double end);
+    // What the step needs from its start (begin_step()), kept for its next
+    // attempts, and put back with the start temperatures and time.
+    void keep_step_start();
+    void restore_step_start(double start);
+    // The length of the step after an accepted one of `length`; with
+    // `no_growth` (it had been rejected before, or its iterations did not
+    // converge) it is not longer.
+    [[nodiscard]] double next_step_proposal(double length, double error,
+                                            bool no_growth) const;
+    // The length of the next attempt of a rejected one of `length`.
+    [[nodiscard]] double shorter_step(double length,
+                                      const StepAttempt& attempt) const;
+    void record_adaptive_step(double length, double error);
+
     // Two times closer than this are the same output time [s].
     static constexpr double eps_time = 1.0e-6;
 
@@ -245,6 +315,21 @@ class CrankNicolson : public Solver {
     VectorXd _a_times_t;
     VectorXd _ones_domain;
     VectorXd _ones_boundary;
+
+    // time_step_mode = ADAPTIVE: the start of the current step as
+    // begin_step() left it (its temperatures, K T + Q, capacities and
+    // weights) and the end of its whole step; the index of the next output;
+    // the length proposed for the current step before a stop shortened it,
+    // and whether the step ends at the stop.
+    VectorXd _kept_t_n0;
+    VectorXd _kept_kt_q_n0;
+    VectorXd _kept_capacities_n0;
+    VectorXd _kept_start_rate_weight;
+    VectorXd _t_whole;
+    int _next_output = 1;
+    double _proposal = 0.0;
+    bool _lands = false;
+    bool _min_step_warned = false;
 };
 
 }  // namespace pycanha::solvers::transient

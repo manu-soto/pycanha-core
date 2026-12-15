@@ -215,6 +215,18 @@ void append_or_replace_sparse_sample(SparseTimeSeries& series, double time,
     series.push_back(time, std::move(matrix));
 }
 
+// The step length control of time_step_mode = ADAPTIVE: a new length is the
+// old one times step_safety (step_tolerance / estimate)^(1/3), within
+// [smallest_cut, largest_cut] for a rejected step and at most largest_growth
+// after an accepted one, kept when it would grow by less than kept_growth.
+constexpr double step_safety = 0.9;
+constexpr double smallest_cut = 0.2;
+constexpr double largest_cut = 0.9;
+constexpr double largest_growth = 2.0;
+constexpr double kept_growth = 1.2;
+// The cut of a step whose iterations did not converge.
+constexpr double nonconverged_cut = 0.5;
+
 // Switches the formulas off for its lifetime, then puts their switch back as
 // it was, whatever happens in between.
 class FormulaPause {
@@ -395,14 +407,16 @@ SolverMemory CrankNicolson::memory_now() const {
         memory.exact = true;
         memory.matrix = _esatan->bytes();
     }
-    memory.matrix += bytes_of(_rhs) + bytes_of(_capacities_n0) +
-                     bytes_of(_t_n0) + bytes_of(_start_rate_weight) +
-                     bytes_of(_capacities) + bytes_of(_capacities_inverse) +
-                     bytes_of(_capacity_diagonal) + bytes_of(_t3_domain) +
-                     bytes_of(_t4_domain) + bytes_of(_t4_boundary) +
-                     bytes_of(_radiation_linear_term) + bytes_of(_kt_q_n0) +
-                     bytes_of(_a_times_t) + bytes_of(_ones_domain) +
-                     bytes_of(_ones_boundary) + common_bytes();
+    memory.matrix +=
+        bytes_of(_rhs) + bytes_of(_capacities_n0) + bytes_of(_t_n0) +
+        bytes_of(_start_rate_weight) + bytes_of(_capacities) +
+        bytes_of(_capacities_inverse) + bytes_of(_capacity_diagonal) +
+        bytes_of(_t3_domain) + bytes_of(_t4_domain) + bytes_of(_t4_boundary) +
+        bytes_of(_radiation_linear_term) + bytes_of(_kt_q_n0) +
+        bytes_of(_a_times_t) + bytes_of(_ones_domain) +
+        bytes_of(_ones_boundary) + bytes_of(_kept_t_n0) +
+        bytes_of(_kept_kt_q_n0) + bytes_of(_kept_capacities_n0) +
+        bytes_of(_kept_start_rate_weight) + bytes_of(_t_whole) + common_bytes();
     memory.output = output_bytes();
     return memory;
 }
@@ -430,6 +444,24 @@ std::int64_t CrankNicolson::output_bytes() const {
 void CrankNicolson::compute_output_schedule() {
     const double total_sim_time = _resolved.end_time - _resolved.start_time;
     const double time_step = _resolved.time_step;
+    if (adapts_step()) {
+        // The start, start_time + k output_interval before end_time, and
+        // the end; the number of steps is known only once they are done.
+        const double interval = _resolved.output_interval;
+        const int inner =
+            interval > 0.0
+                ? std::max(static_cast<int>(std::ceil(
+                               (total_sim_time - eps_time) / interval)) -
+                               1,
+                           0)
+                : 0;
+        num_outputs = inner + 2;
+        num_time_steps = 0;
+        _full_steps = 0;
+        _end_step = time_step;
+        wait_n_dtimes = 0;
+        return;
+    }
     const double whole_steps = std::round(total_sim_time / time_step);
     if (std::abs(total_sim_time - (whole_steps * time_step)) <= eps_time) {
         num_time_steps = std::max(static_cast<int>(whole_steps), 1);
@@ -475,7 +507,10 @@ bool CrankNicolson::output_due() const noexcept {
 }
 
 void CrankNicolson::set_step_length() {
-    const double step = step_length(time_iter);
+    set_step_length(step_length(time_iter));
+}
+
+void CrankNicolson::set_step_length(double step) {
     if (step != _step && _network) {
         // 2C/dt changes with the step: a network with fixed_couplings reads
         // its couplings and diagonal again at the next linearize(). The
@@ -626,17 +661,240 @@ void CrankNicolson::solve() {
     callback_solver_loop();
     outputs_first_last();
 
-    for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
-        start_step();
-        const StepIterations step =
-            iterates_as_esatan() ? iterate_step_esatan() : iterate_step();
-        finish_step(step);
+    if (adapts_step()) {
+        solve_adaptive();
+    } else {
+        solve_fixed();
     }
 
     outputs_first_last();
     record_retracer();
     finish_solve_report(start);
     end_retracer();
+}
+
+void CrankNicolson::solve_fixed() {
+    for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
+        start_step();
+        const StepIterations step =
+            iterates_as_esatan() ? iterate_step_esatan() : iterate_step();
+        finish_step(step);
+    }
+}
+
+bool CrankNicolson::adapts_step() const noexcept {
+    return _resolved.time_step_mode == TimeStepMode::ADAPTIVE;
+}
+
+void CrankNicolson::solve_adaptive() {
+    _next_output = 1;
+    _min_step_warned = false;
+    double proposal = std::clamp(_resolved.time_step, _resolved.min_time_step,
+                                 _resolved.max_time_step);
+    for (time_iter = 0; time < _resolved.end_time - eps_time; ++time_iter) {
+        _iteration = 0;
+        const double stop = next_stop();
+        choose_step(proposal, stop);
+        callback_solver_loop();
+        begin_step();
+
+        proposal = take_adaptive_step(stop);
+        _inside_step = false;
+
+        callback_after_step();
+        if (_lands) {
+            ++idata_out;
+            save_output_data();
+            ++_next_output;
+        }
+    }
+}
+
+double CrankNicolson::next_stop() const noexcept {
+    if (_next_output < num_outputs - 1) {
+        return _resolved.start_time +
+               (static_cast<double>(_next_output) * _resolved.output_interval);
+    }
+    return _resolved.end_time;
+}
+
+void CrankNicolson::choose_step(double proposal, double stop) {
+    const double rest = stop - time;
+    _proposal = proposal;
+    _lands = rest <= proposal + eps_time;
+    double step = proposal;
+    if (_lands) {
+        step = rest;
+    } else if (rest < 2.0 * proposal) {
+        // Two equal steps rather than a full one and a short one.
+        step = 0.5 * rest;
+    }
+    set_step_length(step);
+}
+
+double CrankNicolson::take_adaptive_step(double stop) {
+    const double start = time;
+    keep_step_start();
+    bool rejected = false;
+    while (true) {
+        const double length = _step;
+        const double end = _lands ? stop : start + length;
+        const StepAttempt attempt = attempt_step(start, end);
+        const bool small =
+            attempt.converged && attempt.error <= _resolved.step_tolerance;
+        // A step at min_time_step, or shortened below it to end at a stop,
+        // is taken whatever its estimate.
+        if (small || length <= _resolved.min_time_step) {
+            // The report's longest loop is one of the three.
+            record_step_iterations(time_iter, time, attempt.longest,
+                                   attempt.converged);
+            _report.iterations += attempt.iterations - attempt.longest;
+            record_adaptive_step(length, attempt.error);
+            // The next step is not longer after a rejection or iterations
+            // that did not converge.
+            return next_step_proposal(length, attempt.error,
+                                      rejected || !attempt.converged);
+        }
+
+        // Back to the start of the step, which is taken again shorter.
+        ++_report.rejected_steps;
+        _report.iterations += attempt.iterations;
+        rejected = true;
+        const double shorter = shorter_step(length, attempt);
+        restore_step_start(start);
+        // It ends at the stop only when that is shorter than the attempt
+        // just rejected, so that every attempt is shorter than the last.
+        const double rest = stop - start;
+        _lands = rest <= shorter + eps_time && rest < length;
+        set_step_length(_lands ? rest : shorter);
+    }
+}
+
+// The trapezoidal rule leaves an error of C h^3 in a step of length h: the
+// whole step about C h^3, the two halves about C h^3 / 4, so their difference
+// is three times the error of the halves.
+CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start,
+                                                       double end) {
+    StepAttempt attempt;
+    const auto count = [&attempt](const StepIterations& loop) {
+        attempt.iterations += loop.iterations;
+        attempt.longest = std::max(attempt.longest, loop.iterations);
+    };
+    const StepIterations whole = iterate_to(end);
+    count(whole);
+    if (!whole.converged) {
+        return attempt;
+    }
+    _t_whole = Td;
+
+    // The first half from the same start, which begin_step() prepared.
+    Td = _kept_t_n0;
+    const double middle = start + (0.5 * (end - start));
+    set_step_length(middle - start);
+    const StepIterations first = iterate_to(middle);
+    count(first);
+    if (!first.converged) {
+        // Should the step be kept (at min_time_step), it is the whole one.
+        Td = _t_whole;
+        set_step_length(end - start);
+        time = end;
+        tmm.time = time;
+        callback_transient_time_change();
+        return attempt;
+    }
+
+    // The second half: a step of its own from the middle.
+    _inside_step = false;
+    _iteration = 0;
+    set_step_length(end - middle);
+    callback_solver_loop();
+    begin_step();
+    const StepIterations second = iterate_to(end);
+    count(second);
+    attempt.converged = second.converged;
+    if (nd > 0) {
+        constexpr double richardson = 3.0;
+        attempt.error =
+            (_kept_start_rate_weight.array() * (Td - _t_whole).array().abs())
+                .maxCoeff() /
+            richardson;
+    }
+    return attempt;
+}
+
+CrankNicolson::StepIterations CrankNicolson::iterate_to(double end) {
+    time = end;
+    tmm.time = time;
+    callback_transient_time_change();
+    return iterate_step();
+}
+
+void CrankNicolson::keep_step_start() {
+    _kept_t_n0 = _t_n0;
+    _kept_kt_q_n0 = _kt_q_n0;
+    _kept_capacities_n0 = _capacities_n0;
+    _kept_start_rate_weight = _start_rate_weight;
+}
+
+// begin_step() needs callbacks at the start of the step; what it computed
+// there is kept instead, and the rates at the start do not depend on the
+// length of the step.
+void CrankNicolson::restore_step_start(double start) {
+    time = start;
+    tmm.time = time;
+    Td = _kept_t_n0;
+    _t_n0 = _kept_t_n0;
+    _kt_q_n0 = _kept_kt_q_n0;
+    _capacities_n0 = _kept_capacities_n0;
+    _start_rate_weight = _kept_start_rate_weight;
+    _inside_step = true;
+}
+
+double CrankNicolson::next_step_proposal(double length, double error,
+                                         bool no_growth) const {
+    const double raw =
+        error > 0.0 ? step_safety * std::cbrt(_resolved.step_tolerance / error)
+                    : largest_growth;
+    double factor = std::min(raw, no_growth ? 1.0 : largest_growth);
+    if (factor >= 1.0 && factor < kept_growth) {
+        factor = 1.0;
+    }
+    double next = length * factor;
+    if (!no_growth && _proposal > length) {
+        // A step shortened to end at a stop says nothing against the length
+        // proposed before.
+        next = std::max(next, std::min(_proposal, length * raw));
+    }
+    return std::clamp(next, _resolved.min_time_step, _resolved.max_time_step);
+}
+
+double CrankNicolson::shorter_step(double length,
+                                   const StepAttempt& attempt) const {
+    double factor = nonconverged_cut;
+    if (attempt.converged) {
+        factor = std::clamp(
+            step_safety * std::cbrt(_resolved.step_tolerance / attempt.error),
+            smallest_cut, largest_cut);
+    }
+    return std::max(length * factor, _resolved.min_time_step);
+}
+
+void CrankNicolson::record_adaptive_step(double length, double error) {
+    _report.min_step =
+        _report.max_step > 0.0 ? std::min(_report.min_step, length) : length;
+    _report.max_step = std::max(_report.max_step, length);
+    _report.max_step_error = std::max(_report.max_step_error, error);
+    if (error <= _resolved.step_tolerance) {
+        return;
+    }
+    ++_report.steps_at_min;
+    if (!_min_step_warned) {
+        _min_step_warned = true;
+        warn(std::format(
+            "a step of {} s ending at t = {} s was accepted at min_time_step "
+            "with an error estimate of {:.3g} K, above step_tolerance = {} K",
+            length, time, error, _resolved.step_tolerance));
+    }
 }
 
 bool CrankNicolson::iterates_as_esatan() const noexcept {
