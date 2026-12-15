@@ -205,21 +205,6 @@ void continue_from_first(float3 origin, float3 dir, float e0, float a,
 // owns these rays, and no real face id reaches 2^32 - 1).
 static const uint SUN_PLANE_STREAM = 0xFFFFFFFFu;
 
-// SolarSource::SunGrid: where in its cell every ray of the batch starts, the
-// same point for all cells. Seed 0: the cell centre. Any other seed: a point
-// drawn from the seed alone (one shift of the whole grid), so a batch is a
-// randomly shifted grid and batches with different seeds average toward the
-// exact integral.
-float2 sun_grid_shift() {
-    if (pc.batch_seed == 0u) {
-        return float2(0.5, 0.5);
-    }
-    Rng shift_rng = rng_init(SUN_PLANE_STREAM, 0xFFFFFFFFu, pc.batch_seed);
-    float u = rng_next(shift_rng);
-    float v = rng_next(shift_rng);
-    return float2(u, v);
-}
-
 // SolarSource::SunPlane: the ray starts at a point of the source rectangle
 // (corner plane_o, sides plane_len1 / plane_len2 along onb(sun direction))
 // and travels along the sun direction. It stands for plane_area of collector
@@ -228,7 +213,10 @@ float2 sun_grid_shift() {
 // projected area, sampled in proportion — and the rest goes on as in csMain.
 // SolarSource::SunGrid (FLAG_SUN_GRID): the host made both sides whole cells
 // of the grid, pc.sun_grid_cols cells along the first, and ray k starts in
-// cell (k mod cols, k div cols) at the point sun_grid_shift() gives; no draw.
+// cell (k mod cols, k div cols) at a point drawn for that cell from its own
+// stream (stratified sampling: two draws, as the pseudo-random plane takes).
+// Not at the cell centres: a grid of centres aliases with every edge that
+// runs along its rows, and that error does not shrink with more cells.
 void trace_from_sun_plane(uint ray_index) {
     float3 sun_dir = sun_direction();
     Rng rng = rng_init(SUN_PLANE_STREAM, ray_index, pc.batch_seed);
@@ -239,9 +227,10 @@ void trace_from_sun_plane(uint ray_index) {
         uint row = ray_index / cols;
         uint col = ray_index - (row * cols);
         float cell = pc.plane_len1 / float(cols);
-        float2 shift = sun_grid_shift();
-        along1 = (float(col) + shift.x) * cell;
-        along2 = (float(row) + shift.y) * cell;
+        float u = rng_next(rng);
+        float v = rng_next(rng);
+        along1 = (float(col) + u) * cell;
+        along2 = (float(row) + v) * cell;
     } else if (qmc_mode()) {
         along1 = qmc_sample(SUN_PLANE_STREAM, ray_index, 0u) * pc.plane_len1;
         along2 = qmc_sample(SUN_PLANE_STREAM, ray_index, 1u) * pc.plane_len2;

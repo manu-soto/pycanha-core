@@ -35,15 +35,14 @@ enum class SolarSource : std::uint8_t {
     // The same plane cut into square cells of equal size, at least
     // rays_per_face of them (the sides are rounded up to whole cells, so the
     // batch traces cols x rows rays, which the result's ray count reports),
-    // and one ray per cell instead of sampled points: the direct light on a
-    // face is the sun's irradiance times the cells whose ray meets it first,
-    // the same number on every run. Seed 0 puts each ray at its cell's
-    // centre; any other seed shifts the whole grid by one point drawn from
-    // the seed, so batches with different seeds average toward the exact
-    // value. Its error is that of counting cells along the edges of what the
-    // sun lights; it does not fall below one cell's share of a face, so a face
-    // needs many cells across it (cells of the side sqrt(plane area / rays)).
-    // The sampler does not apply to it.
+    // and one ray per cell, at a point drawn for that cell (stratified
+    // sampling; the same rays for the same seed). The sun reaches every part
+    // of the plane with exactly one ray per cell, so only the cells that an
+    // edge of the lit area crosses carry error. The points are not the cell
+    // centres: a grid of centres aliases with edges that run along its rows,
+    // which measured several percent on single faces of a spacecraft model
+    // and did not shrink with more cells. The sampler does not apply to it;
+    // the Sobol' SunPlane converges as fast.
     SunGrid,
 };
 

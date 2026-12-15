@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
@@ -698,9 +699,9 @@ TEST_CASE("radiative solar grid: direct flux follows the cosine law",
     rad::Device device = rad::Device::create();
     rad::RadiativeScene scene(device, model->mesh_parts(),
                               make_materials(rows, pair_rows));
-    // About 2 000 cells across the plate's projected rectangle: an edge
-    // aligned with the grid takes or leaves at most one row of cells, under
-    // the tolerance, centred or shifted.
+    // About 2 000 cells across the plate's projected rectangle: only the
+    // cells its edges cross carry error, far below the tolerance for any
+    // seed.
     for (const double angle_deg : {0.0, 45.0, 60.0}) {
         check_cosine_angle(scene, sun_grid_settings(1U << 22U, 0), angle_deg);
         check_cosine_angle(scene, sun_grid_settings(1U << 22U, 7), angle_deg);
@@ -728,7 +729,7 @@ TEST_CASE("radiative solar grid: one ray per cell, the same on every run",
     REQUIRE(run_a.stats.rays_per_face >= settings.rays_per_face);
     REQUIRE(run_a.stats.rays_per_face < settings.rays_per_face * 101U / 100U);
 
-    // A shifted grid, and the face samples, give the same fluxes.
+    // Another seed's points, and the face samples, give the same fluxes.
     require_same_fluxes(
         trace_once(scene, sun, sun_grid_settings(1U << 21U, 3)),
         trace_once(scene, sun, sun_grid_settings(1U << 21U, 0)));
@@ -851,4 +852,48 @@ TEST_CASE("radiative solar tally: the exchange spreads it as the trace does",
             Catch::Approx(traced.total(3)).margin(2.0));
     REQUIRE(tallied.total(0) + spread(0) ==
             Catch::Approx(traced.total(0)).margin(2.0));
+}
+
+TEST_CASE("radiative solar grid: one point per cell does not alias a grating",
+          "[radiative][gpu][solar][sun_grid]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A black plate under an opaque grating of 64 bands, each half of its
+    // 1/64 m period wide, and 4 096 cells: about one period per cell. Points
+    // at the cell centres would all fall at nearly the same phase of the
+    // grating (all in the bands or all between them); one point drawn per
+    // cell lets half of the sun through, as the grating does.
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    constexpr int bands = 64;
+    const double period = 1.0 / bands;
+    auto model = std::make_unique<pycanha::gmm::GeometryModel>("grating");
+    model->add(std::make_shared<GeometryItem>(
+        "plate", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+        ThermalMesh{}));
+    for (int band = 0; band < bands; ++band) {
+        const double y0 = band * period;
+        model->add(std::make_shared<GeometryItem>(
+            "band_" + std::to_string(band),
+            Rectangle({0.0, y0, 0.1}, {1.0, y0, 0.1},
+                      {0.0, y0 + (0.5 * period), 0.1}),
+            ThermalMesh{}));
+    }
+    const std::array<std::array<float, 6>, 1> rows{gray_row(1.0F)};
+    const std::vector<int> pair_rows(bands + 1, 0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    const rad::SolarState sun{.direction = {0.0, 0.0, -1.0},
+                              .irradiance = solar_constant};
+    for (const std::uint32_t seed : {0U, 5U}) {
+        const rad::SolarResult result =
+            trace_once(scene, sun, sun_grid_settings(4096U, seed));
+        // Binomial spread of 4 096 half-lit cells: 0.8 % of the half sun.
+        REQUIRE(result.direct(0) ==
+                Catch::Approx(0.5 * solar_constant).epsilon(0.05));
+    }
 }
