@@ -112,7 +112,10 @@ struct CrankNicolsonSetReport {
  * std::runtime_error.
  *
  * The callbacks of the cases run case by case, in the order of the cases, at
- * each point where CrankNicolson runs them.
+ * each point where CrankNicolson runs them. The work of the cases between
+ * callbacks (their linearisations and Krylov steps) runs on the solver's
+ * threads (the threads setting), each case on its own model, so the results
+ * do not depend on the thread count.
  */
 class CrankNicolsonSet {
   public:
@@ -198,6 +201,8 @@ class CrankNicolsonSet {
     void multiply_directions(const std::vector<std::size_t>& live, int j,
                              const Eigen::MatrixXd& preconditioned);
     void refactorize(std::size_t index);
+    // The threads setting of the cases (0: the solver threads).
+    [[nodiscard]] int threads() const;
     // Shares the radiative couplings when every case has the same ones and
     // no formula sets them.
     void share_radiation_if_equal();

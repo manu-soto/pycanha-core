@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -31,6 +32,8 @@
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
+#include "pycanha-core/utils/thread_pool.hpp"
+#include "pycanha-core/utils/threads.hpp"
 #include "shared_radiation.hpp"
 
 namespace pycanha::solvers::detail {
@@ -212,10 +215,12 @@ class SetMember final : public transient::CrankNicolson {
         set_step_length();
         callback_solver_loop();
     }
-    // The rest of the step's start: its linearisation, the time moved to
-    // its end and the callback there.
+    // The linearisation at the step's start (no callback: the set runs the
+    // cases' linearisations on several threads).
+    void linearize_set_step() { begin_step(); }
+    // The rest of the step's start: the time moved to its end and the
+    // callback there.
     void continue_set_step() {
-        begin_step();
         advance_time();
         callback_transient_time_change();
         begin_relaxation_loop();
@@ -333,6 +338,25 @@ using Clock = std::chrono::steady_clock;
 
 double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+// task(k) for k = 0 .. count - 1 on up to `threads` threads (0: the solver
+// threads): the work of the cases between their callbacks, each task on one
+// case's own model and solver, so the order does not change the result.
+void run_cases(std::size_t count, int threads,
+               const std::function<void(std::size_t)>& task) {
+    const int workers = threads > 0 ? threads : pycanha::solver_threads();
+    if (workers <= 1 || count <= 1) {
+        for (std::size_t k = 0; k < count; ++k) {
+            task(k);
+        }
+        return;
+    }
+    const auto used = static_cast<int>(
+        std::min<std::size_t>(count, static_cast<std::size_t>(workers)));
+    pycanha::detail::ThreadPool::shared().run(
+        count, used,
+        [&task](std::size_t k, std::size_t /*worker*/) { task(k); });
 }
 
 }  // namespace
@@ -735,6 +759,9 @@ void CrankNicolsonSet::run_steps() {
             case_solver->begin_set_step(step);
         }
         offer_radiation_products(every);
+        run_cases(every.size(), threads(), [this](std::size_t index) {
+            member(index).linearize_set_step();
+        });
         for (auto& case_solver : _members) {
             case_solver->continue_set_step();
         }
@@ -759,6 +786,8 @@ void CrankNicolsonSet::run_steps() {
         }
     }
 }
+
+int CrankNicolsonSet::threads() const { return member(0).resolved().threads; }
 
 void CrankNicolsonSet::refactorize(std::size_t index) {
     const auto start = Clock::now();
@@ -806,9 +835,9 @@ void CrankNicolsonSet::iterate_together() {
         member(index).begin_set_iteration();
     }
     offer_radiation_products(active);
-    for (const std::size_t index : active) {
-        member(index).linearize_set_iteration();
-    }
+    run_cases(active.size(), threads(), [this, &active](std::size_t k) {
+        member(active[k]).linearize_set_iteration();
+    });
     if (_refactor) {
         const bool asked_active =
             std::ranges::find(active, _refactor_at) != active.end();
@@ -823,10 +852,11 @@ void CrankNicolsonSet::iterate_together() {
 // shared factors to all their basis vectors v_j at once.
 void CrankNicolsonSet::solve_together(const std::vector<std::size_t>& active) {
     const double relative = member(0).resolved().reuse_tolerance;
-    for (const std::size_t index : active) {
-        auto& case_solver = member(index);
-        case_solver.krylov.start(case_solver.residual(), relative);
-    }
+    run_cases(active.size(), threads(),
+              [this, &active, relative](std::size_t k) {
+                  auto& case_solver = member(active[k]);
+                  case_solver.krylov.start(case_solver.residual(), relative);
+              });
     Eigen::MatrixXd vectors;
     Eigen::MatrixXd preconditioned;
     std::vector<std::size_t> live = active;
@@ -880,17 +910,16 @@ void CrankNicolsonSet::multiply_directions(
         _report.radiation_time += seconds_since(start);
         ++_report.radiation_products;
     }
-    Eigen::VectorXd column;
-    for (Index col = 0; col < count; ++col) {
-        auto& case_solver = member(live[to_sizet(col)]);
+    run_cases(live.size(), threads(), [&](std::size_t k) {
+        auto& case_solver = member(live[k]);
         if (_radiation && case_solver.shares_radiation()) {
-            column = shared.col(col);
+            const Eigen::VectorXd column = shared.col(static_cast<Index>(k));
             case_solver.multiply_direction(&column);
         } else {
             case_solver.multiply_direction(nullptr);
         }
         case_solver.krylov.step(j);
-    }
+    });
 }
 
 // A solve that needed many Krylov steps, or did not reach its residual,
@@ -901,10 +930,8 @@ void CrankNicolsonSet::finish_iterations(
     std::size_t slowest = active.front();
     int most_steps = -1;
     bool failed = false;
-    Eigen::VectorXd change;
     for (const std::size_t index : active) {
-        auto& case_solver = member(index);
-        const auto& space = case_solver.krylov;
+        const auto& space = member(index).krylov;
         if (!space.converged) {
             failed = true;
             ++_report.inner_failures;
@@ -913,9 +940,13 @@ void CrankNicolsonSet::finish_iterations(
             most_steps = space.steps;
             slowest = index;
         }
-        space.solution(change);
-        case_solver.end_set_iteration(change, start);
     }
+    run_cases(active.size(), threads(), [this, &active, start](std::size_t k) {
+        auto& case_solver = member(active[k]);
+        Eigen::VectorXd change;
+        case_solver.krylov.solution(change);
+        case_solver.end_set_iteration(change, start);
+    });
     _report.max_inner_steps = std::max(_report.max_inner_steps, most_steps);
     if (failed || most_steps > refactor_inner_steps) {
         _refactor = true;
