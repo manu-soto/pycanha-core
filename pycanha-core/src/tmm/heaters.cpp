@@ -132,8 +132,8 @@ void check_thermostat(const std::string& name, const ThermostatHeater& h) {
 
 void check_pid(const std::string& name, const PidHeater& h) {
     check_nodes(name, h.nodes);
-    if (!(h.min_power >= 0.0) || !(h.max_power >= 0.0) ||
-        !(h.dead_band >= 0.0)) {
+    // Written so that a NaN is refused too.
+    if (!(h.min_power >= 0.0 && h.max_power >= 0.0 && h.dead_band >= 0.0)) {
         throw std::invalid_argument(
             std::format("heater '{}': min_power, max_power and dead_band "
                         "must not be negative",
@@ -219,12 +219,20 @@ void collect_neighbours(const CouplingMatrices& matrices, Index num_diffusive,
             const Index col = it.col();
             if (row_slot != held.end()) {
                 neighbours[row_slot->second].push_back(
-                    {&dd, row, col, col, radiative});
+                    {.matrix = &dd,
+                     .row = row,
+                     .col = col,
+                     .other = col,
+                     .radiative = radiative});
             }
             const auto col_slot = held.find(col);
             if (col_slot != held.end()) {
                 neighbours[col_slot->second].push_back(
-                    {&dd, row, col, row, radiative});
+                    {.matrix = &dd,
+                     .row = row,
+                     .col = col,
+                     .other = row,
+                     .radiative = radiative});
             }
         }
     }
@@ -234,8 +242,11 @@ void collect_neighbours(const CouplingMatrices& matrices, Index num_diffusive,
             continue;
         }
         for (RowMatrix::InnerIterator it(db, row); it; ++it) {
-            neighbours[slot].push_back(
-                {&db, row, it.col(), num_diffusive + it.col(), radiative});
+            neighbours[slot].push_back({.matrix = &db,
+                                        .row = row,
+                                        .col = it.col(),
+                                        .other = num_diffusive + it.col(),
+                                        .radiative = radiative});
         }
     }
 }
@@ -388,11 +399,11 @@ void Heaters::Entry::resolve(ThermalMathematicalModel& tmm,
 class Heaters::Evaluation {
   public:
     Evaluation(ThermalMathematicalModel& tmm, bool steady)
-        : _tmm(tmm), _steady(steady), _time(tmm.time) {}
+        : _tmm(&tmm), _steady(steady), _time(tmm.time) {}
 
     void thermostat(Entry& entry) const {
         const ThermostatHeater& heater = entry.thermostat;
-        const auto& temperatures = _tmm.nodes().T_vector;
+        const auto& temperatures = _tmm->nodes().T_vector;
         const double measured =
             measure(temperatures, entry.sensor_index, heater.nodes.measure);
         entry.status.measured_temperature = measured;
@@ -435,7 +446,7 @@ class Heaters::Evaluation {
 
     void pid(Entry& entry) const {
         const PidHeater& pid = entry.pid;
-        const double measured = measure(_tmm.nodes().T_vector,
+        const double measured = measure(_tmm->nodes().T_vector,
                                         entry.sensor_index, pid.nodes.measure);
         entry.status.measured_temperature = measured;
         double error = pid.set_point - measured;
@@ -487,7 +498,7 @@ class Heaters::Evaluation {
     }
 
   private:
-    ThermalMathematicalModel& _tmm;
+    ThermalMathematicalModel* _tmm;
     bool _steady;
     double _time;
 
@@ -519,7 +530,7 @@ class Heaters::Evaluation {
     // loses there, less its other loads.
     void hold(Entry& entry) const {
         const ThermostatHeater& heater = entry.thermostat;
-        auto& nodes = _tmm.nodes();
+        auto& nodes = _tmm->nodes();
         for (const Index index : entry.load_index) {
             nodes.T_vector[to_sizet(index)] = heater.steady_set_point;
         }

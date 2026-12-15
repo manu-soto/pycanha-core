@@ -166,7 +166,7 @@ TEST_CASE(
 TEST_CASE("Proportional thermostats reach the law's fixed point",
           "[api][heaters]") {
     // 20 W over a 40 K band on 1 W/K: G (T - 270) = 20 (320 - T) / 40.
-    const double expected = (20.0 * 320.0 / 40.0 + sink_temperature) / 1.5;
+    const double expected = ((20.0 * 320.0 / 40.0) + sink_temperature) / 1.5;
     auto heater = thermostat({1}, {1}, 280.0, 320.0, 20.0);
     heater.transient_mode = TransientMode::PROPORTIONAL;
 
