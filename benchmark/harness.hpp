@@ -5,12 +5,14 @@
 // measures and returns that time with one number of its result (a checksum
 // of the work done, so a faster run that computes something else shows).
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pycanha::benchmark {
@@ -27,6 +29,9 @@ struct Sizes {
     std::uint64_t rays_per_face = 1'000;
     int orbit_positions = 12;  // orbit: positions per period
     std::uint64_t orbit_rays_per_face = 200;
+    // A case whose timed work is shorter than this repeats it until this
+    // much time has passed and reports the mean (0: the work once).
+    double min_seconds = 0.2;
 };
 
 // "smoke", "small", "medium" or "large"; std::nullopt for another name.
@@ -37,10 +42,31 @@ void scale_to(Sizes& sizes, int nodes, int faces);
 
 // One timed run of a case.
 struct Measurement {
-    double seconds = 0.0;
-    double result = 0.0;  // checksum of the work, named by Case::result_name
-    double size = 0.0;    // actual problem size (nodes, faces, positions)
+    double seconds = 0.0;  // of one execution of the timed work
+    double result = 0.0;   // checksum of the work, named by Case::result_name
+    double size = 0.0;     // actual problem size (nodes, faces, positions)
+    int iterations = 1;    // executions averaged into `seconds`
 };
+
+// Mean wall time [s] of `work` and the number of calls: called at least
+// once, then again until `min_seconds` have passed in total (a timer's
+// resolution and the scheduler's noise matter less on a longer interval).
+template <typename Work>
+[[nodiscard]] std::pair<double, int> time_repeated(const Work& work,
+                                                   double min_seconds) {
+    using Clock = std::chrono::steady_clock;
+    constexpr int max_iterations = 100'000;
+    int iterations = 0;
+    double elapsed = 0.0;
+    const auto start = Clock::now();
+    while (iterations == 0 ||
+           (elapsed < min_seconds && iterations < max_iterations)) {
+        work();
+        ++iterations;
+        elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    }
+    return {elapsed / static_cast<double>(iterations), iterations};
+}
 
 // A failed consistency check of a case (the smoke test turns it into a
 // non-zero exit code).

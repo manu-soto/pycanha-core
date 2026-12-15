@@ -36,6 +36,7 @@ struct Options {
     int faces = 0;
     int repeat = 3;
     bool repeat_given = false;
+    std::optional<double> min_seconds;
     bool list = false;
     std::vector<std::string> filters;
     std::string json;
@@ -50,9 +51,12 @@ class UsageError : public std::runtime_error {
 constexpr std::string_view usage =
     "usage: benchmarks [--size smoke|small|medium|large] [--nodes N]\n"
     "                  [--faces N] [--case TEXT]... [--repeat R]\n"
-    "                  [--json FILE] [--label TEXT] [--list] [--smoke]\n"
+    "                  [--json FILE] [--label TEXT] [--min-seconds S]\n"
+    "                  [--list] [--smoke]\n"
     "  --case TEXT  run only the cases whose name contains TEXT (several\n"
     "               --case options, or TEXT,TEXT, select the union)\n"
+    "  --min-seconds S  a case whose work is shorter repeats it for S\n"
+    "               seconds and reports the mean (0.2; 0 in smoke)\n"
     "  --smoke      --size smoke --repeat 1: every case once, at a tiny size,\n"
     "               with its consistency checks (the ctest entry)\n";
 
@@ -61,6 +65,17 @@ constexpr std::string_view usage =
     int value = 0;
     if (!(in >> value) || !in.eof() || value < 0) {
         throw UsageError(option + " needs a whole number, not '" + text + "'");
+    }
+    return value;
+}
+
+[[nodiscard]] double to_seconds(const std::string& option,
+                                const std::string& text) {
+    std::istringstream in(text);
+    double value = 0.0;
+    if (!(in >> value) || !in.eof() || !(value >= 0.0)) {
+        throw UsageError(option + " needs a time in seconds, not '" + text +
+                         "'");
     }
     return value;
 }
@@ -101,6 +116,8 @@ void apply(Options& options, const std::string& option,
         options.json = value;
     } else if (option == "--label") {
         options.label = value;
+    } else if (option == "--min-seconds") {
+        options.min_seconds = to_seconds(option, value);
     } else {
         throw UsageError("unknown option " + option);
     }
@@ -131,6 +148,9 @@ void apply(Options& options, const std::string& option,
         throw UsageError("--repeat must be at least 1");
     }
     pycanha::benchmark::scale_to(options.sizes, options.nodes, options.faces);
+    if (options.min_seconds.has_value()) {
+        options.sizes.min_seconds = *options.min_seconds;
+    }
     return options;
 }
 

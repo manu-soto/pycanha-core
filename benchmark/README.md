@@ -64,7 +64,9 @@ benchmarks [--size smoke|small|medium|large] [--nodes N] [--faces N]
 `--nodes` and `--faces` set the network and the scene to about that size on top of
 a preset. The radiative cases need a ray-tracing device and are skipped without
 one. `--repeat` (3 by default) runs each case again from scratch; the report keeps
-every time.
+every time. A case whose timed work is short (building a network or a scene, one
+batch of sunlight) repeats it until `--min-seconds` (0.2 s) have passed and reports
+the mean of one execution, with the count in `iterations`.
 
 ## Comparing two builds
 

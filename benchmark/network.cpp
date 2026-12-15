@@ -280,9 +280,9 @@ using Builder = std::shared_ptr<Model> (*)(const NetworkData&);
 
 [[nodiscard]] Measurement measure_build(const Sizes& sizes, Builder build) {
     const NetworkData data = make_network(sizes.lattice_side);
-    const auto start = Clock::now();
-    const auto model = build(data);
-    const double seconds = seconds_since(start);
+    std::shared_ptr<Model> model;
+    const auto [seconds, iterations] =
+        time_repeated([&] { model = build(data); }, sizes.min_seconds);
     const auto nodes = static_cast<double>(model->nodes().num_nodes());
     if (nodes != node_count(data)) {
         throw CheckFailure("the model holds " + std::to_string(nodes) +
@@ -291,7 +291,8 @@ using Builder = std::shared_ptr<Model> (*)(const NetworkData&);
     return {.seconds = seconds,
             .result = static_cast<double>(data.conductive.size() +
                                           data.radiative.size()),
-            .size = node_count(data)};
+            .size = node_count(data),
+            .iterations = iterations};
 }
 
 [[nodiscard]] Measurement run_build(const Sizes& sizes) {
@@ -314,7 +315,8 @@ using Builder = std::shared_ptr<Model> (*)(const NetworkData&);
     check_balance(*model, data);
     return {.seconds = seconds,
             .result = mean_temperature(*model, data),
-            .size = node_count(data)};
+            .size = node_count(data),
+            .iterations = 1};
 }
 
 [[nodiscard]] Measurement run_transient(const Sizes& sizes) {
@@ -331,7 +333,8 @@ using Builder = std::shared_ptr<Model> (*)(const NetworkData&);
     check_temperatures(*model, data);
     return {.seconds = seconds,
             .result = mean_temperature(*model, data),
-            .size = node_count(data)};
+            .size = node_count(data),
+            .iterations = 1};
 }
 
 }  // namespace

@@ -184,13 +184,18 @@ void add_planet(GeometryModel& model) {
 
 [[nodiscard]] Measurement run_build(const Sizes& sizes) {
     rad::Device device = rad::Device::create();
-    const auto start = Clock::now();
-    const auto model = make_spacecraft(sizes);
-    const rad::RadiativeScene scene = make_scene(device, *model);
-    const double seconds = seconds_since(start);
+    std::uint32_t faces = 0;
+    const auto [seconds, iterations] = time_repeated(
+        [&] {
+            const auto model = make_spacecraft(sizes);
+            const rad::RadiativeScene scene = make_scene(device, *model);
+            faces = scene.num_faces();
+        },
+        sizes.min_seconds);
     return {.seconds = seconds,
-            .result = static_cast<double>(model->mesh().nf()),
-            .size = static_cast<double>(scene.num_faces())};
+            .result = static_cast<double>(faces),
+            .size = static_cast<double>(faces),
+            .iterations = iterations};
 }
 
 void check_closure(const rad::VfResult& result) {
@@ -216,7 +221,8 @@ void check_closure(const rad::VfResult& result) {
     check_closure(result);
     return {.seconds = seconds,
             .result = result.vf.sum(),
-            .size = static_cast<double>(scene.num_faces())};
+            .size = static_cast<double>(scene.num_faces()),
+            .iterations = 1};
 }
 
 [[nodiscard]] Measurement run_exchange(const Sizes& sizes) {
@@ -235,7 +241,8 @@ void check_closure(const rad::VfResult& result) {
     }
     return {.seconds = seconds,
             .result = total,
-            .size = static_cast<double>(scene.num_faces())};
+            .size = static_cast<double>(scene.num_faces()),
+            .iterations = 1};
 }
 
 [[nodiscard]] Measurement run_solar(const Sizes& sizes) {
@@ -246,11 +253,15 @@ void check_closure(const rad::VfResult& result) {
     rad::SolarState sun;
     sun.direction = sun_direction();
     sun.irradiance = solar_constant;
-    const auto start = Clock::now();
-    scene.accumulate_solar(sun, accumulator,
-                           trace_settings(sizes.rays_per_face));
+    // One batch per call, as an iteration to a noise target adds them.
+    rad::TraceSettings settings = trace_settings(sizes.rays_per_face);
+    const auto [seconds, iterations] = time_repeated(
+        [&] {
+            scene.accumulate_solar(sun, accumulator, settings);
+            ++settings.seed;
+        },
+        sizes.min_seconds);
     const rad::SolarResult result = accumulator.result();
-    const double seconds = seconds_since(start);
     const double total = result.total.sum();
     // The box intercepts less than its largest projected area, sqrt(3) m^2.
     if (!(total > 0.0 && total < std::numbers::sqrt3 * solar_constant)) {
@@ -258,7 +269,8 @@ void check_closure(const rad::VfResult& result) {
     }
     return {.seconds = seconds,
             .result = total,
-            .size = static_cast<double>(scene.num_faces())};
+            .size = static_cast<double>(scene.num_faces()),
+            .iterations = iterations};
 }
 
 // Sum of the exchange factors from the spacecraft to the planet's faces.
@@ -377,7 +389,8 @@ void check_orbit(const std::vector<PositionLoads>& loads) {
     }
     return {.seconds = seconds,
             .result = solar / static_cast<double>(positions),
-            .size = static_cast<double>(positions)};
+            .size = static_cast<double>(positions),
+            .iterations = 1};
 }
 
 }  // namespace

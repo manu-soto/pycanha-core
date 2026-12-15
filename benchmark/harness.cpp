@@ -86,7 +86,8 @@ void write_sizes(std::ostream& out, const Sizes& sizes) {
         << ", \"mesh_divisions\": " << sizes.mesh_divisions
         << ", \"rays_per_face\": " << sizes.rays_per_face
         << ", \"orbit_positions\": " << sizes.orbit_positions
-        << ", \"orbit_rays_per_face\": " << sizes.orbit_rays_per_face << "},\n";
+        << ", \"orbit_rays_per_face\": " << sizes.orbit_rays_per_face
+        << ", \"min_seconds\": " << json_number(sizes.min_seconds) << "},\n";
 }
 
 void write_case(std::ostream& out, const CaseReport& report) {
@@ -102,6 +103,10 @@ void write_case(std::ostream& out, const CaseReport& report) {
         << ", \"times\": [";
     for (std::size_t i = 0; i < report.runs.size(); ++i) {
         out << (i == 0 ? "" : ", ") << json_number(report.runs[i].seconds);
+    }
+    out << "], \"iterations\": [";
+    for (std::size_t i = 0; i < report.runs.size(); ++i) {
+        out << (i == 0 ? "" : ", ") << report.runs[i].iterations;
     }
     out << "], \"result\": " << json_number(result)
         << ", \"result_name\": " << json_string(bench.result_name)
@@ -121,6 +126,7 @@ std::optional<Sizes> preset(const std::string& name) {
         sizes.rays_per_face = 200;
         sizes.orbit_positions = 2;
         sizes.orbit_rays_per_face = 200;
+        sizes.min_seconds = 0.0;
     } else if (name == "small") {
         sizes.lattice_side = 10;
         sizes.transient_steps = 50;

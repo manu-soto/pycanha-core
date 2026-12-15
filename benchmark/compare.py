@@ -96,7 +96,9 @@ def judge(name: str, base: Side, head: Side, args: argparse.Namespace) -> Row:
         failed = head.status == "failed" and base.status == "ok"
         return Row(name, base.best, None, "FAILED" if failed else head.status, head.note)
     if base.status != "ok":
-        return Row(name, None, head.best, "new" if base.status == "missing" else f"base {base.status}")
+        return Row(
+            name, None, head.best, "new" if base.status == "missing" else f"base {base.status}"
+        )
     if base.size != head.size:
         return Row(name, base.best, head.best, "size differs", f"{base.size} vs {head.size}")
     row = Row(name, base.best, head.best, "same")
@@ -120,7 +122,14 @@ def seconds(value: float | None) -> str:
 def render(rows: list[Row], markdown: bool) -> str:
     header = ["case", "base [s]", "head [s]", "head/base", "verdict", "note"]
     body = [
-        [r.name, seconds(r.base), seconds(r.head), "-" if r.ratio is None else f"{r.ratio:.2f}", r.verdict, r.note]
+        [
+            r.name,
+            seconds(r.base),
+            seconds(r.head),
+            "-" if r.ratio is None else f"{r.ratio:.2f}",
+            r.verdict,
+            r.note,
+        ]
         for r in rows
     ]
     if markdown:
@@ -128,7 +137,10 @@ def render(rows: list[Row], markdown: bool) -> str:
         lines += ["| " + " | ".join(cells) + " |" for cells in body]
         return "\n".join(lines)
     widths = [max(len(row[i]) for row in [header, *body]) for i in range(len(header))]
-    return "\n".join("  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip() for row in [header, *body])
+    return "\n".join(
+        "  ".join(cell.ljust(w) for cell, w in zip(row, widths, strict=True)).rstrip()
+        for row in [header, *body]
+    )
 
 
 def machines(reports: list[dict]) -> set[str]:
@@ -140,10 +152,18 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("pair", nargs="*", help="BASE.json HEAD.json")
     parser.add_argument("--base", nargs="+", default=[], help="reports of the reference build")
     parser.add_argument("--head", nargs="+", default=[], help="reports of the build under test")
-    parser.add_argument("--threshold", type=float, default=1.25, help="head/base ratio judged slower (1.25)")
-    parser.add_argument("--min-time", type=float, default=0.02, help="cases shorter than this [s] are not judged")
-    parser.add_argument("--result-tolerance", type=float, default=0.02, help="relative change of a result reported")
-    parser.add_argument("--markdown", action="store_true", help="a Markdown table (for a CI summary)")
+    parser.add_argument(
+        "--threshold", type=float, default=1.25, help="head/base ratio judged slower (1.25)"
+    )
+    parser.add_argument(
+        "--min-time", type=float, default=0.02, help="cases shorter than this [s] are not judged"
+    )
+    parser.add_argument(
+        "--result-tolerance", type=float, default=0.02, help="relative change of a result reported"
+    )
+    parser.add_argument(
+        "--markdown", action="store_true", help="a Markdown table (for a CI summary)"
+    )
     args = parser.parse_args(argv)
     if args.pair:
         if len(args.pair) != 2 or args.base or args.head:
@@ -168,7 +188,7 @@ def main(argv: list[str]) -> int:
     rows = [judge(name, base.get(name, Side()), head.get(name, Side()), args) for name in names]
     print(render(rows, args.markdown))
     if machines(base_reports) != machines(head_reports) or len(machines(base_reports)) > 1:
-        print("\nnote: the reports come from more than one machine; times compare only on one machine.")
+        print("\nnote: the reports come from more than one machine; times compare only on one.")
     bad = [r for r in rows if r.verdict in ("SLOWER", "FAILED")]
     faster = [r for r in rows if r.verdict == "faster"]
     print(f"\n{len(bad)} slower or failed, {len(faster)} faster, threshold {args.threshold:g}x")
