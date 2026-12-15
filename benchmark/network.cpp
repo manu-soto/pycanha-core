@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -239,10 +240,11 @@ void split(const std::vector<Coupling>& couplings, std::vector<NodeNum>& first,
 }
 
 [[nodiscard]] double mean_temperature(Model& model, const NetworkData& data) {
-    double sum = 0.0;
-    for (const NodeNum number : data.numbers) {
-        sum += model.nodes().get_T(number);
-    }
+    const double sum =
+        std::accumulate(data.numbers.begin(), data.numbers.end(), 0.0,
+                        [&model](double total, NodeNum number) {
+                            return total + model.nodes().get_T(number);
+                        });
     return sum / static_cast<double>(data.numbers.size());
 }
 

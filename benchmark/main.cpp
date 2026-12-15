@@ -5,18 +5,19 @@
 //              [--case TEXT]... [--repeat R] [--json FILE] [--label TEXT]
 //              [--list] [--smoke]
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "harness.hpp"
@@ -156,21 +157,19 @@ void apply(Options& options, const std::string& option,
 
 [[nodiscard]] std::vector<Case> selected_cases(const Options& options) {
     std::vector<Case> all = pycanha::benchmark::network_cases();
-    for (Case& bench : pycanha::benchmark::scene_cases()) {
-        all.push_back(std::move(bench));
-    }
+    std::ranges::move(pycanha::benchmark::scene_cases(),
+                      std::back_inserter(all));
     if (options.filters.empty()) {
         return all;
     }
+    const auto wanted = [&options](const Case& bench) {
+        return std::ranges::any_of(options.filters,
+                                   [&bench](const std::string& filter) {
+                                       return bench.name.contains(filter);
+                                   });
+    };
     std::vector<Case> selected;
-    for (Case& bench : all) {
-        for (const std::string& filter : options.filters) {
-            if (bench.name.contains(filter)) {
-                selected.push_back(std::move(bench));
-                break;
-            }
-        }
-    }
+    std::ranges::copy_if(all, std::back_inserter(selected), wanted);
     return selected;
 }
 

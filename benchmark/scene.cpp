@@ -26,6 +26,7 @@
 #include <initializer_list>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -363,10 +364,10 @@ void check_orbit(const std::vector<PositionLoads>& loads) {
                            std::to_string(loads[loads.size() / 2].solar) +
                            " W");
     }
-    for (const PositionLoads& position : loads) {
-        if (!(position.planet > 0.0)) {
-            throw CheckFailure("a position does not see the planet");
-        }
+    if (std::ranges::any_of(loads, [](const PositionLoads& position) {
+            return !(position.planet > 0.0);
+        })) {
+        throw CheckFailure("a position does not see the planet");
     }
 }
 
@@ -386,10 +387,11 @@ void check_orbit(const std::vector<PositionLoads>& loads) {
     }
     const double seconds = seconds_since(start);
     check_orbit(loads);
-    double solar = 0.0;
-    for (const PositionLoads& position : loads) {
-        solar += position.solar;
-    }
+    const double solar =
+        std::accumulate(loads.begin(), loads.end(), 0.0,
+                        [](double total, const PositionLoads& position) {
+                            return total + position.solar;
+                        });
     return {.seconds = seconds,
             .result = solar / static_cast<double>(positions),
             .size = static_cast<double>(positions),

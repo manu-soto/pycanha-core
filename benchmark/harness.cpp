@@ -58,11 +58,8 @@ namespace {
 }
 
 [[nodiscard]] std::vector<double> sorted_seconds(const CaseReport& report) {
-    std::vector<double> seconds;
-    seconds.reserve(report.runs.size());
-    for (const Measurement& run : report.runs) {
-        seconds.push_back(run.seconds);
-    }
+    std::vector<double> seconds(report.runs.size());
+    std::ranges::transform(report.runs, seconds.begin(), &Measurement::seconds);
     std::ranges::sort(seconds);
     return seconds;
 }
