@@ -51,6 +51,16 @@ struct FacePairLink {
  * The reference line is the midpoint of the face pair's cut interval in the
  * primitive's native parameter, which is what makes the half-resistances of a
  * chain telescope into the single analytic resistance between its two ends.
+ *
+ * A disc and a cone of varying radius, whose face pairs unroll to annular
+ * sectors, follow ESATAN-TMS's far-field method instead, the one its
+ * Workbench User Manual describes for lumped-parameter conductors: the heat
+ * enters a face pair at the point of its boundary farthest from the shared
+ * edge, and the half-resistance runs from the face pair's mean temperature to
+ * that edge. Along the meridian that puts the reference line at the band's
+ * mean potential (MeridianProfile::reference_potential), and a chain still
+ * telescopes; around the axis it has a closed form. Near the centre of a disc
+ * or the apex of a cone it departs most from the midpoint form.
  */
 [[nodiscard]] std::vector<FacePairLink> intra_primitive_links(
     const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,

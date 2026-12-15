@@ -122,13 +122,13 @@ enum class DiagnosticCode : std::uint8_t {
     NoNodeNumbers,
     /// A face pair with zero parametric extent, which carries no conductance.
     DegenerateFacePair,
-    /// A face-pair band reaching the axis of revolution (a disc down to r = 0,
-    /// a
-    /// cone or paraboloid apex, a sphere pole). The around-the-axis
-    /// conductance of that band uses the near-axis form -- meridian length
-    /// over the reference radius -- because the temperature difference between
-    /// neighbouring angular face pairs vanishes at the axis instead of staying
-    /// constant across the band.
+    /// A face-pair band reaching the axis of revolution (a paraboloid apex, a
+    /// sphere pole). The around-the-axis conductance of that band uses the
+    /// near-axis form -- meridian length over the reference radius -- because
+    /// the temperature difference between neighbouring angular face pairs
+    /// vanishes at the axis instead of staying constant across the band. A
+    /// disc down to r = 0 or a cone apex takes the far-field form instead,
+    /// which needs no such approximation.
     AxisSingularity,
     /// Conductances or capacities that follow a bulk table but got no
     /// formula: a user formula on the target, which stays, or a formula the

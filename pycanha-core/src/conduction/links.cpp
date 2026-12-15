@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <variant>
@@ -68,13 +69,14 @@ namespace {
 //
 // Away from the axis that is the band's potential span, which assumes the
 // around-the-axis temperature difference is the same at every rho of the band.
-// That assumption fails where the band reaches the axis (a disc down to r = 0,
-// a cone or paraboloid apex, a sphere pole): the temperature field is analytic
-// there, so the difference between two neighbouring angular face pairs vanishes
-// linearly with rho instead of staying constant, and the naive integral
-// diverges. Imposing the correct behaviour, dT(rho) = dT(rho_ref) * rho /
-// rho_ref, cancels the 1/rho and leaves the band's meridian arc length over the
-// distance of its own reference line from the axis.
+// That assumption fails where the band reaches the axis (a paraboloid apex, a
+// sphere pole; a disc or a cone takes the far-field form below instead): the
+// temperature field is analytic there, so the difference between two
+// neighbouring angular face pairs vanishes linearly with rho instead of
+// staying constant, and the naive integral diverges. Imposing the correct
+// behaviour, dT(rho) = dT(rho_ref) * rho / rho_ref, cancels the 1/rho and
+// leaves the band's meridian arc length over the distance of its own reference
+// line from the axis.
 [[nodiscard]] double band_transverse_extent(const MeridianProfile& profile,
                                             double low, double high) {
     const double mid = midpoint(low, high);
@@ -115,6 +117,134 @@ void append_link(const LinkSink& links, pycanha::MeshIndex face_pair_a,
     }
 }
 
+// Integral over rho in [beta, 1] of (rho^mu + beta^(2 mu) rho^-mu) rho, with
+// mu = exponent: the radial factor of one term of the far-field series below,
+// from ln(beta). Written so that no power overflows, whatever beta and mu.
+[[nodiscard]] double sector_radial_moment(double exponent,
+                                          double log_beta) noexcept {
+    const double outer =
+        -std::expm1((exponent + 2.0) * log_beta) / (exponent + 2.0);
+    if (std::isinf(log_beta)) {
+        return outer;  // beta = 0: the sector reaches the centre
+    }
+    // (beta^(2 mu) - beta^(mu + 2)) / (2 - mu), and its limit at mu = 2.
+    const double gap = exponent - 2.0;
+    const double base = std::exp((exponent + 2.0) * log_beta);
+    if (gap == 0.0) {
+        return outer - (base * log_beta);
+    }
+    if (std::abs(gap * log_beta) < 1.0) {
+        return outer + (base * std::expm1(gap * log_beta) / -gap);
+    }
+    return outer + ((std::exp(2.0 * exponent * log_beta) - base) / -gap);
+}
+
+// Conductance, per unit conductivity-thickness, from one straight edge of an
+// annular sector -- radii beta * R and R, angle `angle` -- to the sector, as
+// ESATAN-TMS's far-field method defines it: the heat enters at the point of the
+// opposite edge farthest from the shared one, the outer corner, and the
+// conductance is that heat over the rise of the area-averaged temperature
+// above the shared edge. With the shared edge at theta = 0 and rho = r / R,
+//
+//   T = sum_m a_m (rho^mu_m + beta^(2 mu_m) rho^-mu_m) sin(mu_m theta),
+//   mu_m = (2m + 1) pi / (2 angle),
+//
+// keeps the two arcs insulated, and the corner source fixes the a_m. Averaging
+// over the sector leaves angle^2 (1 - beta^2) / (4 S), with
+//
+//   S = sum_m (-1)^m I_m / (mu_m^2 (1 - beta^(2 mu_m)))
+//
+// and I_m the radial moment above. The terms alternate and fall off as mu^-3:
+// a few are summed directly and the partial sums of the next ones averaged
+// repeatedly (Euler's transformation), which gives S to rounding.
+[[nodiscard]] double sector_far_field_conductance(double beta, double angle) {
+    if (!(angle > 0.0) || !(beta < 1.0)) {
+        return 0.0;  // no angular extent, or no radial extent
+    }
+    constexpr std::size_t direct_terms = 8U;
+    constexpr std::size_t averaged_terms = 24U;
+    const double log_beta =
+        beta > 0.0 ? std::log(beta) : -std::numeric_limits<double>::infinity();
+    const auto term = [&](std::size_t index) {
+        const double exponent = ((2.0 * static_cast<double>(index)) + 1.0) *
+                                std::numbers::pi / (2.0 * angle);
+        const double value =
+            sector_radial_moment(exponent, log_beta) /
+            (exponent * exponent * -std::expm1(2.0 * exponent * log_beta));
+        return index % 2U == 0U ? value : -value;
+    };
+
+    std::array<double, averaged_terms + 1U> partial{};
+    std::size_t index = 0U;
+    for (; index < direct_terms; ++index) {
+        partial[0] += term(index);
+    }
+    for (std::size_t level = 1U; level <= averaged_terms; ++level, ++index) {
+        partial.at(level) = partial.at(level - 1U) + term(index);
+    }
+    for (std::size_t width = averaged_terms; width > 0U; --width) {
+        for (std::size_t slot = 0U; slot < width; ++slot) {
+            partial.at(slot) = 0.5 * (partial.at(slot) + partial.at(slot + 1U));
+        }
+    }
+    const double sum = partial[0];
+    if (!(sum > 0.0)) {
+        return 0.0;
+    }
+    return angle * angle * -std::expm1(2.0 * log_beta) / (4.0 * sum);
+}
+
+// Direction 1 on a disc or a cone of varying radius, whose face pairs unroll
+// to annular sectors: the far-field conductances from the two face pairs to
+// their shared edge, in series. A full revolution of only two face pairs joins
+// them along both seams, so each face pair has both straight edges on the same
+// neighbour; ESATAN-TMS then feeds the whole pair of edges from the middle of
+// the outer arc, and by symmetry each seam carries the conductance of the two
+// half-sectors either side of it.
+void sector_angular_links(const MeridianProfile& profile, double angle_ratio,
+                          std::span<const double> dir1_cuts, double band_low,
+                          double band_high, std::size_t dir2_idx, unsigned side,
+                          double conductance_thickness,
+                          const TmmBuildOptions& options,
+                          const LinkSink& links) {
+    const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
+    const double rho_low = profile.rho(band_low);
+    const double rho_high = profile.rho(band_high);
+    const double outer = std::max(rho_low, rho_high);
+    if (outer <= LENGTH_TOL) {
+        return;  // a band with no extent at all
+    }
+    const double radius_ratio = std::min(rho_low, rho_high) / outer;
+    const bool wraps = options.close_full_revolution && profile.closes_ring() &&
+                       dir1_face_pairs >= 2U;
+    const double share = (wraps && dir1_face_pairs == 2U) ? 0.5 : 1.0;
+
+    const auto half_resistance = [&](std::size_t cell) {
+        const double angle = angle_ratio * share *
+                             (profile.dir1_coordinate(dir1_cuts[cell + 1U]) -
+                              profile.dir1_coordinate(dir1_cuts[cell]));
+        const double conductance =
+            sector_far_field_conductance(radius_ratio, angle);
+        return conductance > 0.0 ? 1.0 / conductance
+                                 : std::numeric_limits<double>::infinity();
+    };
+    const auto link = [&](std::size_t cell_a, std::size_t cell_b) {
+        append_link(
+            links, face_pair_index(cell_a, dir2_idx, dir1_face_pairs),
+            face_pair_index(cell_b, dir2_idx, dir1_face_pairs), side,
+            series_conductance(half_resistance(cell_a), half_resistance(cell_b),
+                               conductance_thickness, 1.0));
+    };
+
+    for (std::size_t dir1_idx = 0; dir1_idx + 1U < dir1_face_pairs;
+         ++dir1_idx) {
+        link(dir1_idx, dir1_idx + 1U);
+    }
+    if (wraps) {
+        link(dir1_face_pairs - 1U, 0U);
+    }
+}
+
 void profile_links(const MeridianProfile& profile,
                    std::span<const double> dir1_cuts,
                    std::span<const double> dir2_cuts, unsigned side,
@@ -122,11 +252,19 @@ void profile_links(const MeridianProfile& profile,
                    const LinkSink& links) {
     const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
     const std::size_t dir2_face_pairs = dir2_cuts.size() - 1U;
+    const std::optional<double> sector_ratio = profile.sector_angle_ratio();
 
     // Direction 1: heat flows around the axis. The strips at different rho are
     // parallel resistors, so the band's potential span multiplies the
     // conductance and the angular distance divides it.
     for (std::size_t dir2_idx = 0; dir2_idx < dir2_face_pairs; ++dir2_idx) {
+        if (sector_ratio.has_value()) {
+            sector_angular_links(profile, sector_ratio.value(), dir1_cuts,
+                                 dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U],
+                                 dir2_idx, side, conductance_thickness, options,
+                                 links);
+            continue;
+        }
         const double band = band_transverse_extent(profile, dir2_cuts[dir2_idx],
                                                    dir2_cuts[dir2_idx + 1U]);
 
@@ -174,7 +312,13 @@ void profile_links(const MeridianProfile& profile,
 
     // Direction 2: heat flows along the meridian. The strips are in series, so
     // the potential span divides the conductance and the face pair's own
-    // angular span multiplies it.
+    // angular span multiplies it. Each band's half-resistances are measured
+    // from its reference potential.
+    std::vector<double> reference(dir2_face_pairs);
+    for (std::size_t dir2_idx = 0; dir2_idx < dir2_face_pairs; ++dir2_idx) {
+        reference[dir2_idx] = profile.reference_potential(
+            dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]);
+    }
     for (std::size_t dir1_idx = 0; dir1_idx < dir1_face_pairs; ++dir1_idx) {
         const double angular_extent =
             profile.dir1_coordinate(dir1_cuts[dir1_idx + 1U]) -
@@ -183,10 +327,8 @@ void profile_links(const MeridianProfile& profile,
         for (std::size_t dir2_idx = 0; dir2_idx + 1U < dir2_face_pairs;
              ++dir2_idx) {
             const double edge = profile.potential(dir2_cuts[dir2_idx + 1U]);
-            const double ref_lo = profile.potential(
-                midpoint(dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]));
-            const double ref_hi = profile.potential(
-                midpoint(dir2_cuts[dir2_idx + 1U], dir2_cuts[dir2_idx + 2U]));
+            const double ref_lo = reference[dir2_idx];
+            const double ref_hi = reference[dir2_idx + 1U];
             append_link(
                 links, face_pair_index(dir1_idx, dir2_idx, dir1_face_pairs),
                 face_pair_index(dir1_idx, dir2_idx + 1U, dir1_face_pairs), side,
