@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iomanip>
+#include <ios>
 #include <optional>
 #include <ostream>
 #include <sstream>
@@ -67,11 +68,11 @@ namespace {
 }
 
 [[nodiscard]] std::string_view os_name() {
-#if defined(_WIN32)
+#ifdef _WIN32
     return "windows";
-#elif defined(__APPLE__)
+#elifdef __APPLE__
     return "macos";
-#elif defined(__linux__)
+#elifdef __linux__
     return "linux";
 #else
     return "unknown";
@@ -79,7 +80,7 @@ namespace {
 }
 
 void write_sizes(std::ostream& out, const Sizes& sizes) {
-    out << "  \"sizes\": {\"name\": " << json_string(sizes.name)
+    out << R"(  "sizes": {"name": )" << json_string(sizes.name)
         << ", \"lattice_side\": " << sizes.lattice_side
         << ", \"transient_steps\": " << sizes.transient_steps
         << ", \"fins\": " << sizes.fins
@@ -181,7 +182,7 @@ void write_json(std::ostream& out, const RunInfo& info, const Sizes& sizes,
         << "  \"version\": " << json_string(LIB_VERSION) << ",\n"
         << "  \"build_type\": " << json_string(LIB_BUILD_TYPE) << ",\n"
         << "  \"label\": " << json_string(info.label) << ",\n"
-        << "  \"machine\": {\"os\": " << json_string(os_name())
+        << R"(  "machine": {"os": )" << json_string(os_name())
         << ", \"cpu_threads\": " << std::thread::hardware_concurrency()
         << ", \"device\": " << json_string(info.device) << "},\n"
         << "  \"repeat\": " << info.repeat << ",\n";

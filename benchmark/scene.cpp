@@ -264,7 +264,8 @@ void check_closure(const rad::VfResult& result) {
     const rad::SolarResult result = accumulator.result();
     const double total = result.total.sum();
     // The box intercepts less than its largest projected area, sqrt(3) m^2.
-    if (!(total > 0.0 && total < std::numbers::sqrt3 * solar_constant)) {
+    if (!std::isfinite(total) || total <= 0.0 ||
+        total >= std::numbers::sqrt3 * solar_constant) {
         throw CheckFailure("the box absorbs " + std::to_string(total) + " W");
     }
     return {.seconds = seconds,

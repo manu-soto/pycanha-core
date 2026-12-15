@@ -122,15 +122,16 @@ void add_node_couplings(NetworkData& data, Sequence& random, int x, int y,
         int dz;
         bool conductive;
     };
-    static constexpr std::array<Offset, 9> offsets{{{1, 0, 0, true},
-                                                    {0, 1, 0, true},
-                                                    {0, 0, 1, true},
-                                                    {2, 0, 0, false},
-                                                    {0, 2, 0, false},
-                                                    {0, 0, 2, false},
-                                                    {1, 1, 0, false},
-                                                    {1, 0, 1, false},
-                                                    {0, 1, 1, false}}};
+    static constexpr std::array<Offset, 9> offsets{
+        {{.dx = 1, .dy = 0, .dz = 0, .conductive = true},
+         {.dx = 0, .dy = 1, .dz = 0, .conductive = true},
+         {.dx = 0, .dy = 0, .dz = 1, .conductive = true},
+         {.dx = 2, .dy = 0, .dz = 0, .conductive = false},
+         {.dx = 0, .dy = 2, .dz = 0, .conductive = false},
+         {.dx = 0, .dy = 0, .dz = 2, .conductive = false},
+         {.dx = 1, .dy = 1, .dz = 0, .conductive = false},
+         {.dx = 1, .dy = 0, .dz = 1, .conductive = false},
+         {.dx = 0, .dy = 1, .dz = 1, .conductive = false}}};
     for (const Offset& offset : offsets) {
         if (!inside(x + offset.dx, y + offset.dy, z + offset.dz)) {
             continue;
@@ -138,17 +139,20 @@ void add_node_couplings(NetworkData& data, Sequence& random, int x, int y,
         const NodeNum other =
             lattice_node(side, x + offset.dx, y + offset.dy, z + offset.dz);
         if (offset.conductive) {
-            data.conductive.push_back(
-                {node, other, 0.05 + (0.5 * random.next())});
+            data.conductive.push_back({.first = node,
+                                       .second = other,
+                                       .value = 0.05 + (0.5 * random.next())});
         } else {
-            data.radiative.push_back(
-                {node, other, 2e-3 * (0.5 + random.next())});
+            data.radiative.push_back({.first = node,
+                                      .second = other,
+                                      .value = 2e-3 * (0.5 + random.next())});
         }
     }
     if (on_surface(side, x, y, z)) {
-        data.radiative.push_back(
-            {node, data.space,
-             7.5e-5 * static_cast<double>(side) * (0.5 + random.next())});
+        data.radiative.push_back({.first = node,
+                                  .second = data.space,
+                                  .value = 7.5e-5 * static_cast<double>(side) *
+                                           (0.5 + random.next())});
     }
 }
 

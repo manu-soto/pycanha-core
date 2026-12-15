@@ -165,7 +165,7 @@ void apply(Options& options, const std::string& option,
     std::vector<Case> selected;
     for (Case& bench : all) {
         for (const std::string& filter : options.filters) {
-            if (bench.name.find(filter) != std::string::npos) {
+            if (bench.name.contains(filter)) {
                 selected.push_back(std::move(bench));
                 break;
             }
