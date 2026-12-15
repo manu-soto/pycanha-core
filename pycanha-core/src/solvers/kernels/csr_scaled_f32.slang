@@ -31,18 +31,25 @@ void csMain(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID) {
     uint row = group.x;
     uint tid = thread.x;
     float sum[MAX_COLUMNS];
+    [ForceUnroll]
     for (uint c = 0; c < MAX_COLUMNS; ++c) {
         sum[c] = 0.0;
     }
     uint last = p.offsets[row + 1];
+    // Loops over the fixed MAX_COLUMNS, unrolled, so that the sums stay in
+    // registers (a loop bounded by p.count would index them at run time).
     for (uint k = p.offsets[row] + tid; k < last; k += THREADS) {
         float value = p.values[k];
         uint col = p.columns[k];
-        for (uint c = 0; c < p.count; ++c) {
-            sum[c] += value * p.scaled[c * p.ld + col];
+        [ForceUnroll]
+        for (uint c = 0; c < MAX_COLUMNS; ++c) {
+            if (c < p.count) {
+                sum[c] += value * p.scaled[c * p.ld + col];
+            }
         }
     }
-    for (uint c = 0; c < p.count; ++c) {
+    [ForceUnroll]
+    for (uint c = 0; c < MAX_COLUMNS; ++c) {
         sums[tid][c] = sum[c];
     }
     GroupMemoryBarrierWithGroupSync();
