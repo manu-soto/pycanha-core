@@ -46,7 +46,8 @@ constexpr std::array<DataModelAttribute, 13> dense_attributes = {
 
 // The output model, its columns labelled by node number and submodel in the
 // internal node order, with the submodel names of the model now. Without
-// submodel nodes the keys are the numbers, which skips decoding them.
+// submodel nodes the keys are the numbers, which skips decoding them. The
+// numbers are copied because NodeNum and Index are distinct types on macOS.
 DataModel build_output_labels(const Nodes& nodes) {
     std::vector<std::string> names;
     for (const SubmodelId submodel : nodes.submodel_ids()) {
@@ -57,11 +58,13 @@ DataModel build_output_labels(const Nodes& nodes) {
         names[id] = nodes.submodel_name(submodel);
     }
     if (!nodes.has_submodel_nodes()) {
-        std::vector<Index> numbers = nodes.node_keys();
+        const auto keys = nodes.node_keys();
+        std::vector<Index> numbers(keys.begin(), keys.end());
         std::vector<SubmodelId> submodels(numbers.size(), ROOT_SUBMODEL);
         return {std::move(numbers), std::move(submodels), std::move(names)};
     }
-    auto [numbers, submodels] = nodes.node_numbers_sm();
+    auto [node_nums, submodels] = nodes.node_numbers_sm();
+    std::vector<Index> numbers(node_nums.begin(), node_nums.end());
     return {std::move(numbers), std::move(submodels), std::move(names)};
 }
 

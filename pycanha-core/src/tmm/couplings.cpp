@@ -440,8 +440,8 @@ Coupling Couplings::get_coupling_from_coupling_idx(Index cidx) {
                     std::numeric_limits<double>::quiet_NaN()};
         }
 
-        node_num_1 = to_idx(*resolved_node_num_1);
-        node_num_2 = to_idx(*resolved_node_num_2);
+        node_num_1 = *resolved_node_num_1;
+        node_num_2 = *resolved_node_num_2;
     }
 
     if (node_num_1 < 0 || node_num_2 < 0) {

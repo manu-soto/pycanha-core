@@ -294,7 +294,8 @@ void Nodes::NumberTable::fill(std::span<const NodeKey> keys, NodeKey offset,
         // reset() sized the table for every number, so no check is needed.
         const NodeKey shift = offset + base;
         for (std::size_t position = 0; position < keys.size(); ++position) {
-            dense[to_sizet(keys[position] - shift)] =
+            const Index slot = keys[position] - shift;
+            dense[to_sizet(slot)] =
                 static_cast<std::int32_t>(first_index + to_idx(position));
         }
         return;
