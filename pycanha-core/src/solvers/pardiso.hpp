@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "factor_reuse.hpp"
+
 namespace pycanha::solvers::detail {
 
 /// RAII wrapper of one MKL PARDISO handle for a real sparse matrix.
@@ -67,6 +69,15 @@ class PardisoSolver : public Factorizer {
     void set_verbose(bool verbose) noexcept {
         _message_level = verbose ? 1 : 0;
     }
+    /// Iterate on earlier factors with FGMRES (reuse_factors), with either
+    /// factorization: factorize_and_solve() then solves the current matrix
+    /// by FGMRES preconditioned with a solve on the factors held, down to a
+    /// relative residual of `tolerance`, and factorizes again when that does
+    /// not converge (FactorReuse). 0 turns it off. Not with an iterating
+    /// iparm[3], where PARDISO iterates itself.
+    void set_factor_reuse(double tolerance) noexcept {
+        _factor_reuse.set_tolerance(tolerance);
+    }
 
     void analyze_pattern(const SparseMatrix& matrix) override;  // phase 11
     void factorize(const SparseMatrix& matrix) override;        // phase 22
@@ -90,7 +101,8 @@ class PardisoSolver : public Factorizer {
     [[nodiscard]] bool reuses_factors() const noexcept override;
     /// PARDISO's own peak: the larger of the analysis peak (iparm[14]) and
     /// the permanent analysis memory plus the factorization and solve memory
-    /// (iparm[15] + iparm[16]).
+    /// (iparm[15] + iparm[16]), plus the work array of FGMRES with
+    /// set_factor_reuse().
     [[nodiscard]] std::int64_t factor_bytes() const noexcept override;
     /// The two-level analysis gives the memory the factorization uses; the
     /// one-level analysis gives an upper bound, made exact by the first
@@ -105,10 +117,11 @@ class PardisoSolver : public Factorizer {
     [[nodiscard]] MKL_INT error() const noexcept { return _error; }
     [[nodiscard]] MatrixType matrix_type() const noexcept { return _type; }
     [[nodiscard]] bool analyzed() const noexcept { return _analyzed; }
-    /// iparm[19] after phase 23: > 0 CGS/CG iterations with the previous
-    /// factors, < 0 the iteration failed and PARDISO refactorised, 0 no
+    /// After factorize_and_solve(): > 0 iterations on the previous factors
+    /// (FGMRES with set_factor_reuse(), else PARDISO's CGS/CG, iparm[19]),
+    /// < 0 the iteration failed and the matrix was factorized again, 0 no
     /// iteration was attempted (fresh factorisation).
-    [[nodiscard]] MKL_INT cgs_iterations() const noexcept;
+    [[nodiscard]] MKL_INT reuse_iterations() const noexcept;
 
   private:
     MatrixType _type;
@@ -132,6 +145,18 @@ class PardisoSolver : public Factorizer {
     bool _has_factors = false;
     bool _recomputed = true;
     Eigen::Index _analyzed_non_zeros = 0;
+    // FGMRES on earlier factors (set_factor_reuse(); off at tolerance 0),
+    // and the iterations of the last factorize_and_solve() with it, as
+    // reuse_iterations() reports them.
+    FactorReuse _factor_reuse;
+    MKL_INT _fgmres_iterations = 0;
+
+    [[nodiscard]] bool fgmres_reuse() const noexcept {
+        return _factor_reuse.tolerance() > 0.0;
+    }
+    // FGMRES on the factors held; false when it does not converge.
+    bool iterate_on_factors(const SparseMatrix& matrix, Eigen::VectorXd& b,
+                            Eigen::VectorXd& x);
 
     void run_phase(MKL_INT phase, const SparseMatrix& matrix, MKL_INT nrhs,
                    double* b, double* x);

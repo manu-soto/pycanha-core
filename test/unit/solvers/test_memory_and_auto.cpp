@@ -113,6 +113,7 @@ TEST_CASE("A one-level PARDISO estimate is exact only after factorizing",
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
     auto solver = plate_transient(model);
     solver->set("reuse_factors", true);
+    solver->set("pardiso.level", std::string("ONE_LEVEL"));
     const SolverMemory estimate = solver->estimate_memory();
     REQUIRE_FALSE(estimate.exact);
 
@@ -258,8 +259,8 @@ TEST_CASE("auto_configure() reuses factors in a transient", "[solver][auto]") {
     auto solver = plate_transient(model);
     const Settings chosen = solver->auto_configure();
     REQUIRE(chosen.reuse_factors == true);
-    REQUIRE((chosen.pardiso.level == PardisoLevel::ONE_LEVEL &&
-             chosen.pardiso.ordering == PardisoOrdering::MIN_DEGREE));
+    REQUIRE((chosen.pardiso.level == PardisoLevel::TWO_LEVEL &&
+             chosen.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION));
 
     solver->initialize();
     solver->solve();
@@ -279,7 +280,7 @@ TEST_CASE("auto_configure() reuses factors on a hub too", "[solver][auto]") {
     auto solver = plate_transient(model);
     const Settings chosen = solver->auto_configure();
     REQUIRE(chosen.reuse_factors == true);
-    REQUIRE(solver->explain().contains("a few nodes are coupled to many"));
+    REQUIRE(solver->explain().contains("FGMRES on the two-level ones"));
     solver->initialize();
     solver->solve();
     REQUIRE(solver->converged());
