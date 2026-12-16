@@ -1,5 +1,9 @@
 #include <algorithm>
+#include <atomic>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
 #include <cstddef>
 #include <optional>
@@ -120,4 +124,25 @@ TEST_CASE("Independent tasks use at most the application threads",
     set_application_threads(many);
     REQUIRE(utils::workers_for(static_cast<std::size_t>(many) + 1U) ==
             static_cast<unsigned>(many));
+}
+
+TEST_CASE("An exception of a parallel item reaches the caller", "[threads]") {
+    constexpr std::size_t items = 1000;
+    constexpr std::size_t failing = 500;
+    std::atomic<std::size_t> started{0};
+    const auto run = [&](unsigned threads) {
+        utils::parallel_for_index(items, threads, [&](std::size_t index) {
+            started.fetch_add(1);
+            if (index == failing) {
+                throw std::runtime_error("item 500 failed");
+            }
+        });
+    };
+    for (const unsigned threads : {1U, 2U, 8U, 64U}) {
+        CAPTURE(threads);
+        started = 0;
+        CHECK_THROWS_WITH(run(threads), Catch::Matchers::ContainsSubstring(
+                                            "item 500 failed"));
+        CHECK(started.load() <= items);
+    }
 }
