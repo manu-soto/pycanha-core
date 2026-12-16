@@ -2,7 +2,6 @@
 #include <Eigen/Core>
 #include <Eigen/LU>
 #include <Eigen/Sparse>
-#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <memory>

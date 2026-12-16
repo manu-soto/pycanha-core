@@ -403,7 +403,8 @@ TEST_CASE("A densely coupled transient reuses the one-level factors",
           "[solver][settings][reuse]") {
     // PARDISO's own iteration on the one-level, minimum degree factors is
     // faster there than FGMRES on the two-level ones.
-    ResolveContext dense = context(SolverType::CRANK_NICOLSON, true);
+    ResolveContext dense =
+        context(SolverType::CRANK_NICOLSON, /*radiation=*/true);
     dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node;
     Settings with_step;
     with_step.time_step = 1.0;
@@ -480,8 +481,8 @@ TEST_CASE("A radiative transient reuses the two-level factors",
     two_level.reuse_factors = true;
     two_level.reuse_tolerance = 1e-4;
     two_level.tolerance = 1e-10;
-    const Run reused =
-        solve_transient(models::make_plate(8, true), two_level, 100.0, 5.0);
+    const Run reused = solve_transient(
+        models::make_plate(8, /*radiation=*/true), two_level, 100.0, 5.0);
     const Run reference = plate_run(false);
     REQUIRE((reused.reused && reused.report.converged()));
     REQUIRE(models::max_difference(reused.temperatures,
