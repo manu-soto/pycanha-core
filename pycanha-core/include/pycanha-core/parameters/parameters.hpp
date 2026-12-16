@@ -154,7 +154,8 @@ class Parameters {
     // stay strictly increasing and the first and last y of a `Periodic` table
     // equal; nothing is written when a check fails.
     // Not a structural change, so they are safe in a callback during a
-    // solve: the next lookup reads the new values.
+    // solve: the next lookup reads the new values. Writing the values the
+    // table holds is no change.
     void set_table_values(const std::string& name,
                           std::span<const double> values);
     void set_table_x(const std::string& name, std::span<const double> x);

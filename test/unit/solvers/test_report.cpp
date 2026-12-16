@@ -1,12 +1,15 @@
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "pycanha-core/config.hpp"
+#include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
@@ -20,6 +23,7 @@ namespace {
 
 using pycanha::solvers::Backend;
 using pycanha::solvers::Origin;
+using pycanha::solvers::PardisoLevel;
 using pycanha::solvers::Settings;
 using pycanha::solvers::SolverReport;
 using pycanha::solvers::SolveStatus;
@@ -137,7 +141,11 @@ TEST_CASE("A converged transient counts steps, iterations and solves",
           "[solver][report]") {
     constexpr int steps = 5;
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
-    auto solver = plate_transient(model, Settings{}, steps);
+    // Without reuse_factors (its default with radiation and MKL) every solve
+    // factorizes.
+    Settings direct;
+    direct.reuse_factors = false;
+    auto solver = plate_transient(model, direct, steps);
     solver->initialize();
     solver->solve();
     const SolverReport& report = solver->report();
@@ -277,10 +285,10 @@ TEST_CASE("explain() shows the PARDISO iparm entries of factor reuse",
     auto solver = plate_transient(model, settings, 1);
     const std::string text = solver->explain();
 
-    REQUIRE(has_text(text, "reuse_factors needs the one-level factorization"));
     REQUIRE(has_text(text, "iparm[3]"));
-    REQUIRE(has_text(text, "relative residual of 1e-2"));
-    REQUIRE(has_text(text, "minimum degree ordering"));
+    REQUIRE(has_text(text, "reuse_factors iterates with FGMRES"));
+    REQUIRE(has_text(text, "two-level factorization"));
+    REQUIRE(has_text(text, "parallel nested dissection ordering"));
 }
 
 TEST_CASE("explain() shows the iparm[3] decade of reuse_tolerance",
@@ -288,16 +296,35 @@ TEST_CASE("explain() shows the iparm[3] decade of reuse_tolerance",
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // 3e-3 stops at the decade below it: 1e-3, iparm[3] = 31.
+    // On the one-level factors PARDISO iterates itself; 3e-3 stops at the
+    // decade below it: 1e-3, iparm[3] = 31.
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
     Settings settings;
     settings.reuse_factors = true;
     settings.reuse_tolerance = 3e-3;
+    settings.pardiso.level = PardisoLevel::ONE_LEVEL;
     auto solver = plate_transient(model, settings, 1);
     const std::string text = solver->explain();
 
     REQUIRE(has_text(text, "31"));
     REQUIRE(has_text(text, "relative residual of 1e-3"));
+    REQUIRE(has_text(text, "minimum degree ordering"));
+}
+
+TEST_CASE("explain() shows PARDISO's own iteration set by pardiso.iparm",
+          "[solver][explain]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    const auto model = models::make_plate(plate_size, /*radiation=*/true);
+    Settings settings;
+    settings.pardiso.iparm = std::map<int, int>{{3, 31}};
+    auto solver = plate_transient(model, settings, 1);
+    const std::string text = solver->explain();
+
+    REQUIRE(has_text(text, "set by pardiso.iparm"));
+    REQUIRE(has_text(text, "31"));
+    REQUIRE(has_text(text, "one-level factorization"));
 }
 
 TEST_CASE("explain() lists contradictions and ignored settings",
@@ -341,6 +368,56 @@ TEST_CASE("Tables queried outside their range are reported once per solve",
     model->parameters().remove_table("extrapolated");
     REQUIRE(model->formulas().remove_formula("QI2"));
     REQUIRE(model->formulas().remove_formula("QI1"));
+    solver.solve();
+    REQUIRE(solver.report().warnings.empty());
+}
+
+TEST_CASE("A value set by hand on a generated formula's target is named",
+          "[solver][report]") {
+    const auto model = models::make_plate(plate_size, /*radiation=*/false);
+    const std::vector<pycanha::GeneratedFormula> generated{
+        {.target = pycanha::Entity::c(model->network(), 1),
+         .expression = "1 + (0.001 * T1)"}};
+    static_cast<void>(model->formulas().add_generated_formulas(
+        pycanha::Origin::conduction_builder, generated));
+    model->formulas().add_formula("C2", "1 + (0.001 * T2)");
+    // A generator may write the target after adding its formula: nothing
+    // is checked until it records.
+    model->nodes().set_C(1, 3.0);
+    SteadyState solver(model);
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.report().warnings.empty());
+
+    // Recorded by the generator, then set by hand.
+    model->formulas().record_generated_targets();
+    model->nodes().set_C(1, 4.0);
+    solver.solve();
+    REQUIRE(solver.report().warnings.size() == 1U);
+    REQUIRE(has_text(solver.report().warnings.front(), "C1"));
+
+    // Inactive formulas overwrite nothing.
+    model->formulas().active = false;
+    model->nodes().set_C(1, 6.0);
+    solver.solve();
+    REQUIRE(solver.report().warnings.empty());
+    model->formulas().active = true;
+    solver.solve();
+    REQUIRE(solver.report().warnings.empty());
+
+    // A user formula overwrites its target as it always did, silently.
+    model->nodes().set_C(2, 5.0);
+    solver.solve();
+    REQUIRE(solver.report().warnings.empty());
+
+    model->nodes().set_C(1, 5.0);
+    solver.solve();
+    const auto& warnings = solver.report().warnings;
+    REQUIRE(warnings.size() == 1U);
+    REQUIRE(has_text(warnings.front(), "C1"));
+    REQUIRE(has_text(warnings.front(), "by hand"));
+
+    // Written again by its formula: nothing more to say.
     solver.solve();
     REQUIRE(solver.report().warnings.empty());
 }

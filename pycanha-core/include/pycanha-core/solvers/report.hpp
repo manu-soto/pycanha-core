@@ -84,6 +84,17 @@ struct SolverReport {
 
     /// Time steps done; 0 for the steady state.
     int steps = 0;
+    /// With time_step_mode = ADAPTIVE (all 0 otherwise): the shortest and
+    /// the longest step done [s] (an output time or end_time may shorten a
+    /// step below min_time_step), the attempts rejected and taken again
+    /// shorter, the steps accepted at min_time_step with an error estimate
+    /// above step_tolerance, and the largest error estimate of a step done
+    /// [K].
+    double min_step = 0.0;
+    double max_step = 0.0;
+    int rejected_steps = 0;
+    int steps_at_min = 0;
+    double max_step_error = 0.0;
     /// Iterations of every loop, added up.
     int iterations = 0;
     /// The longest iteration loop.

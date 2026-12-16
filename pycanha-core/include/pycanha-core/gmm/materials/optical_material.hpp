@@ -24,10 +24,13 @@ namespace pycanha::gmm {
  * two-argument constructor address indices [0] and [3]; the remaining four
  * degrees of freedom default to 0 unless set via the full array API.
  *
- * The IR emissivity may also name a table of the model's Parameters, giving
- * it as a function of the temperature [K] of the face's node. Only a
- * radiative::RadiativeRetracer reads the table; every other user of the
- * material, the material table of a plain trace included, reads the number.
+ * The IR emissivity and the solar absorptivity may also name a table of the
+ * model's Parameters, giving the property as a function of the temperature
+ * [K] of the face's node. A trace always reads the numbers. The IR table is
+ * read by a radiative::RadiativeRetracer; both tables are read by
+ * radiative::materials_at_temperatures(), and the loads absorbed in a trace
+ * are carried to other temperatures by radiative::rescale_absorption() (see
+ * docs/optical_tables.md).
  */
 class OpticalMaterial {
   public:
@@ -67,6 +70,15 @@ class OpticalMaterial {
     void set_emissivity_ir_table(std::string table_name) noexcept {
         _emissivity_ir_table = std::move(table_name);
     }
+    /// The table giving the solar absorptivity against temperature, or empty.
+    [[nodiscard]] const std::string& absorptivity_solar_table() const noexcept {
+        return _absorptivity_solar_table;
+    }
+    /// Names the table of the solar absorptivity; empty removes it. The
+    /// table is looked up and checked by its readers, not here.
+    void set_absorptivity_solar_table(std::string table_name) noexcept {
+        _absorptivity_solar_table = std::move(table_name);
+    }
     void set_th_optical_properties(const Properties& properties);
     void set_emissivity_ir(double emissivity_ir);
     void set_absorptivity_solar(double absorptivity_solar);
@@ -77,6 +89,7 @@ class OpticalMaterial {
     std::string _name;
     Properties _properties{1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
     std::string _emissivity_ir_table;
+    std::string _absorptivity_solar_table;
 };
 
 }  // namespace pycanha::gmm

@@ -158,6 +158,13 @@ std::string SolverReport::to_string() const {
     }
     if (steps > 0) {
         line("time steps", std::format("{}", steps));
+        if (max_step > 0.0) {
+            line("step lengths",
+                 std::format("{:.4g} s to {:.4g} s, {} rejected, {} at the "
+                             "minimum; largest error estimate {:.3g} K",
+                             min_step, max_step, rejected_steps, steps_at_min,
+                             max_step_error));
+        }
         line("iterations", std::format("{} (up to {} per step, mean {:.3g})",
                                        iterations, max_step_iterations,
                                        static_cast<double>(iterations) /
@@ -234,6 +241,11 @@ ReportDict SolverReport::to_dict() const {
         {"status", std::string(solvers::to_string(status))},
         {"converged", converged()},
         {"steps", std::int64_t{steps}},
+        {"min_step", min_step},
+        {"max_step", max_step},
+        {"rejected_steps", std::int64_t{rejected_steps}},
+        {"steps_at_min", std::int64_t{steps_at_min}},
+        {"max_step_error", max_step_error},
         {"iterations", std::int64_t{iterations}},
         {"max_step_iterations", std::int64_t{max_step_iterations}},
         {"nonconverged_steps", std::int64_t{nonconverged_steps}},

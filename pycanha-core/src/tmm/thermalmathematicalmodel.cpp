@@ -20,7 +20,9 @@
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/coupling.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -76,6 +78,7 @@ ThermalMathematicalModel::ThermalMathematicalModel(std::string model_name)
       _parameters_shptr(std::make_shared<Parameters>()),
       _formulas_shptr(std::make_shared<Formulas>()),
       _thermal_data_shptr(std::make_shared<ThermalData>()),
+      _heaters(std::make_shared<Heaters>()),
       name(std::move(model_name)) {
     associate_resources();
     initialize_internal_time_parameter();
@@ -93,6 +96,7 @@ ThermalMathematicalModel::ThermalMathematicalModel(
       _parameters_shptr(require_parameters(std::move(parameters))),
       _formulas_shptr(require_formulas(std::move(formulas))),
       _thermal_data_shptr(require_thermal_data(std::move(thermal_data))),
+      _heaters(std::make_shared<Heaters>()),
       name(std::move(model_name)) {
     associate_resources();
     initialize_internal_time_parameter();
@@ -193,6 +197,12 @@ const ThermalData& ThermalMathematicalModel::thermal_data() const noexcept {
     return *_thermal_data_shptr;
 }
 
+Heaters& ThermalMathematicalModel::heaters() noexcept { return *_heaters; }
+
+const Heaters& ThermalMathematicalModel::heaters() const noexcept {
+    return *_heaters;
+}
+
 StructureVersions ThermalMathematicalModel::structure_versions()
     const noexcept {
     return _network->structure_versions();
@@ -214,6 +224,15 @@ RadiativeCouplings& ThermalMathematicalModel::radiative_couplings() noexcept {
 const RadiativeCouplings& ThermalMathematicalModel::radiative_couplings()
     const noexcept {
     return _network->radiative_couplings();
+}
+
+OneWayCouplings& ThermalMathematicalModel::one_way_couplings() noexcept {
+    return _network->one_way_couplings();
+}
+
+const OneWayCouplings& ThermalMathematicalModel::one_way_couplings()
+    const noexcept {
+    return _network->one_way_couplings();
 }
 
 void ThermalMathematicalModel::add_node(Node node) { _network->add_node(node); }
@@ -261,6 +280,19 @@ void ThermalMathematicalModel::add_radiative_coupling(Coupling coupling) {
     radiative_couplings().add_coupling(coupling);
 }
 
+void ThermalMathematicalModel::add_one_way_coupling(Index upstream,
+                                                    Index downstream,
+                                                    double value) {
+    one_way_couplings().add_coupling(upstream, downstream, value);
+}
+
+BulkReport ThermalMathematicalModel::add_one_way_couplings(
+    std::span<const NodeNum> upstream, std::span<const NodeNum> downstream,
+    std::span<const double> values, CouplingMerge merge) {
+    return one_way_couplings().add_couplings(upstream, downstream, values,
+                                             merge);
+}
+
 double ThermalMathematicalModel::flow_conductive(Index node_num_1,
                                                  Index node_num_2) {
     return network().flow_conductive(node_num_1, node_num_2);
@@ -281,6 +313,19 @@ double ThermalMathematicalModel::flow_radiative(
     const std::vector<Index>& node_nums_1,
     const std::vector<Index>& node_nums_2) {
     return network().flow_radiative(node_nums_1, node_nums_2);
+}
+
+double ThermalMathematicalModel::stefan_boltzmann() const noexcept {
+    return _network->stefan_boltzmann();
+}
+
+void ThermalMathematicalModel::set_stefan_boltzmann(double value) {
+    _network->set_stefan_boltzmann(value);
+}
+
+double ThermalMathematicalModel::flow_one_way(Index upstream,
+                                              Index downstream) {
+    return network().flow_one_way(upstream, downstream);
 }
 
 void ThermalMathematicalModel::callback_solver_loop() {
@@ -403,6 +448,8 @@ void ThermalMathematicalModel::internal_callback_common() {
 
 void ThermalMathematicalModel::internal_callback_solver_loop() {
     internal_callback_common();
+    // After the formulas: a heater overwrites the loads it heats.
+    _heaters->update(*this);
 }
 
 void ThermalMathematicalModel::internal_callback_transient_time_change() {
@@ -419,6 +466,7 @@ void ThermalMathematicalModel::internal_callback_transient_after_timestep() {
                         "ThermalMathematicalModel: internal after timestep");
 
     internal_callback_common();
+    _heaters->end_step(*this);
 }
 
 void ThermalMathematicalModel::associate_resources() {
@@ -485,6 +533,12 @@ Entity EntitiesHelper::radiative_coupling(NodeNum node_num_1,
                                           NodeNum node_num_2) const {
     return _tmm->entity("GR(" + std::to_string(node_num_1) + "," +
                         std::to_string(node_num_2) + ")");
+}
+
+Entity EntitiesHelper::one_way_coupling(NodeNum upstream,
+                                        NodeNum downstream) const {
+    return _tmm->entity("GF(" + std::to_string(upstream) + "," +
+                        std::to_string(downstream) + ")");
 }
 
 }  // namespace pycanha
