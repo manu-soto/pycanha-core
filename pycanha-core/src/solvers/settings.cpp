@@ -23,6 +23,7 @@
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -343,16 +344,11 @@ std::string default_output_name(const Settings& /*settings*/,
     return name;
 }
 
-// Whether pardiso.* pins a factorization that cannot iterate on earlier
-// factors (the two-level one, nested dissection) or sets the iteration or
-// the level through iparm itself.
+// Whether pardiso.iparm sets the iteration on earlier factors or the level
+// itself, which then decide how PARDISO reuses factors.
 bool pardiso_pinned_without_reuse(const Settings& settings) {
     constexpr int iterative_step = 3;
     constexpr int two_level_step = 23;
-    if (settings.pardiso.level == PardisoLevel::TWO_LEVEL ||
-        settings.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION) {
-        return true;
-    }
     return settings.pardiso.iparm.has_value() &&
            (settings.pardiso.iparm->contains(iterative_step) ||
             settings.pardiso.iparm->contains(two_level_step));
@@ -363,8 +359,8 @@ bool pardiso_pinned_without_reuse(const Settings& settings) {
 // couplings, whose linearisation follows the temperatures. auto_configure()
 // makes the same choice for such a transient. A steady state keeps its
 // direct factorizations: a few iterations from a far start, where earlier
-// factors help little. Never when pardiso.* pins a factorization that
-// cannot iterate.
+// factors help little. Not when pardiso.iparm sets the iteration or the
+// level.
 bool default_reuse_factors(const Settings& settings,
                            const ResolvedSettings& resolved,
                            const ResolveContext& context) {
@@ -388,7 +384,9 @@ bool default_reuse_factors(const Settings& settings,
 // radiative network with many of them, a transient at 1e-2 ended 6 times
 // the tolerance off a direct solve there, at 1e-4 within 3 % of it. When
 // reuse_factors is itself the default, the solver promises the direct
-// solve's answer, so it takes 1e-4.
+// solve's answer, so it takes 1e-4. FGMRES on the two-level factors
+// reaches it as fast as 1e-2 in 100-step transients of the benchmark
+// lattices of 8 000 and 64 000 nodes.
 double default_reuse_tolerance(const Settings& settings,
                                const ResolvedSettings& /*resolved*/,
                                const ResolveContext& /*context*/) {
@@ -417,20 +415,33 @@ bool iparm_iterates(const Settings& settings) {
            found->second % decimal != 0;
 }
 
-// The reuse route, an iterating iparm[3] and the minimum degree ordering need
-// the one-level factorization.
-bool needs_one_level(const Settings& settings,
-                     const ResolvedSettings& resolved) {
-    return resolved.reuse_factors || iparm_iterates(settings);
+// Whether reuse_factors takes PARDISO's own CGS on the one-level, minimum
+// degree factors: on a densely coupled model, where it is faster than FGMRES
+// on the two-level factors (dense_couplings_per_node), unless the level or
+// the ordering is pinned.
+bool reuse_on_one_level(const Settings& settings,
+                        const ResolvedSettings& resolved,
+                        const ResolveContext& context) {
+    return resolved.reuse_factors && !settings.pardiso.level.has_value() &&
+           settings.pardiso.ordering != PardisoOrdering::NESTED_DISSECTION &&
+           context.couplings_per_node.value_or(0.0) >= dense_couplings_per_node;
+}
+
+// An iterating iparm[3], the minimum degree ordering and reuse on a densely
+// coupled model need the one-level factorization.
+bool needs_one_level(const Settings& settings, const ResolvedSettings& resolved,
+                     const ResolveContext& context) {
+    return iparm_iterates(settings) ||
+           reuse_on_one_level(settings, resolved, context);
 }
 
 // Minimum degree whenever the factorization is one-level: nested dissection
 // one-level can livelock, so it is never a default.
 PardisoOrdering default_pardiso_ordering(const Settings& settings,
                                          const ResolvedSettings& resolved,
-                                         const ResolveContext& /*context*/) {
+                                         const ResolveContext& context) {
     const bool one_level = settings.pardiso.level == PardisoLevel::ONE_LEVEL ||
-                           needs_one_level(settings, resolved);
+                           needs_one_level(settings, resolved, context);
     return one_level ? PardisoOrdering::MIN_DEGREE
                      : PardisoOrdering::NESTED_DISSECTION;
 }
@@ -438,10 +449,10 @@ PardisoOrdering default_pardiso_ordering(const Settings& settings,
 // One-level only when something needs it.
 PardisoLevel default_pardiso_level(const Settings& settings,
                                    const ResolvedSettings& resolved,
-                                   const ResolveContext& /*context*/) {
+                                   const ResolveContext& context) {
     const bool one_level =
         settings.pardiso.ordering == PardisoOrdering::MIN_DEGREE ||
-        needs_one_level(settings, resolved);
+        needs_one_level(settings, resolved, context);
     return one_level ? PardisoLevel::ONE_LEVEL : PardisoLevel::TWO_LEVEL;
 }
 
@@ -554,8 +565,8 @@ std::string reuse_factors_reason(const Settings& settings,
         return std::format("{} cannot reuse factors",
                            enum_name(resolved.backend));
     }
-    return "pardiso.* pins a factorization that cannot iterate on earlier "
-           "factors";
+    return "pardiso.iparm sets the iteration on earlier factors or the "
+           "level itself";
 }
 
 std::string output_name_reason(const Settings& /*settings*/,
@@ -566,9 +577,11 @@ std::string output_name_reason(const Settings& /*settings*/,
 
 // Why the one-level factorization is needed, empty when nothing needs it.
 std::string one_level_cause(const Settings& settings,
-                            const ResolvedSettings& resolved) {
-    if (resolved.reuse_factors) {
-        return "reuse_factors needs the one-level factorization";
+                            const ResolvedSettings& resolved,
+                            const ResolveContext& context) {
+    if (reuse_on_one_level(settings, resolved, context)) {
+        return "reuse_factors on a densely coupled model: PARDISO's own "
+               "iteration on the one-level factors is faster there";
     }
     if (iparm_iterates(settings)) {
         return "pardiso.iparm[3] iterates on the previous factors, which "
@@ -583,11 +596,11 @@ std::string one_level_cause(const Settings& settings,
 
 std::string pardiso_level_reason(const Settings& settings,
                                  const ResolvedSettings& resolved,
-                                 const ResolveContext& /*context*/) {
+                                 const ResolveContext& context) {
     if (settings.pardiso.level.has_value()) {
         return {};
     }
-    const std::string cause = one_level_cause(settings, resolved);
+    const std::string cause = one_level_cause(settings, resolved, context);
     return cause.empty() ? "the factorization that does not livelock" : cause;
 }
 
@@ -881,10 +894,14 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "iterations or time steps. Each iteration then solves for "
                 "the temperature change, A dT = b - A T, so the iteration's "
                 "residual (reuse_tolerance) stays in a change that shrinks "
-                "as the solve converges, not in the temperatures. PARDISO "
-                "iterates with CGS (iparm[3], overridden by pardiso.iparm) "
-                "and needs the one-level factorization; LAPACK with FGMRES, "
-                "on 20 iterations at most. Not with EIGEN or ACCELERATE. "
+                "as the solve converges, not in the temperatures. LAPACK "
+                "and PARDISO's two-level factors iterate with FGMRES, "
+                "preconditioned by a solve on the earlier factors, 20 "
+                "iterations at most; PARDISO's one-level factors with "
+                "PARDISO's own CGS (iparm[3], overridden by pardiso.iparm), "
+                "faster on models with at least 700 couplings per diffusive "
+                "node, where pardiso.level then defaults to ONE_LEVEL. Not "
+                "with EIGEN or ACCELERATE. "
                 "The matrix is factorized again when that iteration fails "
                 "and, in a Crank-Nicolson transient, when an iteration on "
                 "earlier factors shrinks the temperature change by less "
@@ -893,9 +910,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "factorization by enough to change its cube by more than "
                 "15 %. Default: true for a Crank-Nicolson transient of a "
                 "model with radiative "
-                "couplings with PARDISO (unless pardiso.level = TWO_LEVEL, "
-                "pardiso.ordering = NESTED_DISSECTION or pardiso.iparm sets "
-                "iparm[3] or iparm[23]) or LAPACK; false otherwise.",
+                "couplings with PARDISO (unless pardiso.iparm sets iparm[3] "
+                "or iparm[23]) or LAPACK; false otherwise.",
          .mutability = Mutability::INIT,
          .solver_types = reuse_types},
         &solves_directly, only_direct, &reuse_factors_reason),
@@ -907,8 +923,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "stops (reuse_factors). It is left in each change, so the "
                 "temperatures keep about reuse_tolerance x tolerance of it "
                 "on nodes with capacity, more on weakly coupled nodes "
-                "without capacity. PARDISO stops at the decade at or below "
-                "it (iparm[3] = 10 L + 1 for 1e-L); LAPACK's FGMRES at it. "
+                "without capacity. FGMRES stops at it; PARDISO's CGS at the "
+                "decade at or below it (iparm[3] = 10 L + 1 for 1e-L). "
                 "Default: 1e-2 when reuse_factors is set, 1e-4 when "
                 "reuse_factors is true by default (the direct solve's "
                 "answer within the tolerance).",
@@ -1039,8 +1055,9 @@ constexpr std::array<FieldEntry, field_count> field_table{
         {.name = "pardiso.level",
          .group = "pardiso",
          .doc = "Numerical factorization. Default: TWO_LEVEL, or ONE_LEVEL "
-                "when reuse_factors is true or pardiso.ordering is "
-                "MIN_DEGREE.",
+                "when pardiso.ordering is MIN_DEGREE, pardiso.iparm[3] "
+                "iterates, or reuse_factors is true on a model with at least "
+                "700 couplings per diffusive node.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
         &uses_pardiso, only_pardiso, &pardiso_level_reason),
@@ -1154,11 +1171,6 @@ void check_pardiso(const Settings& settings, const ResolvedSettings& resolved,
         contradictions.emplace_back(
             "backend = PARDISO needs storage = SPARSE; use backend = LAPACK "
             "or EIGEN for dense storage");
-    }
-    if (resolved.reuse_factors &&
-        resolved.pardiso.level == PardisoLevel::TWO_LEVEL) {
-        contradictions.emplace_back(
-            "reuse_factors = true needs pardiso.level = ONE_LEVEL");
     }
     if (iparm_iterates(settings) &&
         resolved.pardiso.level == PardisoLevel::TWO_LEVEL) {
@@ -1517,7 +1529,13 @@ std::string Settings::to_string() const {
 
 ResolveContext resolve_context(SolverType type,
                                const ThermalMathematicalModel& model) {
+    const CouplingMatrices& conductive = model.network().conductive_matrices();
     const CouplingMatrices& radiative = model.network().radiative_matrices();
+    const auto diffusive =
+        static_cast<double>(model.nodes().get_num_diff_nodes());
+    const auto couplings =
+        static_cast<double>(conductive.get_num_diff_diff_couplings() +
+                            radiative.get_num_diff_diff_couplings());
     return {
         .solver_type = type,
         .has_radiation = radiative.get_num_diff_diff_couplings() != 0 ||
@@ -1525,6 +1543,8 @@ ResolveContext resolve_context(SolverType type,
         .has_one_way =
             model.network().one_way_couplings().get_num_diffusive_couplings() !=
             0,
+        .couplings_per_node =
+            diffusive > 0.0 ? (2.0 * couplings) / diffusive : 0.0,
         .mkl_available = MKL_ENABLED,
         .accelerate_available = accelerate_available()};
 }

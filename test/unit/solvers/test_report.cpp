@@ -1,6 +1,7 @@
 #include <Eigen/Core>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ namespace {
 
 using pycanha::solvers::Backend;
 using pycanha::solvers::Origin;
+using pycanha::solvers::PardisoLevel;
 using pycanha::solvers::Settings;
 using pycanha::solvers::SolverReport;
 using pycanha::solvers::SolveStatus;
@@ -283,10 +285,10 @@ TEST_CASE("explain() shows the PARDISO iparm entries of factor reuse",
     auto solver = plate_transient(model, settings, 1);
     const std::string text = solver->explain();
 
-    REQUIRE(has_text(text, "reuse_factors needs the one-level factorization"));
     REQUIRE(has_text(text, "iparm[3]"));
-    REQUIRE(has_text(text, "relative residual of 1e-2"));
-    REQUIRE(has_text(text, "minimum degree ordering"));
+    REQUIRE(has_text(text, "reuse_factors iterates with FGMRES"));
+    REQUIRE(has_text(text, "two-level factorization"));
+    REQUIRE(has_text(text, "parallel nested dissection ordering"));
 }
 
 TEST_CASE("explain() shows the iparm[3] decade of reuse_tolerance",
@@ -294,16 +296,35 @@ TEST_CASE("explain() shows the iparm[3] decade of reuse_tolerance",
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // 3e-3 stops at the decade below it: 1e-3, iparm[3] = 31.
+    // On the one-level factors PARDISO iterates itself; 3e-3 stops at the
+    // decade below it: 1e-3, iparm[3] = 31.
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
     Settings settings;
     settings.reuse_factors = true;
     settings.reuse_tolerance = 3e-3;
+    settings.pardiso.level = PardisoLevel::ONE_LEVEL;
     auto solver = plate_transient(model, settings, 1);
     const std::string text = solver->explain();
 
     REQUIRE(has_text(text, "31"));
     REQUIRE(has_text(text, "relative residual of 1e-3"));
+    REQUIRE(has_text(text, "minimum degree ordering"));
+}
+
+TEST_CASE("explain() shows PARDISO's own iteration set by pardiso.iparm",
+          "[solver][explain]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    const auto model = models::make_plate(plate_size, /*radiation=*/true);
+    Settings settings;
+    settings.pardiso.iparm = std::map<int, int>{{3, 31}};
+    auto solver = plate_transient(model, settings, 1);
+    const std::string text = solver->explain();
+
+    REQUIRE(has_text(text, "set by pardiso.iparm"));
+    REQUIRE(has_text(text, "31"));
+    REQUIRE(has_text(text, "one-level factorization"));
 }
 
 TEST_CASE("explain() lists contradictions and ignored settings",

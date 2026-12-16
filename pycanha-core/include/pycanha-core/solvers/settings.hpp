@@ -82,9 +82,11 @@ enum class PardisoLevel : std::uint8_t {
     /// Two-level factorisation, with nested dissection only. The safe
     /// choice.
     TWO_LEVEL,
-    /// Classic one-level factorisation, needed to reuse factors. With nested
-    /// dissection it can livelock (never finish) with MKL 2025.3 at 4 or more
-    /// threads on some radiative models.
+    /// Classic one-level factorisation, needed by the minimum degree ordering
+    /// and by PARDISO's own iteration on earlier factors (iparm[3]), which
+    /// reuse_factors takes on it. With
+    /// nested dissection it can livelock (never finish) with MKL 2025.3 at 4
+    /// or more threads on some radiative models.
     ONE_LEVEL,
 };
 
@@ -328,6 +330,16 @@ struct SettingField {
 /// Throws std::invalid_argument for an unknown name.
 [[nodiscard]] const SettingField& setting_field(std::string_view name);
 
+/// Couplings per diffusive node (ResolveContext::couplings_per_node) from
+/// which reuse_factors iterates with PARDISO's own CGS on the one-level,
+/// minimum degree factors instead of with FGMRES on the two-level ones. In
+/// 100-step transients on one PC of synthetic networks of 5 000 nodes with
+/// random radiative couplings, FGMRES took 107 s against 129 s for CGS at
+/// about 100 couplings per node, 179 s against 183 s at 660 and 260 s
+/// against 220 s at 1 300: they break even near 700. On the benchmark
+/// lattice of 8 000 nodes, at 17, 9.3 s against 36.5 s.
+inline constexpr double dense_couplings_per_node = 700.0;
+
 /// What the defaults and the checks depend on besides the settings.
 struct ResolveContext {
     SolverType solver_type = SolverType::STEADY_STATE;
@@ -338,6 +350,11 @@ struct ResolveContext {
     /// Whether the model has one-way couplings, which make the matrix
     /// unsymmetric like radiation does; unset is read as none.
     std::optional<bool> has_one_way{};
+    /// Couplings between diffusive nodes, conductive plus radiative, per
+    /// diffusive node, each counted at both of its nodes; unset when no model
+    /// is known. From dense_couplings_per_node on, a radiative transient
+    /// reuses factors on the one-level factorization.
+    std::optional<double> couplings_per_node{};
     /// Whether this build has MKL (PARDISO and LAPACK).
     bool mkl_available = MKL_ENABLED;
     /// Whether ACCELERATE can be used (see accelerate_available()).
