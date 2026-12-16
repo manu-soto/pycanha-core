@@ -301,10 +301,10 @@ TEST_CASE("reuse_factors is true by default for a radiative transient",
     REQUIRE(resolved.backend == Backend::PARDISO);
     REQUIRE(resolved.reuse_factors);
     REQUIRE(resolved.origin("reuse_factors") == Origin::DEFAULT);
-    // The one-level factorization reuse needs, with the ordering that does
+    // FGMRES iterates on the two-level factors, the factorization that does
     // not livelock.
-    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
-    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    REQUIRE(resolved.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(resolved.warnings.empty());
 }
 
@@ -369,25 +369,66 @@ TEST_CASE("reuse_factors stays false with a library that cannot reuse",
         pycanha::solvers::resolve(with_step, without_mkl).reuse_factors);
 }
 
-TEST_CASE("reuse_factors gives way to a pinned PARDISO factorization",
+TEST_CASE("reuse_factors gives way to iparm entries of the iteration",
           "[solver][settings][reuse]") {
-    // Each of these resolves without a contradiction and without reuse.
-    Settings two_level;
-    two_level.pardiso.level = PardisoLevel::TWO_LEVEL;
-    Settings nested;
-    nested.pardiso.ordering = PardisoOrdering::NESTED_DISSECTION;
+    // pardiso.iparm[3] and iparm[23] decide the iteration on earlier factors
+    // and the level themselves.
     Settings iterative_step;
     iterative_step.pardiso.iparm = std::map<int, int>{{3, 0}};
     Settings level_step;
     level_step.pardiso.iparm = std::map<int, int>{{23, 1}};
-    for (const Settings& settings :
-         {two_level, nested, iterative_step, level_step}) {
+    for (const Settings& settings : {iterative_step, level_step}) {
         REQUIRE_FALSE(transient_with(settings).reuse_factors);
     }
-    // Minimum degree alone is the ordering reuse takes anyway.
+}
+
+TEST_CASE("reuse_factors stays true with a pinned PARDISO factorization",
+          "[solver][settings][reuse]") {
+    // FGMRES iterates on the factors of either level and ordering.
+    Settings two_level;
+    two_level.pardiso.level = PardisoLevel::TWO_LEVEL;
+    Settings one_level;
+    one_level.pardiso.level = PardisoLevel::ONE_LEVEL;
+    Settings nested;
+    nested.pardiso.ordering = PardisoOrdering::NESTED_DISSECTION;
     Settings min_degree;
     min_degree.pardiso.ordering = PardisoOrdering::MIN_DEGREE;
-    REQUIRE(transient_with(min_degree).reuse_factors);
+    for (const Settings& settings :
+         {two_level, one_level, nested, min_degree}) {
+        REQUIRE(transient_with(settings).reuse_factors);
+    }
+}
+
+TEST_CASE("A densely coupled transient reuses the one-level factors",
+          "[solver][settings][reuse]") {
+    // PARDISO's own iteration on the one-level, minimum degree factors is
+    // faster there than FGMRES on the two-level ones.
+    ResolveContext dense =
+        context(SolverType::CRANK_NICOLSON, /*radiation=*/true);
+    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node;
+    Settings with_step;
+    with_step.time_step = 1.0;
+    const ResolvedSettings resolved =
+        pycanha::solvers::resolve(with_step, dense);
+    REQUIRE(resolved.reuse_factors);
+    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    const auto explanation =
+        pycanha::solvers::explain_settings(with_step, dense);
+    const auto level =
+        std::ranges::find(explanation.fields, "pardiso.level",
+                          &pycanha::solvers::FieldExplanation::name);
+    REQUIRE(level->reason.contains("densely coupled"));
+    // Below it, and with the level or the ordering pinned, the two-level
+    // factors.
+    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node - 1.0;
+    REQUIRE(pycanha::solvers::resolve(with_step, dense).pardiso.level ==
+            PardisoLevel::TWO_LEVEL);
+    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node;
+    Settings nested = with_step;
+    nested.pardiso.ordering = PardisoOrdering::NESTED_DISSECTION;
+    REQUIRE(pycanha::solvers::resolve(nested, dense).pardiso.level ==
+            PardisoLevel::TWO_LEVEL);
 }
 
 TEST_CASE("reuse_factors set to false stays false",
@@ -425,6 +466,28 @@ TEST_CASE(
                                    reference.temperatures) < 1e-8);
     REQUIRE(reference.report.factorizations == reference.report.solves);
     REQUIRE(by_default.report.factorizations < by_default.report.solves);
+}
+
+TEST_CASE("A radiative transient reuses the two-level factors",
+          "[solver][transient][reuse]") {
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
+    // FGMRES on the two-level factors, which PARDISO's own iteration
+    // (iparm[3]) cannot use, gives the direct solve's answer with a few
+    // factorizations.
+    Settings two_level;
+    two_level.pardiso.level = PardisoLevel::TWO_LEVEL;
+    two_level.reuse_factors = true;
+    two_level.reuse_tolerance = 1e-4;
+    two_level.tolerance = 1e-10;
+    const Run reused = solve_transient(
+        models::make_plate(8, /*radiation=*/true), two_level, 100.0, 5.0);
+    const Run reference = plate_run(false);
+    REQUIRE((reused.reused && reused.report.converged()));
+    REQUIRE(models::max_difference(reused.temperatures,
+                                   reference.temperatures) < 1e-8);
+    REQUIRE(reused.report.factorizations < reused.report.solves);
 }
 
 TEST_CASE(

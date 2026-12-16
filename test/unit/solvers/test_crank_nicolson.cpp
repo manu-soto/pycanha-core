@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -381,8 +382,8 @@ TEST_CASE(
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // A relative residual of 1e-1 (iparm[3] = 11) stays in each change,
-    // which shrinks as the inner iterations converge.
+    // A relative residual of 1e-1 stays in each change, which shrinks as
+    // the inner iterations converge.
     const Eigen::VectorXd reference = plate_transient(Settings{});
     REQUIRE(loose_reuse_difference(1e-1, reference) < 1e-7);
 }
@@ -416,10 +417,12 @@ TEST_CASE("CrankNicolson refuses unavailable configurations",
     REQUIRE(refused());
 
     if (pycanha::MKL_ENABLED) {
-        Settings reuse;
-        reuse.reuse_factors = true;
-        reuse.pardiso.level = PardisoLevel::TWO_LEVEL;
-        configure(solver, reuse);
+        // PARDISO's own iteration on earlier factors needs the one-level
+        // factorization.
+        Settings iterating;
+        iterating.pardiso.iparm = std::map<int, int>{{3, 61}};
+        iterating.pardiso.level = PardisoLevel::TWO_LEVEL;
+        configure(solver, iterating);
         REQUIRE(refused());
     }
 }
