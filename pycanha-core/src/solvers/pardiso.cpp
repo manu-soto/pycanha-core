@@ -164,6 +164,23 @@ void PardisoSolver::factorize(const SparseMatrix& matrix) {
 void PardisoSolver::factorize_and_solve(const SparseMatrix& matrix,
                                         Eigen::VectorXd& b,
                                         Eigen::VectorXd& x) {
+    if (fgmres_reuse()) {
+        // Phase 23 done by hand: FGMRES on the factors held, or a fresh
+        // factorization and solve when there are none or it fails.
+        const bool had_factors = _has_factors;
+        const bool iterated = had_factors && iterate_on_factors(matrix, b, x);
+        if (!iterated) {
+            _fgmres_iterations = had_factors ? -1 : 0;
+            factorize(matrix);
+            if (succeeded()) {
+                solve(matrix, b, x);
+            }
+        }
+        _recomputed = !iterated;
+        // factors_recomputed() reads _recomputed after a phase 23.
+        _last_phase = phase_factorization_solve;
+        return;
+    }
     // iparm[19] is only written when an iteration is attempted. Clear it so a
     // fresh factorisation does not report the previous call.
     _iparm.at(iparm_cgs_diagnostic) = 0;
@@ -231,8 +248,31 @@ Eigen::Index PardisoSolver::factor_nonzeros() const noexcept {
     return _iparm[iparm_factor_nnz];
 }
 
-MKL_INT PardisoSolver::cgs_iterations() const noexcept {
-    return _iparm[iparm_cgs_diagnostic];
+MKL_INT PardisoSolver::reuse_iterations() const noexcept {
+    return fgmres_reuse() ? _fgmres_iterations : _iparm[iparm_cgs_diagnostic];
+}
+
+bool PardisoSolver::iterate_on_factors(const SparseMatrix& matrix,
+                                       Eigen::VectorXd& b, Eigen::VectorXd& x) {
+    // Type 2 stores the upper triangle only.
+    const bool upper_only = _type == MatrixType::SYMMETRIC_POSITIVE_DEFINITE;
+    const bool converged = _factor_reuse.solve(
+        b, x, threads(),
+        [&matrix, upper_only](const Eigen::Map<Eigen::VectorXd>& in,
+                              Eigen::Map<Eigen::VectorXd>& out) {
+            if (upper_only) {
+                out.noalias() = matrix.selfadjointView<Eigen::Upper>() * in;
+            } else {
+                out.noalias() = matrix * in;
+            }
+        },
+        [this, &matrix](Eigen::Map<Eigen::VectorXd>& in,
+                        Eigen::Map<Eigen::VectorXd>& out) {
+            run_phase(phase_solve, matrix, one, in.data(), out.data());
+            return _error == 0;
+        });
+    _fgmres_iterations = converged ? _factor_reuse.iterations() : -1;
+    return converged;
 }
 
 bool PardisoSolver::factors_recomputed() const noexcept {
@@ -240,7 +280,7 @@ bool PardisoSolver::factors_recomputed() const noexcept {
 }
 
 bool PardisoSolver::reuses_factors() const noexcept {
-    return _iparm[iparm_iterative] != 0;
+    return _iparm[iparm_iterative] != 0 || fgmres_reuse();
 }
 
 std::int64_t PardisoSolver::factor_bytes() const noexcept {
@@ -249,7 +289,9 @@ std::int64_t PardisoSolver::factor_bytes() const noexcept {
     const auto factorization =
         static_cast<std::int64_t>(_iparm[iparm_permanent_analysis]) +
         static_cast<std::int64_t>(_iparm[iparm_factorization_memory]);
-    return kilobyte * std::max(peak_analysis, factorization);
+    const std::int64_t reuse =
+        fgmres_reuse() ? FactorReuse::bytes(_size) : std::int64_t{0};
+    return (kilobyte * std::max(peak_analysis, factorization)) + reuse;
 }
 
 bool PardisoSolver::factor_bytes_exact() const noexcept {

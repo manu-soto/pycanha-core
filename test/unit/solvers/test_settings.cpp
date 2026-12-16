@@ -242,16 +242,20 @@ TEST_CASE("Transient defaults", "[solver][settings]") {
     REQUIRE(resolved.factorization == Factorization::CHOLESKY);
 }
 
-TEST_CASE("Factor reuse selects a stall-safe one-level factorization",
+TEST_CASE("Factor reuse keeps the two-level factorization",
           "[solver][settings]") {
     Settings settings;
     settings.reuse_factors = true;
     settings.tolerance = 1e-4;
     const ResolvedSettings resolved = solvers::resolve(settings, steady());
-    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
-    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    REQUIRE(resolved.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(resolved.origin("pardiso.level") == Origin::DEFAULT);
     REQUIRE(resolved.warnings.empty());
+    // Reuse also works on the one-level factors.
+    settings.pardiso.level = PardisoLevel::ONE_LEVEL;
+    const ResolvedSettings one_level = solvers::resolve(settings, steady());
+    REQUIRE(one_level.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
 }
 
 TEST_CASE("reuse_tolerance applies only with factor reuse",
@@ -379,12 +383,6 @@ TEST_CASE("Contradictions are refused", "[solver][settings]") {
                  settings.reuse_factors = true;
              },
              steady(), "Eigen cannot reuse factors"},
-        Case{"reuse with two-level",
-             [](Settings& settings) {
-                 settings.reuse_factors = true;
-                 settings.pardiso.level = PardisoLevel::TWO_LEVEL;
-             },
-             steady(), "reuse_factors = true needs pardiso.level = ONE_LEVEL"},
         Case{"minimum degree with two-level",
              [](Settings& settings) {
                  settings.pardiso.ordering = PardisoOrdering::MIN_DEGREE;
@@ -795,8 +793,8 @@ TEST_CASE("Explaining settings gives each applicable field a reason",
     };
     REQUIRE(field("reuse_factors").origin == Origin::USER);
     REQUIRE(field("pardiso.level").reason ==
-            "reuse_factors needs the one-level factorization");
-    REQUIRE(field("pardiso.ordering").value_text == "MIN_DEGREE");
+            "the factorization that does not livelock");
+    REQUIRE(field("pardiso.ordering").value_text == "NESTED_DISSECTION");
     REQUIRE(explanation.contradictions.empty());
 }
 
