@@ -421,6 +421,8 @@ class DenseNetwork final : public LinearizedNetwork {
                 out.noalias() = _matrix * in;
             },
             [&factors](const Eigen::Map<Eigen::VectorXd>& in,
+                       // The factors write the solve into it.
+                       // cppcheck-suppress constParameterReference
                        Eigen::Map<Eigen::VectorXd>& out) {
                 factors.solve(in, out);
                 return true;

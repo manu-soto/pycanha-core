@@ -103,10 +103,10 @@ class FactorReuse {
         if (request != 0) {
             return false;
         }
-        MKL_INT iterations = 0;
+        MKL_INT done = 0;
         dfgmres_get(&size, x.data(), b.data(), &request, _ipar.data(),
-                    _dpar.data(), work.data(), &iterations);
-        _iterations = iterations;
+                    _dpar.data(), work.data(), &done);
+        _iterations = done;
         return request == 0;
     }
 
