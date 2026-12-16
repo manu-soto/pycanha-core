@@ -26,6 +26,7 @@
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/thermaldata/dense_matrix_time_series.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
@@ -40,8 +41,10 @@ namespace {
            type == EntityType::qr;
 }
 
-[[nodiscard]] Index require_node_index(const Nodes& nodes, NodeNum node_num) {
-    const auto resolved = nodes.get_idx_from_node_num(node_num);
+// The index of the node with key `key` (see node_key).
+[[nodiscard]] Index require_node_index(const Nodes& nodes, NodeKey key) {
+    const auto resolved = nodes.get_idx_from_node_num(node_key::number(key),
+                                                      node_key::submodel(key));
     if (!resolved.has_value()) {
         throw std::invalid_argument("Jacobian references a missing node");
     }
@@ -223,8 +226,8 @@ void JacobianPropagation::fill_matrices(const Entity& entity,
     const auto type = entity.type();
 
     if (type == EntityType::gl || type == EntityType::gr) {
-        const Index index_1 = require_node_index(tmm.nodes(), entity.node_1());
-        const Index index_2 = require_node_index(tmm.nodes(), entity.node_2());
+        const Index index_1 = require_node_index(tmm.nodes(), entity.key_1());
+        const Index index_2 = require_node_index(tmm.nodes(), entity.key_2());
 
         const bool first_is_domain = index_1 < nd;
         const bool second_is_domain = index_2 < nd;
@@ -252,7 +255,7 @@ void JacobianPropagation::fill_matrices(const Entity& entity,
     }
 
     if (type == EntityType::c) {
-        const Index index = require_node_index(tmm.nodes(), entity.node_1());
+        const Index index = require_node_index(tmm.nodes(), entity.key_1());
         if (index < nd) {
             _d_capacity_matrix(index, parameter_index) += derivative_value;
         }
@@ -260,7 +263,7 @@ void JacobianPropagation::fill_matrices(const Entity& entity,
     }
 
     if (is_heat_flux_entity(type)) {
-        const Index index = require_node_index(tmm.nodes(), entity.node_1());
+        const Index index = require_node_index(tmm.nodes(), entity.key_1());
         if (index < nd) {
             _d_heat_flux_matrix(index, parameter_index) += derivative_value;
         }
