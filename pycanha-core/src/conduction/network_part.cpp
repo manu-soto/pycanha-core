@@ -308,7 +308,11 @@ class NodeIndex {
         }
     }
 
-    [[nodiscard]] std::vector<NodeNum>& numbers() noexcept { return _numbers; }
+    // The node numbers, in increasing order. The sorted lookup searches them,
+    // so they stay here.
+    [[nodiscard]] const std::vector<NodeNum>& numbers() const noexcept {
+        return _numbers;
+    }
 
     // Local index of a node this index was built from.
     [[nodiscard]] std::int32_t operator()(NodeNum node) const {
@@ -598,7 +602,7 @@ void PartBuilder::index_nodes() {
         }
     }
     _index = NodeIndex(feeding, _face_pairs);
-    _part.node_numbers = std::move(_index.numbers());
+    _part.node_numbers = _index.numbers();
     const std::size_t num_nodes = _part.node_numbers.size();
     for (auto* column :
          {&_part.thermal_capacity, &_part.position_x, &_part.position_y,

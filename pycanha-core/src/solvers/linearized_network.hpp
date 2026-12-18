@@ -26,14 +26,21 @@ struct NetworkCouplings {
     const SparseMatrix* radiative = nullptr;
     /// Diffusive x boundary [m^2].
     const SparseMatrix* radiative_boundary = nullptr;
+    /// One-way couplings, row = downstream node, column = upstream node
+    /// [W/K]; read only with NetworkOptions::one_way.
+    const SparseMatrix* one_way = nullptr;
+    /// Diffusive downstream x boundary upstream [W/K].
+    const SparseMatrix* one_way_boundary = nullptr;
 };
 
 /// How a network is built.
 struct NetworkOptions {
-    /// Cholesky form: the model has no radiative couplings.
+    /// Cholesky form: the model has no radiative and no one-way couplings.
     bool symmetric = false;
     /// The model has radiative couplings.
     bool radiation = false;
+    /// The model has one-way couplings into diffusive nodes.
+    bool one_way = false;
     /// solve() compares the matrix with the one last factorized and reuses
     /// the factors when they are equal. Not needed with fixed_couplings,
     /// which knows when the matrix changes.
@@ -53,16 +60,20 @@ struct SolveOutcome {
     bool succeeded = false;
     /// The factors were computed in this call (not reused).
     bool factorized = false;
+    /// Solved by iterating on the factors of an earlier matrix
+    /// (reuse_factors), not with factors of the current one.
+    bool iterated = false;
 };
 
 /// The linearized matrix of the diffusive nodes and its factorization.
 /**
  * linearize() sets A = -K, with K the conductance matrix with the radiation
- * linearized at the given temperatures: K_ij = GL_ij + GR_ij 4 sigma Tj^3 off
- * the diagonal, and minus the sum of the couplings of row i, boundary
- * couplings included, on it. The network holds A + D, with D the diagonal
- * the solver passes to linearize() (2C/dt in a transient). A is symmetric
- * positive definite without radiative couplings.
+ * linearized at the given temperatures: K_ij = GL_ij + GR_ij 4 sigma Tj^3 +
+ * GF(j -> i) off the diagonal, and minus the sum of the couplings of row i,
+ * boundary couplings included, on it; a one-way coupling GF(j -> i) counts
+ * in the row of its downstream node i only. The network holds A + D, with D
+ * the diagonal the solver passes to linearize() (2C/dt in a transient). A is
+ * symmetric positive definite without radiative and one-way couplings.
  *
  * With fixed_couplings the matrix is built from constants read once per
  * solve(); otherwise every linearize() reads the couplings again. Either way
@@ -111,6 +122,9 @@ class LinearizedNetwork {
 
     /// Threads and verbosity, which may change between runs.
     virtual void apply_live_settings(const ResolvedSettings& settings) = 0;
+    /// The threads of its factorizations and solves, once analyze() and
+    /// apply_live_settings() ran (1 for a single-threaded library).
+    [[nodiscard]] virtual int threads() const noexcept { return 1; }
 
     /// The last failure was a singular matrix (a zero or tiny pivot).
     [[nodiscard]] virtual bool zero_pivot() const noexcept = 0;

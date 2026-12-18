@@ -15,6 +15,7 @@
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
@@ -55,7 +56,8 @@ template <typename FlowFunction>
 ThermalNetwork::ThermalNetwork()
     : _nodes(std::make_shared<Nodes>()),
       _conductive_couplings(std::make_shared<ConductiveCouplings>(_nodes)),
-      _radiative_couplings(std::make_shared<RadiativeCouplings>(_nodes)) {
+      _radiative_couplings(std::make_shared<RadiativeCouplings>(_nodes)),
+      _one_way_couplings(std::make_shared<OneWayCouplings>(_nodes)) {
     SPDLOG_LOGGER_TRACE(pycanha::get_logger(),
                         "ThermalNetwork: default constructor");
 }
@@ -65,7 +67,8 @@ ThermalNetwork::ThermalNetwork(std::shared_ptr<Nodes> nodes,
                                std::shared_ptr<RadiativeCouplings> radiative)
     : _nodes(std::move(nodes)),
       _conductive_couplings(std::move(conductive)),
-      _radiative_couplings(std::move(radiative)) {
+      _radiative_couplings(std::move(radiative)),
+      _one_way_couplings(std::make_shared<OneWayCouplings>(_nodes)) {
     if (_nodes == nullptr || _conductive_couplings == nullptr ||
         _radiative_couplings == nullptr) {
         throw std::invalid_argument(
@@ -109,14 +112,23 @@ BulkReport ThermalNetwork::add_nodes(const NodeBatch& batch) {
 }
 
 void ThermalNetwork::synchronize_structure() {
+    // Sized, and with the couplings added one at a time stored: the callers
+    // (solvers, formulas, the retracer) read the blocks next.
     _conductive_couplings->_couplings.synchronize_structure();
+    _conductive_couplings->_couplings._matrices.apply_pending();
     _radiative_couplings->_couplings.synchronize_structure();
+    _radiative_couplings->_couplings._matrices.apply_pending();
+    _one_way_couplings->_from_lower.synchronize_structure();
+    _one_way_couplings->_from_lower._matrices.apply_pending();
+    _one_way_couplings->_from_higher.synchronize_structure();
+    _one_way_couplings->_from_higher._matrices.apply_pending();
 }
 
 StructureVersions ThermalNetwork::structure_versions() const noexcept {
     return {.nodes = _nodes->structure_version(),
             .conductive = conductive_matrices().structure_version(),
-            .radiative = radiative_matrices().structure_version()};
+            .radiative = radiative_matrices().structure_version(),
+            .one_way = _one_way_couplings->structure_version()};
 }
 
 void ThermalNetwork::remove_node(Index node_num) {
@@ -165,6 +177,14 @@ RadiativeCouplings& ThermalNetwork::radiative_couplings() noexcept {
 
 const RadiativeCouplings& ThermalNetwork::radiative_couplings() const noexcept {
     return *_radiative_couplings;
+}
+
+OneWayCouplings& ThermalNetwork::one_way_couplings() noexcept {
+    return *_one_way_couplings;
+}
+
+const OneWayCouplings& ThermalNetwork::one_way_couplings() const noexcept {
+    return *_one_way_couplings;
 }
 
 double ThermalNetwork::flow_conductive(Index node_num_1, Index node_num_2) {
@@ -220,7 +240,7 @@ double ThermalNetwork::flow_radiative(Index node_num_1, Index node_num_2) {
     const double radiative_conductance =
         _radiative_couplings->get_coupling_value(node_num_1, node_num_2);
 
-    return radiative_conductance * STF_BOLTZ *
+    return radiative_conductance * _stefan_boltzmann *
            (std::pow(temperature_2, 4) - std::pow(temperature_1, 4));
 }
 
@@ -232,10 +252,41 @@ double ThermalNetwork::flow_radiative(const std::vector<Index>& node_nums_1,
         });
 }
 
+double ThermalNetwork::flow_one_way(Index upstream, Index downstream) {
+    const NodeNum upstream_num = to_node_num(upstream);
+    const NodeNum downstream_num = to_node_num(downstream);
+    if (!_nodes->is_node(upstream_num) || !_nodes->is_node(downstream_num)) {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "ThermalNetwork: invalid node numbers {}, {}",
+                           upstream, downstream);
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (upstream == downstream) {
+        return 0.0;
+    }
+    const double conductance =
+        _one_way_couplings->get_coupling_value(upstream, downstream);
+    return conductance *
+           (_nodes->get_T(upstream_num) - _nodes->get_T(downstream_num));
+}
+
 std::shared_ptr<Nodes> ThermalNetwork::nodes_ptr() noexcept { return _nodes; }
 
 std::shared_ptr<const Nodes> ThermalNetwork::nodes_ptr() const noexcept {
     return _nodes;
+}
+
+double ThermalNetwork::stefan_boltzmann() const noexcept {
+    return _stefan_boltzmann;
+}
+
+void ThermalNetwork::set_stefan_boltzmann(double value) {
+    if (!std::isfinite(value) || value <= 0.0) {
+        throw std::invalid_argument(
+            "ThermalNetwork: the Stefan-Boltzmann constant must be finite and "
+            "positive");
+    }
+    _stefan_boltzmann = value;
 }
 
 }  // namespace pycanha

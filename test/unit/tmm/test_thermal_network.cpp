@@ -2,6 +2,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -281,4 +282,44 @@ TEST_CASE("ThermalNetwork calculates radiative flow for node groups",
         (fixture.network.flow_radiative(ThermalNetworkFlowFixture::group_1(),
                                         ThermalNetworkFlowFixture::group_2()) ==
          Catch::Approx(fixture.expected_radiative_group())));
+}
+
+TEST_CASE("ThermalNetwork radiative flow uses its Stefan-Boltzmann constant",
+          "[thermalnetwork][stefan_boltzmann]") {
+    ThermalNetworkFlowFixture fixture;
+    REQUIRE(fixture.network.stefan_boltzmann() == STF_BOLTZ);
+    const double pair = fixture.network.flow_radiative(17, 2);
+    const double group =
+        fixture.network.flow_radiative(ThermalNetworkFlowFixture::group_1(),
+                                       ThermalNetworkFlowFixture::group_2());
+
+    // Twice the constant: every product and sum is twice the default one.
+    fixture.network.set_stefan_boltzmann(2.0 * STF_BOLTZ);
+    REQUIRE(fixture.network.stefan_boltzmann() == 2.0 * STF_BOLTZ);
+    REQUIRE(fixture.network.flow_radiative(17, 2) == 2.0 * pair);
+    REQUIRE(fixture.network.flow_radiative(
+                ThermalNetworkFlowFixture::group_1(),
+                ThermalNetworkFlowFixture::group_2()) == 2.0 * group);
+
+    constexpr double sigma = 5.67e-8;
+    fixture.network.set_stefan_boltzmann(sigma);
+    REQUIRE((fixture.network.flow_radiative(40, 55) ==
+             Catch::Approx(fixture.expected_radiative_pair(40, 55) * sigma /
+                           STF_BOLTZ)));
+}
+
+TEST_CASE("ThermalNetwork refuses an invalid Stefan-Boltzmann constant",
+          "[thermalnetwork][stefan_boltzmann]") {
+    ThermalNetwork network;
+    constexpr double sigma = 5.67e-8;
+    network.set_stefan_boltzmann(sigma);
+    const std::array<double, 5> invalid{
+        0.0, -sigma, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()};
+    for (const double value : invalid) {
+        REQUIRE_THROWS_AS(network.set_stefan_boltzmann(value),
+                          std::invalid_argument);
+        REQUIRE(network.stefan_boltzmann() == sigma);
+    }
 }

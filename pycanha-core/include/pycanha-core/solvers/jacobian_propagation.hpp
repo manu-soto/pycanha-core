@@ -23,6 +23,10 @@ namespace pycanha::solvers::sensitivity {
  * selected, when a selected parameter is read by no formula that reads only
  * parameters, and when a formula that also reads entities reads it: that
  * formula has no derivatives, so its share of the sensitivity would be lost.
+ * When formulas that read node temperatures set couplings or capacities,
+ * initialize() warns, naming one: the model solves, but the sensitivities do
+ * not include how those change with the temperatures (a retracer, which
+ * changes couplings the same way, is refused).
  */
 class JacobianPropagation : public transient::CrankNicolson {
   public:
@@ -57,6 +61,7 @@ class JacobianPropagation : public transient::CrankNicolson {
   protected:
     void prepare(bool log_warnings) override;
     [[nodiscard]] SolverMemory memory_now() const override;
+    void warn_about_formulas() override;
     // The sensitivity products read the matrix of the last solve.
     [[nodiscard]] bool keeps_matrix_after_solve() const noexcept override {
         return true;

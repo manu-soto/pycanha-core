@@ -13,6 +13,7 @@ class DataModel;
 }  // namespace pycanha
 
 namespace pycanha::solvers::detail {
+class EsatanIteration;
 class LinearizedNetwork;
 }  // namespace pycanha::solvers::detail
 
@@ -32,10 +33,35 @@ namespace pycanha::solvers::transient {
  * per solve() and the matrix is factorized again only when the temperatures
  * change it. With reuse_factors each inner iteration solves for the
  * temperature change, so the residual of the iteration on old factors does
- * not stay in the temperatures. A step whose inner
+ * not stay in the temperatures. A step is accepted when an iteration changes
+ * no temperature by more than the tolerance, or when, after an undamped
+ * iteration and without reuse_factors, its changes shrink so fast (to at
+ * most half per iteration) that the changes still to come, estimated as a
+ * geometric series from the last two, stay below it. A step whose inner
  * iterations do not converge within max_iterations keeps its last iteration
  * and the run goes on: the first such step logs a WARN, the end of the run
  * one summary WARN, and report() lists them.
+ *
+ * A node without capacity (C = 0 at the start of the step, an arithmetic
+ * node) is in balance at the end of every step, as in ESATAN's SLCRNC: with
+ * either capacity_scheme its row leaves out the heat flow at the start of the
+ * step, so its net heat flow at the end of the step is capacity_delta (2/dt)
+ * times its change over the step. The trapezoidal rule of the diffusive nodes
+ * would instead make it alternate around its balance (R(T(n+1)) = -R(T(n)))
+ * without ever settling.
+ *
+ * The run ends at end_time. When end_time - start_time is not a whole number
+ * of time steps, the steps keep time_step while at least two of them remain,
+ * and the rest is taken in one step, or in two equal steps when it is longer
+ * than time_step, as ESATAN does. Outputs come every output_interval along
+ * the full steps, and at the end.
+ *
+ * With iteration_method = ESATAN the steps iterate as ESATAN-TMS does, node
+ * by node and without a matrix (see IterationMethod). The callbacks are the
+ * same: solver_loop runs at the start of each step and before each
+ * iteration, where it sees the iterate that iteration starts from (the
+ * first one is the forward step), time_change between the two, and
+ * after_timestep once the step has converged; iteration() says which.
  */
 class CrankNicolson : public Solver {
   public:
@@ -65,6 +91,12 @@ class CrankNicolson : public Solver {
     [[nodiscard]] DataModel& output_model();
     [[nodiscard]] const DataModel& output_model() const;
 
+    /// The iteration of the current time step: 0 in the solver_loop
+    /// callback at the start of a step (and before the first step); k in the
+    /// one before iteration k of the step's end; in after_timestep, the
+    /// iterations the step took.
+    [[nodiscard]] int iteration() const noexcept { return _iteration; }
+
   protected:
     CrankNicolson(std::shared_ptr<ThermalMathematicalModel> tmm_shptr,
                   SolverType type);
@@ -78,8 +110,21 @@ class CrankNicolson : public Solver {
 
     // Time steps and outputs from the resolved settings.
     void compute_output_schedule();
+    // Length [s] of step `iter` (0-based): time_step, or the shortened end.
+    [[nodiscard]] double step_length(int iter) const noexcept;
+    // Whether the step just solved (time_iter) ends at an output time: the
+    // last step, or one closing an output interval along the full steps.
+    [[nodiscard]] bool output_due() const noexcept;
+    // Sets the length of step time_iter before its matrix is built.
+    void set_step_length();
+    // Moves the time to the end of step time_iter.
+    void advance_time();
     // Creates the output model in the thermal data.
     void create_output_model();
+    // At initialize(): warns, naming one, when capacities are formulas of
+    // the node temperatures and capacity_scheme = AVERAGE_RATE, which does
+    // not keep their energy.
+    virtual void warn_about_formulas();
     // Bytes of the output model the settings ask for.
     [[nodiscard]] std::int64_t output_bytes() const;
     void save_output_data();
@@ -99,24 +144,61 @@ class CrankNicolson : public Solver {
     void solve_step();
     void release() noexcept;
 
+    // The iterations of a step's end, and whether the last one met the
+    // tolerance.
+    struct StepIterations {
+        int iterations = 0;
+        bool converged = false;
+    };
+    [[nodiscard]] bool iterates_as_esatan() const noexcept;
+    // What a step needs from its start, before the time moves on.
+    void begin_step();
+    [[nodiscard]] StepIterations iterate_step();
+    [[nodiscard]] StepIterations iterate_step_esatan();
+    void refresh_esatan_couplings();
+    // The solver_loop callback before iteration `iteration` of a step, the
+    // formulas paused after formula_iterations.
+    void callback_iteration(int iteration);
+    // The after_timestep callback of a step, its formulas paused when
+    // formula_iterations > 0.
+    void callback_after_step();
+
+    // Whether the iteration's change max_dT, after an undamped iteration
+    // whose change was `previous_change` and without reuse_factors, shrinks
+    // fast enough that the changes still to come, estimated as a geometric
+    // series, stay below the tolerance.
+    [[nodiscard]] bool converged_by_contraction(double previous_change) const;
+
     // Two times closer than this are the same output time [s].
     static constexpr double eps_time = 1.0e-6;
 
     double time = 0.0;
     int time_iter = 0;
+    // See iteration().
+    int _iteration = 0;
     int num_time_steps = 0;
+    // Steps of time_step; the rest of num_time_steps are of _end_step.
+    int _full_steps = 0;
+    double _end_step = 0.0;
+    // Length of the current step [s].
+    double _step = 0.0;
     int num_outputs = 0;
     int wait_n_dtimes = 0;
     int idata_out = 0;
 
-    // -K + 2C/dt and its factors.
+    // -K + 2C/dt and its factors; null with iteration_method = ESATAN,
+    // which iterates with _esatan instead.
     std::unique_ptr<detail::LinearizedNetwork> _network;
+    std::unique_ptr<detail::EsatanIteration> _esatan;
     bool _symmetric = false;
     VectorXd _rhs;
 
     // The capacities and the temperatures at the start of the step.
     VectorXd _capacities_n0;
     VectorXd _t_n0;
+    // 1 for a node with capacity at the start of the step, 0 for an
+    // arithmetic node: the weight of its heat flow at the start of the step.
+    VectorXd _start_rate_weight;
     // From store_heat_flux_at_n0() to the end of the step's iterations: with
     // capacity_scheme = AVERAGE_CAPACITY the diagonal then holds the mean
     // capacity.
