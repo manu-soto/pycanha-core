@@ -137,9 +137,10 @@ TEST_CASE("gmm -> tmm: the generated network solves at steady state",
 
     // 1 W crosses every conductor of the chain, so the profile is linear.
     for (pycanha::NodeNum node_num = 1; node_num <= 4; ++node_num) {
-        REQUIRE(
-            model.tmm().nodes().get_T(node_num) ==
-            Catch::Approx(300.0 + (node_num / cell_conductance)).epsilon(1e-9));
+        REQUIRE(model.tmm().nodes().get_T(node_num) ==
+                Catch::Approx(
+                    300.0 + (static_cast<double>(node_num) / cell_conductance))
+                    .epsilon(1e-9));
     }
     solver.deinitialize();
 }

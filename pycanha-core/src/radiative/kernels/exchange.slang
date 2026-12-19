@@ -123,13 +123,13 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         float u_event = rng_next(rng) * (s + t + d);
         if (u_event < s) {
             dir = normalize(reflect(dir, hit.normal));
-            origin = offset_origin(hit.position, hit.normal);
+            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
         } else if (u_event < s + t) {
             // Thin-surface transmission: same direction, far side.
-            origin = offset_origin(hit.position, -hit.normal);
+            origin = offset_origin(hit.position, -hit.normal, hit.magnitude);
         } else {
             dir = cosine_hemisphere(hit.normal, rng);
-            origin = offset_origin(hit.position, hit.normal);
+            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
         }
     }
     // The max_bounces safety bound killed the ray.

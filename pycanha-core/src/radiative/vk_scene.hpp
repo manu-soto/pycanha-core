@@ -87,7 +87,7 @@ struct PushConstants {
     float energy_threshold;
     float fp_scale;
     float inv_fp_scale;
-    float ray_tmin_scale;
+    float pad0;  // unused: keeps the 64-byte layout
     std::array<float, 3> sun_dir;
     float pad;
 };
@@ -176,8 +176,7 @@ class SceneImpl {
     void submit_once(Record&& record);
 
     void upload_geometry(const std::vector<ScenePart>& parts);
-    void upload_part(const ScenePart& part, std::size_t index,
-                     Eigen::AlignedBox3d& world_box);
+    void upload_part(const ScenePart& part, std::size_t index);
     void build_face_tables(const std::vector<ScenePart>& parts);
     void build_emission_tables(const std::vector<ScenePart>& parts);
     void build_blas(const std::vector<ScenePart>& parts);
@@ -222,7 +221,6 @@ class SceneImpl {
     std::uint32_t _num_faces = 0;
     std::vector<double> _face_areas;
     std::vector<std::uint32_t> _default_emitters;
-    float _ray_tmin_scale = 1e-4F;
     // Live sum of create_buffer allocations; snapshotted into _scene_bytes
     // at the end of construction (build scratch is already freed by then).
     std::uint64_t _allocated_bytes = 0;

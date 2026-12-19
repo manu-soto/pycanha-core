@@ -28,7 +28,7 @@ public struct Push {
     public float energy_threshold;
     public float fp_scale;         // fixed-point scale S of the deposits
     public float inv_fp_scale;     // 1/S
-    public float ray_tmin_scale;   // self-intersection epsilon scale
+    public float _pad0;            // unused: keeps the 64 B layout
     // Solar kernel only (unit, sun -> scene). Three scalars rather than a
     // float3 because a float3 is 12 B under Vulkan scalar layout but 16 B
     // (16-aligned) in Metal Shading Language, which would make this struct 64 B
@@ -251,15 +251,30 @@ public float3 cosine_hemisphere(float3 n, inout Rng rng) {
                      n * sqrt(max(1.0 - u2, 0.0)));
 }
 
-// Self-intersection avoidance: rays start at the hit point pushed out along
-// the geometric normal by an epsilon that scales with the distance from the
-// origin, so it works both at spacecraft scale (meters) and at
-// planet-distance scale (1e7 m) where float32 positions are coarse.
-// TODO(radiative): if validation scenes show light leaks on thin geometry,
-// upgrade to an adaptive integer-offset scheme.
-public float3 offset_origin(float3 hit_p, float3 n_geom) {
-    float eps = pc.ray_tmin_scale * max(1.0, length(hit_p));
-    return hit_p + n_geom * eps;
+// Largest absolute coordinate: it sets the float32 step at a point.
+public float max_abs(float3 v) {
+    float3 a = abs(v);
+    return max(a.x, max(a.y, a.z));
+}
+
+// Self-intersection avoidance: a ray leaves its surface from the point pushed
+// along the geometric normal by RAY_OFFSET_STEPS float32 steps (2^-23
+// relative) of `magnitude`, the largest coordinate that went into computing
+// the point and into the ray-triangle test against its own triangle (see
+// SurfaceSample and Hit). The push is set by the rounding error at the point
+// and by nothing else. It must not follow the size of the scene: the push
+// moves the emitter toward whatever it faces, so a push that grows with
+// far-away geometry biases every close coupling (the view factor of two
+// 0.7 m plates 0.2 m apart rose 2.6 % with a plate added 100 m away when the
+// push was 1e-4 of the scene diagonal). Far from the world origin float32
+// positions are coarse whatever the push, so models belong near the origin.
+// The step count: on an AMD RDNA3 GPU, tilted plates emitting 1e6 rays hit
+// themselves with 1 step and never from 4 steps on, up to 1e4 m from the
+// origin; 16 keeps a 4x margin for other ray-tracing hardware.
+public static const float RAY_OFFSET_STEPS = 16.0;
+public float3 offset_origin(float3 p, float3 n_geom, float magnitude) {
+    float eps = RAY_OFFSET_STEPS * 1.1920929e-7 * magnitude;
+    return p + n_geom * eps;
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +293,10 @@ public struct EmittedRay {
 public struct SurfaceSample {
     public float3 position;
     public float3 normal;
+    // Largest coordinate of the point and of its triangle's local vertices
+    // (the ray-triangle test runs in the part's local space): the scale of
+    // offset_origin.
+    public float magnitude;
 };
 
 // Draws u0 (triangle pick) + u1/u2 (barycentric point) — the first three
@@ -330,6 +349,8 @@ public SurfaceSample sample_face_point(uint face, inout Rng rng) {
     SurfaceSample sample;
     sample.position = p_world;
     sample.normal = n;
+    sample.magnitude = max(max_abs(p_world),
+                           max(max_abs(v0), max(max_abs(v1), max_abs(v2))));
     return sample;
 }
 
@@ -345,7 +366,8 @@ public EmittedRay emit_from_face(uint face, inout Rng rng) {
     }
 
     EmittedRay ray;
-    ray.origin = offset_origin(sample.position, sample.normal);
+    ray.origin =
+        offset_origin(sample.position, sample.normal, sample.magnitude);
     ray.direction = dir;
     return ray;
 }
@@ -361,6 +383,11 @@ public struct Hit {
     public uint face;      // global face (side-resolved)
     public float3 normal;  // geometric, flipped so dot(n, ray_dir) < 0
     public float3 position;
+    // Largest coordinate of the ray origin, the hit point and the hit
+    // triangle's local vertices: the scale of offset_origin. The origin is
+    // in it because the hit point is origin + t * direction, so its rounding
+    // grows with the distance travelled.
+    public float magnitude;
 };
 
 public Hit trace_ray(float3 origin, float3 direction) {
@@ -380,6 +407,7 @@ public Hit trace_ray(float3 origin, float3 direction) {
         hit.face = 0u;
         hit.normal = float3(0.0, 0.0, 1.0);
         hit.position = origin;
+        hit.magnitude = max_abs(origin);
         return hit;
     }
 
@@ -392,9 +420,10 @@ public Hit trace_ray(float3 origin, float3 direction) {
     uint3 *indices = (uint3 *)inst.indices_addr;
     float3 *vertices = (float3 *)inst.vertices_addr;
     uint3 tri = indices[prim];
-    float3 n_local = normalize(
-        cross(vertices[tri.y] - vertices[tri.x],
-              vertices[tri.z] - vertices[tri.x]));
+    float3 v0 = vertices[tri.x];
+    float3 v1 = vertices[tri.y];
+    float3 v2 = vertices[tri.z];
+    float3 n_local = normalize(cross(v1 - v0, v2 - v0));
     float3 n = normalize(transform_direction(inst, n_local));
 
     // Front-facing is exactly "the winding normal opposes the ray" for an
@@ -416,6 +445,9 @@ public Hit trace_ray(float3 origin, float3 direction) {
     hit.miss = false;
     hit.face = front ? base : base + 1u;
     hit.position = origin + q.CommittedRayT() * direction;
+    hit.magnitude =
+        max(max(max_abs(origin), max_abs(hit.position)),
+            max(max_abs(v0), max(max_abs(v1), max_abs(v2))));
     // Flip toward the incoming ray (same convention as the parity above:
     // front face <=> side 1 <=> winding normal against the ray).
     hit.normal = dot(n, direction) < 0.0 ? n : -n;
