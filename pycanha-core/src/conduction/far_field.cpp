@@ -1,5 +1,5 @@
-#include "far_field.hpp"
-
+// The far-field conductance of an annular sector to one of its arcs; the one
+// to a straight edge is links.cpp's.
 #include <Eigen/Dense>
 #include <array>
 #include <cmath>
@@ -9,7 +9,9 @@
 #include <string>
 #include <vector>
 
-namespace pycanha::conduction::detail {
+#include "pycanha-core/conduction/model_parts.hpp"
+
+namespace pycanha::conduction {
 
 namespace {
 
@@ -207,4 +209,4 @@ double sector_arc_conductance(double span, double beta, bool to_outer,
     return solve_mean(mesh, divisions, loads);
 }
 
-}  // namespace pycanha::conduction::detail
+}  // namespace pycanha::conduction

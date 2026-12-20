@@ -38,11 +38,34 @@ struct SolidLink {
  * series, times the cell's length; around the axis, and to the flat faces of
  * a sector, the far-field conductance to the straight edge, two neighbours
  * in series (two seams joining two cells of a whole revolution share it, as
- * on a disc). options.solid_cell_divisions chooses the exact far field or
- * ESATAN-TMS's discretisation of it (see TmmBuildOptions).
+ * on a disc). The solid's section_divisions chooses the exact far field or
+ * ESATAN-TMS's discretisation of it.
  */
 [[nodiscard]] std::vector<SolidLink> lumped_solid_links(
-    const gmm::LumpedSolid& solid, const TmmBuildOptions& options = {});
+    const gmm::LumpedSolid& solid);
+
+/**
+ * @brief The far-field conductance of an annular sector to one of its arcs,
+ * per unit conductivity-thickness.
+ *
+ * The sector has angle @p span and radii beta * R and R. The heat enters
+ * through the inner arc (or at the centre when beta is zero) and leaves
+ * through the outer one with @p to_outer; through the outer arc and leaves
+ * through the inner one otherwise (beta > 0). The conductance is that heat
+ * over the rise of the sector's mean temperature above the arc it leaves by.
+ * The temperature is linear in ln(r), so the exact value is span over the
+ * arc's potential minus the area-mean potential, the reference of the
+ * in-plane links along a disc's radius. With @p divisions > 0 the field is
+ * solved instead with linear triangles on a polar mesh of `divisions` cells
+ * along the radius and around (see gmm::LumpedSolid::section_divisions).
+ *
+ * @throws std::invalid_argument for an angle outside (0, 2 pi], a ratio
+ *         outside [0, 1), or the inner arc of a sector that reaches the
+ *         centre.
+ */
+[[nodiscard]] double sector_arc_conductance(double span, double beta,
+                                            bool to_outer,
+                                            std::size_t divisions = 0U);
 
 /**
  * @brief The network part of a node without geometry: the node, with its

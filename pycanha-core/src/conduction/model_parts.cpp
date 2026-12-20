@@ -282,15 +282,14 @@ struct CylinderCells {
 }
 
 void cylinder_links(const gmm::LumpedSolid& solid,
-                    const TmmBuildOptions& options,
                     std::vector<SolidLink>& links) {
     const CylinderCells cells = cylinder_cells(solid);
     const auto [n1, n2, n3] = solid.cells();
-    const std::size_t divisions = options.solid_cell_divisions;
+    const std::size_t divisions = solid.section_divisions();
     const double length = cells.slice;
     const auto arc = [&](std::size_t k, bool to_outer) {
-        return detail::sector_arc_conductance(cells.span, cells.ratio(k),
-                                              to_outer, divisions);
+        return sector_arc_conductance(cells.span, cells.ratio(k), to_outer,
+                                      divisions);
     };
     // The end of a cell of ring k: the sector's area, or as N facets draw it.
     const auto end_area = [&](std::size_t k) {
@@ -702,13 +701,12 @@ void cell_layer(const JoinedCell& cell, std::size_t layer, BulkLaw& law) {
 
 }  // namespace
 
-std::vector<SolidLink> lumped_solid_links(const gmm::LumpedSolid& solid,
-                                          const TmmBuildOptions& options) {
+std::vector<SolidLink> lumped_solid_links(const gmm::LumpedSolid& solid) {
     std::vector<SolidLink> links;
     if (solid.shape() == gmm::LumpedSolid::Shape::Box) {
         box_links(solid, links);
     } else {
-        cylinder_links(solid, options, links);
+        cylinder_links(solid, links);
     }
     return links;
 }
@@ -748,7 +746,7 @@ NetworkPart lumped_solid_part(const gmm::LumpedSolid& solid,
         table ? part.law(BulkLaw{.kind = BulkLaw::Kind::CONDUCTIVITY,
                                  .tables = {bulk.conductivity_table(), ""}})
               : -1;
-    for (const SolidLink& link : lumped_solid_links(solid, options)) {
+    for (const SolidLink& link : lumped_solid_links(solid)) {
         if (table) {
             part.coupling(link.node_a, link.node_b, link.factor, law);
         } else if (bulk.get_conductivity() > 0.0) {

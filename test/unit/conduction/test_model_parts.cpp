@@ -561,13 +561,12 @@ TEST_CASE(
 
 TEST_CASE("lumped solid: ESATAN's cell mesh converges to the exact far field",
           "[conduction][solid]") {
-    const LumpedSolid solid =
+    LumpedSolid solid =
         LumpedSolid::cylinder("rod", {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
                               {1.0, 0.0, 0.0}, {1U, 1U, 2U}, 1, 1, bulk(1.0));
     const auto curved = [&solid](std::size_t divisions) {
-        TmmBuildOptions options;
-        options.solid_cell_divisions = divisions;
-        return link_between(lumped_solid_links(solid, options), 1,
+        solid.set_section_divisions(divisions);
+        return link_between(lumped_solid_links(solid), 1,
                             solid.first_surface_node());
     };
     const double exact = curved(0U);
@@ -579,6 +578,12 @@ TEST_CASE("lumped solid: ESATAN's cell mesh converges to the exact far field",
     REQUIRE(errors[1] > errors[2]);
     // Second order: halving the mesh divides the error by about four.
     REQUIRE(errors[1] / errors[2] == Catch::Approx(4.0).epsilon(0.25));
+    // The section's own function, at the centre: twice the angle exactly.
+    REQUIRE(pycanha::conduction::sector_arc_conductance(pi, 0.0, true) ==
+            Catch::Approx(2.0 * pi));
+    REQUIRE_THROWS_AS(
+        pycanha::conduction::sector_arc_conductance(pi, 0.0, false),
+        std::invalid_argument);
 }
 
 TEST_CASE("lumped solid: the build adds its volume nodes in the group's frame",

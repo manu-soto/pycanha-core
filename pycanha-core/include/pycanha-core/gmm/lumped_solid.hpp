@@ -95,6 +95,21 @@ class LumpedSolid {
     [[nodiscard]] const std::string& frame() const noexcept { return _frame; }
     void set_frame(std::string frame) noexcept { _frame = std::move(frame); }
 
+    /// How a cylinder's cells conduct across the axis and along it. 0, the
+    /// default: across the axis by the exact far-field conductances of each
+    /// cell's section, an annular sector, and along it over the sector's
+    /// exact area. N > 0: the section's field solved with linear triangles
+    /// on an N x N polar mesh, and each end taken as the sector drawn with N
+    /// facets -- ESATAN-TMS's discretisation, which takes N = 12, for a
+    /// reader that must give its results. Around the axis and to a sector's
+    /// flat faces the exact far field either way. A box ignores it.
+    [[nodiscard]] std::size_t section_divisions() const noexcept {
+        return _section_divisions;
+    }
+    void set_section_divisions(std::size_t divisions) noexcept {
+        _section_divisions = divisions;
+    }
+
     /// Cylinder: whether it is a sector, and its angle (2 pi for a whole
     /// one). Zero for a box.
     [[nodiscard]] bool is_sector() const noexcept;
@@ -161,6 +176,7 @@ class LumpedSolid {
     std::shared_ptr<BulkMaterial> _bulk;
     std::string _frame;
     double _sweep = 0.0;
+    std::size_t _section_divisions = 0U;
 };
 
 }  // namespace pycanha::gmm

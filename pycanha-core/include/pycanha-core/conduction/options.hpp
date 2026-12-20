@@ -82,16 +82,6 @@ struct TmmBuildOptions {
     /// Capacities follow it, and so does assign_node_areas when given these
     /// options.
     std::size_t cut_area_samples = 0;
-    /// How the cells of a lumped solid cylinder (gmm::LumpedSolid) conduct
-    /// across the axis and along it. 0, the default: across the axis by the
-    /// exact far-field conductances of each cell's cross-section, an annular
-    /// sector, and along it over the sector's exact area. N > 0: the
-    /// cross-section's field solved with linear triangles on an N x N polar
-    /// mesh, and the area of each end taken as the sector drawn with N
-    /// facets. A parity setting, not a more accurate one: it follows
-    /// ESATAN-TMS, which takes N = 12. The links around the axis and to a
-    /// sector's flat faces take the exact far field either way.
-    std::size_t solid_cell_divisions = 0;
 };
 
 enum class DiagnosticCode : std::uint8_t {
