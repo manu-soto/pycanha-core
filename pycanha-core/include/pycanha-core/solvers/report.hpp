@@ -9,6 +9,8 @@
 #include <variant>
 #include <vector>
 
+#include "pycanha-core/tmm/submodels.hpp"
+
 namespace pycanha::solvers {
 
 /// Memory of a solver [bytes]: its factors, its own matrices and vectors, and
@@ -60,6 +62,9 @@ struct NonConvergedStep {
     int iterations = 0;  ///< Iterations done.
     double max_dT = 0.0;    ///< Largest change of the last iteration [K].
     std::int64_t node = 0;  ///< Node number with that change.
+    /// Submodel of that node, and its name at the time of the solve.
+    SubmodelId submodel = ROOT_SUBMODEL;
+    std::string submodel_name = "root";
 };
 
 /// A report value, as SolverReport::to_dict() gives it.
@@ -153,7 +158,8 @@ struct SolverReport {
 
     [[nodiscard]] std::string to_string() const;
     /// Flat: the non-converged list as parallel lists ("nonconverged.step",
-    /// "nonconverged.time", ...), memory as "memory.factors", ...
+    /// "nonconverged.time", ..., "nonconverged.submodel" with the submodel
+    /// names), memory as "memory.factors", ...
     [[nodiscard]] ReportDict to_dict() const;
 };
 

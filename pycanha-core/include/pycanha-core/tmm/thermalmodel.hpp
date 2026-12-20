@@ -1,10 +1,15 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <utility>
 
 #include "pycanha-core/conduction/options.hpp"
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha::solvers {
 class SolverRegistry;
@@ -65,6 +70,32 @@ class ThermalModel {
     /// pycanha::conduction::build_tmm_from_gmm.
     [[nodiscard]] conduction::TmmBuildReport build_tmm_from_gmm(
         const conduction::TmmBuildOptions& options = {});
+
+    /// Moves every submodel node to ROOT and back, see
+    /// ThermalMathematicalModel::flatten and unflatten.
+    FlattenMapping flatten();
+    FlattenMapping flatten(std::span<const SubmodelId> submodels,
+                           std::span<const NodeNum> offsets);
+    void unflatten(const FlattenMapping& mapping);
+
+    /// An independent copy of the model and its geometry, see
+    /// ThermalMathematicalModel::copy. The copy has no solvers and no
+    /// callbacks.
+    [[nodiscard]] std::shared_ptr<ThermalModel> copy(
+        const std::optional<std::string>& new_name = std::nullopt,
+        bool with_thermal_data = false) const;
+
+    /// A flattened copy of the model and its geometry, see
+    /// ThermalMathematicalModel::flattened. The geometry refers only to ROOT
+    /// nodes, whose numbers flatten keeps, so it needs no change.
+    [[nodiscard]] std::pair<std::shared_ptr<ThermalModel>, FlattenMapping>
+    flattened(const std::optional<std::string>& new_name = std::nullopt,
+              bool with_thermal_data = false) const;
+    [[nodiscard]] std::pair<std::shared_ptr<ThermalModel>, FlattenMapping>
+    flattened(std::span<const SubmodelId> submodels,
+              std::span<const NodeNum> offsets,
+              const std::optional<std::string>& new_name = std::nullopt,
+              bool with_thermal_data = false) const;
 
   private:
     std::string _name;

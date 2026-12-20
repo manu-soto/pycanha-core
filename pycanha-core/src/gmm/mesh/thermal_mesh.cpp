@@ -129,7 +129,7 @@ std::int64_t ThermalMesh::node_step(unsigned direction, unsigned side) const {
     if (direction == 1U) {
         return step;
     }
-    const std::optional<std::int32_t>& dir2_step =
+    const std::optional<NodeNum>& dir2_step =
         side == 2U ? _node2_dir2_step : _node1_dir2_step;
     if (dir2_step.has_value()) {
         return *dir2_step;
