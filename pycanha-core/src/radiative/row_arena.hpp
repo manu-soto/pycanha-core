@@ -11,6 +11,14 @@
 // the heap serialises the frees. A RowArena hands out the rows' storage from
 // a few large chunks and gives back nothing until it is destroyed, rewound or
 // replaced: the frees become a handful, whatever the face count.
+//
+// What is left after that is the system's own work on fresh memory: every
+// page of a new chunk faults in on first touch, and every page goes back when
+// the chunk is freed — about as much time as the rows' frees took. A scene
+// traces again and again (each orbit position, each band) with rows of much
+// the same size, so its arenas take their chunks from a ChunkPool the scene
+// owns and give them back to it: from the second trace on, the rows land in
+// memory that is already there.
 
 #include <atomic>
 #include <cstddef>
@@ -19,13 +27,49 @@
 #include <mutex>
 #include <new>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace pycanha::radiative::detail {
 
+// Memory blocks kept between the arenas of one owner (a scene). It keeps what
+// comes back as long as it holds no more than the most that was ever out at
+// once — one trace's worth — and frees the rest; everything goes with it.
+class ChunkPool {
+  public:
+    struct Block {
+        // NOLINTNEXTLINE(hicpp-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        std::unique_ptr<std::byte[]> data;
+        std::size_t size = 0;
+    };
+
+    ChunkPool() = default;
+    ChunkPool(const ChunkPool&) = delete;
+    ChunkPool& operator=(const ChunkPool&) = delete;
+    ChunkPool(ChunkPool&&) = delete;
+    ChunkPool& operator=(ChunkPool&&) = delete;
+    ~ChunkPool() = default;
+
+    // The smallest kept block of at least `bytes`, or a new one of `bytes`
+    // (left uninitialised).
+    [[nodiscard]] Block take(std::size_t bytes);
+    void give(Block block) noexcept;
+
+    [[nodiscard]] std::size_t kept_bytes() const;
+    [[nodiscard]] std::size_t lent_bytes() const;
+
+  private:
+    mutable std::mutex _mutex;
+    std::vector<Block> _kept;
+    std::size_t _kept_bytes = 0;
+    std::size_t _lent = 0;
+    std::size_t _peak = 0;
+};
+
 // Thread-safe bump allocator over chunks it owns. A deallocation only counts
 // the bytes as given up; the memory comes back when the arena is rewound or
-// destroyed, so whatever was allocated from it must be gone by then.
+// destroyed, so whatever was allocated from it must be gone by then. With a
+// pool, its chunks come from the pool and go back to it.
 class RowArena {
   public:
     // Size of the first chunk when nothing says otherwise; each later chunk
@@ -34,11 +78,16 @@ class RowArena {
     static constexpr std::size_t max_growth_chunk = std::size_t{256} << 20U;
 
     RowArena() = default;
+    explicit RowArena(ChunkPool* pool) noexcept : _pool(pool) {}
     RowArena(const RowArena&) = delete;
     RowArena& operator=(const RowArena&) = delete;
     RowArena(RowArena&&) = delete;
     RowArena& operator=(RowArena&&) = delete;
-    ~RowArena() = default;
+    ~RowArena();
+
+    // Chunk sizes go up in steps of a sixteenth of a power of two, so that
+    // traces of nearly the same size ask a pool for the same blocks.
+    [[nodiscard]] static std::size_t chunk_size_for(std::size_t bytes) noexcept;
 
     // `bytes` aligned to `alignment` (a power of two). Throws std::bad_alloc
     // when a new chunk cannot be had.
@@ -63,13 +112,14 @@ class RowArena {
     // Bytes given back since the last rewind, still held by the chunks.
     [[nodiscard]] std::size_t abandoned_bytes() const noexcept;
 
+    [[nodiscard]] const ChunkPool* pool() const noexcept { return _pool; }
+
   private:
     struct Chunk {
-        explicit Chunk(std::size_t bytes);
+        explicit Chunk(ChunkPool::Block from) noexcept
+            : block(std::move(from)) {}
 
-        // NOLINTNEXTLINE(hicpp-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-        std::unique_ptr<std::byte[]> data;
-        std::size_t size = 0;
+        ChunkPool::Block block;
         std::atomic<std::size_t> used{0};
     };
 
@@ -78,7 +128,10 @@ class RowArena {
     // Adds a chunk of at least `bytes` + `alignment` and makes it current.
     // Called with `_grow` held.
     Chunk& add_chunk(std::size_t bytes, std::size_t alignment);
+    // Hands a chunk's memory back: to the pool, or to the system.
+    void release(std::unique_ptr<Chunk> chunk) noexcept;
 
+    ChunkPool* _pool = nullptr;
     mutable std::mutex _grow;
     std::vector<std::unique_ptr<Chunk>> _chunks;
     std::atomic<Chunk*> _current{nullptr};

@@ -394,7 +394,9 @@ void reserve_rows(const RowBounds& bounds, bool with_variances, RowArena& arena,
     }
 }
 
-HostRows::HostRows() { _arenas.push_back(std::make_unique<RowArena>()); }
+HostRows::HostRows(ChunkPool* pool) : _pool(pool) {
+    _arenas.push_back(std::make_unique<RowArena>(_pool));
+}
 
 void HostRows::resize(std::size_t count) {
     _rows.clear();
@@ -412,7 +414,7 @@ void HostRows::clear() {
     _rows.clear();
     _arenas.erase(_arenas.begin(), _arenas.end() - 1);
     if (!_arenas.back()->rewind()) {
-        _arenas.back() = std::make_unique<RowArena>();
+        _arenas.back() = std::make_unique<RowArena>(_pool);
     }
     resize(count);
 }
@@ -426,7 +428,7 @@ void HostRows::compact(unsigned threads, std::size_t floor) {
     }
     // Room per row as in reserve_rows: padding and a checked library's
     // bookkeeping.
-    auto fresh = std::make_unique<RowArena>();
+    auto fresh = std::make_unique<RowArena>(_pool);
     fresh->reserve(live + (_rows.size() * 3 * alignof(std::max_align_t)));
     _arenas.push_back(std::move(fresh));
     RowArena& target = *_arenas.back();

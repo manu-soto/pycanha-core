@@ -402,7 +402,7 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
     // Every row's storage comes from one block of this arena, cut once the
     // cells say how much each row can hold (reserve_rows). Declared before
     // the rows, so it outlives them.
-    RowArena arena;
+    RowArena arena(tuning.chunks);
     std::vector<RowEntries> rows(faces);
     std::vector<RowEntries> full_rows(keep_full ? faces : 0);
     std::vector<double> residual(faces, 0.0);

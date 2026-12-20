@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -10,27 +12,105 @@
 
 namespace pycanha::radiative::detail {
 
-RowArena::Chunk::Chunk(std::size_t bytes)
-    // Left uninitialised: the rows write every byte they use, and zeroing a
-    // chunk here would fault all of its pages in on this thread.
+namespace {
+
+// Left uninitialised: the rows write every byte they use, and zeroing a block
+// here would fault all of its pages in on this thread.
+[[nodiscard]] ChunkPool::Block fresh_block(std::size_t bytes) {
     // NOLINTNEXTLINE(hicpp-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-    : data(std::make_unique_for_overwrite<std::byte[]>(bytes)), size(bytes) {}
+    return {.data = std::make_unique_for_overwrite<std::byte[]>(bytes),
+            .size = bytes};
+}
+
+}  // namespace
+
+ChunkPool::Block ChunkPool::take(std::size_t bytes) {
+    {
+        const std::scoped_lock lock(_mutex);
+        // The smallest block that holds `bytes`; one too small never wins.
+        const auto best =
+            std::ranges::min_element(_kept, {}, [bytes](const Block& block) {
+                return block.size >= bytes
+                           ? block.size
+                           : std::numeric_limits<std::size_t>::max();
+            });
+        if (best != _kept.end() && best->size >= bytes) {
+            Block block = std::move(*best);
+            *best = std::move(_kept.back());
+            _kept.pop_back();
+            _kept_bytes -= block.size;
+            _lent += block.size;
+            _peak = std::max(_peak, _lent);
+            return block;
+        }
+    }
+    Block block = fresh_block(bytes);
+    const std::scoped_lock lock(_mutex);
+    _lent += block.size;
+    _peak = std::max(_peak, _lent);
+    return block;
+}
+
+void ChunkPool::give(Block block) noexcept {
+    if (block.data == nullptr) {
+        return;
+    }
+    try {
+        const std::scoped_lock lock(_mutex);
+        const std::size_t size = block.size;
+        _lent -= std::min(_lent, size);
+        if (_kept_bytes + size <= _peak) {
+            _kept.push_back(std::move(block));
+            _kept_bytes += size;
+        }
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+        // Not kept: the block is freed with the argument.
+    }
+}
+
+std::size_t ChunkPool::kept_bytes() const {
+    const std::scoped_lock lock(_mutex);
+    return _kept_bytes;
+}
+
+std::size_t ChunkPool::lent_bytes() const {
+    const std::scoped_lock lock(_mutex);
+    return _lent;
+}
+
+RowArena::~RowArena() {
+    for (std::unique_ptr<Chunk>& chunk : _chunks) {
+        release(std::move(chunk));
+    }
+}
+
+std::size_t RowArena::chunk_size_for(std::size_t bytes) noexcept {
+    constexpr std::size_t page = 4096;
+    if (bytes <= page) {
+        return page;
+    }
+    // 2^width is the smallest power of two that holds `bytes`.
+    const auto width = static_cast<unsigned>(std::bit_width(bytes - 1));
+    const std::size_t step = std::max(std::size_t{1} << (width - 4U), page);
+    return (bytes + step - 1) / step * step;
+}
 
 void* RowArena::bump(Chunk& chunk, std::size_t bytes,
                      std::size_t alignment) noexcept {
-    const std::span<std::byte> storage(chunk.data.get(), chunk.size);
+    const std::size_t size = chunk.block.size;
+    const std::span<std::byte> storage(chunk.block.data.get(), size);
     std::size_t used = chunk.used.load(std::memory_order_relaxed);
     while (true) {
-        if (used > chunk.size) {
+        if (used > size) {
             return nullptr;
         }
         void* start = storage.subspan(used).data();
-        std::size_t space = chunk.size - used;
+        std::size_t space = size - used;
         if (std::align(alignment, bytes, start, space) == nullptr) {
             return nullptr;
         }
         // std::align moved `start` up and took the padding off `space`.
-        const std::size_t end = chunk.size - space + bytes;
+        const std::size_t end = size - space + bytes;
         if (chunk.used.compare_exchange_weak(used, end,
                                              std::memory_order_relaxed)) {
             return start;
@@ -39,13 +119,24 @@ void* RowArena::bump(Chunk& chunk, std::size_t bytes,
 }
 
 RowArena::Chunk& RowArena::add_chunk(std::size_t bytes, std::size_t alignment) {
-    const std::size_t size = std::max(_next_chunk, bytes + alignment);
-    _chunks.push_back(std::make_unique<Chunk>(size));
-    Chunk& chunk = *_chunks.back();
+    const std::size_t size =
+        chunk_size_for(std::max(_next_chunk, bytes + alignment));
+    // Room first, so that nothing taken from the pool can be dropped.
+    _chunks.reserve(_chunks.size() + 1);
+    auto chunk = std::make_unique<Chunk>(ChunkPool::Block{});
+    chunk->block = _pool != nullptr ? _pool->take(size) : fresh_block(size);
+    _chunks.push_back(std::move(chunk));
+    Chunk& added = *_chunks.back();
     _next_chunk =
         std::max(std::min(size, max_growth_chunk / 2) * 2, default_first_chunk);
-    _current.store(&chunk, std::memory_order_release);
-    return chunk;
+    _current.store(&added, std::memory_order_release);
+    return added;
+}
+
+void RowArena::release(std::unique_ptr<Chunk> chunk) noexcept {
+    if (chunk != nullptr && _pool != nullptr) {
+        _pool->give(std::move(chunk->block));
+    }
 }
 
 void* RowArena::allocate(std::size_t bytes, std::size_t alignment) {
@@ -80,8 +171,9 @@ void RowArena::reserve(std::size_t bytes) {
     const std::scoped_lock lock(_grow);
     const Chunk* chunk = _current.load(std::memory_order_acquire);
     if (chunk != nullptr &&
-        chunk->size - std::min(chunk->size,
-                               chunk->used.load(std::memory_order_relaxed)) >=
+        chunk->block.size -
+                std::min(chunk->block.size,
+                         chunk->used.load(std::memory_order_relaxed)) >=
             bytes) {
         return;
     }
@@ -96,9 +188,13 @@ bool RowArena::rewind() {
     }
     if (!_chunks.empty()) {
         const auto largest = std::ranges::max_element(
-            _chunks, {},
-            [](const std::unique_ptr<Chunk>& chunk) { return chunk->size; });
+            _chunks, {}, [](const std::unique_ptr<Chunk>& chunk) {
+                return chunk->block.size;
+            });
         std::swap(_chunks.front(), *largest);
+        for (std::size_t index = 1; index < _chunks.size(); ++index) {
+            release(std::move(_chunks[index]));
+        }
         _chunks.resize(1);
         _chunks.front()->used.store(0, std::memory_order_relaxed);
         _current.store(_chunks.front().get(), std::memory_order_release);
@@ -117,7 +213,7 @@ std::size_t RowArena::reserved_bytes() const {
     const std::scoped_lock lock(_grow);
     std::size_t total = 0;
     for (const auto& chunk : _chunks) {
-        total += chunk->size;
+        total += chunk->block.size;
     }
     return total;
 }

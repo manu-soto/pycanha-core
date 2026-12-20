@@ -422,6 +422,56 @@ struct ClearCheck {
             .chunks = rows.arena().chunk_count()};
 }
 
+// Two chunks' worth of blocks from an arena on `pool`.
+void allocate_two_chunks(detail::RowArena& arena) {
+    constexpr std::size_t mib = std::size_t{1} << 20U;
+    CHECK(arena.allocate(3 * mib, 8) != nullptr);
+    CHECK(arena.allocate(5 * mib, 8) != nullptr);
+}
+
+// One arena on a pool, then a second making the same blocks, as two traces
+// of a scene do.
+struct PoolCheck {
+    std::size_t reserved = 0;
+    std::size_t lent_in_use = 0;
+    std::size_t kept_between = 0;
+    std::size_t lent_between = 0;
+    bool second_reused = false;
+    std::size_t kept_after = 0;
+};
+
+[[nodiscard]] PoolCheck pool_round_trip() {
+    detail::ChunkPool pool;
+    PoolCheck check;
+    {
+        detail::RowArena arena(&pool);
+        allocate_two_chunks(arena);
+        check.reserved = arena.reserved_bytes();
+        check.lent_in_use = pool.lent_bytes();
+    }
+    check.kept_between = pool.kept_bytes();
+    check.lent_between = pool.lent_bytes();
+    {
+        detail::RowArena arena(&pool);
+        allocate_two_chunks(arena);
+        // Everything it holds came from the pool: nothing new was made.
+        check.second_reused =
+            pool.kept_bytes() == 0 && pool.lent_bytes() == check.reserved;
+    }
+    check.kept_after = pool.kept_bytes();
+    return check;
+}
+
+// A block taken and given back, then a larger one: the pool keeps no more
+// than the most that was ever out at once.
+[[nodiscard]] std::size_t kept_after_overflow() {
+    constexpr std::size_t mib = std::size_t{1} << 20U;
+    detail::ChunkPool pool;
+    pool.give(pool.take(mib));
+    pool.give(pool.take(2 * mib));
+    return pool.kept_bytes();
+}
+
 // The properties of check_bounds that do not hold.
 [[nodiscard]] std::vector<std::string> failed(const BoundCheck& check) {
     std::vector<std::string> out;
@@ -486,6 +536,25 @@ TEST_CASE(
     CHECK(check.kept_largest);
     CHECK(check.counters_reset);
     CHECK(check.chunks_after_reuse == 1);
+}
+
+TEST_CASE(
+    "radiative row arena: a pool hands one arena's chunks to the next one",
+    "[radiative][assemble][row_arena]") {
+    const PoolCheck check = pool_round_trip();
+    CHECK(check.reserved > 0);
+    CHECK(check.lent_in_use == check.reserved);
+    CHECK(check.kept_between == check.reserved);
+    CHECK(check.lent_between == 0);
+    CHECK(check.second_reused);
+    CHECK(check.kept_after == check.reserved);
+}
+
+TEST_CASE("radiative row arena: a pool keeps no more than was ever out at once",
+          "[radiative][assemble][row_arena]") {
+    // The 1 MiB block stays; the 2 MiB one would make 3 MiB kept against a
+    // most-ever-lent of 2 MiB, so it goes.
+    CHECK(kept_after_overflow() == (std::size_t{1} << 20U));
 }
 
 TEST_CASE("radiative row arena: many threads get disjoint blocks",

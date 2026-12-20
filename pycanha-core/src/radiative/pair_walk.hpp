@@ -200,7 +200,9 @@ class HostRows {
     // Left-overs below this are not worth a copy of the rows.
     static constexpr std::size_t compact_floor = std::size_t{64} << 20U;
 
-    HostRows();
+    // The arenas take their chunks from `pool` (the scene's) when there is
+    // one, and give them back to it.
+    explicit HostRows(ChunkPool* pool = nullptr);
 
     // `count` empty rows; the rows there were before are dropped.
     void resize(std::size_t count);
@@ -228,6 +230,7 @@ class HostRows {
     // The rows' storage is in these, the newest last; there is more than one
     // only while compact() moves the rows. Declared before the rows, so it
     // outlives them.
+    ChunkPool* _pool = nullptr;
     std::vector<std::unique_ptr<RowArena>> _arenas;
     std::vector<HostCountRow> _rows;
 };
@@ -302,6 +305,10 @@ struct AssemblyTuning {
     unsigned threads = 0;
     // false selects WeightTable::naive_forward_weight.
     bool tabulated_weight = true;
+    // Where the block the rows are cut from comes from and goes back to:
+    // the scene's pool, so that one trace's block serves the next. Without
+    // one, the block is the assembly's own.
+    ChunkPool* chunks = nullptr;
 };
 
 // The chosen combination rule, resolved once so the pair loop only ever sees

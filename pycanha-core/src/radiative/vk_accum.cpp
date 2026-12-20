@@ -81,6 +81,14 @@ void merge_block_rows(std::span<const Cell> scratch, std::size_t cols,
     host_rows.compact(threads);
 }
 
+// The assembly's rows cut from a block of the scene's pool, which the next
+// trace's assembly takes again.
+[[nodiscard]] AssemblyTuning pooled_rows(const SceneImpl& scene) {
+    AssemblyTuning tuning;
+    tuning.chunks = &scene.row_chunks();
+    return tuning;
+}
+
 // An accumulator cell buffer is bound as one storage buffer, which a kernel
 // can address only up to the device's maxStorageBufferRange: beyond it the
 // deposits and the readback cover part of the buffer, with no error (a Dense
@@ -262,7 +270,7 @@ struct FaceGroups {
 }  // namespace
 
 VfAccumImpl::VfAccumImpl(SceneImpl& scene, const AccumConfig& config)
-    : _scene(scene), _config(config) {
+    : _scene(scene), _config(config), _host_rows(&scene.row_chunks()) {
     const std::uint64_t faces = _scene.num_faces();
     std::uint64_t buffer_rows = faces;
     if (_config.layout == AccumLayout::Tiled) {
@@ -328,11 +336,11 @@ VfResult VfAccumImpl::build_result() const {
         const std::span<const std::uint32_t> cells(
             static_cast<const std::uint32_t*>(checked_mapped(_readback)),
             faces * matrix_columns(faces));
-        result =
-            assemble_vf(cells, _scene.face_areas(), _rays_per_row, _config);
+        result = assemble_vf(cells, _scene.face_areas(), _rays_per_row, _config,
+                             pooled_rows(_scene));
     } else {
         result = assemble_vf(_host_rows.rows(), _scene.face_areas(),
-                             _rays_per_row, _config);
+                             _rays_per_row, _config, pooled_rows(_scene));
     }
     result.stats.total_rays = _total_rays;
     result.stats.rays_per_face = _rays_per_face;
@@ -347,6 +355,7 @@ ExchangeAccumImpl::ExchangeAccumImpl(SceneImpl& scene, Band band,
     : _scene(scene),
       _band(band),
       _config(config),
+      _host_rows(&scene.row_chunks()),
       _escape_resolution(escape.resolution) {
     const std::uint64_t faces = _scene.num_faces();
     std::uint64_t buffer_rows = faces;
@@ -506,7 +515,7 @@ ExchangeResult ExchangeAccumImpl::build_result() const {
                                          .rays_per_row = _rays_per_row,
                                          .fp_scale = _fp_scale,
                                          .band = _band},
-                          _config);
+                          _config, pooled_rows(_scene));
     if (_escape_resolution != 0) {
         SparseMatrix escape =
             with_escape_cells([&](const EscapeCellSource& source) {
@@ -551,6 +560,7 @@ NodeExchangeAccumImpl::NodeExchangeAccumImpl(
     : _scene(scene),
       _band(band),
       _config(config),
+      _host_rows(&scene.row_chunks()),
       _escape_resolution(escape.resolution) {
     const std::size_t faces = _scene.num_faces();
     if (node_numbers.size() != faces) {
