@@ -64,6 +64,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_exchange_kernels.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_exchange_specular.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_gebhart.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_gebhart_condensed.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_optical_tables.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_pair_walk.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/radiative/test_planet.cpp"
