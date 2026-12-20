@@ -14,6 +14,7 @@
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/utils/SparseUtils.hpp"
+#include "row_blocks.hpp"
 
 namespace pycanha::solvers::detail {
 
@@ -112,9 +113,36 @@ void add_at(std::span<double> values, const std::vector<int>& positions,
     }
 }
 
+// Newton linearisation of sigma T^4 on the rows [first, last), whose stored
+// entries hold the couplings before the 4 sigma T^3 factor in `kept` (which
+// may be the values themselves): column j is multiplied by 4 sigma Tj^3, and
+// those rows times t, times 0.75, go to `radiation`. A row is summed as the
+// product of the whole matrix sums it, so the rows may be split among
+// threads without changing a bit.
+void linearize_rows(SparseMatrix& matrix, std::span<const double> kept,
+                    const Eigen::VectorXd& t3, const Eigen::VectorXd& t,
+                    Eigen::VectorXd& radiation, Index first, Index last) {
+    const std::span<const int> outer(matrix.outerIndexPtr(),
+                                     to_sizet(matrix.rows() + 1));
+    const std::span<const int> inner(matrix.innerIndexPtr(),
+                                     to_sizet(matrix.nonZeros()));
+    const std::span<double> values = mutable_values_of(matrix);
+    const auto end = to_sizet(outer[to_sizet(last)]);
+    for (auto k = to_sizet(outer[to_sizet(first)]); k < end; ++k) {
+        values[k] = kept[k] * t3[to_idx(inner[k])];
+    }
+    const Index rows = last - first;
+    const SparseMatrix& linearized = matrix;
+    radiation.segment(first, rows).noalias() =
+        linearized.middleRows(first, rows) * t;
+    radiation.segment(first, rows) *= 0.75;
+}
+
 // The couplings may change at any time (formulas, callbacks): every
 // assemble() reads them again and writes the values through the position
-// tables, and counts as a change.
+// tables, and counts as a change. The radiative values and their
+// linearisation, the bulk of the work on a radiative model, are split among
+// the threads.
 class VaryingSparseAssembly final : public SparseAssembly {
   public:
     VaryingSparseAssembly(const SparseMatrix& pattern,
@@ -122,7 +150,8 @@ class VaryingSparseAssembly final : public SparseAssembly {
                           const NetworkOptions& options)
         : _couplings(couplings),
           _options(options),
-          _positions(value_positions(pattern, couplings, options)) {
+          _positions(value_positions(pattern, couplings, options)),
+          _blocks(pattern) {
         const Index nd = pattern.rows();
         _row_sums = Eigen::VectorXd::Zero(nd);
         _ones_domain = Eigen::VectorXd::Ones(nd);
@@ -133,14 +162,26 @@ class VaryingSparseAssembly final : public SparseAssembly {
     bool assemble(SparseMatrix& matrix, const Eigen::VectorXd& t3,
                   const Eigen::VectorXd& t, const Eigen::VectorXd& diagonal,
                   Eigen::VectorXd& radiation) override {
-        sparse_utils::set_to_zero(matrix);
+        const int thread_count = resolved_threads(threads());
         const std::span<double> values = mutable_values_of(matrix);
+        for_each_piece(values.size(), thread_count,
+                       [&](std::size_t first, std::size_t last) {
+                           std::ranges::fill(
+                               values.subspan(first, last - first), 0.0);
+                       });
         if (_options.radiation) {
+            // Each coupling has its own two positions (one, on the
+            // diagonal), so the pieces never write the same value.
             const auto radiative = values_of(*_couplings.radiative);
-            for (std::size_t k = 0; k < radiative.size(); ++k) {
-                values[to_sizet(_positions.upper_kr[k])] = -radiative[k];
-                values[to_sizet(_positions.lower_kr[k])] = -radiative[k];
-            }
+            for_each_piece(radiative.size(), thread_count,
+                           [&](std::size_t first, std::size_t last) {
+                               for (std::size_t k = first; k < last; ++k) {
+                                   values[to_sizet(_positions.upper_kr[k])] =
+                                       -radiative[k];
+                                   values[to_sizet(_positions.lower_kr[k])] =
+                                       -radiative[k];
+                               }
+                           });
             _row_sums.noalias() =
                 _couplings.radiative->selfadjointView<Eigen::Upper>() *
                 _ones_domain;
@@ -150,13 +191,10 @@ class VaryingSparseAssembly final : public SparseAssembly {
                 values[to_sizet(_positions.diagonal[row])] =
                     _row_sums[to_idx(row)];
             }
-            // Newton linearisation of sigma T^4: column j carries
-            // 4 sigma Tj^3.
-            const Eigen::Map<const Eigen::VectorXi> columns(
-                matrix.innerIndexPtr(), matrix.nonZeros());
-            matrix.coeffs() *= t3(columns).array();
-            radiation.noalias() = matrix * t;
-            radiation *= 0.75;
+            radiation.resize(matrix.rows());
+            _blocks.run(thread_count, [&](Index first, Index last) {
+                linearize_rows(matrix, values, t3, t, radiation, first, last);
+            });
         } else {
             radiation.setZero();
         }
@@ -188,6 +226,7 @@ class VaryingSparseAssembly final : public SparseAssembly {
     NetworkCouplings _couplings;
     NetworkOptions _options;
     ValuePositions _positions;
+    RowBlocks _blocks;
     Eigen::VectorXd _row_sums;
     Eigen::VectorXd _ones_domain;
     Eigen::VectorXd _ones_boundary;
@@ -196,8 +235,8 @@ class VaryingSparseAssembly final : public SparseAssembly {
 // fixed_couplings: the couplings and the diagonal are trusted to stay as they
 // are at the first assemble() of a solve(). The values are then
 // base + g * t3[col], with base (conduction and diagonal) and g (radiation)
-// built once in the order of the value array. Without radiation the matrix
-// is written once per solve().
+// built once in the order of the value array; the rows are split among the
+// threads. Without radiation the matrix is written once per solve().
 class FixedSparseAssembly final : public SparseAssembly {
   public:
     FixedSparseAssembly(const SparseMatrix& pattern,
@@ -206,6 +245,7 @@ class FixedSparseAssembly final : public SparseAssembly {
         : _couplings(couplings),
           _options(options),
           _positions(value_positions(pattern, couplings, options)),
+          _blocks(pattern),
           _base(to_sizet(pattern.nonZeros()), 0.0) {
         if (options.radiation) {
             _g.assign(to_sizet(pattern.nonZeros()), 0.0);
@@ -238,17 +278,20 @@ class FixedSparseAssembly final : public SparseAssembly {
         const std::span<const int> outer(matrix.outerIndexPtr(),
                                          to_sizet(matrix.rows() + 1));
         const std::span<const int> inner(matrix.innerIndexPtr(), values.size());
-        for (Index row = 0; row < matrix.rows(); ++row) {
-            double sum = 0.0;
-            for (int k = outer[to_sizet(row)]; k < outer[to_sizet(row) + 1];
-                 ++k) {
-                const auto col = to_idx(inner[to_sizet(k)]);
-                const double g = _g[to_sizet(k)];
-                values[to_sizet(k)] = _base[to_sizet(k)] + (g * t3[col]);
-                sum += g * _t3_t[col];
+        radiation.resize(matrix.rows());
+        _blocks.run(resolved_threads(threads()), [&](Index first, Index last) {
+            for (Index row = first; row < last; ++row) {
+                double sum = 0.0;
+                for (int k = outer[to_sizet(row)]; k < outer[to_sizet(row) + 1];
+                     ++k) {
+                    const auto col = to_idx(inner[to_sizet(k)]);
+                    const double g = _g[to_sizet(k)];
+                    values[to_sizet(k)] = _base[to_sizet(k)] + (g * t3[col]);
+                    sum += g * _t3_t[col];
+                }
+                radiation[row] = 0.75 * sum;
             }
-            radiation[row] = 0.75 * sum;
-        }
+        });
         _last_t3 = t3;
         _last_radiation = radiation;
         _written = true;
@@ -301,6 +344,7 @@ class FixedSparseAssembly final : public SparseAssembly {
     NetworkCouplings _couplings;
     NetworkOptions _options;
     ValuePositions _positions;
+    RowBlocks _blocks;
     std::vector<double> _base;
     std::vector<double> _g;
     Eigen::VectorXd _t3_t;

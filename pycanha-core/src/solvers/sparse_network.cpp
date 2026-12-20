@@ -13,6 +13,7 @@
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "row_blocks.hpp"
 #include "sparse_assembly.hpp"
 
 namespace pycanha::solvers::detail {
@@ -22,7 +23,8 @@ namespace {
 // The matrix in compressed row-major storage, with a pattern fixed at
 // construction: both triangles, or the upper one in the Cholesky form. The
 // assembly writes the values in place and says when they changed; the
-// factorizer reads them without a copy.
+// factorizer reads them without a copy. The assembly and the products with
+// both triangles split the rows among the solver's threads.
 class SparseNetwork final : public LinearizedNetwork {
   public:
     SparseNetwork(const ResolvedSettings& settings,
@@ -32,7 +34,11 @@ class SparseNetwork final : public LinearizedNetwork {
           _compare(options.skip_unchanged && !options.fixed_couplings),
           _factorizer(make_factorizer(settings, options.symmetric)),
           _matrix(sparse_pattern(couplings, options)),
-          _assembly(make_sparse_assembly(_matrix, couplings, options)) {}
+          _assembly(make_sparse_assembly(_matrix, couplings, options)),
+          _blocks(_matrix),
+          _threads(settings.threads) {
+        _assembly->set_threads(_threads);
+    }
 
     bool analyze() override {
         _factorizer->analyze_pattern(_matrix);
@@ -52,20 +58,32 @@ class SparseNetwork final : public LinearizedNetwork {
         }
     }
 
+    // Each block of rows is multiplied as the whole matrix multiplies it,
+    // so the product does not depend on the thread count. The upper
+    // triangle of the Cholesky form adds each entry to two rows: it stays
+    // on the calling thread.
     void multiply(const Eigen::VectorXd& x, Eigen::VectorXd& y) const override {
         if (_options.symmetric) {
             y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
-        } else {
-            y.noalias() = _matrix * x;
+            return;
         }
+        y.resize(_matrix.rows());
+        _blocks.run(resolved_threads(_threads), [&](Index first, Index last) {
+            y.segment(first, last - first).noalias() =
+                _matrix.middleRows(first, last - first) * x;
+        });
     }
 
     void multiply(const Eigen::MatrixXd& x, Eigen::MatrixXd& y) const override {
         if (_options.symmetric) {
             y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
-        } else {
-            y.noalias() = _matrix * x;
+            return;
         }
+        y.resize(_matrix.rows(), x.cols());
+        _blocks.run(resolved_threads(_threads), [&](Index first, Index last) {
+            y.middleRows(first, last - first).noalias() =
+                _matrix.middleRows(first, last - first) * x;
+        });
     }
 
     SolveOutcome solve(Eigen::VectorXd& b, Eigen::VectorXd& x) override {
@@ -107,6 +125,8 @@ class SparseNetwork final : public LinearizedNetwork {
 
     void apply_live_settings(const ResolvedSettings& settings) override {
         _factorizer->apply_live_settings(settings);
+        _threads = settings.threads;
+        _assembly->set_threads(_threads);
     }
 
     [[nodiscard]] bool zero_pivot() const noexcept override {
@@ -150,6 +170,9 @@ class SparseNetwork final : public LinearizedNetwork {
     std::unique_ptr<Factorizer> _factorizer;
     SparseMatrix _matrix;
     std::unique_ptr<SparseAssembly> _assembly;
+    RowBlocks _blocks;
+    // The solver's `threads` setting (0: pycanha::solver_threads()).
+    int _threads;
     // The values last factorized, with _compare.
     std::vector<double> _factorized_values;
     bool _has_factors = false;

@@ -781,8 +781,11 @@ constexpr std::array<FieldEntry, field_count> field_table{
           &non_negative_count>({.name = "threads",
                                 .group = "",
                                 .doc = "Threads of the PARDISO and LAPACK "
-                                       "calls; 0 uses the global setting, "
-                                       "pycanha::solver_threads().",
+                                       "calls and of the sparse matrix "
+                                       "assembly; 0 uses the global setting, "
+                                       "pycanha::solver_threads(), which the "
+                                       "assembly also follows with the other "
+                                       "backends.",
                                 .mutability = Mutability::LIVE,
                                 .solver_types = all_types},
                                &uses_mkl, only_mkl, &threads_reason),
