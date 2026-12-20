@@ -40,7 +40,7 @@ class DoubleRandomGenerator {
 
 void assert_tn_has_same_values_as_tns(Node& tn, Nodes& tns,
                                       bool check_internal) {
-    const int usr_num = tn.get_node_num();
+    const NodeNum usr_num = tn.get_node_num();
 
     if (check_internal) {
         REQUIRE(tn.get_int_node_num() == tns.get_idx_from_node_num(usr_num));

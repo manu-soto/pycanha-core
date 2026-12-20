@@ -53,17 +53,22 @@
 #pragma once
 #include <Eigen/Sparse>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/literalstring.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 
@@ -73,6 +78,7 @@ class Nodes {
     friend class Node;
     friend class Couplings;
     friend class ThermalNetwork;
+    friend class ThermalMathematicalModel;
 
   public:
     int estimated_number_of_nodes{100};  // TODO: Is this useful? Delete?
@@ -87,22 +93,21 @@ class Nodes {
     std::shared_ptr<Nodes> _self_pointer;
 
     /**
-     * Vector with the user node number of the diffusive nodes. The vector is
-     * ordered from lower user node number to higher.
+     * Keys of the diffusive nodes, sorted. The key of a ROOT node is its
+     * number; a submodel node's key encodes the submodel and the number
+     * (see submodels.hpp), so sorting by key keeps ROOT first and each
+     * submodel contiguous and sorted by number.
      */
-    // TODO: Consistent nomenclature
-    std::vector<NodeNum> _diff_node_num_vector;
+    std::vector<NodeKey> _diff_node_keys;
 
-    /**
-     * Vector with the user node number of the boundary nodes. The vector is
-     * ordered from lower user node number to higher.
-     */
-    // TODO: Consistent nomenclature
-    std::vector<NodeNum> _bound_node_num_vector;
+    /// Keys of the boundary nodes, sorted the same way.
+    std::vector<NodeKey> _bound_node_keys;
 
-    // The concatenated vector [diff_node_num_vector, bound_node_num_vector]
-    // would contain the user node number of all the nodes of the model ordered
-    // according to the internal number.
+    // The concatenated vector [_diff_node_keys, _bound_node_keys] holds the
+    // key of every node of the model in internal order.
+
+    /// Names and ids of the submodels.
+    SubmodelRegistry _submodels;
 
   public:
     // NOLINTBEGIN(readability-identifier-naming)
@@ -181,30 +186,72 @@ class Nodes {
                        ///< internal node number.
 
   private:
-    /// User node number and internal node number mapping
     /**
-     * Anytime the user ask for an attribute of a node, it is typically done by
-     * using the user node number. But internally, attributes are ordered
-     * according to the internal number. The unordered_map allow O(1) access to
-     * node attributes. The map is dinamically updated anytime the node
-     * structure change.
-     *
-     * The opposite map (internal to user) is not necessary as the user number
-     * are stored in two ordered vectors (diff_node_num_vector and
-     * bound_node_num_vector).
+     * Node number -> internal index of the nodes of one submodel. A flat
+     * table when the numbers are dense enough: entry (number - base) holds
+     * the internal index, or -1 for a number that is not a node; one memory
+     * read per lookup, and a rebuild is a single pass over the nodes. A hash
+     * map otherwise. The opposite direction needs no map: the keys are
+     * stored in internal order.
      */
-    // TODO: Consistent nomenclature
-    mutable std::unordered_map<NodeNum, Index> _usr_to_int_node_num;
+    struct NumberTable {
+        // A few multiply-xorshift steps: spreads numbers with trailing zero
+        // bits (multiples of 1000, say) over the buckets, and is cheap enough
+        // that the inlined lookup needs no extra registers on its dense path.
+        struct NumberHash {
+            [[nodiscard]] std::size_t operator()(
+                NodeNum node_num) const noexcept {
+                auto bits = static_cast<std::uint64_t>(node_num);
+                bits ^= bits >> 33U;
+                bits *= 0xff51afd7ed558ccdULL;
+                bits ^= bits >> 33U;
+                return static_cast<std::size_t>(bits);
+            }
+        };
 
-    /**
-     * The same map as a flat table, used instead of the unordered_map when the
-     * node numbers are dense enough: entry (number - _dense_base) holds the
-     * internal index, or -1 for a number that is not a node. One memory read
-     * per lookup, and a rebuild is a single pass over the nodes.
-     */
-    mutable std::vector<std::int32_t> _dense_node_index;
-    mutable NodeNum _dense_base{0};
-    mutable bool _dense_mapped{true};
+        // The members a lookup reads come first, next to each other.
+        std::vector<std::int32_t> dense;
+        NodeNum base{0};
+        bool dense_mapped{true};
+        std::unordered_map<NodeNum, Index, NumberHash> sparse;
+
+        // Defined here: it is on the path of every lookup by number.
+        [[nodiscard]] std::optional<Index> find(NodeNum node_num) const {
+            if (dense_mapped) {
+                const Index offset = node_num - base;
+                if (offset < 0 || offset >= std::ssize(dense)) {
+                    return std::nullopt;
+                }
+                const std::int32_t index =
+                    dense[static_cast<std::size_t>(offset)];
+                if (index < 0) {
+                    return std::nullopt;
+                }
+                return Index{index};
+            }
+            const auto it = sparse.find(node_num);
+            if (it == sparse.end()) {
+                return std::nullopt;
+            }
+            return it->second;
+        }
+        /// Records one node; false when a flat table would have to grow
+        /// past @p limit entries (the caller rebuilds instead).
+        [[nodiscard]] bool store(NodeNum node_num, Index index, Index limit);
+        /// Empties the table and sizes it for @p count numbers in
+        /// [@p lowest, @p highest].
+        void reset(NodeNum lowest, NodeNum highest, Index count, Index limit);
+        /// Records a sorted run of keys of one table, after reset(): the
+        /// number of keys[i] is keys[i] - @p offset and its internal index
+        /// @p first_index + i.
+        void fill(std::span<const NodeKey> keys, NodeKey offset,
+                  Index first_index);
+    };
+
+    /// The ROOT nodes' table. Rebuilt on demand after a structure change.
+    mutable NumberTable _root_table;
+    /// One table per submodel id (entry 0, ROOT, unused).
+    mutable std::vector<NumberTable> _submodel_tables;
 
     /**
      * Bumped by every change of the node structure: a node added, removed or
@@ -296,6 +343,20 @@ class Nodes {
      */
     BulkReport add_nodes(const NodeBatch& batch);
 
+    /// Adds a node to a submodel; ROOT_SUBMODEL is add_node(node). A node
+    /// for a submodel that does not exist is not inserted (ERROR log).
+    void add_node(Node& node, SubmodelId submodel);
+
+    /// add_nodes(batch) into one submodel. A submodel that does not exist
+    /// rejects the whole batch.
+    BulkReport add_nodes(const NodeBatch& batch, SubmodelId submodel);
+
+    /// add_nodes(batch) with one submodel per node, same length as the
+    /// numbers. An entry for a submodel that does not exist is rejected;
+    /// "repeated" means the same number twice in the same submodel.
+    BulkReport add_nodes(const NodeBatch& batch,
+                         std::span<const SubmodelId> submodels);
+
     /// Reserves storage for @p num_nodes nodes in total, so that adding them
     /// one by one or in several batches never reallocates the dense vectors.
     /// Growing the storage moves the values and invalidates the pointers into
@@ -310,6 +371,42 @@ class Nodes {
      * with other nodes of the model is also deleted.
      */
     void remove_node(NodeNum node_num);
+    /// remove_node for node (number, submodel).
+    void remove_node(NodeNum node_num, SubmodelId submodel);
+
+    // Submodels
+
+    /**
+     * Adds an empty submodel and returns its id. Names are case-insensitive
+     * and stored in lower case; they start with a letter and hold only
+     * letters, digits and '_'; "root" is ROOT's. Throws
+     * std::invalid_argument for an invalid or taken name, std::length_error
+     * once every id (1..32767) has been used: ids are never reused.
+     */
+    SubmodelId add_submodel(std::string_view name);
+
+    /// Renames a submodel; its id and nodes stay. Throws
+    /// std::invalid_argument for ROOT, an unknown id or a bad name.
+    void rename_submodel(SubmodelId submodel, std::string_view name);
+
+    /**
+     * Removes a submodel with all its nodes in one pass, as removing those
+     * nodes one by one would: their couplings go with them. Throws
+     * std::invalid_argument for ROOT or an unknown id.
+     */
+    void remove_submodel(SubmodelId submodel);
+
+    /// The id of a submodel name (any case); "root" gives ROOT_SUBMODEL.
+    [[nodiscard]] std::optional<SubmodelId> submodel_id(
+        std::string_view name) const;
+    /// The stored (lower-case) name; throws std::invalid_argument for an
+    /// unknown id.
+    [[nodiscard]] const std::string& submodel_name(SubmodelId submodel) const;
+    /// Every existing submodel, ROOT first, then by id.
+    [[nodiscard]] std::vector<SubmodelId> submodel_ids() const;
+    [[nodiscard]] const SubmodelRegistry& submodels() const noexcept;
+    /// Whether any node belongs to a submodel other than ROOT.
+    [[nodiscard]] bool has_submodel_nodes() const noexcept;
 
     // Attribute getters and setters
     char get_type(NodeNum node_num);  ///< Type getter.
@@ -347,6 +444,11 @@ class Nodes {
      * has the type is accepted unchanged.
      */
     BulkReport set_types(std::span<const NodeNum> node_nums, char type);
+    /// The same for nodes of one submodel, or of one submodel per node.
+    BulkReport set_types(std::span<const NodeNum> node_nums, char type,
+                         SubmodelId submodel);
+    BulkReport set_types(std::span<const NodeNum> node_nums, char type,
+                         std::span<const SubmodelId> submodels);
     // NOLINTBEGIN(readability-identifier-naming)
     bool set_T(NodeNum node_num, double T);  ///< Temperature [K] setter.
     bool set_C(NodeNum node_num, double C);  ///< Thermal capacity [J/K] setter.
@@ -368,6 +470,54 @@ class Nodes {
                  double value);  ///< IR emissivity setter.
     bool set_aph(NodeNum node_num,
                  double value);  ///< Solar absortivity setter.
+
+    // The same, for node (number, submodel); ROOT_SUBMODEL means ROOT.
+    // NOLINTBEGIN(readability-identifier-naming)
+    double get_T(NodeNum node_num, SubmodelId submodel);
+    double get_C(NodeNum node_num, SubmodelId submodel);
+    double get_qs(NodeNum node_num, SubmodelId submodel);
+    double get_qa(NodeNum node_num, SubmodelId submodel);
+    double get_qe(NodeNum node_num, SubmodelId submodel);
+    double get_qi(NodeNum node_num, SubmodelId submodel);
+    double get_qr(NodeNum node_num, SubmodelId submodel);
+    double get_a(NodeNum node_num, SubmodelId submodel);
+    double get_fx(NodeNum node_num, SubmodelId submodel);
+    double get_fy(NodeNum node_num, SubmodelId submodel);
+    double get_fz(NodeNum node_num, SubmodelId submodel);
+    double get_eps(NodeNum node_num, SubmodelId submodel);
+    double get_aph(NodeNum node_num, SubmodelId submodel);
+    bool set_T(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_C(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qs(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qa(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qe(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qi(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_qr(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_a(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_fx(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_fy(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_fz(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_eps(NodeNum node_num, double value, SubmodelId submodel);
+    bool set_aph(NodeNum node_num, double value, SubmodelId submodel);
+    double* get_T_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_C_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_qs_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_qa_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_qe_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_qi_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_qr_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_a_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_fx_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_fy_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_fz_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_eps_value_ref(NodeNum node_num, SubmodelId submodel);
+    double* get_aph_value_ref(NodeNum node_num, SubmodelId submodel);
+    char get_type(NodeNum node_num, SubmodelId submodel);
+    bool set_type(NodeNum node_num, char type, SubmodelId submodel);
+    std::string get_literal_C(NodeNum node_num, SubmodelId submodel) const;
+    bool set_literal_C(NodeNum node_num, const std::string& str,
+                       SubmodelId submodel);
+    // NOLINTEND(readability-identifier-naming)
 
     // NOLINTBEGIN(readability-identifier-naming)
     bool set_literal_C(
@@ -419,11 +569,27 @@ class Nodes {
 
     std::optional<Index> get_idx_from_node_num(NodeNum node_num) const;
     ///< Get internal node numbre from user number.
+    std::optional<Index> get_idx_from_node_num(NodeNum node_num,
+                                               SubmodelId submodel) const;
+    /// The number of the node at internal index @p idx. Throws
+    /// std::logic_error when that node belongs to a submodel: use
+    /// get_node_num_sm_from_idx.
     std::optional<NodeNum> get_node_num_from_idx(Index idx) const;
-    ///< Get internal node numbre from user number.
+    /// The number and submodel of the node at internal index @p idx.
+    [[nodiscard]] std::optional<std::pair<NodeNum, SubmodelId>>
+    get_node_num_sm_from_idx(Index idx) const;
+    /// The node at internal index @p idx as text: "12" for a ROOT node,
+    /// "panel:12" for one of submodel "panel"; empty for a bad index.
+    [[nodiscard]] std::string node_label_from_idx(Index idx) const;
+    /// A node as text, as node_label_from_idx; "#7:12" for an unknown
+    /// submodel id 7. The node need not exist.
+    [[nodiscard]] std::string node_label(NodeNum node_num,
+                                         SubmodelId submodel) const;
     bool is_node(NodeNum node_num) const;  ///< Check if node is stored.
+    [[nodiscard]] bool is_node(NodeNum node_num, SubmodelId submodel) const;
     Node get_node_from_node_num(
-        NodeNum node_num);              ///< Get node object from node number.
+        NodeNum node_num);  ///< Get node object from node number.
+    Node get_node_from_node_num(NodeNum node_num, SubmodelId submodel);
     Node get_node_from_idx(Index idx);  ///< Get node object from idx.
 
     // TODO: select one I/F num_nodes or get_num_nodes
@@ -441,8 +607,18 @@ class Nodes {
     /// _structure_version.
     [[nodiscard]] std::uint64_t structure_version() const noexcept;
 
-    /// User numbers of every node, in internal order.
+    /// User numbers of every node, in internal order. Throws
+    /// std::logic_error when a node belongs to a submodel: the numbers alone
+    /// do not tell those nodes apart; use node_numbers_sm.
     [[nodiscard]] std::vector<NodeNum> node_numbers() const;
+
+    /// Numbers and submodels of every node, in internal order.
+    [[nodiscard]] std::pair<std::vector<NodeNum>, std::vector<SubmodelId>>
+    node_numbers_sm() const;
+
+    /// Keys of every node, in internal order. A key identifies a node in
+    /// the whole model; a ROOT node's key is its number (see node_key).
+    [[nodiscard]] std::vector<NodeKey> node_keys() const;
 
     /// True when the load (QS, QA, QE, QI or QR) stores one value per node,
     /// false when it is empty and every value reads as zero. False for any
@@ -456,35 +632,70 @@ class Nodes {
     BulkReport set_values(NodeAttribute attribute,
                           std::span<const NodeNum> node_nums,
                           std::span<const double> values);
+    /// The same for nodes of one submodel, or of one submodel per node.
+    BulkReport set_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<const double> values, SubmodelId submodel);
+    BulkReport set_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<const double> values,
+                          std::span<const SubmodelId> submodels);
 
     /// Reads one attribute of many nodes into @p values (same length as
     /// @p node_nums). Unknown nodes read as NaN and are reported.
     BulkReport get_values(NodeAttribute attribute,
                           std::span<const NodeNum> node_nums,
                           std::span<double> values) const;
+    /// The same for nodes of one submodel, or of one submodel per node.
+    BulkReport get_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<double> values, SubmodelId submodel) const;
+    BulkReport get_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<double> values,
+                          std::span<const SubmodelId> submodels) const;
 
     /// One attribute of every node, in internal order.
     [[nodiscard]] std::vector<double> get_values(NodeAttribute attribute) const;
 
   private:
     /**
-     * Remake the map that tracks user node numbers -> internal node numbers
-     * (the flat table when the numbers are dense, the unordered_map
-     * otherwise) and mark it valid for the current structure version. Called
-     * automatically before a lookup when the structure changed since the last
-     * rebuild. It is marked as const because the node structure and the node
-     * attributes are not modified; only the mutable map members are.
+     * Remake the tables that map node numbers -> internal indices, one for
+     * ROOT and one per submodel, and mark them valid for the current
+     * structure version. Called automatically before a lookup when the
+     * structure changed since the last rebuild. It is marked as const
+     * because the node structure and the node attributes are not modified;
+     * only the mutable table members are.
      */
     void create_node_num_map() const;
 
     void ensure_node_map() const;
+    /// ROOT lookup: the number is the key.
     [[nodiscard]] std::optional<Index> lookup_node_index(
-        NodeNum node_num) const;
-    [[nodiscard]] bool store_node_index(NodeNum node_num, Index index) const;
+        NodeNum node_num) const {
+        return _root_table.find(node_num);
+    }
+    [[nodiscard]] std::optional<Index> lookup_node_index(
+        NodeNum node_num, SubmodelId submodel) const;
+    [[nodiscard]] std::optional<Index> lookup_key(NodeKey key) const;
+    [[nodiscard]] bool store_key_index(NodeKey key, Index index) const;
     [[nodiscard]] bool shift_boundary_node_indices(Index shift) const;
-    void update_map_after_append(char type, std::span<const NodeNum> numbers,
+    void update_map_after_append(char type, std::span<const NodeKey> keys,
                                  bool map_was_valid);
-    [[nodiscard]] bool has_node_number(NodeNum node_num) const;
+    [[nodiscard]] bool has_node_key(NodeKey key) const;
+    /// Key of the node at a valid internal index.
+    [[nodiscard]] NodeKey key_at(Index idx) const;
+    /// "12" for a ROOT key, "panel:12" for a key of submodel "panel".
+    [[nodiscard]] std::string key_label(NodeKey key) const;
+    /// Inserts a batch whose entries have the given keys. With
+    /// @p keys_are_numbers (a ROOT batch) the keys are the numbers
+    /// themselves and must lie in the node number range; otherwise an
+    /// invalid entry has a key below MIN_NODE_NUM. @p invalid_message gives
+    /// the rejection text of an invalid entry from its batch position.
+    BulkReport add_keyed_nodes(
+        const NodeBatch& batch, std::span<const NodeKey> keys,
+        bool keys_are_numbers,
+        const std::function<std::string(std::size_t)>& invalid_message);
 
     void add_observer(Couplings* couplings) noexcept;
     void remove_observer(Couplings* couplings) noexcept;
@@ -492,15 +703,55 @@ class Nodes {
     void notify_single_insertion(char type, Index local_index,
                                  Index old_block_size);
 
-    // Marks the nodes set_types has to move to the other block.
+    // Marks the nodes set_types has to move to the other block; entry i is
+    // node (node_nums[i], submodels[i]).
     [[nodiscard]] std::vector<std::uint8_t> retype_marks(
-        std::span<const NodeNum> node_nums, char type,
-        BulkReport& report) const;
+        std::span<const NodeNum> node_nums, const SubmodelColumn& submodels,
+        char type, BulkReport& report) const;
+    BulkReport set_types_sm(std::span<const NodeNum> node_nums, char type,
+                            const SubmodelColumn& submodels);
+    // Bulk attribute access; index_of(entry) is the internal index of entry
+    // `entry`, if it exists, and describe(entry) names it.
+    template <typename IndexOf, typename Describe>
+    BulkReport set_values_impl(NodeAttribute attribute,
+                               std::span<const double> values,
+                               const IndexOf& index_of,
+                               const Describe& describe);
+    template <typename IndexOf, typename Describe>
+    BulkReport get_values_impl(NodeAttribute attribute,
+                               std::span<double> values,
+                               const IndexOf& index_of,
+                               const Describe& describe) const;
+    BulkReport set_values_sm(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<const double> values,
+                             const SubmodelColumn& submodels);
+    BulkReport get_values_sm(NodeAttribute attribute,
+                             std::span<const NodeNum> node_nums,
+                             std::span<double> values,
+                             const SubmodelColumn& submodels) const;
+    // Moves the marked nodes to the other block: the nodes and the coupling
+    // matrices are reordered once. Returns how many moved.
+    Index apply_retype(std::span<const std::uint8_t> moving, char type);
+    // Puts the nodes in the order new_to_old gives (see reorder_storage),
+    // the coupling matrices with them; `keys` is the key each node has
+    // after the move, in the old internal order.
+    void move_nodes(std::span<const NodeKey> keys,
+                    std::span<const Index> new_to_old, Index diff_count);
+    // Gives every node a new key, in internal order (diffusive, then
+    // boundary). The keys must be unique. Nodes and couplings move only
+    // when a block is no longer sorted.
+    void assign_keys(std::span<const NodeKey> keys);
     // Puts every node and attribute in the order new_to_old gives (the old
     // internal index of each new one), the first diff_count diffusive;
-    // `numbers` is the old internal order of the node numbers.
-    void reorder_storage(std::span<const NodeNum> numbers,
+    // `keys` is the old internal order of the node keys.
+    void reorder_storage(std::span<const NodeKey> keys,
                          std::span<const Index> new_to_old, Index diff_count);
+    // Removes the nodes at internal indices [diff_first, diff_last) and
+    // [bound_first, bound_last) (boundary indices counted from the first
+    // boundary node), with their couplings.
+    void remove_ranges(Index diff_first, Index diff_last, Index bound_first,
+                       Index bound_last);
 
     [[nodiscard]] std::vector<double>* dense_storage(
         NodeAttribute attribute) noexcept;
@@ -516,35 +767,54 @@ class Nodes {
         NodeAttribute attribute) const noexcept;
     bool find_node_index(NodeNum node_num, Index& index,
                          const char* error_prefix) const;
-    double resolve_get_dense_attr(NodeNum node_num,
-                                  const std::vector<double>& storage) const;
-    bool resolve_set_dense_attr(NodeNum node_num, std::vector<double>& storage,
-                                double value);
-    double* resolve_get_dense_attr_ref(NodeNum node_num,
-                                       std::vector<double>& storage);
-    double resolve_get_sparse_attr(
-        NodeNum node_num, const Eigen::SparseVector<double>& storage) const;
-    bool resolve_set_sparse_attr(NodeNum node_num,
-                                 Eigen::SparseVector<double>& storage,
-                                 double value);
-    double* resolve_get_sparse_attr_ref(NodeNum node_num,
-                                        Eigen::SparseVector<double>& storage);
-    double resolve_get_load_attr(NodeNum node_num,
-                                 const std::vector<double>& storage) const;
-    bool resolve_set_load_attr(NodeNum node_num, std::vector<double>& storage,
-                               double value);
-    double* resolve_get_load_attr_ref(NodeNum node_num,
-                                      std::vector<double>& storage);
+    /// Same as find_node_index(node_num, ...) for a node of @p submodel.
+    bool find_node_index(NodeNum node_num, SubmodelId submodel, Index& index,
+                         const char* error_prefix) const;
+    // Accessor helpers. `where...` is the node: a number (ROOT) or a number
+    // and a submodel. A missing node gives NaN, false or nullptr and a WARN
+    // starting with @p prefix.
+    template <typename... Where>
+    double resolve_get_dense_attr(const std::vector<double>& storage,
+                                  const char* prefix, Where... where) const;
+    template <typename... Where>
+    bool resolve_set_dense_attr(std::vector<double>& storage, double value,
+                                const char* prefix, Where... where) const;
+    template <typename... Where>
+    double* resolve_get_dense_attr_ref(std::vector<double>& storage,
+                                       const char* prefix,
+                                       Where... where) const;
+    template <typename... Where>
+    double resolve_get_sparse_attr(const Eigen::SparseVector<double>& storage,
+                                   const char* prefix, Where... where) const;
+    template <typename... Where>
+    bool resolve_set_sparse_attr(Eigen::SparseVector<double>& storage,
+                                 double value, const char* prefix,
+                                 Where... where) const;
+    template <typename... Where>
+    double* resolve_get_sparse_attr_ref(Eigen::SparseVector<double>& storage,
+                                        const char* prefix,
+                                        Where... where) const;
+    template <typename... Where>
+    double resolve_get_load_attr(const std::vector<double>& storage,
+                                 const char* prefix, Where... where) const;
+    template <typename... Where>
+    bool resolve_set_load_attr(std::vector<double>& storage, double value,
+                               const char* prefix, Where... where) const;
+    template <typename... Where>
+    double* resolve_get_load_attr_ref(std::vector<double>& storage,
+                                      const char* prefix, Where... where) const;
     // An empty load gets one zero per node.
     void make_dense(std::vector<double>& load) const;
     // The five loads, in the order QS, QA, QE, QI, QR.
     [[nodiscard]] std::array<std::vector<double>*, 5> loads() noexcept;
+    template <typename... Where>
     std::string resolve_get_literal_attr(
-        NodeNum node_num,
-        const Eigen::SparseVector<LiteralString>& storage) const;
-    bool resolve_set_literal_attr(NodeNum node_num,
-                                  Eigen::SparseVector<LiteralString>& storage,
-                                  const std::string& value);
+        const Eigen::SparseVector<LiteralString>& storage, const char* prefix,
+        Where... where) const;
+    template <typename... Where>
+    bool resolve_set_literal_attr(Eigen::SparseVector<LiteralString>& storage,
+                                  const std::string& value, const char* prefix,
+                                  Where... where) const;
 
     // Insert methods for SparseVectors
 
@@ -572,30 +842,12 @@ class Nodes {
     static void insert_displace(Eigen::SparseVector<double>& sparse,
                                 Index index, double value);
 
-    // Delete methods for SparseVectors
-
-    /**
-     * Helper method to delete an entry at position 'index' in a Sparse vector
-     * of LiteralString. The size of the vector is decreased by one, and the
-     * elements after the deleted one are displaced one position.
-     */
-    static void delete_displace(Eigen::SparseVector<LiteralString>& sparse,
-                                Index index);
-
-    /**
-     * Helper method to delete an entry at position 'index' in a Sparse vector
-     * of doubles. The size of the vector is decreased by one, and the elements
-     * after the deleted one are displaced one position.
-     */
-    static void delete_displace(Eigen::SparseVector<double>& sparse,
-                                Index index);
-
     /**
      * Insert the node given the positions.
      * This is an internal function to be called from
      * add_node. No checks are performed here.
      */
-    void add_node_insert_idx(Node& node, Index insert_idx);
+    void add_node_insert_idx(Node& node, Index insert_idx, NodeKey key);
 };
 
 }  // namespace pycanha

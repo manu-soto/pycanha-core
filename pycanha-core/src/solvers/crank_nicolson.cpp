@@ -9,16 +9,20 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "esatan_iteration.hpp"
 #include "factorizer.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
@@ -27,7 +31,9 @@
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 
@@ -43,21 +49,28 @@ constexpr std::array<DataModelAttribute, 13> dense_attributes = {
     DataModelAttribute::FZ,
 };
 
-std::vector<Index> build_node_numbers(const Nodes& nodes) {
-    std::vector<Index> node_numbers;
-    node_numbers.reserve(to_sizet(nodes.get_num_nodes()));
-
-    for (Index index = 0; index < nodes.get_num_nodes(); ++index) {
-        const auto node_num = nodes.get_node_num_from_idx(index);
-        if (!node_num.has_value()) {
-            throw std::runtime_error(
-                "Could not resolve node number for solver output mapping");
+// The output model, its columns labelled by node number and submodel in the
+// internal node order, with the submodel names of the model now. Without
+// submodel nodes the keys are the numbers, which skips decoding them. The
+// numbers are copied because NodeNum and Index are distinct types on macOS.
+DataModel build_output_labels(const Nodes& nodes) {
+    std::vector<std::string> names;
+    for (const SubmodelId submodel : nodes.submodel_ids()) {
+        const auto id = to_sizet(std::to_underlying(submodel));
+        if (names.size() <= id) {
+            names.resize(id + 1);
         }
-
-        node_numbers.push_back(to_idx(*node_num));
+        names[id] = nodes.submodel_name(submodel);
     }
-
-    return node_numbers;
+    if (!nodes.has_submodel_nodes()) {
+        const auto keys = nodes.node_keys();
+        std::vector<Index> numbers(keys.begin(), keys.end());
+        std::vector<SubmodelId> submodels(numbers.size(), ROOT_SUBMODEL);
+        return {std::move(numbers), std::move(submodels), std::move(names)};
+    }
+    auto [node_nums, submodels] = nodes.node_numbers_sm();
+    std::vector<Index> numbers(node_nums.begin(), node_nums.end());
+    return {std::move(numbers), std::move(submodels), std::move(names)};
 }
 
 void set_dense_output(DataModel& model, DataModelAttribute attribute,
@@ -210,6 +223,38 @@ void append_or_replace_sparse_sample(SparseTimeSeries& series, double time,
     series.push_back(time, std::move(matrix));
 }
 
+// The step length control of time_step_mode = ADAPTIVE: a new length is the
+// old one times step_safety (step_tolerance / estimate)^(1/3), within
+// [smallest_cut, largest_cut] for a rejected step and at most largest_growth
+// after an accepted one, kept when it would grow by less than kept_growth.
+constexpr double step_safety = 0.9;
+constexpr double smallest_cut = 0.2;
+constexpr double largest_cut = 0.9;
+constexpr double largest_growth = 2.0;
+constexpr double kept_growth = 1.2;
+// The cut of a step whose iterations did not converge.
+constexpr double nonconverged_cut = 0.5;
+
+// Switches the formulas off for its lifetime, then puts their switch back as
+// it was, whatever happens in between.
+class FormulaPause {
+  public:
+    explicit FormulaPause(Formulas& formulas) noexcept
+        : _formulas(&formulas), _active(formulas.active) {
+        _formulas->active = false;
+    }
+    ~FormulaPause() { _formulas->active = _active; }
+
+    FormulaPause(const FormulaPause&) = delete;
+    FormulaPause& operator=(const FormulaPause&) = delete;
+    FormulaPause(FormulaPause&&) = delete;
+    FormulaPause& operator=(FormulaPause&&) = delete;
+
+  private:
+    Formulas* _formulas;
+    bool _active;
+};
+
 }  // namespace
 
 CrankNicolson::CrankNicolson(
@@ -259,16 +304,46 @@ void CrankNicolson::initialize() {
     } else {
         prepare(/*log_warnings=*/true);
     }
-    _network->allocate();
-    if (const auto hint = _network->hint(_resolved)) {
-        warn(*hint);
+    if (_network) {
+        _network->allocate();
+        if (const auto hint = _network->hint(_resolved)) {
+            warn(*hint);
+        }
+        // A solver that builds no network (an iteration without a matrix)
+        // has no factorization threads to check.
+        warn_if_cpus_busy(_network->threads());
     }
+    warn_about_formulas();
     create_output_model();
     SPDLOG_LOGGER_INFO(get_logger(), "{} initializing ({})", name(),
-                       detail::describe(_resolved, _symmetric));
+                       _network ? detail::describe(_resolved, _symmetric)
+                                : std::string("ESATAN's iteration"));
     _prepared = false;
     _initialized = true;
     end_initialize_report(start);
+}
+
+void CrankNicolson::warn_about_formulas() {
+    // capacity_scheme does not apply to ESATAN's iteration, whatever its
+    // value.
+    if (iterates_as_esatan() ||
+        _resolved.capacity_scheme != CapacityScheme::AVERAGE_RATE) {
+        return;
+    }
+    static constexpr std::array<EntityType, 1> capacities{EntityType::c};
+    const auto [count, example] =
+        tmm.formulas().temperature_formulas_on(capacities);
+    if (count == 0U || !example.has_value()) {
+        return;
+    }
+    // The trapezoid of the rates stores Q dt (1 + (C1 - C0)^2 / (4 C0 C1))
+    // in a step of a lumped node: too much as soon as C changes.
+    warn(std::format(
+        "{} capacities are formulas of the node temperatures (one is {}); "
+        "capacity_scheme = AVERAGE_RATE does not keep their energy over a "
+        "time step, AVERAGE_CAPACITY does while C is linear in T over the "
+        "step",
+        count, example->string_representation()));
 }
 
 void CrankNicolson::prepare(bool log_warnings) {
@@ -277,21 +352,33 @@ void CrankNicolson::prepare(bool log_warnings) {
     initialize_common(log_warnings);
     compute_output_schedule();
     _symmetric = _resolved.factorization == Factorization::CHOLESKY;
-    _network =
-        detail::make_network(_resolved,
-                             {.conductive = &KLdd,
-                              .conductive_boundary = &KLdb,
-                              .radiative = &KRdd,
-                              .radiative_boundary = &KRdb},
-                             {.symmetric = _symmetric,
-                              .radiation = has_radiation(),
-                              .skip_unchanged = false,
-                              .keep_matrix = keeps_matrix_after_solve(),
-                              .fixed_couplings = _resolved.fixed_couplings});
+    // The one-way couplings only when there are some: the iteration reads
+    // them whenever they are given.
+    const bool one_way = has_one_way();
+    const detail::NetworkCouplings couplings{
+        .conductive = &KLdd,
+        .conductive_boundary = &KLdb,
+        .radiative = &KRdd,
+        .radiative_boundary = &KRdb,
+        .one_way = one_way ? &_one_way.domain : nullptr,
+        .one_way_boundary = one_way ? &_one_way.boundary : nullptr};
+    if (iterates_as_esatan()) {
+        _esatan = std::make_unique<detail::EsatanIteration>(couplings, nd);
+    } else {
+        _network = detail::make_network(
+            _resolved, couplings,
+            {.symmetric = _symmetric,
+             .radiation = has_radiation(),
+             .one_way = one_way,
+             .skip_unchanged = false,
+             .keep_matrix = keeps_matrix_after_solve(),
+             .fixed_couplings = _resolved.fixed_couplings});
+    }
 
     _rhs = VectorXd::Zero(nd);
     _capacities_n0 = VectorXd::Zero(nd);
     _t_n0 = VectorXd::Zero(nd);
+    _start_rate_weight = VectorXd::Ones(nd);
     _capacities = VectorXd::Zero(nd);
     _capacities_inverse = VectorXd::Zero(nd);
     _capacity_diagonal = VectorXd::Zero(nd);
@@ -304,7 +391,7 @@ void CrankNicolson::prepare(bool log_warnings) {
     _t4_domain = VectorXd::Zero(nd);
     _t4_boundary = VectorXd::Zero(nb);
 
-    if (!_network->analyze()) {
+    if (_network && !_network->analyze()) {
         throw std::runtime_error(std::string(name()) + ": analysis failed (" +
                                  _network->error_message() + ")");
     }
@@ -319,14 +406,20 @@ SolverMemory CrankNicolson::memory_now() const {
         memory.exact = _network->factor_bytes_exact();
         memory.matrix = _network->matrix_bytes();
     }
-    memory.matrix += bytes_of(_rhs) + bytes_of(_capacities_n0) +
-                     bytes_of(_t_n0) + bytes_of(_capacities) +
-                     bytes_of(_capacities_inverse) +
-                     bytes_of(_capacity_diagonal) + bytes_of(_t3_domain) +
-                     bytes_of(_t4_domain) + bytes_of(_t4_boundary) +
-                     bytes_of(_radiation_linear_term) + bytes_of(_kt_q_n0) +
-                     bytes_of(_a_times_t) + bytes_of(_ones_domain) +
-                     bytes_of(_ones_boundary) + common_bytes();
+    if (_esatan) {
+        memory.exact = true;
+        memory.matrix = _esatan->bytes();
+    }
+    memory.matrix +=
+        bytes_of(_rhs) + bytes_of(_capacities_n0) + bytes_of(_t_n0) +
+        bytes_of(_start_rate_weight) + bytes_of(_capacities) +
+        bytes_of(_capacities_inverse) + bytes_of(_capacity_diagonal) +
+        bytes_of(_t3_domain) + bytes_of(_t4_domain) + bytes_of(_t4_boundary) +
+        bytes_of(_radiation_linear_term) + bytes_of(_kt_q_n0) +
+        bytes_of(_a_times_t) + bytes_of(_ones_domain) +
+        bytes_of(_ones_boundary) + bytes_of(_kept_t_n0) +
+        bytes_of(_kept_kt_q_n0) + bytes_of(_kept_capacities_n0) +
+        bytes_of(_kept_start_rate_weight) + bytes_of(_t_whole) + common_bytes();
     memory.output = output_bytes();
     return memory;
 }
@@ -353,25 +446,95 @@ std::int64_t CrankNicolson::output_bytes() const {
 
 void CrankNicolson::compute_output_schedule() {
     const double total_sim_time = _resolved.end_time - _resolved.start_time;
-    num_time_steps = static_cast<int>(
-        std::ceil((total_sim_time - eps_time) / _resolved.time_step));
-    num_time_steps = std::max(num_time_steps, 1);
+    const double time_step = _resolved.time_step;
+    if (adapts_step()) {
+        // The start, start_time + k output_interval before end_time, and
+        // the end; the number of steps is known only once they are done.
+        const double interval = _resolved.output_interval;
+        const int inner =
+            interval > 0.0
+                ? std::max(static_cast<int>(std::ceil(
+                               (total_sim_time - eps_time) / interval)) -
+                               1,
+                           0)
+                : 0;
+        num_outputs = inner + 2;
+        num_time_steps = 0;
+        _full_steps = 0;
+        _end_step = time_step;
+        wait_n_dtimes = 0;
+        return;
+    }
+    const double whole_steps = std::round(total_sim_time / time_step);
+    if (std::abs(total_sim_time - (whole_steps * time_step)) <= eps_time) {
+        num_time_steps = std::max(static_cast<int>(whole_steps), 1);
+        _full_steps = num_time_steps;
+        _end_step = time_step;
+    } else {
+        // Full steps while at least two remain, then the rest (between one
+        // and two steps, or less than one for a short run) in one step, or
+        // in two equal ones when it is longer than a step: ESATAN's end.
+        _full_steps = std::max(
+            static_cast<int>(std::floor(total_sim_time / time_step)) - 1, 0);
+        const double rest =
+            total_sim_time - (static_cast<double>(_full_steps) * time_step);
+        const int end_steps = rest > (time_step + eps_time) ? 2 : 1;
+        _end_step = rest / static_cast<double>(end_steps);
+        num_time_steps = _full_steps + end_steps;
+    }
 
     if (_resolved.output_interval <= 0.0) {
         wait_n_dtimes = num_time_steps;
     } else {
-        wait_n_dtimes = static_cast<int>(std::ceil(
-            (_resolved.output_interval - eps_time) / _resolved.time_step));
+        wait_n_dtimes = static_cast<int>(
+            std::ceil((_resolved.output_interval - eps_time) / time_step));
         wait_n_dtimes = std::max(wait_n_dtimes, 1);
     }
 
-    num_outputs = ((num_time_steps - 1) / wait_n_dtimes) + 2;
+    // Outputs along the full steps (output_due()), and the first and last.
+    num_outputs =
+        (std::min(_full_steps, num_time_steps - 1) / wait_n_dtimes) + 2;
     num_outputs = std::max(num_outputs, 2);
+}
+
+double CrankNicolson::step_length(int iter) const noexcept {
+    return iter < _full_steps ? _resolved.time_step : _end_step;
+}
+
+bool CrankNicolson::output_due() const noexcept {
+    // The last step always ends at an output; the others when they close an
+    // output interval along the full steps.
+    return (time_iter == num_time_steps - 1) ||
+           ((time_iter < _full_steps) &&
+            (((time_iter + 1) % wait_n_dtimes) == 0));
+}
+
+void CrankNicolson::set_step_length() {
+    set_step_length(step_length(time_iter));
+}
+
+void CrankNicolson::set_step_length(double step) {
+    if (step != _step && _network) {
+        // 2C/dt changes with the step: a network with fixed_couplings reads
+        // its couplings and diagonal again at the next linearize(). The
+        // ESATAN iteration has no network; it takes the step at each start.
+        _network->begin_solve();
+    }
+    _step = step;
+}
+
+void CrankNicolson::advance_time() {
+    if (time_iter == num_time_steps - 1 && _full_steps < num_time_steps) {
+        time = _resolved.end_time;  // the shortened end, without round-off
+    } else {
+        time += _step;
+    }
+    tmm.time = time;
 }
 
 void CrankNicolson::create_output_model() {
     const auto& attributes = _resolved.output_attributes;
-    DataModel model(build_node_numbers(tmm.nodes()));
+    DataModel model = build_output_labels(tmm.nodes());
     for (const auto attribute : dense_attributes) {
         if (attributes.contains(attribute)) {
             model.get_dense_attribute(attribute).resize(num_outputs, N);
@@ -393,6 +556,8 @@ void CrankNicolson::create_output_model() {
 void CrankNicolson::save_output_data() {
     auto& model = output_model();
     const auto& attributes = _resolved.output_attributes;
+    // The stored radiative couplings give their flows with it.
+    model.set_stefan_boltzmann(tnw.stefan_boltzmann());
 
     for (const auto attribute : dense_attributes) {
         if (!attributes.contains(attribute)) {
@@ -453,7 +618,7 @@ void CrankNicolson::outputs_first_last() {
 
 void CrankNicolson::outputs() {
     PYCANHA_PROFILE_SCOPE("Outputs");
-    if (((time_iter + 1) % wait_n_dtimes) == 0) {
+    if (output_due()) {
         ++idata_out;
         save_output_data();
     }
@@ -472,7 +637,9 @@ void CrankNicolson::restart_solve() {
     tmm.time = time;
 
     time_iter = -1;
+    _iteration = 0;
     idata_out = 0;
+    _step = step_length(0);
 
     SPDLOG_LOGGER_DEBUG(pycanha::get_logger(), "(Re)starting solve...");
 }
@@ -483,8 +650,10 @@ void CrankNicolson::solve() {
     const auto start = Clock::now();
     begin_solve_report();
     refresh_live_settings();
-    _network->apply_live_settings(_resolved);
-    _network->begin_solve();
+    if (_network) {
+        _network->apply_live_settings(_resolved);
+        _network->begin_solve();
+    }
     SPDLOG_LOGGER_INFO(get_logger(), "{} solving...", name());
 
     const FormulaExecutionGuard formula_execution(*this);
@@ -495,52 +664,10 @@ void CrankNicolson::solve() {
     callback_solver_loop();
     outputs_first_last();
 
-    for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
-        callback_solver_loop();
-        build_conductance_matrix();
-        build_heat_flux();
-        store_heat_flux_at_n0();
-
-        time += _resolved.time_step;
-        tmm.time = time;
-        callback_transient_time_change();
-
-        int iterations = 0;
-        bool converged = false;
-        begin_relaxation_loop();
-        for (solver_iter = 0; solver_iter < _resolved.max_iterations;
-             ++solver_iter) {
-            iterations = solver_iter + 1;
-            callback_solver_loop();
-            build_conductance_matrix();
-            build_heat_flux();
-            solve_step();
-
-            // On the whole change dTd, whatever the relaxation.
-            converged = temperature_convergence_check();
-
-            {
-                PYCANHA_PROFILE_SCOPE("Write Td in TMM");
-                const double factor = relaxation_factor(converged);
-                if (factor < 1.0) {
-                    Td += factor * dTd;
-                } else {
-                    Td = Td_solver;
-                }
-            }
-            // The retracer judges the temperatures this solve produced
-            // against the trace whose couplings it used.
-            converged = converged && retracer_accepts();
-
-            if (converged) {
-                break;
-            }
-        }
-        record_step_iterations(time_iter, time, iterations, converged);
-        _inside_step = false;
-
-        callback_transient_after_timestep();
-        outputs();
+    if (adapts_step()) {
+        solve_adaptive();
+    } else {
+        solve_fixed();
     }
 
     outputs_first_last();
@@ -549,10 +676,361 @@ void CrankNicolson::solve() {
     end_retracer();
 }
 
+void CrankNicolson::solve_fixed() {
+    for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
+        _iteration = 0;
+        set_step_length();
+        callback_solver_loop();
+        begin_step();
+
+        advance_time();
+        callback_transient_time_change();
+
+        const StepIterations step =
+            iterates_as_esatan() ? iterate_step_esatan() : iterate_step();
+        record_step_iterations(time_iter, time, step.iterations,
+                               step.converged);
+        _inside_step = false;
+
+        callback_after_step();
+        outputs();
+    }
+}
+
+bool CrankNicolson::adapts_step() const noexcept {
+    return _resolved.time_step_mode == TimeStepMode::ADAPTIVE;
+}
+
+void CrankNicolson::solve_adaptive() {
+    _next_output = 1;
+    _min_step_warned = false;
+    double proposal = std::clamp(_resolved.time_step, _resolved.min_time_step,
+                                 _resolved.max_time_step);
+    for (time_iter = 0; time < _resolved.end_time - eps_time; ++time_iter) {
+        _iteration = 0;
+        const double stop = next_stop();
+        choose_step(proposal, stop);
+        callback_solver_loop();
+        begin_step();
+
+        proposal = take_adaptive_step(stop);
+        _inside_step = false;
+
+        callback_after_step();
+        if (_lands) {
+            ++idata_out;
+            save_output_data();
+            ++_next_output;
+        }
+    }
+}
+
+double CrankNicolson::next_stop() const noexcept {
+    if (_next_output < num_outputs - 1) {
+        return _resolved.start_time +
+               (static_cast<double>(_next_output) * _resolved.output_interval);
+    }
+    return _resolved.end_time;
+}
+
+void CrankNicolson::choose_step(double proposal, double stop) {
+    const double rest = stop - time;
+    _proposal = proposal;
+    _lands = rest <= proposal + eps_time;
+    double step = proposal;
+    if (_lands) {
+        step = rest;
+    } else if (rest < 2.0 * proposal) {
+        // Two equal steps rather than a full one and a short one.
+        step = 0.5 * rest;
+    }
+    set_step_length(step);
+}
+
+double CrankNicolson::take_adaptive_step(double stop) {
+    const double start = time;
+    keep_step_start();
+    bool rejected = false;
+    while (true) {
+        const double length = _step;
+        const double end = _lands ? stop : start + length;
+        const StepAttempt attempt = attempt_step(start, end);
+        const bool small =
+            attempt.converged && attempt.error <= _resolved.step_tolerance;
+        // A step at min_time_step, or shortened below it to end at a stop,
+        // is taken whatever its estimate.
+        if (small || length <= _resolved.min_time_step) {
+            // The report's longest loop is one of the three.
+            record_step_iterations(time_iter, time, attempt.longest,
+                                   attempt.converged);
+            _report.iterations += attempt.iterations - attempt.longest;
+            record_adaptive_step(length, attempt.error);
+            // The next step is not longer after a rejection or iterations
+            // that did not converge.
+            return next_step_proposal(length, attempt.error,
+                                      rejected || !attempt.converged);
+        }
+
+        // Back to the start of the step, which is taken again shorter.
+        ++_report.rejected_steps;
+        _report.iterations += attempt.iterations;
+        rejected = true;
+        const double shorter = shorter_step(length, attempt);
+        restore_step_start(start);
+        // It ends at the stop only when that is shorter than the attempt
+        // just rejected, so that every attempt is shorter than the last.
+        const double rest = stop - start;
+        _lands = rest <= shorter + eps_time && rest < length;
+        set_step_length(_lands ? rest : shorter);
+    }
+}
+
+// The trapezoidal rule leaves an error of C h^3 in a step of length h: the
+// whole step about C h^3, the two halves about C h^3 / 4, so their difference
+// is three times the error of the halves.
+CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start,
+                                                       double end) {
+    StepAttempt attempt;
+    const auto count = [&attempt](const StepIterations& loop) {
+        attempt.iterations += loop.iterations;
+        attempt.longest = std::max(attempt.longest, loop.iterations);
+    };
+    const StepIterations whole = iterate_to(end);
+    count(whole);
+    if (!whole.converged) {
+        return attempt;
+    }
+    _t_whole = Td;
+
+    // The first half from the same start, which begin_step() prepared.
+    Td = _kept_t_n0;
+    const double middle = start + (0.5 * (end - start));
+    set_step_length(middle - start);
+    const StepIterations first = iterate_to(middle);
+    count(first);
+    if (!first.converged) {
+        // Should the step be kept (at min_time_step), it is the whole one.
+        Td = _t_whole;
+        set_step_length(end - start);
+        time = end;
+        tmm.time = time;
+        callback_transient_time_change();
+        return attempt;
+    }
+
+    // The second half: a step of its own from the middle.
+    _inside_step = false;
+    _iteration = 0;
+    set_step_length(end - middle);
+    callback_solver_loop();
+    begin_step();
+    const StepIterations second = iterate_to(end);
+    count(second);
+    attempt.converged = second.converged;
+    if (nd > 0) {
+        constexpr double richardson = 3.0;
+        attempt.error =
+            (_kept_start_rate_weight.array() * (Td - _t_whole).array().abs())
+                .maxCoeff() /
+            richardson;
+    }
+    return attempt;
+}
+
+CrankNicolson::StepIterations CrankNicolson::iterate_to(double end) {
+    time = end;
+    tmm.time = time;
+    callback_transient_time_change();
+    return iterate_step();
+}
+
+void CrankNicolson::keep_step_start() {
+    _kept_t_n0 = _t_n0;
+    _kept_kt_q_n0 = _kt_q_n0;
+    _kept_capacities_n0 = _capacities_n0;
+    _kept_start_rate_weight = _start_rate_weight;
+}
+
+// begin_step() needs callbacks at the start of the step; what it computed
+// there is kept instead, and the rates at the start do not depend on the
+// length of the step.
+void CrankNicolson::restore_step_start(double start) {
+    time = start;
+    tmm.time = time;
+    Td = _kept_t_n0;
+    _t_n0 = _kept_t_n0;
+    _kt_q_n0 = _kept_kt_q_n0;
+    _capacities_n0 = _kept_capacities_n0;
+    _start_rate_weight = _kept_start_rate_weight;
+    _inside_step = true;
+}
+
+double CrankNicolson::next_step_proposal(double length, double error,
+                                         bool no_growth) const {
+    const double raw =
+        error > 0.0 ? step_safety * std::cbrt(_resolved.step_tolerance / error)
+                    : largest_growth;
+    double factor = std::min(raw, no_growth ? 1.0 : largest_growth);
+    if (factor >= 1.0 && factor < kept_growth) {
+        factor = 1.0;
+    }
+    double next = length * factor;
+    if (!no_growth && _proposal > length) {
+        // A step shortened to end at a stop says nothing against the length
+        // proposed before.
+        next = std::max(next, std::min(_proposal, length * raw));
+    }
+    return std::clamp(next, _resolved.min_time_step, _resolved.max_time_step);
+}
+
+double CrankNicolson::shorter_step(double length,
+                                   const StepAttempt& attempt) const {
+    double factor = nonconverged_cut;
+    if (attempt.converged) {
+        factor = std::clamp(
+            step_safety * std::cbrt(_resolved.step_tolerance / attempt.error),
+            smallest_cut, largest_cut);
+    }
+    return std::max(length * factor, _resolved.min_time_step);
+}
+
+void CrankNicolson::record_adaptive_step(double length, double error) {
+    _report.min_step =
+        _report.max_step > 0.0 ? std::min(_report.min_step, length) : length;
+    _report.max_step = std::max(_report.max_step, length);
+    _report.max_step_error = std::max(_report.max_step_error, error);
+    if (error <= _resolved.step_tolerance) {
+        return;
+    }
+    ++_report.steps_at_min;
+    if (!_min_step_warned) {
+        _min_step_warned = true;
+        warn(std::format(
+            "a step of {} s ending at t = {} s was accepted at min_time_step "
+            "with an error estimate of {:.3g} K, above step_tolerance = {} K",
+            length, time, error, _resolved.step_tolerance));
+    }
+}
+
+bool CrankNicolson::iterates_as_esatan() const noexcept {
+    return _resolved.iteration_method == IterationMethod::ESATAN;
+}
+
+void CrankNicolson::begin_step() {
+    if (!iterates_as_esatan()) {
+        build_conductance_matrix();
+        build_heat_flux();
+        store_heat_flux_at_n0();
+        return;
+    }
+    // f^n and the forward step, from the start of the step alone.
+    sum_loads();
+    refresh_esatan_couplings();
+    _t_n0 = Td;
+    _esatan->begin_step(Td, Tb, Q.head(nd), Cd, _step);
+}
+
+CrankNicolson::StepIterations CrankNicolson::iterate_step() {
+    int iterations = 0;
+    bool converged = false;
+    double previous_change = 0.0;
+    begin_relaxation_loop();
+    begin_reuse_loop();
+    for (solver_iter = 0; solver_iter < _resolved.max_iterations;
+         ++solver_iter) {
+        iterations = solver_iter + 1;
+        _iteration = iterations;
+        callback_iteration(iterations);
+        build_conductance_matrix();
+        build_heat_flux();
+        solve_step();
+
+        // On the whole change dTd, whatever the relaxation.
+        converged = temperature_convergence_check() ||
+                    converged_by_contraction(previous_change);
+        previous_change = max_dT;
+        if (!converged) {
+            discard_slow_factors(*_network);
+        }
+
+        {
+            PYCANHA_PROFILE_SCOPE("Write Td in TMM");
+            const double factor = relaxation_factor(converged);
+            if (factor < 1.0) {
+                Td += factor * dTd;
+            } else {
+                Td = Td_solver;
+            }
+        }
+        // The retracer judges the temperatures this solve produced
+        // against the trace whose couplings it used.
+        converged = converged && retracer_accepts();
+
+        if (converged) {
+            break;
+        }
+    }
+    return {.iterations = iterations, .converged = converged};
+}
+
+// The first iterate is the forward step; a solver_loop callback before each
+// iteration sees the iterate the iteration starts from, and may change it.
+CrankNicolson::StepIterations CrankNicolson::iterate_step_esatan() {
+    PYCANHA_PROFILE_SCOPE("ESATAN iteration");
+    int iterations = 0;
+    bool converged = false;
+    Td = _esatan->first_iterate();
+    for (solver_iter = 0; solver_iter < _resolved.max_iterations;
+         ++solver_iter) {
+        iterations = solver_iter + 1;
+        _iteration = iterations;
+        callback_iteration(iterations);
+        sum_loads();
+        refresh_esatan_couplings();
+        max_dT = _esatan->iterate(iterations, Td, Tb, Q.head(nd), Cd, dTd);
+        converged = max_dT < _resolved.tolerance && retracer_accepts();
+        if (converged) {
+            break;
+        }
+    }
+    return {.iterations = iterations, .converged = converged};
+}
+
+// What the iteration reads besides the matrices' own values: the one-way
+// values a formula or a callback may have changed, and the network's
+// Stefan-Boltzmann constant.
+void CrankNicolson::refresh_esatan_couplings() {
+    _one_way.refresh();
+    _esatan->set_stefan_boltzmann(tnw.stefan_boltzmann());
+}
+
+void CrankNicolson::callback_iteration(int iteration) {
+    const int last = _resolved.formula_iterations;
+    if (last == 0 || iteration <= last) {
+        callback_solver_loop();
+        return;
+    }
+    const FormulaPause pause(tmm.formulas());
+    callback_solver_loop();
+}
+
+// With formula_iterations > 0 the formulas of a step ran at its start and
+// before its first formula_iterations iterations only: the values they gave
+// last are those of the step's end, in its outputs and in the callback.
+void CrankNicolson::callback_after_step() {
+    if (_resolved.formula_iterations == 0) {
+        callback_transient_after_timestep();
+        return;
+    }
+    const FormulaPause pause(tmm.formulas());
+    callback_transient_after_timestep();
+}
+
 void CrankNicolson::deinitialize() { release(); }
 
 void CrankNicolson::release() noexcept {
     _network.reset();
+    _esatan.reset();
     _symmetric = false;
     _prepared = false;
     _initialized = false;
@@ -566,10 +1044,9 @@ void CrankNicolson::build_capacities() {
     if (_inside_step &&
         _resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
         // (C^n + C)/2 on the change T - T^n.
-        _capacity_diagonal =
-            (_capacities + _capacities_n0) / _resolved.time_step;
+        _capacity_diagonal = (_capacities + _capacities_n0) / _step;
     } else {
-        _capacity_diagonal = (2.0 / _resolved.time_step) * _capacities;
+        _capacity_diagonal = (2.0 / _step) * _capacities;
     }
 }
 
@@ -578,9 +1055,13 @@ void CrankNicolson::build_capacities() {
 void CrankNicolson::build_conductance_matrix() {
     build_capacities();
     PYCANHA_PROFILE_SCOPE("Linearization");
-    _t3_domain = (4.0 * STF_BOLTZ) * Td.array().cube();
-    _t4_domain = STF_BOLTZ * Td.array().square().square();
-    _t4_boundary = STF_BOLTZ * Tb.array().square().square();
+    // The values a formula or a callback may have changed; build_heat_flux()
+    // reads them too.
+    _one_way.refresh();
+    const double sigma = tnw.stefan_boltzmann();
+    _t3_domain = (4.0 * sigma) * Td.array().cube();
+    _t4_domain = sigma * Td.array().square().square();
+    _t4_boundary = sigma * Tb.array().square().square();
     _network->linearize(_t3_domain, Td, _capacity_diagonal,
                         _radiation_linear_term);
 }
@@ -590,6 +1071,10 @@ void CrankNicolson::build_heat_flux() {
     sum_loads();
     new (&Qd) WrappVectorXd(Q.data(), nd);
     Qd += _radiation_linear_term + KLdb * Tb + KRdb * _t4_boundary;
+    if (has_one_way()) {
+        // Heat carried in from boundary upstream nodes.
+        Qd.noalias() += _one_way.boundary * Tb;
+    }
 }
 
 void CrankNicolson::store_heat_flux_at_n0() {
@@ -599,22 +1084,46 @@ void CrankNicolson::store_heat_flux_at_n0() {
     _kt_q_n0 = Qd - _kt_q_n0 + _capacity_diagonal.cwiseProduct(Td);
     _capacities_n0 = _capacities;
     _t_n0 = Td;
+    // Read from the model's capacities, before capacity_delta: a callback
+    // may give a node a capacity, or take it away, during the run.
+    _start_rate_weight = (Cd.array() > 0.0).cast<double>().matrix();
     _inside_step = true;
 }
 
+bool CrankNicolson::converged_by_contraction(double previous_change) const {
+    // Above it two changes say little about the next ones.
+    constexpr double largest_rate = 0.5;
+    // An iteration on earlier factors leaves a relative residual in each
+    // change, so its changes are no geometric series: on a radiative network
+    // whose nodes without capacity are weakly coupled, judging them as one
+    // left those nodes up to 20 times the tolerance off.
+    if (previous_change <= 0.0 || !relaxation_undamped() ||
+        _resolved.reuse_factors) {
+        return false;
+    }
+    const double rate = max_dT / previous_change;
+    return rate <= largest_rate &&
+           (rate / (1.0 - rate)) * max_dT < _resolved.tolerance;
+}
+
+// In both schemes an arithmetic node's row leaves out f^n, its heat flow at
+// the start of the step: it is in balance at the end of the step (see the
+// class documentation).
 void CrankNicolson::build_rhs() {
     PYCANHA_PROFILE_SCOPE("Build rhs");
     if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
         // (C^n + C)/dt (T - T^n) = f^n + f, f = K T + Q: the diagonal holds
         // (C^n + C)/dt.
-        _rhs = Qd + _kt_q_n0 + _capacity_diagonal.cwiseProduct(_t_n0);
+        _rhs = Qd + _start_rate_weight.cwiseProduct(_kt_q_n0) +
+               _capacity_diagonal.cwiseProduct(_t_n0);
         return;
     }
     // 2C/dt (T - T^n) = C (f^n / C^n) + f: the rates of change at both ends,
-    // thesis eq. 4.24. A node without capacity at the start of the step
-    // keeps f^n, as when C is constant.
-    _rhs = Qd + (2.0 / _resolved.time_step) * _capacities.cwiseProduct(_t_n0);
+    // thesis eq. 4.24. Where C^n is zero (capacity_delta = 0) the ratio is
+    // not formed: that node is arithmetic and its f^n is left out.
+    _rhs = Qd + (2.0 / _step) * _capacities.cwiseProduct(_t_n0);
     _rhs.array() +=
+        _start_rate_weight.array() *
         (_capacities_n0.array() > 0.0)
             .select(_capacities.array() / _capacities_n0.array(), 1.0) *
         _kt_q_n0.array();
@@ -640,12 +1149,22 @@ void CrankNicolson::solve_step() {
     }
 
     // The network holds -K + 2C/dt, with a positive diagonal.
+    discard_drifted_factors(*_network);
     const auto start = Clock::now();
-    const detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
+    detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
+    if (!outcome.succeeded && _resolved.reuse_factors) {
+        // A solve on reused factors that fails (PARDISO reports a failed
+        // iteration on old factors as error -4 at times) is tried once
+        // more on fresh factors of the current matrix.
+        _network->discard_factors();
+        Td_solver.setZero();
+        outcome = _network->solve(_rhs, Td_solver);
+    }
     if (!outcome.succeeded) {
         throw std::runtime_error(std::string(name()) + ": solve failed (" +
                                  _network->error_message() + ")");
     }
+    record_reuse_solve(outcome.factorized, outcome.iterated);
     if (_resolved.reuse_factors) {
         Td_solver += Td;
     }

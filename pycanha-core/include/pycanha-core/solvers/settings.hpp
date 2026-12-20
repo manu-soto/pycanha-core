@@ -56,14 +56,14 @@ enum class Backend : std::uint8_t {
 
 /// Factorisation of the matrix.
 enum class Factorization : std::uint8_t {
-    /// Cholesky when the matrix is symmetric (no radiative couplings) and the
-    /// backend has a Cholesky factorisation it prefers: PARDISO, ACCELERATE,
-    /// LAPACK and dense Eigen. LU otherwise.
+    /// Cholesky when the matrix is symmetric (no radiative and no one-way
+    /// couplings) and the backend has a Cholesky factorisation it prefers:
+    /// PARDISO, ACCELERATE, LAPACK and dense Eigen. LU otherwise.
     AUTO,
     /// LU, for any matrix.
     LU,
     /// Cholesky: faster and smaller than LU, only for symmetric matrices
-    /// (models without radiative couplings).
+    /// (models without radiative and one-way couplings).
     CHOLESKY,
 };
 
@@ -82,9 +82,11 @@ enum class PardisoLevel : std::uint8_t {
     /// Two-level factorisation, with nested dissection only. The safe
     /// choice.
     TWO_LEVEL,
-    /// Classic one-level factorisation, needed to reuse factors. With nested
-    /// dissection it can livelock (never finish) with MKL 2025.3 at 4 or more
-    /// threads on some radiative models.
+    /// Classic one-level factorisation, needed by the minimum degree ordering
+    /// and by PARDISO's own iteration on earlier factors (iparm[3]), which
+    /// reuse_factors takes on it. With
+    /// nested dissection it can livelock (never finish) with MKL 2025.3 at 4
+    /// or more threads on some radiative models.
     ONE_LEVEL,
 };
 
@@ -105,6 +107,23 @@ enum class AccelerateOrdering : std::uint8_t {
     AMD,
 };
 
+/// How a Crank-Nicolson transient chooses the length of its time steps.
+enum class TimeStepMode : std::uint8_t {
+    /// Every step is time_step long, except that when the run is not a whole
+    /// number of steps its last one or two steps are shorter, so that it
+    /// ends at end_time.
+    FIXED,
+    /// Each step is as long as an estimate of its local error allows: the
+    /// steps grow where the temperatures change smoothly and shorten where
+    /// they change fast, such as at the entry to and the exit from an
+    /// eclipse. A step whose estimate exceeds step_tolerance, or whose
+    /// iterations do not converge, is taken again from its start with a
+    /// shorter length. time_step is the length of the first step; the steps
+    /// stay within [min_time_step, max_time_step] and end exactly at every
+    /// output time.
+    ADAPTIVE,
+};
+
 /// How a transient integrates a capacity that changes over a time step (a
 /// formula or a callback that sets it). Both give the same steps when the
 /// capacities are constant.
@@ -113,13 +132,39 @@ enum class CapacityScheme : std::uint8_t {
     /// rates of change dT/dt = C^-1 (K T + Q) at the two ends of the step,
     /// each with its own C (the trapezoidal rule on dT/dt). Second order;
     /// when C changes over a step the energy balance has an error that also
-    /// shrinks as dt^2.
+    /// shrinks as dt^2. initialize() warns when capacities are formulas of
+    /// the temperatures.
     AVERAGE_RATE,
     /// The average of the capacities at the two ends of the step times the
     /// temperature change equals the time step times the average heat flow:
     /// the chord of the enthalpy (the integral of C dT). Second order, and it
     /// conserves energy exactly when C is linear in T over the step.
     AVERAGE_CAPACITY,
+};
+
+/// How the iterations of a Crank-Nicolson time step reach the temperatures at
+/// its end.
+enum class IterationMethod : std::uint8_t {
+    /// Each iteration solves the whole network, linearised at the last
+    /// iterate, with a direct factorization (see storage and backend).
+    DIRECT,
+    /// ESATAN-TMS's own iteration of a Crank-Nicolson step, node by node, so
+    /// that a callback between iterations sees the temperatures ESATAN's
+    /// user logic sees at the same iteration. The first iterate is a forward
+    /// step from the start of the step: each node with capacity implicit in
+    /// itself against its neighbours at the start, linearised at the start
+    /// temperatures; then each node without capacity in balance with them.
+    /// Each iteration is then a Gauss-Seidel sweep (the nodes with capacity
+    /// in ascending node number, then those without) of
+    /// (T - T^n)/dt = (f^n/C^n + f/C)/2, with the radiation of each node
+    /// linearised at its current temperature against the cube it stored at
+    /// its last update; a node without capacity is in balance, its radiation
+    /// included exactly. Every fourth sweep is extrapolated with Aitken's
+    /// formula from the last three iterates, node by node where they rise
+    /// (its factor at most 11), without updating the cubes. The step ends
+    /// after the first sweep that changes no temperature by tolerance or
+    /// more.
+    ESATAN,
 };
 
 /// How an iteration of the steady state, or of a time step, moves the
@@ -177,7 +222,9 @@ enum class Origin : std::uint8_t {
 [[nodiscard]] std::string_view to_string(PardisoLevel level) noexcept;
 [[nodiscard]] std::string_view to_string(EigenOrdering ordering) noexcept;
 [[nodiscard]] std::string_view to_string(AccelerateOrdering ordering) noexcept;
+[[nodiscard]] std::string_view to_string(TimeStepMode mode) noexcept;
 [[nodiscard]] std::string_view to_string(CapacityScheme scheme) noexcept;
+[[nodiscard]] std::string_view to_string(IterationMethod method) noexcept;
 [[nodiscard]] std::string_view to_string(RelaxationMode mode) noexcept;
 [[nodiscard]] std::string_view to_string(Mutability mutability) noexcept;
 [[nodiscard]] std::string_view to_string(Origin origin) noexcept;
@@ -239,6 +286,8 @@ struct Settings {
 
     std::optional<double> tolerance;
     std::optional<int> max_iterations;
+    std::optional<IterationMethod> iteration_method;
+    std::optional<int> formula_iterations;
     std::optional<double> relaxation;
     std::optional<RelaxationMode> relaxation_mode;
     std::optional<Storage> storage;
@@ -251,6 +300,10 @@ struct Settings {
     std::optional<double> start_time;
     std::optional<double> end_time;
     std::optional<double> time_step;
+    std::optional<TimeStepMode> time_step_mode;
+    std::optional<double> step_tolerance;
+    std::optional<double> min_time_step;
+    std::optional<double> max_time_step;
     std::optional<double> output_interval;
     std::optional<std::set<DataModelAttribute>> output_attributes;
     std::optional<std::string> output_name;
@@ -299,6 +352,16 @@ struct SettingField {
 /// Throws std::invalid_argument for an unknown name.
 [[nodiscard]] const SettingField& setting_field(std::string_view name);
 
+/// Couplings per diffusive node (ResolveContext::couplings_per_node) from
+/// which reuse_factors iterates with PARDISO's own CGS on the one-level,
+/// minimum degree factors instead of with FGMRES on the two-level ones. In
+/// 100-step transients on one PC of synthetic networks of 5 000 nodes with
+/// random radiative couplings, FGMRES took 107 s against 129 s for CGS at
+/// about 100 couplings per node, 179 s against 183 s at 660 and 260 s
+/// against 220 s at 1 300: they break even near 700. On the benchmark
+/// lattice of 8 000 nodes, at 17, 9.3 s against 36.5 s.
+inline constexpr double dense_couplings_per_node = 700.0;
+
 /// What the defaults and the checks depend on besides the settings.
 struct ResolveContext {
     SolverType solver_type = SolverType::STEADY_STATE;
@@ -306,6 +369,14 @@ struct ResolveContext {
     /// known (factorization AUTO then stays AUTO and the Cholesky check is
     /// skipped).
     std::optional<bool> has_radiation;
+    /// Whether the model has one-way couplings, which make the matrix
+    /// unsymmetric like radiation does; unset is read as none.
+    std::optional<bool> has_one_way{};
+    /// Couplings between diffusive nodes, conductive plus radiative, per
+    /// diffusive node, each counted at both of its nodes; unset when no model
+    /// is known. From dense_couplings_per_node on, a radiative transient
+    /// reuses factors on the one-level factorization.
+    std::optional<double> couplings_per_node{};
     /// Whether this build has MKL (PARDISO and LAPACK).
     bool mkl_available = MKL_ENABLED;
     /// Whether ACCELERATE can be used (see accelerate_available()).
@@ -346,6 +417,8 @@ struct ResolvedSettings {
 
     double tolerance = 0.0;
     int max_iterations = 0;
+    IterationMethod iteration_method = IterationMethod::DIRECT;
+    int formula_iterations = 0;
     double relaxation = 1.0;
     RelaxationMode relaxation_mode = RelaxationMode::ADAPTIVE;
     Storage storage = Storage::SPARSE;
@@ -358,6 +431,10 @@ struct ResolvedSettings {
     double start_time = 0.0;
     double end_time = 0.0;
     double time_step = 0.0;
+    TimeStepMode time_step_mode = TimeStepMode::FIXED;
+    double step_tolerance = 0.0;
+    double min_time_step = 0.0;
+    double max_time_step = 0.0;
     double output_interval = 0.0;
     std::set<DataModelAttribute> output_attributes;
     std::string output_name;
@@ -395,7 +472,8 @@ struct ResolvedSettings {
  * Eigen or ACCELERATE, minimum degree with the two-level factorisation,
  * PARDISO or ACCELERATE with dense storage), or one the build or the model
  * cannot (PARDISO or LAPACK without MKL, ACCELERATE when
- * accelerate_available() is false, Cholesky with radiation). The set
+ * accelerate_available() is false, Cholesky with radiation or one-way
+ * couplings). The set
  * fields that do not apply are listed in not_applied, for the solver to warn
  * about.
  */

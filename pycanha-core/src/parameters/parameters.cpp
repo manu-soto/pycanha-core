@@ -733,6 +733,14 @@ bool Parameters::is_structure_locked() const noexcept {
     return _structure_locked;
 }
 
+Parameters::Parameters(CopyKey /*key*/, const Parameters& other)
+    : _name_to_slot(other._name_to_slot),
+      _tables(other._tables),
+      _slots(other._slots),
+      _active_size(other._active_size),
+      _structure_version(other._structure_version),
+      _changes(other._changes) {}
+
 std::uint64_t Parameters::get_structure_version() const noexcept {
     return _structure_version;
 }
