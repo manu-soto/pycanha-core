@@ -6,13 +6,11 @@
 #include <cmath>
 #include <memory>
 #include <numbers>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "pycanha-core/conduction/builder.hpp"
 #include "pycanha-core/conduction/links.hpp"
 #include "pycanha-core/conduction/model_parts.hpp"
 #include "pycanha-core/conduction/options.hpp"
@@ -55,7 +53,6 @@ using pycanha::gmm::CoordinateTransformation;
 using pycanha::gmm::Cube;
 using pycanha::gmm::Cylinder;
 using pycanha::gmm::EdgeInterface;
-using pycanha::gmm::GeometryGroup;
 using pycanha::gmm::GeometryGroupCutted;
 using pycanha::gmm::GeometryItem;
 using pycanha::gmm::LumpedSolid;
