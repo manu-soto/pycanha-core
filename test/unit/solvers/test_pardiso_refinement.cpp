@@ -75,11 +75,13 @@ TEST_CASE("FGMRES reuse asks PARDISO for no iterative refinement",
     REQUIRE(fgmres.reuse_factors);
     REQUIRE(refinement(fgmres) == 0);
 
-    // PARDISO's own iteration on one-level factors, and direct solves, keep
-    // PARDISO's default.
-    REQUIRE_FALSE(
-        refinement(radiative_transient(reuse_on(PardisoLevel::ONE_LEVEL)))
-            .has_value());
+    // FGMRES on the one-level factors too; PARDISO's own iteration
+    // (pardiso.iparm[3]) and direct solves keep PARDISO's default.
+    REQUIRE(refinement(
+                radiative_transient(reuse_on(PardisoLevel::ONE_LEVEL))) == 0);
+    Settings cgs = reuse_on(PardisoLevel::ONE_LEVEL);
+    cgs.pardiso.iparm = std::map<int, int>{{3, 41}};
+    REQUIRE_FALSE(refinement(radiative_transient(cgs)).has_value());
     Settings direct;
     direct.backend = Backend::PARDISO;
     direct.reuse_factors = false;

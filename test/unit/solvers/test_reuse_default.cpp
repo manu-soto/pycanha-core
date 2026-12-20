@@ -301,9 +301,9 @@ TEST_CASE("reuse_factors is true by default for a radiative transient",
     REQUIRE(resolved.backend == Backend::PARDISO);
     REQUIRE(resolved.reuse_factors);
     REQUIRE(resolved.origin("reuse_factors") == Origin::DEFAULT);
-    // FGMRES iterates on the two-level factors, the factorization that does
-    // not livelock.
-    REQUIRE(resolved.pardiso.level == PardisoLevel::TWO_LEVEL);
+    // FGMRES iterates on the one-level, nested dissection factors, the
+    // faster ones with MKL 2026.
+    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(resolved.warnings.empty());
 }
@@ -333,7 +333,7 @@ TEST_CASE("reuse_factors stays false without radiative couplings",
     const auto transient = SolverType::CRANK_NICOLSON;
     REQUIRE_FALSE(resolve_with(Settings{}, transient, false).reuse_factors);
     REQUIRE(resolve_with(Settings{}, transient, false).pardiso.level ==
-            PardisoLevel::TWO_LEVEL);
+            PardisoLevel::ONE_LEVEL);
     // No model to tell.
     REQUIRE_FALSE(
         resolve_with(Settings{}, transient, std::nullopt).reuse_factors);
@@ -346,7 +346,7 @@ TEST_CASE(
     const auto steady = SolverType::STEADY_STATE;
     REQUIRE_FALSE(resolve_with(Settings{}, steady, true).reuse_factors);
     REQUIRE(resolve_with(Settings{}, steady, true).pardiso.level ==
-            PardisoLevel::TWO_LEVEL);
+            PardisoLevel::ONE_LEVEL);
     Settings dense;
     dense.backend = Backend::LAPACK;
     REQUIRE_FALSE(resolve_with(dense, steady, true).reuse_factors);
@@ -399,36 +399,29 @@ TEST_CASE("reuse_factors stays true with a pinned PARDISO factorization",
     }
 }
 
-TEST_CASE("A densely coupled transient reuses the one-level factors",
+TEST_CASE("A densely coupled transient reuses factors with FGMRES too",
           "[solver][settings][reuse]") {
-    // PARDISO's own iteration on the one-level, minimum degree factors is
-    // faster there than FGMRES on the two-level ones.
+    // Without PARDISO's iterative refinement in the solves on old factors,
+    // FGMRES was faster than PARDISO's own iteration (iparm[3]) at every
+    // density measured: the defaults do not depend on it.
     ResolveContext dense =
         context(SolverType::CRANK_NICOLSON, /*radiation=*/true);
-    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node;
     Settings with_step;
     with_step.time_step = 1.0;
+    const ResolvedSettings sparse = pycanha::solvers::resolve(with_step, dense);
+    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node;
     const ResolvedSettings resolved =
         pycanha::solvers::resolve(with_step, dense);
     REQUIRE(resolved.reuse_factors);
-    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
-    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
-    const auto explanation =
-        pycanha::solvers::explain_settings(with_step, dense);
-    const auto level =
-        std::ranges::find(explanation.fields, "pardiso.level",
-                          &pycanha::solvers::FieldExplanation::name);
-    REQUIRE(level->reason.contains("densely coupled"));
-    // Below it, and with the level or the ordering pinned, the two-level
-    // factors.
-    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node - 1.0;
-    REQUIRE(pycanha::solvers::resolve(with_step, dense).pardiso.level ==
-            PardisoLevel::TWO_LEVEL);
-    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node;
-    Settings nested = with_step;
-    nested.pardiso.ordering = PardisoOrdering::NESTED_DISSECTION;
-    REQUIRE(pycanha::solvers::resolve(nested, dense).pardiso.level ==
-            PardisoLevel::TWO_LEVEL);
+    REQUIRE(resolved.pardiso.level == sparse.pardiso.level);
+    REQUIRE(resolved.pardiso.ordering == sparse.pardiso.ordering);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
+    const auto entries =
+        pycanha::solvers::detail::pardiso_iparm(resolved, /*symmetric=*/false);
+    const auto iterative = std::ranges::find(
+        entries, 3, &pycanha::solvers::detail::IparmEntry::index);
+    REQUIRE(iterative != entries.end());
+    REQUIRE(iterative->value == 0);
 }
 
 TEST_CASE("reuse_factors set to false stays false",
@@ -468,26 +461,28 @@ TEST_CASE(
     REQUIRE(by_default.report.factorizations < by_default.report.solves);
 }
 
-TEST_CASE("A radiative transient reuses the two-level factors",
+TEST_CASE("A radiative transient reuses the factors of either level",
           "[solver][transient][reuse]") {
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // FGMRES on the two-level factors, which PARDISO's own iteration
-    // (iparm[3]) cannot use, gives the direct solve's answer with a few
-    // factorizations.
-    Settings two_level;
-    two_level.pardiso.level = PardisoLevel::TWO_LEVEL;
-    two_level.reuse_factors = true;
-    two_level.reuse_tolerance = 1e-4;
-    two_level.tolerance = 1e-10;
-    const Run reused = solve_transient(
-        models::make_plate(8, /*radiation=*/true), two_level, 100.0, 5.0);
+    // FGMRES on the factors of either level gives the direct solve's answer
+    // with a few factorizations.
     const Run reference = plate_run(false);
-    REQUIRE((reused.reused && reused.report.converged()));
-    REQUIRE(models::max_difference(reused.temperatures,
-                                   reference.temperatures) < 1e-8);
-    REQUIRE(reused.report.factorizations < reused.report.solves);
+    for (const PardisoLevel level :
+         {PardisoLevel::TWO_LEVEL, PardisoLevel::ONE_LEVEL}) {
+        Settings settings;
+        settings.pardiso.level = level;
+        settings.reuse_factors = true;
+        settings.reuse_tolerance = 1e-4;
+        settings.tolerance = 1e-10;
+        const Run reused = solve_transient(
+            models::make_plate(8, /*radiation=*/true), settings, 100.0, 5.0);
+        REQUIRE((reused.reused && reused.report.converged()));
+        REQUIRE(models::max_difference(reused.temperatures,
+                                       reference.temperatures) < 1e-8);
+        REQUIRE(reused.report.factorizations < reused.report.solves);
+    }
 }
 
 TEST_CASE(
