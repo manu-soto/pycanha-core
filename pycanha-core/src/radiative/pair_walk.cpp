@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -23,6 +24,7 @@
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #include "pycanha-core/utils/threads.hpp"
+#include "row_arena.hpp"
 
 namespace pycanha::radiative::detail {
 
@@ -337,6 +339,95 @@ SparseCells build_sparse(std::span<const HostCountRow> host_rows,
     sort_sparse_rows(cells, host_rows, threads);
     transpose_sparse_rows(cells, faces, threads);
     return cells;
+}
+
+RowBounds row_bounds(const SparseCells& cells, std::size_t faces,
+                     unsigned threads) {
+    RowBounds bounds;
+    bounds.pairs.assign(faces, 0);
+    bounds.cells.assign(faces, 0);
+    const std::span<const std::uint32_t> columns = cells.column.span();
+    const std::span<const std::uint32_t> sources = cells.transposed_row.span();
+    parallel_for_index(faces, threads, [&](std::size_t row) {
+        const std::size_t first = cells.row_start[row];
+        const std::size_t last = cells.row_start[row + 1];
+        // Both runs are sorted: the forward one by column, the transposed
+        // one by source row.
+        const auto forward = columns.subspan(first, last - first);
+        const auto upper = std::ranges::lower_bound(forward, row);
+        const std::size_t begin = cells.transposed_start[row];
+        const auto backward =
+            sources.subspan(begin, cells.transposed_start[row + 1] - begin);
+        const auto below = std::ranges::upper_bound(backward, row);
+        bounds.pairs[row] = static_cast<std::size_t>(forward.end() - upper) +
+                            static_cast<std::size_t>(backward.end() - below);
+        bounds.cells[row] = last - first;
+    });
+    return bounds;
+}
+
+void reserve_rows(const RowBounds& bounds, bool with_variances, RowArena& arena,
+                  std::span<RowEntries> rows, std::span<RowEntries> full_rows) {
+    // An array can start up to an alignment past where the last one ended.
+    constexpr std::size_t padding = alignof(std::max_align_t);
+    const std::size_t entry_bytes = sizeof(SparseIndex) + sizeof(double);
+    const std::size_t pair_bytes =
+        entry_bytes + (with_variances ? sizeof(double) : 0);
+    const std::size_t pair_arrays = with_variances ? 3 : 2;
+    std::size_t bytes = 0;
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        bytes += (bounds.pairs[row] * pair_bytes) + (pair_arrays * padding);
+    }
+    for (std::size_t row = 0; row < full_rows.size(); ++row) {
+        bytes += (bounds.cells[row] * entry_bytes) + (2 * padding);
+    }
+    arena.reserve(bytes);
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        rows[row] = RowEntries(arena, bounds.pairs[row], with_variances);
+    }
+    for (std::size_t row = 0; row < full_rows.size(); ++row) {
+        full_rows[row] = RowEntries(arena, bounds.cells[row], false);
+    }
+}
+
+HostRows::HostRows() { _arenas.push_back(std::make_unique<RowArena>()); }
+
+void HostRows::resize(std::size_t count) {
+    _rows.clear();
+    _rows.reserve(count);
+    for (std::size_t row = 0; row < count; ++row) {
+        _rows.emplace_back(*_arenas.back());
+    }
+}
+
+void HostRows::clear() {
+    const std::size_t count = _rows.size();
+    // The rows go first, whatever their containers still hold of the arena
+    // (a checked standard library keeps a proxy per container there), so
+    // the arena can start over.
+    _rows.clear();
+    _arenas.erase(_arenas.begin(), _arenas.end() - 1);
+    if (!_arenas.back()->rewind()) {
+        _arenas.back() = std::make_unique<RowArena>();
+    }
+    resize(count);
+}
+
+void HostRows::compact(unsigned threads, std::size_t floor) {
+    const RowArena& current = *_arenas.back();
+    const std::size_t abandoned = current.abandoned_bytes();
+    const std::size_t live = current.live_bytes();
+    if (abandoned < floor || abandoned <= live) {
+        return;
+    }
+    auto fresh = std::make_unique<RowArena>();
+    fresh->reserve(live + (_rows.size() * alignof(std::max_align_t)));
+    _arenas.push_back(std::move(fresh));
+    RowArena& target = *_arenas.back();
+    // A failure here leaves each row in one of the two arenas, both kept.
+    parallel_for_index(_rows.size(), threads,
+                       [&](std::size_t row) { _rows[row].move_to(target); });
+    _arenas.erase(_arenas.begin(), _arenas.end() - 1);
 }
 
 }  // namespace pycanha::radiative::detail

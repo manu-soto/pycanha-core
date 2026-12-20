@@ -70,8 +70,7 @@ constexpr auto readback_usage =
 template <typename Cell>
 void merge_block_rows(std::span<const Cell> scratch, std::size_t cols,
                       std::span<const std::uint32_t> block_emitters,
-                      std::uint32_t row_offset,
-                      std::vector<HostCountRow>& host_rows) {
+                      std::uint32_t row_offset, HostRows& host_rows) {
     const unsigned threads =
         worker_count({}, block_emitters.size(), block_emitters.size() * cols);
     parallel_for_index(block_emitters.size(), threads, [&](std::size_t index) {
@@ -79,6 +78,7 @@ void merge_block_rows(std::span<const Cell> scratch, std::size_t cols,
         host_rows[face].add_dense(scratch.subspan(
             static_cast<std::size_t>(face - row_offset) * cols, cols));
     });
+    host_rows.compact(threads);
 }
 
 // An accumulator cell buffer is bound as one storage buffer, which a kernel
@@ -293,9 +293,7 @@ VfAccumImpl::~VfAccumImpl() {
 
 void VfAccumImpl::reset() {
     clear_block_scratch();
-    for (auto& row : _host_rows) {
-        row.clear();
-    }
+    _host_rows.clear();
     std::ranges::fill(_rays_per_row, 0);
     _rays_per_face = 0;
     _total_rays = 0;
@@ -333,8 +331,8 @@ VfResult VfAccumImpl::build_result() const {
         result =
             assemble_vf(cells, _scene.face_areas(), _rays_per_row, _config);
     } else {
-        result = assemble_vf(std::span<const HostCountRow>(_host_rows),
-                             _scene.face_areas(), _rays_per_row, _config);
+        result = assemble_vf(_host_rows.rows(), _scene.face_areas(),
+                             _rays_per_row, _config);
     }
     result.stats.total_rays = _total_rays;
     result.stats.rays_per_face = _rays_per_face;
@@ -401,9 +399,7 @@ ExchangeAccumImpl::~ExchangeAccumImpl() {
 
 void ExchangeAccumImpl::reset() {
     clear_block_scratch();
-    for (auto& row : _host_rows) {
-        row.clear();
-    }
+    _host_rows.clear();
     for (auto& row : _escape_host_rows) {
         std::vector<std::uint64_t>().swap(row);
     }
@@ -453,6 +449,7 @@ void ExchangeAccumImpl::absorb_compact(
             entries.subspan(static_cast<std::size_t>(first[index]) * 2,
                             static_cast<std::size_t>(counts[index]) * 2));
     });
+    _host_rows.compact(threads);
 }
 
 float ExchangeAccumImpl::prepare_batch(std::uint64_t rays_per_face) {
@@ -479,7 +476,7 @@ void ExchangeAccumImpl::record_batch(std::span<const std::uint32_t> emitters,
 
 ExchangeCellSource ExchangeAccumImpl::cells() const {
     if (_config.layout != AccumLayout::Dense) {
-        return std::span<const HostCountRow>(_host_rows);
+        return _host_rows.rows();
     }
     _scene.read_back(_cells, _readback);
     const std::size_t faces = _scene.num_faces();
@@ -695,9 +692,7 @@ NodeExchangeAccumImpl::~NodeExchangeAccumImpl() {
 
 void NodeExchangeAccumImpl::reset() {
     clear_block_scratch();
-    for (auto& row : _host_rows) {
-        row.clear();
-    }
+    _host_rows.clear();
     for (auto& row : _escape_host_rows) {
         std::vector<std::uint64_t>().swap(row);
     }
@@ -917,6 +912,7 @@ void NodeExchangeAccumImpl::absorb_compact(
             entries.subspan(static_cast<std::size_t>(first[index]) * 2,
                             static_cast<std::size_t>(counts[index]) * 2));
     });
+    _host_rows.compact(threads);
 }
 
 void NodeExchangeAccumImpl::record_batch(
@@ -933,7 +929,7 @@ void NodeExchangeAccumImpl::record_batch(
 
 ExchangeCellSource NodeExchangeAccumImpl::cells() const {
     if (_config.layout != AccumLayout::Dense) {
-        return std::span<const HostCountRow>(_host_rows);
+        return _host_rows.rows();
     }
     const std::size_t nodes = _nodes.size();
     if (nodes == 0) {
