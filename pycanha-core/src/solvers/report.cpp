@@ -18,6 +18,8 @@
 #include <system_error>
 #include <vector>
 
+#include "pycanha-core/tmm/submodels.hpp"
+
 namespace pycanha::solvers {
 
 namespace {
@@ -204,7 +206,10 @@ std::string SolverReport::to_string() const {
             text += std::format(
                 "\n  step {}  t = {} s  {} iterations  max. dT {:.3g} K at "
                 "node {}",
-                step.step, step.time, step.iterations, step.max_dT, step.node);
+                step.step, step.time, step.iterations, step.max_dT,
+                step.submodel == ROOT_SUBMODEL
+                    ? std::to_string(step.node)
+                    : std::format("{}:{}", step.submodel_name, step.node));
         }
     }
     if (!warnings.empty()) {
@@ -222,12 +227,14 @@ ReportDict SolverReport::to_dict() const {
     std::vector<std::int64_t> step_iterations;
     std::vector<double> changes;
     std::vector<std::int64_t> nodes;
+    std::vector<std::string> submodels;
     for (const NonConvergedStep& step : nonconverged) {
         step_numbers.push_back(step.step);
         times.push_back(step.time);
         step_iterations.push_back(step.iterations);
         changes.push_back(step.max_dT);
         nodes.push_back(step.node);
+        submodels.push_back(step.submodel_name);
     }
     return {
         {"solver", solver},
@@ -242,6 +249,7 @@ ReportDict SolverReport::to_dict() const {
         {"nonconverged.iterations", step_iterations},
         {"nonconverged.max_dT", changes},
         {"nonconverged.node", nodes},
+        {"nonconverged.submodel", submodels},
         {"max_dT", max_dT},
         {"reuse_error", reuse_error},
         {"min_relaxation", min_relaxation},

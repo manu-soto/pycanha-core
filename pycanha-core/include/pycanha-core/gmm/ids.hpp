@@ -17,8 +17,7 @@ enum class GeometryId : std::uint64_t {};
 // odd values address side 2. Users never construct one; the gmm computes them.
 enum class FaceId : pycanha::MeshIndex {};
 
-// NodeNum is the global pycanha::NodeNum (int32, see globals.hpp). The gmm
-// previously shadowed it as int64; that shadow has been removed.
+// NodeNum is the global pycanha::NodeNum (int64, see globals.hpp).
 
 // Sentinel NodeNum meaning "no node associated" (face cut away, no thermal
 // mesh, or unassigned). Distinct from any real user node number (0 is a legal

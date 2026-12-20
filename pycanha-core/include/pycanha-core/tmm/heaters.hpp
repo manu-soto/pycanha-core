@@ -1,0 +1,241 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "pycanha-core/globals.hpp"
+
+namespace pycanha {
+
+class ThermalMathematicalModel;
+
+/// How a heater turns the temperatures of its sensor nodes into one value.
+enum class MeasureMethod : std::uint8_t {
+    AVERAGE,  ///< The arithmetic mean (not weighted by capacity).
+    MINIMUM,
+    MAXIMUM,
+};
+
+/// The node load a heater writes.
+enum class HeaterLoad : std::uint8_t { QI, QR };
+
+/// How a thermostat heater works in a transient.
+enum class TransientMode : std::uint8_t {
+    /// Full power once the measured temperature is at or below the on
+    /// temperature, none once it is at or above the off temperature, and
+    /// between them the state of the heater's previous evaluation.
+    ON_OFF,
+    /// Full power at or below the on temperature, none at or above the off
+    /// temperature, linear between them.
+    PROPORTIONAL,
+};
+
+/// How a thermostat heater works in a steady state.
+enum class SteadyMode : std::uint8_t {
+    /// A constant fraction of the power, whatever the temperatures.
+    FIXED,
+    /// The proportional law of the transient, damped: each evaluation moves
+    /// the load by `steady_damping` times its distance to the law's value.
+    PROPORTIONAL,
+    /// The load nodes are held at `steady_set_point` and each takes the load
+    /// it needs to stay there.
+    SET_POINT,
+};
+
+/// What the nominal power of a thermostat heater follows.
+enum class PowerDependence : std::uint8_t {
+    CONSTANT,  ///< `power`.
+    TIME,      ///< The table `power_table` at the model time.
+    /// The table `power_table` at the temperature of each load node, for
+    /// that node.
+    LOAD_TEMPERATURE,
+};
+
+/// The nodes a heater reads and the nodes it heats.
+struct HeaterNodes {
+    /// The sensor nodes; diffusive or boundary.
+    std::vector<NodeNum> sensors;
+    MeasureMethod measure = MeasureMethod::AVERAGE;
+    /// The load nodes.
+    std::vector<NodeNum> loads;
+    /// One factor per load node: node i takes factor i times the heater's
+    /// power (fractions that sum to one for a total power, areas for a power
+    /// per area, ones for a power per node). Empty: equal shares.
+    std::vector<double> factors;
+    HeaterLoad load = HeaterLoad::QI;
+};
+
+/// A heater switched or modulated by a thermostat. Temperatures in kelvin.
+struct ThermostatHeater {
+    HeaterNodes nodes;
+    double on_temperature = 0.0;   ///< [K]
+    double off_temperature = 0.0;  ///< [K], not below on_temperature.
+    double power = 0.0;            ///< Nominal power [W] (CONSTANT).
+    PowerDependence power_dependence = PowerDependence::CONSTANT;
+    /// The table of the model's parameters the power follows.
+    std::string power_table;
+    /// With power_dependence = TIME and a positive period [s], the table is
+    /// read at the time modulo the period.
+    double power_period = 0.0;
+    double multiplier = 1.0;
+    TransientMode transient_mode = TransientMode::ON_OFF;
+    /// The ON_OFF state when the first measurement falls between the on and
+    /// off temperatures.
+    bool initially_on = false;
+    SteadyMode steady_mode = SteadyMode::PROPORTIONAL;
+    double steady_fraction = 1.0;   ///< FIXED: the fraction of the power.
+    double steady_damping = 1.0;    ///< PROPORTIONAL: in (0, 1].
+    double steady_set_point = 0.0;  ///< SET_POINT: [K].
+};
+
+/// A heater driven by a proportional-integral-derivative controller of the
+/// measured temperature. Temperatures in kelvin.
+///
+/// The error is set_point minus the measured temperature, and the power
+///   kp e + ki (integral of e) + kd (de/dt).
+/// In a transient the integral and the derivative are taken over each time
+/// step (trapezoidal integral, difference quotient) and kept only when the
+/// step ends; the iterations of a step see the values the step would give.
+/// The integral does not grow while the power is saturated in the direction
+/// the error pushes (no windup). In a steady state, as in ESATAN-TMS, each
+/// evaluation is one unit of pseudo-time. Every solve starts the integral and
+/// the derivative from zero.
+struct PidHeater {
+    HeaterNodes nodes;
+    double set_point = 0.0;          ///< [K]
+    double proportional_gain = 0.0;  ///< kp [W/K]
+    double integral_gain = 0.0;      ///< ki [W/(K s)]
+    double derivative_gain = 0.0;    ///< kd [W s/K]
+    /// A power whose magnitude is below this threshold [W] is not applied.
+    double min_power = 0.0;
+    /// The saturation [W] of the power's magnitude.
+    double max_power = std::numeric_limits<double>::infinity();
+    /// Whether the power may be negative (cooling).
+    bool allow_cooling = false;
+    /// Inside this band [K] around the set point the error counts as zero.
+    double dead_band = 0.0;
+};
+
+/// What a heater did at its last evaluation, and its totals.
+struct HeaterStatus {
+    /// Whether the heater was evaluated since it was defined; until then the
+    /// other fields are zero.
+    bool evaluated = false;
+    /// The measured temperature [K] of the last evaluation.
+    double measured_temperature = 0.0;
+    /// ON_OFF: the switch; PidHeater: whether the power is not zero;
+    /// otherwise whether the power is positive.
+    bool on = false;
+    /// The power [W] over all its load nodes.
+    double power = 0.0;
+    /// Transient: switch-ons counted at the ends of time steps.
+    int switch_ons = 0;
+    /// Transient: the time [s] of the steps that ended with the heater on.
+    double time_on = 0.0;
+    /// Transient: time_on over the time since the first solve or the last
+    /// reset. Steady state: the power over the power available.
+    double duty_cycle = 0.0;
+    /// PidHeater: the three terms of the last evaluation [W].
+    double proportional = 0.0;
+    double integral = 0.0;
+    double derivative = 0.0;
+};
+
+/// The model's native heaters: evaluated by the solvers themselves, with no
+/// callback.
+///
+/// Every solver_loop callback of a solve evaluates them, right after the
+/// formulas and before the user callbacks: each heater measures its sensor
+/// nodes, sets its state and writes its load. A steady state evaluates them
+/// once more before its first linear solve. The after_timestep callback of a
+/// transient adds the step to their totals.
+///
+/// A heater overwrites the QI (or QR) of its load nodes at every evaluation:
+/// a value given to that load before is lost, and two heaters on one node
+/// add. A formula may not give a load a heater writes, nor the temperature of
+/// a node a SET_POINT heater holds: solve() refuses both before it starts.
+class Heaters {
+  public:
+    Heaters();
+    ~Heaters();
+    Heaters(const Heaters&) = delete;
+    Heaters& operator=(const Heaters&) = delete;
+    Heaters(Heaters&&) noexcept;
+    Heaters& operator=(Heaters&&) noexcept;
+
+    /// When false the solvers do not evaluate the heaters: their loads keep
+    /// their last values. The time steps still count in their totals.
+    bool active{true};
+
+    /// Defines a heater, or redefines one of the same name, which keeps its
+    /// state and its totals. Throws std::invalid_argument for a heater with
+    /// no sensor or load nodes, a node listed twice, factors that do not
+    /// match the load nodes, an off temperature below the on temperature, a
+    /// table dependence with no table name, a PROPORTIONAL steady damping
+    /// outside (0, 1], or negative PID limits.
+    void define(const std::string& name, ThermostatHeater heater);
+    void define(const std::string& name, PidHeater heater);
+    /// Removes a heater; the loads it wrote keep their last values.
+    bool remove(std::string_view name) noexcept;
+    [[nodiscard]] bool contains(std::string_view name) const noexcept;
+    [[nodiscard]] std::size_t size() const noexcept;
+    [[nodiscard]] bool empty() const noexcept { return size() == 0U; }
+    /// The names, in the order the heaters were defined.
+    [[nodiscard]] std::vector<std::string> names() const;
+
+    /// Throws std::out_of_range for an unknown name.
+    [[nodiscard]] HeaterStatus status(std::string_view name) const;
+    [[nodiscard]] const ThermostatHeater* find_thermostat(
+        std::string_view name) const noexcept;
+    [[nodiscard]] const PidHeater* find_pid(
+        std::string_view name) const noexcept;
+
+    /// Zeroes the switch-ons, the time on and the duty cycle of one heater
+    /// and starts its duty cycle again at the model time. Throws
+    /// std::out_of_range for an unknown name.
+    void reset(std::string_view name, double time);
+    /// The same for every heater.
+    void reset_all(double time);
+
+    // The solvers call the three below; a driver that runs operations of
+    // its own outside a solve (a deck's blocks) may call them too.
+
+    /// At the start of a solve: checks the heaters against the model
+    /// (throws std::invalid_argument naming the heater), starts the PID terms
+    /// and the steady damping again, and in a steady state evaluates the
+    /// heaters once.
+    void begin_solve(ThermalMathematicalModel& tmm, bool steady);
+    /// Evaluates every heater at the model's temperatures and time, as the
+    /// kind of solve begin_solve() last named, and writes the loads.
+    void update(ThermalMathematicalModel& tmm);
+    /// Adds the time step that ends at the model time to the totals.
+    void end_step(const ThermalMathematicalModel& tmm);
+
+  private:
+    struct Entry;
+    class Evaluation;
+    std::vector<std::unique_ptr<Entry>> _entries;
+    bool _steady = false;
+    // The node and coupling structure the indexes were resolved for.
+    std::uint64_t _resolved_nodes = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t _resolved_conductive =
+        std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t _resolved_radiative =
+        std::numeric_limits<std::uint64_t>::max();
+    // The internal indexes of the nodes some heater writes, per load.
+    std::vector<Index> _written_qi;
+    std::vector<Index> _written_qr;
+
+    [[nodiscard]] Entry* find(std::string_view name) const noexcept;
+    void add(const std::string& name, std::unique_ptr<Entry> entry);
+    void check(ThermalMathematicalModel& tmm) const;
+    void resolve(ThermalMathematicalModel& tmm);
+    void write_loads(ThermalMathematicalModel& tmm) const;
+};
+
+}  // namespace pycanha
