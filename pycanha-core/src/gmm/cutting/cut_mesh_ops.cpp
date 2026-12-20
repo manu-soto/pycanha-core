@@ -484,4 +484,14 @@ Point3D point_at_fractions(const Primitive& primitive,
         primitive);
 }
 
+Vector3D normal_at_fractions(const Primitive& primitive,
+                             const Point2D& fractions) {
+    return std::visit(
+        [&fractions](const auto& concrete_primitive) -> Vector3D {
+            return concrete_primitive.normal_at_uv(
+                native_uv(concrete_primitive, fractions));
+        },
+        primitive);
+}
+
 }  // namespace pycanha::gmm::cutting

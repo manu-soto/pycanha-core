@@ -431,6 +431,108 @@ TEST_CASE("edge interface: a cylinder's straight edge joins a plate",
             Catch::Approx(1.0 / ((1.0 / shell) + (1.0 / flat))));
 }
 
+namespace {
+
+// A one-cell plate conducting on both sides, conductivity 2, with nodes
+// `side1` and `side2` and thicknesses `thick1` and `thick2`.
+[[nodiscard]] ThermalMesh two_sided(NodeNum side1, NodeNum side2, double thick1,
+                                    double thick2) {
+    ThermalMesh mesh({0.0, 1.0}, {0.0, 1.0});
+    mesh.set_side1_material(bulk(2.0));
+    mesh.set_side2_material(bulk(2.0));
+    mesh.set_side1_thick(thick1);
+    mesh.set_side2_thick(thick2);
+    mesh.set_node1_start(side1);
+    mesh.set_node1_step(1);
+    mesh.set_node2_start(side2);
+    mesh.set_node2_step(1);
+    mesh.set_radiative_active_side(ActiveSide::Both);
+    mesh.set_conductive_active_side(ActiveSide::Both);
+    return mesh;
+}
+
+// Plate a, a node on each side (1 above, 101 below; 0.1 and 0.01 thick),
+// joined along x = 1 to item b over x in [1, 2].
+[[nodiscard]] std::unique_ptr<ThermalModel> sides_joined(
+    const Rectangle& second, ThermalMesh mesh) {
+    auto model = std::make_unique<ThermalModel>("sides");
+    model->gmm().add(plate("a", two_sided(1, 101, 0.1, 0.01)));
+    model->gmm().add(
+        std::make_shared<GeometryItem>("b", second, std::move(mesh)));
+    model->gmm().add_edge_interface(EdgeInterface{.name = "seam",
+                                                  .first = "a",
+                                                  .second = "b",
+                                                  .start = {1.0, 0.0, 0.0},
+                                                  .end = {1.0, 1.0, 0.0}});
+    return model;
+}
+
+[[nodiscard]] double in_series(double first, double second) {
+    return 1.0 / ((1.0 / first) + (1.0 / second));
+}
+
+}  // namespace
+
+TEST_CASE("edge interface: each side of a cell with two nodes joins on its own",
+          "[conduction][interface]") {
+    // Halves k t L / (d / 2) = 2 t / 0.5: 0.4 for t = 0.1, 0.04 for 0.01.
+    SECTION("face to face along one continuous sheet") {
+        auto model = sides_joined(
+            Rectangle({1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {1.0, 1.0, 0.0}),
+            two_sided(2, 102, 0.1, 0.01));
+        const TmmBuildReport report = model->build_tmm_from_gmm();
+        REQUIRE(report.interface_conductors == 2U);
+        REQUIRE_FALSE(has_code(report, DiagnosticCode::UnjoinedInterface));
+        REQUIRE(conductance(*model, 1, 2) ==
+                Catch::Approx(in_series(0.4, 0.4)));
+        REQUIRE(conductance(*model, 101, 102) ==
+                Catch::Approx(in_series(0.04, 0.04)));
+        REQUIRE(conductor_count(*model) == 4);  // and the two through a, b
+    }
+    SECTION("a plate turned over meets a's side 1 with its side 2") {
+        auto model = sides_joined(
+            Rectangle({1.0, 0.0, 0.0}, {1.0, 1.0, 0.0}, {2.0, 0.0, 0.0}),
+            two_sided(2, 102, 0.1, 0.01));
+        const TmmBuildReport report = model->build_tmm_from_gmm();
+        REQUIRE(report.interface_conductors == 2U);
+        REQUIRE(conductance(*model, 1, 102) ==
+                Catch::Approx(in_series(0.4, 0.04)));
+        REQUIRE(conductance(*model, 101, 2) ==
+                Catch::Approx(in_series(0.04, 0.4)));
+        REQUIRE(conductor_count(*model) == 4);
+    }
+    SECTION("each side to a cell of one node, with all of its thickness") {
+        auto model = sides_joined(
+            Rectangle({1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {1.0, 1.0, 0.0}),
+            two_sided(3, 3, 0.05, 0.05));
+        const TmmBuildReport report = model->build_tmm_from_gmm();
+        REQUIRE(report.interface_conductors == 2U);
+        REQUIRE(conductance(*model, 1, 3) ==
+                Catch::Approx(in_series(0.4, 0.4)));
+        REQUIRE(conductance(*model, 101, 3) ==
+                Catch::Approx(in_series(0.04, 0.4)));
+        REQUIRE(conductor_count(*model) == 3);
+    }
+}
+
+TEST_CASE("edge interface: a cell with nothing across the stretch is reported",
+          "[conduction][interface]") {
+    ThermalModel model("alone");
+    // a has two cells along its edge x = 1; b meets the first one only.
+    model.gmm().add(plate("a", strip({0.0, 1.0}, {0.0, 0.5, 1.0}, 1, 2.0)));
+    model.gmm().add(std::make_shared<GeometryItem>(
+        "b", Rectangle({1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {1.0, 0.5, 0.0}),
+        strip({0.0, 1.0}, {0.0, 1.0}, 10, 2.0)));
+    model.gmm().add_edge_interface(EdgeInterface{.name = "short",
+                                                 .first = "a",
+                                                 .second = "b",
+                                                 .start = {1.0, 0.0, 0.0},
+                                                 .end = {1.0, 1.0, 0.0}});
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.interface_conductors == 1U);
+    REQUIRE(has_code(report, DiagnosticCode::UnjoinedInterface));
+}
+
 TEST_CASE("edge interface: the cells along a rectangle's edge",
           "[conduction][interface]") {
     const ThermalMesh mesh = strip({0.0, 0.25, 1.0}, {0.0, 1.0}, 1, 1.0);

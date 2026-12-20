@@ -517,25 +517,42 @@ struct Stretch {
     }
 };
 
-// One cell along a joined edge: its span on the stretch, its node and what
-// its conducting sheets give.
-struct JoinedCell {
-    double low = 0.0;
-    double high = 0.0;
+// One conducting layer of a cell along a joined edge: its node, its point on
+// the edge and what its sheets give.
+struct Layer {
     NodeNum node = gmm::NO_NODE;
     Point3D middle{0.0, 0.0, 0.0};
     /// factor * sum of k t over the sheets with a number conductivity.
     double conductance = 0.0;
     /// factor * sum of k t over every sheet, each by its number: what the
-    /// cell gives when it cannot follow its table.
+    /// layer gives when it cannot follow its table.
     double numbers = 0.0;
     /// The one sheet that follows a table, else empty: its table and
     /// factor * t.
     std::string table;
     double table_factor = 0.0;
     /// More than one sheet with a table, or a table beside a number: the
-    /// cell's conductance cannot be one layer of a formula.
+    /// layer's conductance cannot be one layer of a formula.
     bool mixed = false;
+};
+
+// One cell along a joined edge: its span on the stretch and its conducting
+// layers. A cell with one node (on both sides, or conducting on one side
+// only) is one layer, its sheets summed. A cell whose two sides carry
+// different nodes is two, side 1 then side 2, each joined on its own: to the
+// other cell's one layer, or to its layer on the same face of the sheet
+// (ESATAN's inter-shell conductors, Workbench User Manual 8.1.5.4: each layer
+// with its own thickness, the one-layer cell with all of its own in each
+// conductor).
+struct JoinedCell {
+    double low = 0.0;
+    double high = 0.0;
+    std::array<Layer, 2> layers{};
+    bool split = false;
+    /// Which way side 1 turns about the stretch: the sign of (into the cell
+    /// x side-1 normal) . stretch direction, 0 when it cannot be told. Two
+    /// cells of one continuous sheet have opposite signs.
+    int orientation = 0;
 };
 
 // One conducting sheet of a cell: a side that conducts, with a bulk, a
@@ -571,50 +588,80 @@ struct Sheet {
                  .table = table};
 }
 
-void add_sheet(JoinedCell& cell, const Sheet& sheet, double factor) {
+void add_sheet(Layer& layer, const Sheet& sheet, double factor) {
+    layer.node = sheet.node;
     const double number =
         factor * sheet.thickness * sheet.bulk->get_conductivity();
-    cell.numbers += number;
+    layer.numbers += number;
     if (sheet.table) {
-        cell.mixed =
-            cell.mixed || !cell.table.empty() || cell.conductance > 0.0;
-        cell.table = sheet.bulk->conductivity_table();
-        cell.table_factor = factor * sheet.thickness;
+        layer.mixed =
+            layer.mixed || !layer.table.empty() || layer.conductance > 0.0;
+        layer.table = sheet.bulk->conductivity_table();
+        layer.table_factor = factor * sheet.thickness;
         return;
     }
-    cell.mixed = cell.mixed || !cell.table.empty();
-    cell.conductance += number;
+    layer.mixed = layer.mixed || !layer.table.empty();
+    layer.conductance += number;
+}
+
+// The sign of (into face pair (i, j) x its side-1 normal) . the stretch's
+// direction, all in the root frame; 0 when the geometry cannot tell.
+[[nodiscard]] int side_orientation(const gmm::GeometryItem& item,
+                                   const gmm::CoordinateTransformation& to_root,
+                                   MeshIndex i, MeshIndex j,
+                                   const EdgeCell& edge,
+                                   const Stretch& stretch) {
+    const auto dir1 = item.thermal_mesh().get_dir1_mesh();
+    const auto dir2 = item.thermal_mesh().get_dir2_mesh();
+    const auto at = [](const auto& cuts, MeshIndex index) {
+        const auto k = static_cast<std::size_t>(index);
+        return 0.5 * (cuts[k] + cuts[k + 1U]);
+    };
+    const Point2D centre{at(dir1, i), at(dir2, j)};
+    const Point3D local =
+        gmm::cutting::point_at_fractions(item.primitive(), centre);
+    const Vector3D normal =
+        gmm::cutting::normal_at_fractions(item.primitive(), centre);
+    const Point3D inside = to_root.apply(local);
+    const Vector3D side1 = to_root.apply(local + normal) - inside;
+    const Vector3D into = inside - edge.middle;
+    const double sense = into.cross(side1).dot(stretch.direction);
+    if (std::abs(sense) <= 1e-9 * into.norm()) {
+        return 0;
+    }
+    return sense > 0.0 ? 1 : -1;
 }
 
 // The joined cell of one edge cell, from its conducting sheets: none when it
-// has none, or when they carry different nodes (counted in `dual_nodes`).
+// has none.
 [[nodiscard]] std::optional<JoinedCell> joined_cell(
-    const gmm::ThermalMesh& mesh, const EdgeCell& edge, const Stretch& stretch,
-    const TmmBuildOptions& options, std::size_t& dual_nodes) {
+    const gmm::GeometryItem& item, const gmm::CoordinateTransformation& to_root,
+    const EdgeCell& edge, const Stretch& stretch,
+    const TmmBuildOptions& options) {
+    const gmm::ThermalMesh& mesh = item.thermal_mesh();
     const std::size_t dir1_face_pairs = mesh.get_dir1_mesh().size() - 1U;
     const auto i = static_cast<MeshIndex>(edge.face_pair % dir1_face_pairs);
     const auto j = static_cast<MeshIndex>(edge.face_pair / dir1_face_pairs);
+    const std::array<std::optional<Sheet>, 2> sheets{
+        sheet_of(mesh, i, j, 1U, options), sheet_of(mesh, i, j, 2U, options)};
+    if (!sheets[0].has_value() && !sheets[1].has_value()) {
+        return std::nullopt;
+    }
     const double first = stretch.along(edge.ends[0]);
     const double second = stretch.along(edge.ends[1]);
     JoinedCell cell{.low = std::min(first, second),
-                    .high = std::max(first, second),
-                    .middle = edge.middle};
-    std::size_t sheets = 0;
-    for (const unsigned side : {1U, 2U}) {
-        const std::optional<Sheet> sheet = sheet_of(mesh, i, j, side, options);
-        if (!sheet.has_value()) {
-            continue;
+                    .high = std::max(first, second)};
+    cell.split = sheets[0].has_value() && sheets[1].has_value() &&
+                 sheets[0]->node != sheets[1]->node;
+    for (std::size_t side = 0; side < 2U; ++side) {
+        if (sheets.at(side).has_value()) {
+            Layer& layer = cell.layers.at(cell.split ? side : 0U);
+            layer.middle = edge.middle;
+            add_sheet(layer, *sheets.at(side), edge.factor);
         }
-        if (sheets > 0U && sheet->node != cell.node) {
-            ++dual_nodes;
-            return std::nullopt;
-        }
-        cell.node = sheet->node;
-        add_sheet(cell, *sheet, edge.factor);
-        ++sheets;
     }
-    if (sheets == 0U) {
-        return std::nullopt;
+    if (cell.split) {
+        cell.orientation = side_orientation(item, to_root, i, j, edge, stretch);
     }
     return cell;
 }
@@ -639,41 +686,35 @@ void add_sheet(JoinedCell& cell, const Sheet& sheet, double factor) {
     return cells;
 }
 
-struct EdgeScan {
-    std::vector<JoinedCell> cells;
-    std::size_t dual_nodes = 0;
-};
-
 // The cells of `item` along the stretch: those of every grid edge whose points
 // all lie on its line.
-[[nodiscard]] EdgeScan joined_cells(
+[[nodiscard]] std::vector<JoinedCell> joined_cells(
     const gmm::GeometryItem& item, const gmm::CoordinateTransformation& to_root,
     const Stretch& stretch, const TmmBuildOptions& options) {
-    EdgeScan scan;
+    std::vector<JoinedCell> cells;
     for (const unsigned direction : {1U, 2U}) {
         for (const bool at_end : {false, true}) {
             for (const EdgeCell& edge :
                  cells_on_stretch(item, to_root, direction, at_end, stretch)) {
                 std::optional<JoinedCell> cell =
-                    joined_cell(item.thermal_mesh(), edge, stretch, options,
-                                scan.dual_nodes);
+                    joined_cell(item, to_root, edge, stretch, options);
                 if (cell.has_value()) {
-                    scan.cells.push_back(std::move(*cell));
+                    cells.push_back(std::move(*cell));
                 }
             }
         }
     }
-    return scan;
+    return cells;
 }
 
-// The layer of a THROUGH law that a joined cell gives: 1 / g = thickness / k.
-void cell_layer(const JoinedCell& cell, std::size_t layer, BulkLaw& law) {
-    if (!cell.table.empty()) {
-        law.tables.at(layer) = cell.table;
-        law.thickness.at(layer) = 1.0 / cell.table_factor;
+// The term of a THROUGH law that a layer gives: 1 / g = thickness / k.
+void law_term(const Layer& layer, std::size_t term, BulkLaw& law) {
+    if (!layer.table.empty()) {
+        law.tables.at(term) = layer.table;
+        law.thickness.at(term) = 1.0 / layer.table_factor;
     } else {
-        law.thickness.at(layer) = 1.0;
-        law.conductivity.at(layer) = cell.conductance;
+        law.thickness.at(term) = 1.0;
+        law.conductivity.at(term) = layer.conductance;
     }
 }
 
@@ -697,25 +738,25 @@ enum class Overlap : std::uint8_t { NONE, PARTIAL, WHOLE };
     return whole ? Overlap::WHOLE : Overlap::PARTIAL;
 }
 
-// The conductor joining two cells, their halves in series: a formula when
-// one follows a table and both can be one layer of it. Returns false when a
+/// The conductor joining two layers, their halves in series: a formula when
+// one follows a table and both can be one term of it. Returns false when a
 // table had to give way to the materials' numbers.
-bool join_cells(const JoinedCell& cell_a, const JoinedCell& cell_b,
-                PartAssembler& part) {
-    part.node(cell_a.node, 0.0, cell_a.middle, 0.0);
-    part.node(cell_b.node, 0.0, cell_b.middle, 0.0);
-    const bool tables = !cell_a.table.empty() || !cell_b.table.empty();
-    if (tables && !cell_a.mixed && !cell_b.mixed) {
-        // Layer 0 reads the lower-numbered node.
-        const bool a_first = cell_a.node < cell_b.node;
+bool join_layers(const Layer& layer_a, const Layer& layer_b,
+                 PartAssembler& part) {
+    part.node(layer_a.node, 0.0, layer_a.middle, 0.0);
+    part.node(layer_b.node, 0.0, layer_b.middle, 0.0);
+    const bool tables = !layer_a.table.empty() || !layer_b.table.empty();
+    if (tables && !layer_a.mixed && !layer_b.mixed) {
+        // Term 0 reads the lower-numbered node.
+        const bool a_first = layer_a.node < layer_b.node;
         BulkLaw law{.kind = BulkLaw::Kind::THROUGH};
-        cell_layer(a_first ? cell_a : cell_b, 0U, law);
-        cell_layer(a_first ? cell_b : cell_a, 1U, law);
-        part.coupling(cell_a.node, cell_b.node, 1.0, part.law(law));
+        law_term(a_first ? layer_a : layer_b, 0U, law);
+        law_term(a_first ? layer_b : layer_a, 1U, law);
+        part.coupling(layer_a.node, layer_b.node, 1.0, part.law(law));
         return true;
     }
-    part.coupling(cell_a.node, cell_b.node,
-                  series(cell_a.numbers, cell_b.numbers));
+    part.coupling(layer_a.node, layer_b.node,
+                  series(layer_a.numbers, layer_b.numbers));
     return !tables;
 }
 
@@ -724,29 +765,124 @@ struct JointCount {
     std::size_t joined = 0;
     std::size_t partial = 0;
     std::size_t numbers_only = 0;
+    /// Pairs of split cells whose faces could not be matched: joined side 1
+    /// to side 1.
+    std::size_t unmatched_faces = 0;
 };
 
-[[nodiscard]] JointCount join_overlapping(const EdgeScan& side_a,
-                                          const EdgeScan& side_b,
+using LayerPair = std::pair<const Layer*, const Layer*>;
+
+// The layers two cells that share a whole edge join: one to one; each layer
+// of a split cell to the other's one layer; or face to face when both are
+// split, side 1 to side 1 when they turn opposite ways about the stretch (one
+// continuous sheet), side 1 to side 2 otherwise.
+[[nodiscard]] std::array<std::optional<LayerPair>, 2> layer_pairs(
+    const JoinedCell& cell_a, const JoinedCell& cell_b, JointCount& count) {
+    const auto& [a0, a1] = cell_a.layers;
+    const auto& [b0, b1] = cell_b.layers;
+    if (!cell_a.split && !cell_b.split) {
+        return {LayerPair{&a0, &b0}, std::nullopt};
+    }
+    if (cell_a.split != cell_b.split) {
+        return cell_a.split
+                   ? std::array<std::optional<LayerPair>, 2>{LayerPair{&a0,
+                                                                       &b0},
+                                                             LayerPair{&a1,
+                                                                       &b0}}
+                   : std::array<std::optional<LayerPair>, 2>{
+                         LayerPair{&a0, &b0}, LayerPair{&a0, &b1}};
+    }
+    const int turn = cell_a.orientation * cell_b.orientation;
+    count.unmatched_faces += turn == 0 ? 1U : 0U;
+    if (turn > 0) {
+        return {LayerPair{&a0, &b1}, LayerPair{&a1, &b0}};
+    }
+    return {LayerPair{&a0, &b0}, LayerPair{&a1, &b1}};
+}
+
+// Joins two cells that share a whole edge.
+void join_pair(const JoinedCell& cell_a, const JoinedCell& cell_b,
+               PartAssembler& part, JointCount& count) {
+    for (const std::optional<LayerPair>& pair :
+         layer_pairs(cell_a, cell_b, count)) {
+        if (!pair.has_value() || pair->first->node == pair->second->node) {
+            continue;
+        }
+        ++count.joined;
+        count.numbers_only +=
+            join_layers(*pair->first, *pair->second, part) ? 0U : 1U;
+    }
+}
+
+// Whether a cell has a stretch of its own on [0, length].
+[[nodiscard]] bool on_stretch(const JoinedCell& cell, const Stretch& stretch) {
+    const double tolerance = 1e-9 * (stretch.length + 1.0);
+    return std::min(cell.high, stretch.length) - std::max(cell.low, 0.0) >
+           tolerance;
+}
+
+// What the pairs of cells of the two sides came to, joining those that share
+// a whole edge. `alone` counts the cells on the stretch that share no part of
+// it with a cell of the other side.
+[[nodiscard]] JointCount join_overlapping(const std::vector<JoinedCell>& side_a,
+                                          const std::vector<JoinedCell>& side_b,
                                           const Stretch& stretch,
-                                          PartAssembler& part) {
+                                          PartAssembler& part,
+                                          std::size_t& alone) {
     JointCount count;
-    for (const JoinedCell& cell_a : side_a.cells) {
-        for (const JoinedCell& cell_b : side_b.cells) {
-            const Overlap shared = overlap(cell_a, cell_b, stretch);
-            count.partial += shared == Overlap::PARTIAL ? 1U : 0U;
-            if (shared != Overlap::WHOLE || cell_a.node == cell_b.node) {
+    std::vector<bool> b_met(side_b.size(), false);
+    for (const JoinedCell& cell_a : side_a) {
+        bool a_met = false;
+        for (std::size_t k = 0; k < side_b.size(); ++k) {
+            const Overlap shared = overlap(cell_a, side_b[k], stretch);
+            if (shared == Overlap::NONE) {
                 continue;
             }
-            ++count.joined;
-            count.numbers_only += join_cells(cell_a, cell_b, part) ? 0U : 1U;
+            a_met = true;
+            b_met[k] = true;
+            if (shared == Overlap::PARTIAL) {
+                ++count.partial;
+                continue;
+            }
+            join_pair(cell_a, side_b[k], part, count);
         }
+        alone += !a_met && on_stretch(cell_a, stretch) ? 1U : 0U;
+    }
+    for (std::size_t k = 0; k < side_b.size(); ++k) {
+        alone += !b_met[k] && on_stretch(side_b[k], stretch) ? 1U : 0U;
     }
     return count;
 }
 
-void report_joint(const gmm::EdgeInterface& joint, const EdgeScan& side_a,
-                  const EdgeScan& side_b, const JointCount& count,
+// The diagnostic of an interface that joined fewer cells than it holds.
+void report_unjoined(const gmm::EdgeInterface& joint,
+                     const std::vector<JoinedCell>& side_a,
+                     const std::vector<JoinedCell>& side_b,
+                     const JointCount& count, std::size_t alone,
+                     TmmBuildReport& report) {
+    std::string why;
+    if (side_a.empty() || side_b.empty()) {
+        why = "; no straight edge of '" +
+              (side_a.empty() ? joint.first : joint.second) +
+              "' conducts along its stretch";
+    }
+    if (alone > 0U) {
+        why += "; " + std::to_string(alone) +
+               " cells along the stretch face no conducting cell of the other "
+               "item";
+    }
+    if (count.joined == 0U || alone > 0U) {
+        report_diagnostic(report, DiagnosticCode::UnjoinedInterface, joint.name,
+                          "edge interface '" + joint.name + "' joined " +
+                              std::to_string(count.joined) + " pairs of cells" +
+                              why);
+    }
+}
+
+void report_joint(const gmm::EdgeInterface& joint,
+                  const std::vector<JoinedCell>& side_a,
+                  const std::vector<JoinedCell>& side_b,
+                  const JointCount& count, std::size_t alone,
                   TmmBuildReport& report) {
     const std::string name = "edge interface '" + joint.name + "'";
     if (count.partial > 0U) {
@@ -756,22 +892,13 @@ void report_joint(const gmm::EdgeInterface& joint, const EdgeScan& side_a,
                               " pairs of cells share part of an edge only and "
                               "are not joined");
     }
-    std::string why;
-    if (side_a.cells.empty() || side_b.cells.empty()) {
-        why = "; no straight edge of '" +
-              (side_a.cells.empty() ? joint.first : joint.second) +
-              "' conducts along its stretch";
-    }
-    const std::size_t dual = side_a.dual_nodes + side_b.dual_nodes;
-    if (dual > 0U) {
-        why += "; " + std::to_string(dual) +
-               " cells whose two conducting sides carry different nodes are "
-               "left out";
-    }
-    if (count.joined == 0U || dual > 0U) {
-        report_diagnostic(report, DiagnosticCode::UnjoinedInterface, joint.name,
-                          name + " joined " + std::to_string(count.joined) +
-                              " pairs of cells" + why);
+    report_unjoined(joint, side_a, side_b, count, alone, report);
+    if (count.unmatched_faces > 0U) {
+        report_diagnostic(
+            report, DiagnosticCode::UnjoinedInterface, joint.name,
+            name + ": " + std::to_string(count.unmatched_faces) +
+                " pairs of cells with a node on each side could not tell their "
+                "faces apart; side 1 is joined to side 1");
     }
     if (count.numbers_only > 0U) {
         report_diagnostic(
@@ -825,13 +952,15 @@ joint_targets(const gmm::EdgeInterface& joint, const TargetsByName& targets,
     }
     const Stretch stretch{
         .start = start, .direction = (end - start) / length, .length = length};
-    const EdgeScan side_a =
+    const std::vector<JoinedCell> side_a =
         joined_cells(first->item, first->to_root, stretch, options);
-    const EdgeScan side_b =
+    const std::vector<JoinedCell> side_b =
         joined_cells(second->item, second->to_root, stretch, options);
-    const JointCount count = join_overlapping(side_a, side_b, stretch, part);
+    std::size_t alone = 0;
+    const JointCount count =
+        join_overlapping(side_a, side_b, stretch, part, alone);
     report.interface_conductors = count.joined;
-    report_joint(joint, side_a, side_b, count, report);
+    report_joint(joint, side_a, side_b, count, alone, report);
     return part.finish(std::move(report));
 }
 
