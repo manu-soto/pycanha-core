@@ -302,10 +302,17 @@ TEST_CASE("reuse_factors is true by default for a radiative transient",
     REQUIRE(resolved.reuse_factors);
     REQUIRE(resolved.origin("reuse_factors") == Origin::DEFAULT);
     // FGMRES iterates on the one-level, nested dissection factors, the
-    // faster ones with MKL 2026.
+    // faster ones with MKL 2026, at every coupling density: PARDISO itself
+    // does not iterate (iparm[3] = 0).
     REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(resolved.warnings.empty());
+    const auto entries =
+        pycanha::solvers::detail::pardiso_iparm(resolved, /*symmetric=*/false);
+    const auto iterative = std::ranges::find(
+        entries, 3, &pycanha::solvers::detail::IparmEntry::index);
+    REQUIRE(iterative != entries.end());
+    REQUIRE(iterative->value == 0);
 }
 
 TEST_CASE("Reuse by default iterates to a tighter residual",
@@ -397,31 +404,6 @@ TEST_CASE("reuse_factors stays true with a pinned PARDISO factorization",
          {two_level, one_level, nested, min_degree}) {
         REQUIRE(transient_with(settings).reuse_factors);
     }
-}
-
-TEST_CASE("A densely coupled transient reuses factors with FGMRES too",
-          "[solver][settings][reuse]") {
-    // Without PARDISO's iterative refinement in the solves on old factors,
-    // FGMRES was faster than PARDISO's own iteration (iparm[3]) at every
-    // density measured: the defaults do not depend on it.
-    ResolveContext dense =
-        context(SolverType::CRANK_NICOLSON, /*radiation=*/true);
-    Settings with_step;
-    with_step.time_step = 1.0;
-    const ResolvedSettings sparse = pycanha::solvers::resolve(with_step, dense);
-    dense.couplings_per_node = pycanha::solvers::dense_couplings_per_node;
-    const ResolvedSettings resolved =
-        pycanha::solvers::resolve(with_step, dense);
-    REQUIRE(resolved.reuse_factors);
-    REQUIRE(resolved.pardiso.level == sparse.pardiso.level);
-    REQUIRE(resolved.pardiso.ordering == sparse.pardiso.ordering);
-    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
-    const auto entries =
-        pycanha::solvers::detail::pardiso_iparm(resolved, /*symmetric=*/false);
-    const auto iterative = std::ranges::find(
-        entries, 3, &pycanha::solvers::detail::IparmEntry::index);
-    REQUIRE(iterative != entries.end());
-    REQUIRE(iterative->value == 0);
 }
 
 TEST_CASE("reuse_factors set to false stays false",

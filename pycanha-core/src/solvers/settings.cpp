@@ -23,7 +23,6 @@
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
-#include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -1624,13 +1623,7 @@ std::string Settings::to_string() const {
 
 ResolveContext resolve_context(SolverType type,
                                const ThermalMathematicalModel& model) {
-    const CouplingMatrices& conductive = model.network().conductive_matrices();
     const CouplingMatrices& radiative = model.network().radiative_matrices();
-    const auto diffusive =
-        static_cast<double>(model.nodes().get_num_diff_nodes());
-    const auto couplings =
-        static_cast<double>(conductive.get_num_diff_diff_couplings() +
-                            radiative.get_num_diff_diff_couplings());
     return {
         .solver_type = type,
         .has_radiation = radiative.get_num_diff_diff_couplings() != 0 ||
@@ -1638,8 +1631,6 @@ ResolveContext resolve_context(SolverType type,
         .has_one_way =
             model.network().one_way_couplings().get_num_diffusive_couplings() !=
             0,
-        .couplings_per_node =
-            diffusive > 0.0 ? (2.0 * couplings) / diffusive : 0.0,
         .mkl_available = MKL_ENABLED,
         .accelerate_available = accelerate_available()};
 }

@@ -261,7 +261,7 @@ TEST_CASE("auto_configure() reuses factors in a transient", "[solver][auto]") {
     auto solver = plate_transient(model);
     const Settings chosen = solver->auto_configure();
     REQUIRE(chosen.reuse_factors == true);
-    REQUIRE((chosen.pardiso.level == PardisoLevel::TWO_LEVEL &&
+    REQUIRE((chosen.pardiso.level == PardisoLevel::ONE_LEVEL &&
              chosen.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION));
 
     solver->initialize();
@@ -282,7 +282,7 @@ TEST_CASE("auto_configure() reuses factors on a hub too", "[solver][auto]") {
     auto solver = plate_transient(model);
     const Settings chosen = solver->auto_configure();
     REQUIRE(chosen.reuse_factors == true);
-    REQUIRE(solver->explain().contains("FGMRES on the two-level ones"));
+    REQUIRE(solver->explain().contains("FGMRES on the previous factors"));
     solver->initialize();
     solver->solve();
     REQUIRE(solver->converged());

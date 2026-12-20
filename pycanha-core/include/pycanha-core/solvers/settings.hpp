@@ -358,16 +358,6 @@ struct SettingField {
 /// Throws std::invalid_argument for an unknown name.
 [[nodiscard]] const SettingField& setting_field(std::string_view name);
 
-/// Couplings per diffusive node (ResolveContext::couplings_per_node) from
-/// which auto_configure() tries PARDISO's own CGS on the one-level, minimum
-/// degree factors first. It was the default of reuse_factors there while
-/// PARDISO refined every solve on the old factors twice (iparm[7] = 2):
-/// FGMRES on the two-level factors then broke even with CGS near 700 on
-/// synthetic networks of 5 000 nodes. Without that refinement FGMRES was
-/// faster on every network measured, up to 1 500 couplings per node, and
-/// resolve() no longer reads it.
-inline constexpr double dense_couplings_per_node = 700.0;
-
 /// What the defaults and the checks depend on besides the settings.
 struct ResolveContext {
     SolverType solver_type = SolverType::STEADY_STATE;
@@ -378,10 +368,6 @@ struct ResolveContext {
     /// Whether the model has one-way couplings, which make the matrix
     /// unsymmetric like radiation does; unset is read as none.
     std::optional<bool> has_one_way{};
-    /// Couplings between diffusive nodes, conductive plus radiative, per
-    /// diffusive node, each counted at both of its nodes; unset when no model
-    /// is known. Not read by the defaults (see dense_couplings_per_node).
-    std::optional<double> couplings_per_node{};
     /// Whether this build has MKL (PARDISO and LAPACK).
     bool mkl_available = MKL_ENABLED;
     /// Whether ACCELERATE can be used (see accelerate_available()).
