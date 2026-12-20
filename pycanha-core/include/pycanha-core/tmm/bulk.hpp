@@ -38,6 +38,15 @@ struct BulkReport {
             first_rejections.push_back(std::move(description));
         }
     }
+
+    /// A report that rejects all @p count entries of a call for one reason.
+    [[nodiscard]] static BulkReport reject_all(std::size_t count,
+                                               std::string reason) {
+        BulkReport report;
+        report.rejected = count;
+        report.first_rejections.push_back(std::move(reason));
+        return report;
+    }
 };
 
 /**

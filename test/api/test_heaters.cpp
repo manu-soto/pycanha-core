@@ -29,6 +29,7 @@ namespace {
 using pycanha::HeaterLoad;
 using pycanha::HeaterStatus;
 using pycanha::MeasureMethod;
+using pycanha::NodeNum;
 using pycanha::PidHeater;
 using pycanha::PowerDependence;
 using pycanha::SteadyMode;
@@ -60,8 +61,9 @@ void plate_and_sink(ThermalModel& tm, double start_temperature) {
     tm.tmm().add_conductive_coupling(1, 2, 1.0);
 }
 
-ThermostatHeater thermostat(std::vector<int> sensors, std::vector<int> loads,
-                            double on, double off, double power) {
+ThermostatHeater thermostat(std::vector<NodeNum> sensors,
+                            std::vector<NodeNum> loads, double on, double off,
+                            double power) {
     ThermostatHeater heater;
     heater.nodes.sensors = std::move(sensors);
     heater.nodes.loads = std::move(loads);
@@ -255,7 +257,7 @@ TEST_CASE("Heaters measure the mean, the minimum or the maximum",
     add_boundary(tm, 6, 280.0);
     add_boundary(tm, 7, 300.0);
     tm.tmm().add_conductive_coupling(5, 2, 1.0);
-    const std::vector<int> sensors{2, 6, 7};
+    const std::vector<NodeNum> sensors{2, 6, 7};
     for (const auto method : {MeasureMethod::AVERAGE, MeasureMethod::MINIMUM,
                               MeasureMethod::MAXIMUM}) {
         auto heater = thermostat(sensors, {5}, 100.0, 101.0, 1.0);

@@ -19,6 +19,10 @@
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/scene_part.hpp"
 
+namespace pycanha {
+class ThermalModel;
+}  // namespace pycanha
+
 namespace pycanha::gmm {
 
 // Object-centric scene container. HAS-A root GeometryGroup; group-style methods
@@ -119,6 +123,13 @@ class GeometryModel {
     [[nodiscard]] radiative::MaterialTable material_table() const;
 
   private:
+    friend class pycanha::ThermalModel;
+
+    // An independent copy named `new_name`: every object and material is
+    // copied, and two items sharing a material share its copy.
+    [[nodiscard]] std::shared_ptr<GeometryModel> copy(
+        std::string new_name) const;
+
     [[nodiscard]] static std::string canonicalize(const std::string& name);
     [[nodiscard]] std::shared_ptr<Geometry> find(const std::string& name) const;
     static void collect_subtree(const std::shared_ptr<Geometry>& object,
