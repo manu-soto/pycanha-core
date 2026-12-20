@@ -291,20 +291,18 @@ TEST_CASE("LAPACK gives the same result on any number of threads",
 TEST_CASE("The dense rule of auto_configure()", "[solver][auto][dense]") {
     using pycanha::solvers::detail::dense_reason;
     using pycanha::solvers::detail::NetworkShape;
-    const auto steady = SolverType::STEADY_STATE;
-    REQUIRE_FALSE(
-        dense_reason(steady, {.nodes = 5000, .mean_couplings = 100.0}).empty());
-    REQUIRE(dense_reason(steady, {.nodes = 5001, .mean_couplings = 4000.0})
+    // One rule for every solver type: 20 % filled, up to 2000 nodes.
+    const auto type =
+        GENERATE(SolverType::STEADY_STATE, SolverType::CRANK_NICOLSON,
+                 SolverType::JACOBIAN_PROPAGATION);
+    REQUIRE_FALSE(dense_reason(type, {.nodes = 2000, .fill = 0.2}).empty());
+    REQUIRE(dense_reason(type, {.nodes = 2001, .fill = 1.0}).empty());
+    REQUIRE(dense_reason(type, {.nodes = 400, .fill = 0.19}).empty());
+    // Many couplings per node in a matrix 10 % filled: sparse storage, in the
+    // steady state too.
+    REQUIRE(dense_reason(type,
+                         {.nodes = 2000, .mean_couplings = 200.0, .fill = 0.1})
                 .empty());
-    REQUIRE(
-        dense_reason(steady, {.nodes = 400, .mean_couplings = 99.0}).empty());
-
-    const auto transient =
-        GENERATE(SolverType::CRANK_NICOLSON, SolverType::JACOBIAN_PROPAGATION);
-    REQUIRE_FALSE(
-        dense_reason(transient, {.nodes = 2000, .fill = 0.2}).empty());
-    REQUIRE(dense_reason(transient, {.nodes = 2001, .fill = 1.0}).empty());
-    REQUIRE(dense_reason(transient, {.nodes = 400, .fill = 0.19}).empty());
 }
 
 TEST_CASE("The network shape counts each coupled pair once",
