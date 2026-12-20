@@ -28,6 +28,7 @@
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
@@ -121,6 +122,24 @@ TEST_CASE("model copy: name, contents and independence", "[tmm][copy]") {
     REQUIRE(model.tmm->submodel_name(model.panel) == "panel");
     model.tmm->nodes().set_T(2, 300.0);
     REQUIRE(nodes.get_T(2) == 102.0);
+}
+
+TEST_CASE("model copy: one-way couplings and the Stefan-Boltzmann constant",
+          "[tmm][copy]") {
+    const Model model;
+    model.tmm->add_one_way_coupling(1, 2, 0.25);
+    model.tmm->add_one_way_coupling(2, 1, 0.75);
+    model.tmm->set_stefan_boltzmann(5.6e-8);
+    const auto copy = model.tmm->copy();
+    REQUIRE(copy->one_way_couplings().get_coupling_value(1, 2) == 0.25);
+    REQUIRE(copy->one_way_couplings().get_coupling_value(2, 1) == 0.75);
+    REQUIRE(copy->stefan_boltzmann() == 5.6e-8);
+
+    // Changing the copy leaves the original alone.
+    copy->one_way_couplings().set_coupling_value(1, 2, 9.0);
+    copy->set_stefan_boltzmann(6.0e-8);
+    REQUIRE(model.tmm->one_way_couplings().get_coupling_value(1, 2) == 0.25);
+    REQUIRE(model.tmm->stefan_boltzmann() == 5.6e-8);
 }
 
 TEST_CASE("model copy: formulas run on the copy", "[tmm][copy]") {

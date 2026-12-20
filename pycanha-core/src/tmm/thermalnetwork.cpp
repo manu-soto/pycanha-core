@@ -92,8 +92,14 @@ std::shared_ptr<ThermalNetwork> ThermalNetwork::copy() const {
     };
     copy_matrices(_conductive_couplings->couplings(), conductive->couplings());
     copy_matrices(_radiative_couplings->couplings(), radiative->couplings());
-    return std::make_shared<ThermalNetwork>(
+    auto network = std::make_shared<ThermalNetwork>(
         std::move(copied_nodes), std::move(conductive), std::move(radiative));
+    copy_matrices(_one_way_couplings->_from_lower,
+                  network->_one_way_couplings->_from_lower);
+    copy_matrices(_one_way_couplings->_from_higher,
+                  network->_one_way_couplings->_from_higher);
+    network->_stefan_boltzmann = _stefan_boltzmann;
+    return network;
 }
 
 void ThermalNetwork::add_node(Node& node) {
