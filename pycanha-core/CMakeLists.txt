@@ -168,7 +168,6 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/pardiso.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/sparse_assembly.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/sparse_network.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_assembly.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/steady_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp
