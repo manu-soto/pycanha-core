@@ -128,6 +128,17 @@ void SteadyState::assemble_rhs() {
     }
 }
 
+std::string SteadyState::singular_cause_or_hint() const {
+    std::string cause = singular_network_cause();
+    if (cause.empty()) {
+        cause =
+            "a group of diffusive nodes may have no conductive or radiative "
+            "path to a boundary node (with radiation, check for nodes at or "
+            "below 0 K)";
+    }
+    return cause;
+}
+
 bool SteadyState::factorize_and_solve_step() {
     PYCANHA_PROFILE_SCOPE("Steady state factorize and solve");
     const auto start = Clock::now();
@@ -141,10 +152,9 @@ bool SteadyState::factorize_and_solve_step() {
             SPDLOG_LOGGER_ERROR(
                 get_logger(),
                 "{}: zero pivot in the {} factorization ({}). The matrix is "
-                "singular: a group of diffusive nodes has no conductive or "
-                "radiative path to a boundary node.",
+                "singular: {}.",
                 name(), _symmetric ? "Cholesky" : "LU",
-                _network->error_message());
+                _network->error_message(), singular_cause_or_hint());
         } else {
             SPDLOG_LOGGER_ERROR(get_logger(), "{}: {}.", name(),
                                 _network->error_message());
@@ -159,9 +169,8 @@ bool SteadyState::factorize_and_solve_step() {
         SPDLOG_LOGGER_ERROR(
             get_logger(),
             "{}: {} pivots perturbed in the LU factorization. The matrix is "
-            "singular: a group of diffusive nodes has no conductive or "
-            "radiative path to a boundary node.",
-            name(), _network->perturbed_pivots());
+            "singular: {}.",
+            name(), _network->perturbed_pivots(), singular_cause_or_hint());
         _network->discard_factors();
         return false;
     }
@@ -189,6 +198,17 @@ void SteadyState::solve() {
     // the starting couplings and internal load here.
     begin_retracer();
     begin_relaxation();
+    if (_audit.steady_singular()) {
+        // The pattern alone makes the matrix singular: no factorization
+        // could succeed, so none is attempted. Checked here, once the
+        // formulas and the retracer have refused what they do not accept.
+        SPDLOG_LOGGER_ERROR(get_logger(),
+                            "{}: the network has no steady state: {}. Nothing "
+                            "was factorised.",
+                            name(), _audit.singular_cause(/*steady=*/true));
+        finish_solve_report(start, /*failed=*/true);
+        return;
+    }
 
     _converged = false;
     _tangent_factorized = false;
@@ -269,7 +289,19 @@ void SteadyState::solve() {
 
     record_steady_iterations(iterations_done, converged);
     record_retracer();
-    finish_solve_report(start);
+    // Couplings of value zero may cut a group off that the pattern joins. Its
+    // last pivot is then a rounding error, which a factorization takes for a
+    // small number (PARDISO's Cholesky about every other time), and the
+    // iteration converges to temperatures nothing determines.
+    const std::string cut_off =
+        converged ? zero_coupling_cause() : std::string{};
+    if (!cut_off.empty()) {
+        SPDLOG_LOGGER_ERROR(get_logger(),
+                            "{}: couplings of value zero leave the network "
+                            "without a steady state: {}.",
+                            name(), cut_off);
+    }
+    finish_solve_report(start, /*failed=*/!cut_off.empty());
     end_retracer();
 }
 

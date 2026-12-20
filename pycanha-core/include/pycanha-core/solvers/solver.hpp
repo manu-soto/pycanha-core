@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/solvers/network_audit.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
@@ -93,6 +94,13 @@ class Solver {
     [[nodiscard]] const SolverReport& report() const noexcept {
         return _report;
     }
+
+    /// The checks of the network made by the last initialize(): floating
+    /// groups, uncoupled nodes, suspect coupling values (see NetworkAudit).
+    /// Each finding is also one of the report's warnings. A steady state
+    /// with a floating group or an uncoupled node fails at solve() before
+    /// anything is factorised.
+    [[nodiscard]] const NetworkAudit& audit() const noexcept { return _audit; }
 
     /// Every setting that applies, with its effective value, where it comes
     /// from and why; the PARDISO iparm entries the settings give; the set
@@ -274,6 +282,19 @@ class Solver {
 
     /// Logs a WARN prefixed with the solver name and keeps it in the report.
     void warn(const std::string& message);
+
+    /// Audits the network (initialize_common() with log_warnings) and warns
+    /// about each finding.
+    void run_audit();
+    /// After a failed factorization: why the matrix is singular, from an
+    /// audit of the couplings whose value is not zero now and of the current
+    /// capacities; empty when the audit finds no cause.
+    [[nodiscard]] std::string singular_network_cause() const;
+    /// The same when some stored coupling has the value zero, empty (and
+    /// cheap) when none has: the groups the values cut off, which the
+    /// patterns still join.
+    [[nodiscard]] std::string zero_coupling_cause() const;
+    NetworkAudit _audit;
 
     void begin_initialize_report();
     void end_initialize_report(Clock::time_point start);
