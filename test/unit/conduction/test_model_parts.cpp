@@ -15,6 +15,7 @@
 #include "pycanha-core/conduction/model_parts.hpp"
 #include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/gmm/cutting/cutter.hpp"
 #include "pycanha-core/gmm/edge_interface.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/lumped_solid.hpp"
@@ -52,6 +53,7 @@ using pycanha::gmm::ActiveSide;
 using pycanha::gmm::BulkMaterial;
 using pycanha::gmm::CoordinateTransformation;
 using pycanha::gmm::Cube;
+using pycanha::gmm::CutSense;
 using pycanha::gmm::Cylinder;
 using pycanha::gmm::EdgeInterface;
 using pycanha::gmm::GeometryGroupCutted;
@@ -181,7 +183,9 @@ TEST_CASE(
             std::vector<std::shared_ptr<GeometryItem>>{
                 std::make_shared<GeometryItem>(
                     "trim", Cube({-0.3125, 0.5, 0.0}, {1.375, 2.0, 2.0}),
-                    ThermalMesh{})}));
+                    ThermalMesh{})},
+            CoordinateTransformation{},
+            std::vector<CutSense>{CutSense::KeepInside}));
         static_cast<void>(model.build_tmm_from_gmm());
         return radiative
                    ? model.tmm().radiative_couplings().get_coupling_value(1, 2)
