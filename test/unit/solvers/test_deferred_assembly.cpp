@@ -5,8 +5,11 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <ios>
 #include <map>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include "pycanha-core/config.hpp"
@@ -219,19 +222,60 @@ bool same_bits(const Deferred& lhs, const Deferred& rhs) {
            same_bits(lhs.at_probe, rhs.at_probe);
 }
 
+// The product of `matrix` with x, each row summed as Eigen 5's sparse
+// product sums it: two running sums over alternate entries.
+Eigen::VectorXd two_sum_product(const SparseMatrix& matrix,
+                                const Eigen::VectorXd& x) {
+    Eigen::VectorXd y(matrix.rows());
+    for (Index row = 0; row < matrix.rows(); ++row) {
+        double first = 0.0;
+        double second = 0.0;
+        bool odd = false;
+        for (SparseMatrix::InnerIterator it(matrix, row); it; ++it) {
+            (odd ? second : first) += it.value() * x[it.col()];
+            odd = !odd;
+        }
+        y[row] = first + second;
+    }
+    return y;
+}
+
+// "none", or the first entry where the two differ, both in hexadecimal.
+std::string first_difference(const Eigen::VectorXd& lhs,
+                             const Eigen::VectorXd& rhs) {
+    for (Index i = 0; i < lhs.size(); ++i) {
+        if (std::bit_cast<std::uint64_t>(lhs[i]) !=
+            std::bit_cast<std::uint64_t>(rhs[i])) {
+            std::ostringstream out;
+            out << std::hexfloat << "entry " << i << ": " << lhs[i] << " vs "
+                << rhs[i];
+            return out.str();
+        }
+    }
+    return "none";
+}
+
 // Two linearisations of a deferring network against a writing one: the
 // deferred results, then the written matrix, bit for bit, and no write
 // before the matrix is read.
 void check_against_written(const Enclosure& model, int threads, bool fixed) {
     const Index nodes = model.radiative.rows();
-    auto deferring = network(model, true, threads, fixed);
-    auto writing = network(model, false, threads, fixed);
+    auto deferring = network(model, /*deferred=*/true, threads, fixed);
+    auto writing = network(model, /*deferred=*/false, threads, fixed);
     for (const double base : {200.0, 260.0}) {
         const Eigen::VectorXd t = temperatures(nodes, base);
         const std::int64_t writes = deferring->matrix_writes();
         const Deferred deferred = linearize(*deferring, t);
         const Deferred written = linearize(*writing, t);
         REQUIRE(deferring->matrix_writes() == writes);
+        INFO("radiation: " << first_difference(deferred.radiation,
+                                               written.radiation));
+        INFO("A t: " << first_difference(deferred.at_t, written.at_t));
+        INFO("A probe: " << first_difference(deferred.at_probe,
+                                             written.at_probe));
+        INFO("written A probe against two sums: " << first_difference(
+                 written.at_probe,
+                 two_sum_product(*writing->sparse_matrix(), probe(nodes))));
         REQUIRE(same_bits(deferred, written));
         REQUIRE(same_values(*deferring->sparse_matrix(),
                             *writing->sparse_matrix()));
@@ -266,8 +310,8 @@ TEST_CASE("PARDISO's iterative refinement keeps the matrix written",
     }
     // A refinement reads the matrix of the solve phase: with it the matrix
     // is written at every linearisation, as before.
-    const Enclosure model = enclosure(serial_nodes, false);
-    ResolvedSettings refined = settings(true, 1);
+    const Enclosure model = enclosure(serial_nodes, /*with_one_way=*/false);
+    ResolvedSettings refined = settings(/*deferred=*/true, 1);
     refined.pardiso.iparm = std::map<int, int>{{7, 2}};
     auto net = make_network(refined, model.couplings(),
                             {.symmetric = false,
@@ -291,9 +335,9 @@ TEST_CASE("An iteration on old factors writes no matrix",
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    const Enclosure model = enclosure(threaded_nodes, true);
-    auto net = network(model, true, 0, false);
-    auto reference = network(model, false, 0, false);
+    const Enclosure model = enclosure(threaded_nodes, /*with_one_way=*/true);
+    auto net = network(model, /*deferred=*/true, 0, /*fixed=*/false);
+    auto reference = network(model, /*deferred=*/false, 0, /*fixed=*/false);
     const Eigen::VectorXd rhs = probe(threaded_nodes);
 
     // The first solve factorizes the matrix, which it writes once.

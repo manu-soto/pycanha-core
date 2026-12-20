@@ -49,10 +49,10 @@ class SparseNetwork final : public LinearizedNetwork {
           _matrix(sparse_pattern(couplings, options)),
           _assembly(make_sparse_assembly(_matrix, couplings, options)),
           _blocks(_matrix),
-          _threads(settings.threads) {
+          _threads(settings.threads),
+          _defer(_factorizer && _factorizer->iterates_with_products() &&
+                 _assembly->can_defer()) {
         _assembly->set_threads(_threads);
-        _defer = _factorizer && _factorizer->iterates_with_products() &&
-                 _assembly->can_defer();
     }
 
     bool analyze() override {
