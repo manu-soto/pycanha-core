@@ -471,7 +471,14 @@ void CondensedGebhart::add_schur(Eigen::MatrixXd& gr, std::span<const double> a,
     }
     factorize(system);
     solve_lower(system, rhs);
-    gr.noalias() += rhs.leftCols(num_columns).transpose() * rhs;
+    // The node block is symmetric: only its lower triangle is added (half
+    // the product), and to_nodes() reads only that triangle.
+    const auto nodes = rhs.leftCols(num_columns);
+    gr.leftCols(num_columns)
+        .selfadjointView<Eigen::Lower>()
+        .rankUpdate(nodes.transpose());
+    gr.rightCols(num_virtual_columns).noalias() +=
+        nodes.transpose() * rhs.rightCols(num_virtual_columns);
 }
 
 NodeCouplings CondensedGebhart::couplings(
@@ -518,7 +525,8 @@ NodeCouplings CondensedGebhart::to_nodes(const Eigen::MatrixXd& gr,
         const double own = emission[static_cast<std::size_t>(m)];
         result.intra_node_total += 0.5 * gr(m, m);
         for (Index n = m + 1; n < num_columns; ++n) {
-            const double value = 0.5 * (gr(m, n) + gr(n, m));
+            // The lower triangle: add_schur() fills only that one.
+            const double value = gr(n, m);
             const double smaller =
                 std::min(own, emission[static_cast<std::size_t>(n)]);
             if (value > 0.0 && value > _sparse_threshold * smaller) {
