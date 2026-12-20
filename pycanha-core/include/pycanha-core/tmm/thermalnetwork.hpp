@@ -136,8 +136,9 @@ class ThermalNetwork {
     void set_stefan_boltzmann(double value);
 
   private:
-    // An independent copy: nodes and both coupling containers, the
-    // containers attached to the copied nodes.
+    // An independent copy: nodes, the conductive, radiative and one-way
+    // couplings attached to the copied nodes, and the Stefan-Boltzmann
+    // constant.
     [[nodiscard]] std::shared_ptr<ThermalNetwork> copy() const;
 
     std::shared_ptr<Nodes> _nodes;
