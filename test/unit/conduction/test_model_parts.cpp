@@ -45,6 +45,7 @@ using pycanha::Point3D;
 using pycanha::ThermalModel;
 using pycanha::conduction::DiagnosticCode;
 using pycanha::conduction::SolidLink;
+using pycanha::conduction::lumped_solid_links;
 using pycanha::conduction::TmmBuildOptions;
 using pycanha::conduction::TmmBuildReport;
 using pycanha::gmm::ActiveSide;
