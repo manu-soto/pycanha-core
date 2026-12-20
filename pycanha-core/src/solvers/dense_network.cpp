@@ -421,8 +421,14 @@ class DenseNetwork final : public LinearizedNetwork {
         return true;
     }
     [[nodiscard]] std::int64_t matrix_bytes() const noexcept override {
-        std::int64_t bytes = square_bytes(_size) + bytes_of(_matrix) +
-                             bytes_of(_factorized_values) + _assembly->bytes();
+        std::int64_t bytes =
+            square_bytes(_size) + bytes_of(_matrix) + _assembly->bytes();
+        if (_compare) {
+            // The values last factorized, as the first factorization leaves
+            // them: an estimate before it holds.
+            bytes += static_cast<std::int64_t>(_matrix.nonZeros()) *
+                     static_cast<std::int64_t>(sizeof(double));
+        }
 #if PYCANHA_USE_MKL
         if (_reuse) {
             bytes += FactorReuse::bytes(_size);
