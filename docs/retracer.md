@@ -171,6 +171,31 @@ What differs from a trace:
 
 `RetracerStatistics` gives, for this method, `recomputes` (the updates since `initialize()`), `variable_faces` (the tabled faces each update solves for) and `eliminated_faces`; `traces` stays 1, and `last_trace_time` and `trace_time` time the recomputes. The solver report's `retraces` counts the recomputes.
 
+Only one trace is made, so it can take the rays of a final run: the noise of that trace is the only noise the couplings ever carry.
+
+Measured on a closed unit cube whose walls are split into equal faces, painted with an emissivity going from 0.2 to 0.9 over 200-400 K (the hidden test case `[.bench_gebhart]` of `test_retracer.cpp`). Accuracy, as the largest relative difference of the 15 wall-to-wall couplings (one node per wall) from a trace of 100 000 rays per face:
+
+| faces per wall | trace, 2 000 rays | recompute, 2 000 rays | recompute, 20 000 rays | trace, 20 000 rays |
+|---|---|---|---|---|
+| 1 | 4.6 % | 6.7 % | 7.3 % | 1.3 % |
+| 3 × 3 | 1.3 % | 1.6 % | 0.87 % | 0.42 % |
+| 6 × 6 | 0.74 % | 0.75 % | 0.38 % | 0.26 % |
+| 10 × 10 | 0.51 % | 0.55 % | 0.13 % | 0.13 % |
+
+With whole walls as faces the even radiosity costs 7 %; from 6 × 6 faces per wall it is below the noise of 2 000 rays, and at 10 × 10 it no longer shows. A half-specular floor gives about the same figures; taking its specular share as diffuse instead puts the couplings 7.5 % off.
+
+Time of one update (2 000 rays per face, one node per face, so that every pair of faces is a coupling):
+
+| faces | trace | recompute, every wall tabled | recompute, one wall in six tabled |
+|---|---|---|---|
+| 384 | 0.29 s | 0.003 s | 0.001 s |
+| 864 | 0.37 s | 0.021 s | 0.008 s |
+| 1 536 | 0.56 s | 0.10 s | 0.035 s |
+| 2 400 | 0.65 s | 0.22 s | 0.078 s |
+| 3 456 | 0.89 s | 0.75 s | 0.20 s |
+
+`initialize()` takes about as long as with a trace up to some 2 400 faces and 1.8 times as long at 3 456. A transient of the 384-face cube, every wall tabled, 600 s in steps of 30 s, needed 76 updates either way: 28.5 s of traces against 0.24 s of recomputes, and the temperatures of the two runs agree within 0.32 K.
+
 ## Steady-state convergence
 
 With a temperature-dependent emissivity, each iteration uses couplings from the previous iteration's temperatures. On a node that loses its heat mostly by radiation, the temperature error is multiplied at each iteration by about
