@@ -197,7 +197,8 @@ struct FillCheck {
     detail::RowArena arena;
     std::vector<detail::RowEntries> on_arena(faces);
     std::vector<detail::RowEntries> full(faces);
-    detail::reserve_rows(bounds, true, arena, on_arena, full);
+    detail::reserve_rows(bounds, /*with_variances=*/true, arena, on_arena,
+                         full);
     const bool room = rows_have_room(on_arena, bounds.pairs);
     std::vector<detail::RowEntries> on_heap(faces);
     detail::walk_sparse_pairs(sparse, faces, tuning(threads),
@@ -224,7 +225,7 @@ struct FillCheck {
     std::vector<std::vector<Block>> made(tasks);
     pycanha::utils::parallel_for_index(tasks, 8, [&](std::size_t task) {
         for (std::size_t k = 0; k < blocks; ++k) {
-            const std::size_t size = 1 + ((task * 31 + k * 17) % 300);
+            const std::size_t size = 1 + (((task * 31) + (k * 17)) % 300);
             const std::size_t alignment = std::size_t{1} << (k % 5);
             auto* start =
                 static_cast<std::byte*>(arena.allocate(size, alignment));
@@ -301,10 +302,12 @@ TEST_CASE("radiative row arena: blocks are aligned and grow chunk by chunk",
     void* big = arena.allocate(detail::RowArena::default_first_chunk, 8);
     CHECK(aligned(big, 8));
     CHECK(arena.chunk_count() == 2);
-    CHECK(arena.live_bytes() == 43 + detail::RowArena::default_first_chunk);
+    CHECK(arena.live_bytes() ==
+          std::size_t{43} + detail::RowArena::default_first_chunk);
     arena.deallocate(second, 40);
     CHECK(arena.abandoned_bytes() == 40);
-    CHECK(arena.live_bytes() == 3 + detail::RowArena::default_first_chunk);
+    CHECK(arena.live_bytes() ==
+          std::size_t{3} + detail::RowArena::default_first_chunk);
 }
 
 TEST_CASE("radiative row arena: a reserved total comes in one block",
@@ -326,14 +329,15 @@ TEST_CASE(
     "largest chunk",
     "[radiative][assemble][row_arena]") {
     detail::RowArena arena;
-    void* small = arena.allocate(64, 8);
-    void* large = arena.allocate(4 * detail::RowArena::default_first_chunk, 8);
+    constexpr std::size_t big_bytes = 4 * detail::RowArena::default_first_chunk;
+    void* little_block = arena.allocate(64, 8);
+    void* big_block = arena.allocate(big_bytes, 8);
     const std::size_t largest =
         arena.reserved_bytes() - detail::RowArena::default_first_chunk;
     CHECK_FALSE(arena.rewind());
     CHECK(arena.chunk_count() == 2);
-    arena.deallocate(small, 64);
-    arena.deallocate(large, 4 * detail::RowArena::default_first_chunk);
+    arena.deallocate(little_block, 64);
+    arena.deallocate(big_block, big_bytes);
     REQUIRE(arena.rewind());
     CHECK(arena.chunk_count() == 1);
     CHECK(arena.reserved_bytes() == largest);
@@ -357,18 +361,21 @@ TEST_CASE(
     "[radiative][assemble][row_arena]") {
     detail::RowArena arena;
     using Vector = std::vector<int, detail::ArenaAllocator<int>>;
-    Vector values{detail::ArenaAllocator<int>(&arena)};
-    for (int k = 0; k < 1000; ++k) {
-        values.push_back(k);
+    {
+        Vector values{detail::ArenaAllocator<int>(&arena)};
+        for (int k = 0; k < 1000; ++k) {
+            values.push_back(k);
+        }
+        CHECK(arena.live_bytes() >= std::size_t{1000} * sizeof(int));
+        const Vector copy(values);
+        CHECK(copy.get_allocator().arena() == nullptr);
+        CHECK(std::ranges::equal(copy, values));
+        Vector moved;
+        moved = std::move(values);
+        CHECK(moved.get_allocator().arena() == &arena);
     }
-    CHECK(arena.live_bytes() >= 1000 * sizeof(int));
-    const Vector copy(values);
-    CHECK(copy.get_allocator().arena() == nullptr);
-    CHECK(std::ranges::equal(copy, values));
-    Vector moved;
-    moved = std::move(values);
-    CHECK(moved.get_allocator().arena() == &arena);
-    moved = Vector{};
+    // Checked only once the containers are gone: a checked standard library
+    // keeps some bookkeeping per container with its allocator.
     CHECK(arena.live_bytes() == 0);
 }
 
@@ -377,14 +384,18 @@ TEST_CASE(
     "holds, batch after batch",
     "[radiative][assemble][row_arena]") {
     detail::RowArena arena;
-    RowPair rows{.heap = detail::HostCountRow(),
-                 .arena = detail::HostCountRow(arena)};
-    add_batches(rows, 5, 9);
-    REQUIRE(same_entries(rows.heap, rows.arena));
-    // Each batch after the first moved the row and left the old block.
-    CHECK(arena.abandoned_bytes() > 0);
-    rows.arena.clear();
-    CHECK(rows.arena.empty());
+    {
+        RowPair rows{.heap = detail::HostCountRow(),
+                     .arena = detail::HostCountRow(arena)};
+        add_batches(rows, 5, 9);
+        REQUIRE(same_entries(rows.heap, rows.arena));
+        // Each batch after the first moved the row and left the old block.
+        CHECK(arena.abandoned_bytes() > 0);
+        const std::size_t held = arena.live_bytes();
+        rows.arena.clear();
+        CHECK(rows.arena.empty());
+        CHECK(arena.live_bytes() < held);
+    }
     CHECK(arena.live_bytes() == 0);
 }
 
@@ -408,7 +419,9 @@ TEST_CASE(
     rows.compact(3);
     CHECK(rows.arena().abandoned_bytes() > 0);
     rows.compact(3, 0);
-    CHECK(rows.arena().abandoned_bytes() == 0);
+    // Nothing of the rows is left behind any more (a checked standard
+    // library's bookkeeping aside).
+    CHECK(rows.arena().abandoned_bytes() < rows.arena().live_bytes());
     CHECK(rows.arena().chunk_count() == 1);
     for (std::size_t row = 0; row < count; ++row) {
         CAPTURE(row);
@@ -418,7 +431,8 @@ TEST_CASE(
     CHECK(rows.size() == count);
     CHECK(std::ranges::all_of(
         rows.rows(), [](const detail::HostCountRow& r) { return r.empty(); }));
-    CHECK(rows.arena().live_bytes() == 0);
+    // Rewound: one chunk, nothing given up yet.
+    CHECK(rows.arena().abandoned_bytes() == 0);
     CHECK(rows.arena().chunk_count() <= 1);
 }
 

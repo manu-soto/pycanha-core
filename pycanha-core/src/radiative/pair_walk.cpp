@@ -368,8 +368,11 @@ RowBounds row_bounds(const SparseCells& cells, std::size_t faces,
 
 void reserve_rows(const RowBounds& bounds, bool with_variances, RowArena& arena,
                   std::span<RowEntries> rows, std::span<RowEntries> full_rows) {
-    // An array can start up to an alignment past where the last one ended.
-    constexpr std::size_t padding = alignof(std::max_align_t);
+    // Room per array beyond its entries: it can start up to an alignment past
+    // where the last one ended, and a checked standard library keeps some
+    // bookkeeping per container with its allocator. Unused room is only
+    // reserved, at the end of the block, never touched.
+    constexpr std::size_t padding = 3 * alignof(std::max_align_t);
     const std::size_t entry_bytes = sizeof(SparseIndex) + sizeof(double);
     const std::size_t pair_bytes =
         entry_bytes + (with_variances ? sizeof(double) : 0);
@@ -386,7 +389,8 @@ void reserve_rows(const RowBounds& bounds, bool with_variances, RowArena& arena,
         rows[row] = RowEntries(arena, bounds.pairs[row], with_variances);
     }
     for (std::size_t row = 0; row < full_rows.size(); ++row) {
-        full_rows[row] = RowEntries(arena, bounds.cells[row], false);
+        full_rows[row] =
+            RowEntries(arena, bounds.cells[row], /*with_variances=*/false);
     }
 }
 
@@ -420,8 +424,10 @@ void HostRows::compact(unsigned threads, std::size_t floor) {
     if (abandoned < floor || abandoned <= live) {
         return;
     }
+    // Room per row as in reserve_rows: padding and a checked library's
+    // bookkeeping.
     auto fresh = std::make_unique<RowArena>();
-    fresh->reserve(live + (_rows.size() * alignof(std::max_align_t)));
+    fresh->reserve(live + (_rows.size() * 3 * alignof(std::max_align_t)));
     _arenas.push_back(std::move(fresh));
     RowArena& target = *_arenas.back();
     // A failure here leaves each row in one of the two arenas, both kept.
