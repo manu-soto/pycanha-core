@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
@@ -281,98 +282,133 @@ struct CylinderCells {
     return 1.0 / ((1.0 / first) + (1.0 / second));
 }
 
-void cylinder_links(const gmm::LumpedSolid& solid,
-                    std::vector<SolidLink>& links) {
-    const CylinderCells cells = cylinder_cells(solid);
-    const auto [n1, n2, n3] = solid.cells();
-    const std::size_t divisions = solid.section_divisions();
-    const double length = cells.slice;
-    const auto arc = [&](std::size_t k, bool to_outer) {
+void add_link(std::vector<SolidLink>& links, NodeNum node_a, NodeNum node_b,
+              double factor) {
+    if (factor > 0.0 && std::isfinite(factor)) {
+        links.push_back({.node_a = node_a, .node_b = node_b, .factor = factor});
+    }
+}
+
+// What a solid cylinder's cells conduct by, per unit conductivity.
+struct CylinderFactors {
+    const gmm::LumpedSolid* solid = nullptr;
+    CylinderCells cells;
+
+    // A cell of ring k to its outer arc, or to its inner one.
+    [[nodiscard]] double arc(std::size_t k, bool to_outer) const {
         return sector_arc_conductance(cells.span, cells.ratio(k), to_outer,
-                                      divisions);
-    };
+                                      solid->section_divisions());
+    }
+    // A cell of ring k to a straight edge.
+    [[nodiscard]] double edge(std::size_t k, double angle) const {
+        return detail::sector_edge_conductance(cells.ratio(k), angle);
+    }
     // The end of a cell of ring k: the sector's area, or as N facets draw it.
-    const auto end_area = [&](std::size_t k) {
+    [[nodiscard]] double end_area(std::size_t k) const {
         const auto [inner, outer] = cells.ring(k);
         const double area =
             0.5 * ((outer * outer) - (inner * inner)) * cells.span;
+        const std::size_t divisions = solid->section_divisions();
         if (divisions == 0U) {
             return area;
         }
         const double facet = cells.span / static_cast<double>(divisions);
         return area * std::sin(facet) / facet;
-    };
-    const auto add = [&links](NodeNum node_a, NodeNum node_b, double factor) {
-        if (factor > 0.0 && std::isfinite(factor)) {
-            links.push_back(
-                {.node_a = node_a, .node_b = node_b, .factor = factor});
-        }
-    };
+    }
+};
 
-    // Between cells: along the axis, across it (ring to ring) and around it.
+// Cell (i, j, k) to its next neighbour along each direction there is one.
+struct CellLinks {
+    double along = 0.0;
+    double across = 0.0;
+    double around = 0.0;
+};
+
+void link_cell(const gmm::LumpedSolid& solid, std::size_t i, std::size_t j,
+               std::size_t k, const CellLinks& factors,
+               std::vector<SolidLink>& links) {
+    const auto [n1, n2, n3] = solid.cells();
+    const NodeNum here = solid.volume_node(i, j, k);
+    if (j + 1U < n2) {
+        add_link(links, here, solid.volume_node(i, j + 1U, k), factors.along);
+    }
+    if (k + 1U < n3) {
+        add_link(links, here, solid.volume_node(i, j, k + 1U), factors.across);
+    }
+    if (i + 1U < n1) {
+        add_link(links, here, solid.volume_node(i + 1U, j, k), factors.around);
+    }
+}
+
+// Between a cylinder's cells: along the axis, across it (ring to ring) and
+// around it, all the way round on a whole cylinder.
+void cylinder_cell_links(const CylinderFactors& factors,
+                         std::vector<SolidLink>& links) {
+    const gmm::LumpedSolid& solid = *factors.solid;
+    const auto [n1, n2, n3] = solid.cells();
+    const double length = factors.cells.slice;
     const bool whole = !solid.is_sector();
+    // Two cells of a whole revolution share both seams, each the
+    // half-sectors either side of it, as on a disc.
     const double share = (whole && n1 == 2U) ? 0.5 : 1.0;
     for (std::size_t k = 0; k < n3; ++k) {
-        const double ring_link =
-            k + 1U < n3 ? length * series(arc(k, false), arc(k + 1U, true))
-                        : 0.0;
-        const double around =
-            length * 0.5 *
-            detail::sector_edge_conductance(cells.ratio(k), cells.span * share);
+        CellLinks cell{.along = factors.end_area(k) / length,
+                       .around = length * 0.5 *
+                                 factors.edge(k, factors.cells.span * share)};
+        if (k + 1U < n3) {
+            cell.across = length * series(factors.arc(k, false),
+                                          factors.arc(k + 1U, true));
+        }
         for (std::size_t j = 0; j < n2; ++j) {
             for (std::size_t i = 0; i < n1; ++i) {
-                const NodeNum here = solid.volume_node(i, j, k);
-                if (j + 1U < n2) {
-                    add(here, solid.volume_node(i, j + 1U, k),
-                        end_area(k) / length);
-                }
-                if (k + 1U < n3) {
-                    add(here, solid.volume_node(i, j, k + 1U), ring_link);
-                }
-                if (i + 1U < n1) {
-                    add(here, solid.volume_node(i + 1U, j, k), around);
-                }
+                link_cell(solid, i, j, k, cell, links);
             }
             if (whole && n1 >= 2U) {
-                add(solid.volume_node(n1 - 1U, j, k),
-                    solid.volume_node(0U, j, k), around);
-            }
-        }
-    }
-
-    // To the surface nodes, in their order: the curved faces of the outer
-    // ring, the base, the top and a sector's two flat faces.
-    const NodeNum step = solid.node_step();
-    NodeNum face = solid.first_surface_node();
-    const double curved = length * arc(0U, true);
-    for (std::size_t j = 0; j < n2; ++j) {
-        for (std::size_t i = 0; i < n1; ++i, face += step) {
-            add(solid.volume_node(i, j, 0U), face, curved);
-        }
-    }
-    for (const std::size_t j : {std::size_t{0}, n2 - 1U}) {
-        for (std::size_t k = 0; k < n3; ++k) {
-            const double factor = end_area(k) / (0.5 * length);
-            for (std::size_t i = 0; i < n1; ++i, face += step) {
-                add(solid.volume_node(i, j, k), face, factor);
-            }
-        }
-    }
-    if (whole) {
-        return;
-    }
-    for (const std::size_t i : {std::size_t{0}, n1 - 1U}) {
-        for (std::size_t k = 0; k < n3; ++k) {
-            const double factor = length * detail::sector_edge_conductance(
-                                               cells.ratio(k), cells.span);
-            for (std::size_t j = 0; j < n2; ++j, face += step) {
-                add(solid.volume_node(i, j, k), face, factor);
+                add_link(links, solid.volume_node(n1 - 1U, j, k),
+                         solid.volume_node(0U, j, k), cell.around);
             }
         }
     }
 }
 
-void box_links(const gmm::LumpedSolid& solid, std::vector<SolidLink>& links) {
+// To a cylinder's surface nodes, in their order: the curved faces of the
+// outer ring, the base, the top and a sector's two flat faces.
+void cylinder_face_links(const CylinderFactors& factors,
+                         std::vector<SolidLink>& links) {
+    const gmm::LumpedSolid& solid = *factors.solid;
+    const auto [n1, n2, n3] = solid.cells();
+    const double length = factors.cells.slice;
+    const NodeNum step = solid.node_step();
+    NodeNum face = solid.first_surface_node();
+    const double curved = length * factors.arc(0U, true);
+    for (std::size_t j = 0; j < n2; ++j) {
+        for (std::size_t i = 0; i < n1; ++i, face += step) {
+            add_link(links, solid.volume_node(i, j, 0U), face, curved);
+        }
+    }
+    for (const std::size_t j : {std::size_t{0}, n2 - 1U}) {
+        for (std::size_t k = 0; k < n3; ++k) {
+            const double factor = factors.end_area(k) / (0.5 * length);
+            for (std::size_t i = 0; i < n1; ++i, face += step) {
+                add_link(links, solid.volume_node(i, j, k), face, factor);
+            }
+        }
+    }
+    if (!solid.is_sector()) {
+        return;
+    }
+    for (const std::size_t i : {std::size_t{0}, n1 - 1U}) {
+        for (std::size_t k = 0; k < n3; ++k) {
+            const double factor = length * factors.edge(k, factors.cells.span);
+            for (std::size_t j = 0; j < n2; ++j, face += step) {
+                add_link(links, solid.volume_node(i, j, k), face, factor);
+            }
+        }
+    }
+}
+
+// The size of a box's cells along each direction.
+[[nodiscard]] std::array<double, 3> box_sizes(const gmm::LumpedSolid& solid) {
     const auto& points = solid.points();
     const auto& cells = solid.cells();
     std::array<double, 3> sizes{};
@@ -380,44 +416,47 @@ void box_links(const gmm::LumpedSolid& solid, std::vector<SolidLink>& links) {
         sizes.at(axis) = (points.at(axis + 1U) - points[0]).norm() /
                          static_cast<double>(cells.at(axis));
     }
-    const auto face_area = [&sizes](std::size_t axis) {
-        double area = 1.0;
-        for (std::size_t other = 0; other < 3U; ++other) {
-            if (other != axis) {
-                area *= sizes.at(other);
-            }
-        }
-        return area;
-    };
-    for (std::size_t k = 0; k < cells[2]; ++k) {
-        for (std::size_t j = 0; j < cells[1]; ++j) {
-            for (std::size_t i = 0; i < cells[0]; ++i) {
-                const NodeNum here = solid.volume_node(i, j, k);
-                if (i + 1U < cells[0]) {
-                    links.push_back({here, solid.volume_node(i + 1U, j, k),
-                                     face_area(0U) / sizes[0]});
-                }
-                if (j + 1U < cells[1]) {
-                    links.push_back({here, solid.volume_node(i, j + 1U, k),
-                                     face_area(1U) / sizes[1]});
-                }
-                if (k + 1U < cells[2]) {
-                    links.push_back({here, solid.volume_node(i, j, k + 1U),
-                                     face_area(2U) / sizes[2]});
-                }
+    return sizes;
+}
+
+// The area of a box cell's face normal to `axis`.
+[[nodiscard]] double face_area(const std::array<double, 3>& sizes,
+                               std::size_t axis) {
+    return sizes.at((axis + 1U) % 3U) * sizes.at((axis + 2U) % 3U);
+}
+
+void box_cell_links(const gmm::LumpedSolid& solid,
+                    const std::array<double, 3>& sizes,
+                    std::vector<SolidLink>& links) {
+    const auto [n1, n2, n3] = solid.cells();
+    for (std::size_t k = 0; k < n3; ++k) {
+        for (std::size_t j = 0; j < n2; ++j) {
+            for (std::size_t i = 0; i < n1; ++i) {
+                link_cell(solid, i, j, k,
+                          CellLinks{.along = face_area(sizes, 1U) / sizes[1],
+                                    .across = face_area(sizes, 2U) / sizes[2],
+                                    .around = face_area(sizes, 0U) / sizes[0]},
+                          links);
             }
         }
     }
+}
+
+// From a box's cells to its faces, in the surface nodes' order.
+void box_face_links(const gmm::LumpedSolid& solid,
+                    const std::array<double, 3>& sizes,
+                    std::vector<SolidLink>& links) {
+    const auto& cells = solid.cells();
     NodeNum face = solid.first_surface_node();
     for (const std::size_t axis : {2U, 1U, 0U}) {
         const std::size_t across_0 = axis == 0U ? 1U : 0U;
         const std::size_t across_1 = axis == 2U ? 1U : 2U;
-        const double factor = face_area(axis) / (0.5 * sizes.at(axis));
+        const double factor = face_area(sizes, axis) / (0.5 * sizes.at(axis));
         for (const bool high : {false, true}) {
+            std::array<std::size_t, 3> index{};
+            index.at(axis) = high ? cells.at(axis) - 1U : 0U;
             for (std::size_t b = 0; b < cells.at(across_1); ++b) {
                 for (std::size_t a = 0; a < cells.at(across_0); ++a) {
-                    std::array<std::size_t, 3> index{};
-                    index.at(axis) = high ? cells.at(axis) - 1U : 0U;
                     index.at(across_0) = a;
                     index.at(across_1) = b;
                     links.push_back(
@@ -461,6 +500,23 @@ void box_links(const gmm::LumpedSolid& solid, std::vector<SolidLink>& links) {
 
 // --- Edge interfaces --------------------------------------------------------
 
+// The straight stretch an interface joins, in the root frame.
+struct Stretch {
+    Point3D start{0.0, 0.0, 0.0};
+    Vector3D direction{1.0, 0.0, 0.0};
+    double length = 0.0;
+
+    [[nodiscard]] double along(const Point3D& point) const {
+        return (point - start).dot(direction);
+    }
+    // Whether a point lies on the stretch's line.
+    [[nodiscard]] bool holds(const Point3D& point) const {
+        const Vector3D offset = point - start;
+        return (offset - (offset.dot(direction) * direction)).norm() <=
+               1e-6 * std::max(length, 1.0);
+    }
+};
+
 // One cell along a joined edge: its span on the stretch, its node and what
 // its conducting sheets give.
 struct JoinedCell {
@@ -482,95 +538,127 @@ struct JoinedCell {
     bool mixed = false;
 };
 
+// One conducting sheet of a cell: a side that conducts, with a bulk, a
+// thickness and a node.
+struct Sheet {
+    NodeNum node = gmm::NO_NODE;
+    double thickness = 0.0;
+    const gmm::BulkMaterial* bulk = nullptr;
+    bool table = false;
+};
+
+[[nodiscard]] std::optional<Sheet> sheet_of(const gmm::ThermalMesh& mesh,
+                                            MeshIndex i, MeshIndex j,
+                                            unsigned side,
+                                            const TmmBuildOptions& options) {
+    const auto& bulk =
+        side == 1U ? mesh.get_side1_material() : mesh.get_side2_material();
+    const double thickness =
+        side == 1U ? mesh.get_side1_thick() : mesh.get_side2_thick();
+    const NodeNum node = mesh.node_of(i, j, side);
+    if (!mesh.is_conductive_active(side) || bulk == nullptr ||
+        thickness <= 0.0 || node == gmm::NO_NODE) {
+        return std::nullopt;
+    }
+    const bool table =
+        follows_tables(options) && !bulk->conductivity_table().empty();
+    if (!table && bulk->get_conductivity() <= 0.0) {
+        return std::nullopt;
+    }
+    return Sheet{.node = node,
+                 .thickness = thickness,
+                 .bulk = bulk.get(),
+                 .table = table};
+}
+
+void add_sheet(JoinedCell& cell, const Sheet& sheet, double factor) {
+    const double number =
+        factor * sheet.thickness * sheet.bulk->get_conductivity();
+    cell.numbers += number;
+    if (sheet.table) {
+        cell.mixed =
+            cell.mixed || !cell.table.empty() || cell.conductance > 0.0;
+        cell.table = sheet.bulk->conductivity_table();
+        cell.table_factor = factor * sheet.thickness;
+        return;
+    }
+    cell.mixed = cell.mixed || !cell.table.empty();
+    cell.conductance += number;
+}
+
+// The joined cell of one edge cell, from its conducting sheets: none when it
+// has none, or when they carry different nodes (counted in `dual_nodes`).
+[[nodiscard]] std::optional<JoinedCell> joined_cell(
+    const gmm::ThermalMesh& mesh, const EdgeCell& edge, const Stretch& stretch,
+    const TmmBuildOptions& options, std::size_t& dual_nodes) {
+    const std::size_t dir1_face_pairs = mesh.get_dir1_mesh().size() - 1U;
+    const auto i = static_cast<MeshIndex>(edge.face_pair % dir1_face_pairs);
+    const auto j = static_cast<MeshIndex>(edge.face_pair / dir1_face_pairs);
+    const double first = stretch.along(edge.ends[0]);
+    const double second = stretch.along(edge.ends[1]);
+    JoinedCell cell{.low = std::min(first, second),
+                    .high = std::max(first, second),
+                    .middle = edge.middle};
+    std::size_t sheets = 0;
+    for (const unsigned side : {1U, 2U}) {
+        const std::optional<Sheet> sheet = sheet_of(mesh, i, j, side, options);
+        if (!sheet.has_value()) {
+            continue;
+        }
+        if (sheets > 0U && sheet->node != cell.node) {
+            ++dual_nodes;
+            return std::nullopt;
+        }
+        cell.node = sheet->node;
+        add_sheet(cell, *sheet, edge.factor);
+        ++sheets;
+    }
+    if (sheets == 0U) {
+        return std::nullopt;
+    }
+    return cell;
+}
+
+// The cells of one grid edge of `item`, in the root frame, when every point of
+// the edge lies on the stretch's line; none otherwise.
+[[nodiscard]] std::vector<EdgeCell> cells_on_stretch(
+    const gmm::GeometryItem& item, const gmm::CoordinateTransformation& to_root,
+    unsigned direction, bool at_end, const Stretch& stretch) {
+    std::vector<EdgeCell> cells = boundary_edge_cells(
+        item.primitive(), item.thermal_mesh(), direction, at_end);
+    for (EdgeCell& cell : cells) {
+        for (Point3D& end : cell.ends) {
+            end = to_root.apply(end);
+        }
+        cell.middle = to_root.apply(cell.middle);
+        if (!stretch.holds(cell.ends[0]) || !stretch.holds(cell.ends[1]) ||
+            !stretch.holds(cell.middle)) {
+            return {};
+        }
+    }
+    return cells;
+}
+
 struct EdgeScan {
     std::vector<JoinedCell> cells;
     std::size_t dual_nodes = 0;
 };
 
-// The cells of `item` along the stretch from `start` along `direction`
-// (unit) over `stretch`, in the root frame: the cells of every grid edge whose
-// points all lie on the stretch's line.
+// The cells of `item` along the stretch: those of every grid edge whose points
+// all lie on its line.
 [[nodiscard]] EdgeScan joined_cells(
     const gmm::GeometryItem& item, const gmm::CoordinateTransformation& to_root,
-    const Point3D& start, const Vector3D& direction, double stretch,
-    const TmmBuildOptions& options) {
+    const Stretch& stretch, const TmmBuildOptions& options) {
     EdgeScan scan;
-    const gmm::ThermalMesh& mesh = item.thermal_mesh();
-    const double tolerance = 1e-6 * std::max(stretch, 1.0);
-    const auto on_line = [&](const Point3D& point) {
-        const Vector3D offset = point - start;
-        return (offset - (offset.dot(direction) * direction)).norm() <=
-               tolerance;
-    };
-    const std::size_t dir1_face_pairs = mesh.get_dir1_mesh().size() - 1U;
-    for (const unsigned edge_direction : {1U, 2U}) {
+    for (const unsigned direction : {1U, 2U}) {
         for (const bool at_end : {false, true}) {
-            std::vector<EdgeCell> cells = boundary_edge_cells(
-                item.primitive(), mesh, edge_direction, at_end);
-            bool straight = !cells.empty();
-            for (EdgeCell& cell : cells) {
-                for (Point3D& end : cell.ends) {
-                    end = to_root.apply(end);
-                }
-                cell.middle = to_root.apply(cell.middle);
-                straight = straight && on_line(cell.ends[0]) &&
-                           on_line(cell.ends[1]) && on_line(cell.middle);
-            }
-            if (!straight) {
-                continue;
-            }
-            for (const EdgeCell& cell : cells) {
-                const auto i =
-                    static_cast<MeshIndex>(cell.face_pair % dir1_face_pairs);
-                const auto j =
-                    static_cast<MeshIndex>(cell.face_pair / dir1_face_pairs);
-                JoinedCell joined;
-                const double first = (cell.ends[0] - start).dot(direction);
-                const double second = (cell.ends[1] - start).dot(direction);
-                joined.low = std::min(first, second);
-                joined.high = std::max(first, second);
-                joined.middle = cell.middle;
-                bool sheets = false;
-                bool clash = false;
-                for (const unsigned side : {1U, 2U}) {
-                    const auto& bulk = side == 1U ? mesh.get_side1_material()
-                                                  : mesh.get_side2_material();
-                    const double thickness = side == 1U
-                                                 ? mesh.get_side1_thick()
-                                                 : mesh.get_side2_thick();
-                    const NodeNum node = mesh.node_of(i, j, side);
-                    if (!mesh.is_conductive_active(side) || bulk == nullptr ||
-                        thickness <= 0.0 || node == gmm::NO_NODE) {
-                        continue;
-                    }
-                    const bool table = follows_tables(options) &&
-                                       !bulk->conductivity_table().empty();
-                    if (!table && bulk->get_conductivity() <= 0.0) {
-                        continue;
-                    }
-                    if (sheets && node != joined.node) {
-                        clash = true;
-                    }
-                    joined.node = node;
-                    joined.numbers +=
-                        cell.factor * thickness * bulk->get_conductivity();
-                    if (table) {
-                        joined.mixed = joined.mixed || sheets;
-                        joined.table = bulk->conductivity_table();
-                        joined.table_factor = cell.factor * thickness;
-                    } else {
-                        joined.mixed = joined.mixed || !joined.table.empty();
-                        joined.conductance +=
-                            cell.factor * thickness * bulk->get_conductivity();
-                    }
-                    sheets = true;
-                }
-                if (clash) {
-                    ++scan.dual_nodes;
-                    continue;
-                }
-                if (sheets) {
-                    scan.cells.push_back(std::move(joined));
+            for (const EdgeCell& edge :
+                 cells_on_stretch(item, to_root, direction, at_end, stretch)) {
+                std::optional<JoinedCell> cell =
+                    joined_cell(item.thermal_mesh(), edge, stretch, options,
+                                scan.dual_nodes);
+                if (cell.has_value()) {
+                    scan.cells.push_back(std::move(*cell));
                 }
             }
         }
@@ -589,113 +677,161 @@ void cell_layer(const JoinedCell& cell, std::size_t layer, BulkLaw& law) {
     }
 }
 
-[[nodiscard]] NetworkPart interface_part(
-    const gmm::EdgeInterface& joint,
-    const std::unordered_map<std::string, const gmm::detail::ResolvedTarget*>&
-        targets,
-    const TmmBuildOptions& options) {
-    PartAssembler part;
-    TmmBuildReport report;
+enum class Overlap : std::uint8_t { NONE, PARTIAL, WHOLE };
+
+// How two cells share the stretch: not at all, over part of an edge of one of
+// them, or over the whole edge of both.
+[[nodiscard]] Overlap overlap(const JoinedCell& cell_a,
+                              const JoinedCell& cell_b,
+                              const Stretch& stretch) {
+    const double tolerance = 1e-9 * (stretch.length + 1.0);
+    const double low = std::max({cell_a.low, cell_b.low, 0.0});
+    const double high = std::min({cell_a.high, cell_b.high, stretch.length});
+    if (high - low <= tolerance) {
+        return Overlap::NONE;
+    }
+    const bool whole = std::abs(low - cell_a.low) <= tolerance &&
+                       std::abs(high - cell_a.high) <= tolerance &&
+                       std::abs(low - cell_b.low) <= tolerance &&
+                       std::abs(high - cell_b.high) <= tolerance;
+    return whole ? Overlap::WHOLE : Overlap::PARTIAL;
+}
+
+// The conductor joining two cells, their halves in series: a formula when
+// one follows a table and both can be one layer of it. Returns false when a
+// table had to give way to the materials' numbers.
+bool join_cells(const JoinedCell& cell_a, const JoinedCell& cell_b,
+                PartAssembler& part) {
+    part.node(cell_a.node, 0.0, cell_a.middle, 0.0);
+    part.node(cell_b.node, 0.0, cell_b.middle, 0.0);
+    const bool tables = !cell_a.table.empty() || !cell_b.table.empty();
+    if (tables && !cell_a.mixed && !cell_b.mixed) {
+        // Layer 0 reads the lower-numbered node.
+        const bool a_first = cell_a.node < cell_b.node;
+        BulkLaw law{.kind = BulkLaw::Kind::THROUGH};
+        cell_layer(a_first ? cell_a : cell_b, 0U, law);
+        cell_layer(a_first ? cell_b : cell_a, 1U, law);
+        part.coupling(cell_a.node, cell_b.node, 1.0, part.law(law));
+        return true;
+    }
+    part.coupling(cell_a.node, cell_b.node,
+                  series(cell_a.numbers, cell_b.numbers));
+    return !tables;
+}
+
+// What an interface's pairs of cells came to.
+struct JointCount {
+    std::size_t joined = 0;
+    std::size_t partial = 0;
+    std::size_t numbers_only = 0;
+};
+
+[[nodiscard]] JointCount join_overlapping(const EdgeScan& side_a,
+                                          const EdgeScan& side_b,
+                                          const Stretch& stretch,
+                                          PartAssembler& part) {
+    JointCount count;
+    for (const JoinedCell& cell_a : side_a.cells) {
+        for (const JoinedCell& cell_b : side_b.cells) {
+            const Overlap shared = overlap(cell_a, cell_b, stretch);
+            count.partial += shared == Overlap::PARTIAL ? 1U : 0U;
+            if (shared != Overlap::WHOLE || cell_a.node == cell_b.node) {
+                continue;
+            }
+            ++count.joined;
+            count.numbers_only += join_cells(cell_a, cell_b, part) ? 0U : 1U;
+        }
+    }
+    return count;
+}
+
+void report_joint(const gmm::EdgeInterface& joint, const EdgeScan& side_a,
+                  const EdgeScan& side_b, const JointCount& count,
+                  TmmBuildReport& report) {
+    const std::string name = "edge interface '" + joint.name + "'";
+    if (count.partial > 0U) {
+        report_diagnostic(report, DiagnosticCode::PartialEdgeInterface,
+                          joint.name,
+                          name + ": " + std::to_string(count.partial) +
+                              " pairs of cells share part of an edge only and "
+                              "are not joined");
+    }
+    std::string why;
+    if (side_a.cells.empty() || side_b.cells.empty()) {
+        why = "; no straight edge of '" +
+              (side_a.cells.empty() ? joint.first : joint.second) +
+              "' conducts along its stretch";
+    }
+    const std::size_t dual = side_a.dual_nodes + side_b.dual_nodes;
+    if (dual > 0U) {
+        why += "; " + std::to_string(dual) +
+               " cells whose two conducting sides carry different nodes are "
+               "left out";
+    }
+    if (count.joined == 0U || dual > 0U) {
+        report_diagnostic(report, DiagnosticCode::UnjoinedInterface, joint.name,
+                          name + " joined " + std::to_string(count.joined) +
+                              " pairs of cells" + why);
+    }
+    if (count.numbers_only > 0U) {
+        report_diagnostic(
+            report, DiagnosticCode::TableFormulaSkipped, joint.name,
+            name + ": " + std::to_string(count.numbers_only) +
+                " conductors join cells with several conducting sheets and a "
+                "conductivity table; they keep the materials' numbers");
+    }
+}
+
+using TargetsByName =
+    std::unordered_map<std::string, const gmm::detail::ResolvedTarget*>;
+
+// The two items an interface names, or a diagnostic for the one missing.
+[[nodiscard]] std::optional<std::pair<const gmm::detail::ResolvedTarget*,
+                                      const gmm::detail::ResolvedTarget*>>
+joint_targets(const gmm::EdgeInterface& joint, const TargetsByName& targets,
+              TmmBuildReport& report) {
     const auto first = targets.find(joint.first);
     const auto second = targets.find(joint.second);
-    if (first == targets.end() || second == targets.end()) {
-        report_diagnostic(
-            report, DiagnosticCode::UnjoinedInterface, joint.name,
-            "edge interface '" + joint.name + "' names '" +
-                (first == targets.end() ? joint.first : joint.second) +
-                "', which is not an item of the model: nothing is joined");
+    if (first != targets.end() && second != targets.end()) {
+        return std::pair{first->second, second->second};
+    }
+    report_diagnostic(
+        report, DiagnosticCode::UnjoinedInterface, joint.name,
+        "edge interface '" + joint.name + "' names '" +
+            (first == targets.end() ? joint.first : joint.second) +
+            "', which is not an item of the model: nothing is joined");
+    return std::nullopt;
+}
+
+[[nodiscard]] NetworkPart interface_part(const gmm::EdgeInterface& joint,
+                                         const TargetsByName& targets,
+                                         const TmmBuildOptions& options) {
+    PartAssembler part;
+    TmmBuildReport report;
+    const auto items = joint_targets(joint, targets, report);
+    if (!items.has_value()) {
         return part.finish(std::move(report));
     }
-    const gmm::CoordinateTransformation& to_root = first->second->to_root;
-    const Point3D start = to_root.apply(joint.start);
-    const Point3D end = to_root.apply(joint.end);
-    const double stretch = (end - start).norm();
-    if (stretch <= LENGTH_TOL) {
+    const auto& [first, second] = *items;
+    const Point3D start = first->to_root.apply(joint.start);
+    const Point3D end = first->to_root.apply(joint.end);
+    const double length = (end - start).norm();
+    if (length <= LENGTH_TOL) {
         report_diagnostic(
             report, DiagnosticCode::UnjoinedInterface, joint.name,
             "edge interface '" + joint.name +
                 "' has a stretch of no length: nothing is joined");
         return part.finish(std::move(report));
     }
-    const Vector3D direction = (end - start) / stretch;
-    const EdgeScan side_a = joined_cells(first->second->item, to_root, start,
-                                         direction, stretch, options);
+    const Stretch stretch{
+        .start = start, .direction = (end - start) / length, .length = length};
+    const EdgeScan side_a =
+        joined_cells(first->item, first->to_root, stretch, options);
     const EdgeScan side_b =
-        joined_cells(second->second->item, second->second->to_root, start,
-                     direction, stretch, options);
-
-    const double tolerance = 1e-9 * (stretch + 1.0);
-    std::size_t partial = 0;
-    std::size_t joined = 0;
-    std::size_t numbers_only = 0;
-    for (const JoinedCell& cell_a : side_a.cells) {
-        for (const JoinedCell& cell_b : side_b.cells) {
-            const double low = std::max({cell_a.low, cell_b.low, 0.0});
-            const double high = std::min({cell_a.high, cell_b.high, stretch});
-            if (high - low <= tolerance) {
-                continue;
-            }
-            const auto whole_edge = [&](const JoinedCell& cell) {
-                return std::abs(low - cell.low) <= tolerance &&
-                       std::abs(high - cell.high) <= tolerance;
-            };
-            if (!whole_edge(cell_a) || !whole_edge(cell_b)) {
-                ++partial;
-                continue;
-            }
-            if (cell_a.node == cell_b.node) {
-                continue;
-            }
-            ++joined;
-            part.node(cell_a.node, 0.0, cell_a.middle, 0.0);
-            part.node(cell_b.node, 0.0, cell_b.middle, 0.0);
-            const bool tables = !cell_a.table.empty() || !cell_b.table.empty();
-            if (tables && !cell_a.mixed && !cell_b.mixed) {
-                // Layer 0 reads the lower-numbered node.
-                const bool a_first = cell_a.node < cell_b.node;
-                BulkLaw law{.kind = BulkLaw::Kind::THROUGH};
-                cell_layer(a_first ? cell_a : cell_b, 0U, law);
-                cell_layer(a_first ? cell_b : cell_a, 1U, law);
-                part.coupling(cell_a.node, cell_b.node, 1.0, part.law(law));
-                continue;
-            }
-            numbers_only += tables ? 1U : 0U;
-            part.coupling(cell_a.node, cell_b.node,
-                          series(cell_a.numbers, cell_b.numbers));
-        }
-    }
-    report.interface_conductors = joined;
-    if (partial > 0U) {
-        report_diagnostic(
-            report, DiagnosticCode::PartialEdgeInterface, joint.name,
-            "edge interface '" + joint.name + "': " + std::to_string(partial) +
-                " pairs of cells share part of an edge only and are not "
-                "joined");
-    }
-    const std::size_t dual = side_a.dual_nodes + side_b.dual_nodes;
-    if (joined == 0U || dual > 0U) {
-        report_diagnostic(
-            report, DiagnosticCode::UnjoinedInterface, joint.name,
-            "edge interface '" + joint.name + "' joined " +
-                std::to_string(joined) + " pairs of cells" +
-                (side_a.cells.empty() || side_b.cells.empty()
-                     ? std::string("; no straight edge of '") +
-                           (side_a.cells.empty() ? joint.first : joint.second) +
-                           "' conducts along its stretch"
-                     : std::string{}) +
-                (dual > 0U ? "; " + std::to_string(dual) +
-                                 " cells whose two conducting sides carry "
-                                 "different nodes are left out"
-                           : std::string{}));
-    }
-    if (numbers_only > 0U) {
-        report_diagnostic(
-            report, DiagnosticCode::TableFormulaSkipped, joint.name,
-            "edge interface '" + joint.name +
-                "': " + std::to_string(numbers_only) +
-                " conductors join cells with several conducting sheets and a "
-                "conductivity table; they keep the materials' numbers");
-    }
+        joined_cells(second->item, second->to_root, stretch, options);
+    const JointCount count = join_overlapping(side_a, side_b, stretch, part);
+    report.interface_conductors = count.joined;
+    report_joint(joint, side_a, side_b, count, report);
     return part.finish(std::move(report));
 }
 
@@ -704,10 +840,15 @@ void cell_layer(const JoinedCell& cell, std::size_t layer, BulkLaw& law) {
 std::vector<SolidLink> lumped_solid_links(const gmm::LumpedSolid& solid) {
     std::vector<SolidLink> links;
     if (solid.shape() == gmm::LumpedSolid::Shape::Box) {
-        box_links(solid, links);
-    } else {
-        cylinder_links(solid, links);
+        const std::array<double, 3> sizes = box_sizes(solid);
+        box_cell_links(solid, sizes, links);
+        box_face_links(solid, sizes, links);
+        return links;
     }
+    const CylinderFactors factors{.solid = &solid,
+                                  .cells = cylinder_cells(solid)};
+    cylinder_cell_links(factors, links);
+    cylinder_face_links(factors, links);
     return links;
 }
 

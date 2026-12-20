@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -107,6 +108,46 @@ void arc_loads(const PolarMesh& mesh, std::size_t ring, bool full,
     }
 }
 
+/// The linear-triangle stiffness over the free vertices (`free_slot`, -1 for a
+// held one), and each vertex's share of the area for the exact mean of the
+// field.
+struct Assembly {
+    Eigen::MatrixXd stiffness;
+    std::vector<double> lumped;
+    double area = 0.0;
+};
+
+// Adds one triangle's stiffness and area to the assembly.
+void add_triangle(const PolarMesh& mesh,
+                  const std::array<std::size_t, 3>& triangle,
+                  const std::vector<Eigen::Index>& free_slot,
+                  Assembly& assembly) {
+    std::array<double, 3> gradient_x{};
+    std::array<double, 3> gradient_y{};
+    for (std::size_t corner = 0; corner < 3U; ++corner) {
+        const auto& next = mesh.points[triangle.at((corner + 1U) % 3U)];
+        const auto& after = mesh.points[triangle.at((corner + 2U) % 3U)];
+        gradient_x.at(corner) = next[1] - after[1];
+        gradient_y.at(corner) = after[0] - next[0];
+    }
+    const double area = 0.5 * std::abs((gradient_y[2] * gradient_x[1]) -
+                                       (gradient_y[1] * gradient_x[2]));
+    assembly.area += area;
+    for (std::size_t row = 0; row < 3U; ++row) {
+        assembly.lumped[triangle.at(row)] += area / 3.0;
+        for (std::size_t col = 0; col < 3U; ++col) {
+            const Eigen::Index row_slot = free_slot[triangle.at(row)];
+            const Eigen::Index col_slot = free_slot[triangle.at(col)];
+            if (row_slot >= 0 && col_slot >= 0) {
+                assembly.stiffness(row_slot, col_slot) +=
+                    ((gradient_x.at(row) * gradient_x.at(col)) +
+                     (gradient_y.at(row) * gradient_y.at(col))) /
+                    (4.0 * area);
+            }
+        }
+    }
+}
+
 // Heat over the area-mean temperature of the linear field, the vertices of
 // `held_ring` at zero and `loads` entering.
 [[nodiscard]] double solve_mean(const PolarMesh& mesh, std::size_t held_ring,
@@ -119,54 +160,26 @@ void arc_loads(const PolarMesh& mesh, std::size_t ring, bool full,
             free_slot[vertex] = unknowns++;
         }
     }
-    Eigen::MatrixXd stiffness = Eigen::MatrixXd::Zero(unknowns, unknowns);
-    Eigen::VectorXd right = Eigen::VectorXd::Zero(unknowns);
-    std::vector<double> lumped(count, 0.0);
-    double total_area = 0.0;
+    Assembly assembly{.stiffness = Eigen::MatrixXd::Zero(unknowns, unknowns),
+                      .lumped = std::vector<double>(count, 0.0)};
     for (const auto& triangle : mesh.triangles) {
-        std::array<double, 3> gradient_x{};
-        std::array<double, 3> gradient_y{};
-        for (std::size_t corner = 0; corner < 3U; ++corner) {
-            const auto& next = mesh.points[triangle.at((corner + 1U) % 3U)];
-            const auto& after = mesh.points[triangle.at((corner + 2U) % 3U)];
-            gradient_x.at(corner) = next[1] - after[1];
-            gradient_y.at(corner) = after[0] - next[0];
-        }
-        const double area = 0.5 * std::abs((gradient_y[2] * gradient_x[1]) -
-                                           (gradient_y[1] * gradient_x[2]));
-        total_area += area;
-        for (std::size_t row = 0; row < 3U; ++row) {
-            lumped[triangle.at(row)] += area / 3.0;
-            const Eigen::Index row_slot = free_slot[triangle.at(row)];
-            if (row_slot < 0) {
-                continue;
-            }
-            for (std::size_t col = 0; col < 3U; ++col) {
-                const Eigen::Index col_slot = free_slot[triangle.at(col)];
-                if (col_slot >= 0) {
-                    stiffness(row_slot, col_slot) +=
-                        ((gradient_x.at(row) * gradient_x.at(col)) +
-                         (gradient_y.at(row) * gradient_y.at(col))) /
-                        (4.0 * area);
-                }
-            }
-        }
+        add_triangle(mesh, triangle, free_slot, assembly);
     }
-    double heat = 0.0;
+    Eigen::VectorXd right = Eigen::VectorXd::Zero(unknowns);
     for (std::size_t vertex = 0; vertex < count; ++vertex) {
-        heat += loads[vertex];
         if (free_slot[vertex] >= 0) {
             right(free_slot[vertex]) = loads[vertex];
         }
     }
-    const Eigen::VectorXd temperature = stiffness.ldlt().solve(right);
+    const Eigen::VectorXd temperature = assembly.stiffness.ldlt().solve(right);
     double mean = 0.0;
     for (std::size_t vertex = 0; vertex < count; ++vertex) {
         if (free_slot[vertex] >= 0) {
-            mean += lumped[vertex] * temperature(free_slot[vertex]);
+            mean += assembly.lumped[vertex] * temperature(free_slot[vertex]);
         }
     }
-    mean /= total_area;
+    mean /= assembly.area;
+    const double heat = std::accumulate(loads.begin(), loads.end(), 0.0);
     return mean > 0.0 ? heat / mean : 0.0;
 }
 

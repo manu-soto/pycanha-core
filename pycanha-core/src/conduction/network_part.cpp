@@ -1286,6 +1286,23 @@ struct MergedNodes {
     std::vector<std::vector<std::int32_t>> to_merged;
 };
 
+// The merged positions from their weighted sums: a node no part gave a weight
+// keeps the position of its first entry.
+void place_merged(NetworkPart& out, std::span<const Point3D> unweighted) {
+    for (std::size_t node = 0; node < out.node_numbers.size(); ++node) {
+        const double weight = out.position_weight[node];
+        const Point3D position =
+            weight > 0.0
+                ? Point3D{Point3D{out.position_x[node], out.position_y[node],
+                                  out.position_z[node]} /
+                          weight}
+                : unweighted[node];
+        out.position_x[node] = position.x();
+        out.position_y[node] = position.y();
+        out.position_z[node] = position.z();
+    }
+}
+
 // The merged node list of parts that share or interleave node numbers:
 // capacities summed in part order, positions combined with their weights.
 [[nodiscard]] MergedNodes merge_nodes(std::span<const NetworkPart* const> parts,
@@ -1364,17 +1381,7 @@ struct MergedNodes {
             }
         }
     }
-    for (std::size_t node = 0; node < out.node_numbers.size(); ++node) {
-        if (out.position_weight[node] > 0.0) {
-            out.position_x[node] /= out.position_weight[node];
-            out.position_y[node] /= out.position_weight[node];
-            out.position_z[node] /= out.position_weight[node];
-        } else {
-            out.position_x[node] = unweighted[node].x();
-            out.position_y[node] = unweighted[node].y();
-            out.position_z[node] = unweighted[node].z();
-        }
-    }
+    place_merged(out, unweighted);
     if (mixed.count() > 0) {
         report_diagnostic(report, DiagnosticCode::MixedBulkOnNode, "",
                           std::to_string(mixed.count()) +

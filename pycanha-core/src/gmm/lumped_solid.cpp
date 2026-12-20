@@ -93,6 +93,29 @@ struct CylinderFrame {
     return steps;
 }
 
+// The face of box cell `index` normal to `axis`, on its low or high side, its
+// outward normal on side 1.
+[[nodiscard]] Rectangle box_face(const LumpedSolid& solid,
+                                 const std::array<Vector3D, 3>& steps,
+                                 const std::array<std::size_t, 3>& index,
+                                 std::size_t axis, bool high) {
+    Point3D origin = solid.points()[0];
+    for (std::size_t d = 0; d < 3U; ++d) {
+        origin += static_cast<double>(index.at(d)) * steps.at(d);
+    }
+    if (high) {
+        origin += steps.at(axis);
+    }
+    Vector3D edge_1 = steps.at((axis + 1U) % 3U);
+    Vector3D edge_2 = steps.at((axis + 2U) % 3U);
+    const Vector3D outward =
+        high ? Vector3D{steps.at(axis)} : Vector3D{-steps.at(axis)};
+    if (edge_1.cross(edge_2).dot(outward) < 0.0) {
+        std::swap(edge_1, edge_2);
+    }
+    return {origin, origin + edge_1, origin + edge_2};
+}
+
 void box_surfaces(const LumpedSolid& solid,
                   std::vector<LumpedSolid::Surface>& out) {
     const std::array<Vector3D, 3> steps = box_steps(solid);
@@ -102,29 +125,15 @@ void box_surfaces(const LumpedSolid& solid,
         const std::size_t across_0 = axis == 0U ? 1U : 0U;
         const std::size_t across_1 = axis == 2U ? 1U : 2U;
         for (const bool high : {false, true}) {
+            std::array<std::size_t, 3> index{};
+            index.at(axis) = high ? cells.at(axis) - 1U : 0U;
             for (std::size_t b = 0; b < cells.at(across_1); ++b) {
                 for (std::size_t a = 0; a < cells.at(across_0); ++a) {
-                    std::array<std::size_t, 3> index{};
-                    index.at(axis) = high ? cells.at(axis) - 1U : 0U;
                     index.at(across_0) = a;
                     index.at(across_1) = b;
-                    Point3D origin = solid.points()[0];
-                    for (std::size_t d = 0; d < 3U; ++d) {
-                        const double offset = static_cast<double>(index.at(d)) +
-                                              ((d == axis && high) ? 1.0 : 0.0);
-                        origin += offset * steps.at(d);
-                    }
-                    Vector3D edge_1 = steps.at(across_0);
-                    Vector3D edge_2 = steps.at(across_1);
-                    const Vector3D outward =
-                        high ? steps.at(axis) : Vector3D{-steps.at(axis)};
-                    if (edge_1.cross(edge_2).dot(outward) < 0.0) {
-                        std::swap(edge_1, edge_2);
-                    }
-                    out.push_back(
-                        {.node = number,
-                         .primitive = Rectangle(origin, origin + edge_1,
-                                                origin + edge_2)});
+                    out.push_back({.node = number,
+                                   .primitive = box_face(solid, steps, index,
+                                                         axis, high)});
                     number += solid.node_step();
                 }
             }
@@ -132,12 +141,11 @@ void box_surfaces(const LumpedSolid& solid,
     }
 }
 
-void cylinder_surfaces(const LumpedSolid& solid,
-                       std::vector<LumpedSolid::Surface>& out) {
-    const CylinderFrame frame = cylinder_frame(solid);
-    const auto [n1, n2, n3] = frame.cells;
-    NodeNum number = solid.first_surface_node();
-    // The curved faces of the outer ring.
+// The curved faces of a cylinder's outer ring, direction 1 fastest.
+void curved_surfaces(const LumpedSolid& solid, const CylinderFrame& frame,
+                     NodeNum& number, std::vector<LumpedSolid::Surface>& out) {
+    const std::size_t n1 = frame.cells[0];
+    const std::size_t n2 = frame.cells[1];
     for (std::size_t j = 0; j < n2; ++j) {
         const Point3D low = frame.base + (static_cast<double>(j) /
                                           static_cast<double>(n2) * frame.axis);
@@ -153,58 +161,75 @@ void cylinder_surfaces(const LumpedSolid& solid,
             number += solid.node_step();
         }
     }
-    // The base, its normal against the axis, then the top.
-    for (const bool top : {false, true}) {
-        const Point3D centre = top ? solid.points()[1] : solid.points()[0];
-        const Point3D normal_point =
-            centre + (top ? Vector3D{frame.unit} : Vector3D{-frame.unit});
-        for (std::size_t k = 0; k < n3; ++k) {
-            const auto [inner, outer] = frame.ring(k);
-            for (std::size_t i = 0; i < n1; ++i) {
-                // About the reversed axis of the base the angles run the
-                // other way.
-                const double start =
-                    top ? static_cast<double>(i) * frame.span
-                        : full_turn -
-                              (static_cast<double>(i + 1U) * frame.span);
-                const double end =
-                    top ? static_cast<double>(i + 1U) * frame.span
-                        : full_turn - (static_cast<double>(i) * frame.span);
-                out.push_back({.node = number,
-                               .primitive = Disc(centre, normal_point,
-                                                 centre + frame.radial, inner,
-                                                 outer, start, end)});
-                number += solid.node_step();
-            }
+}
+
+// A cylinder's base (its normal against the axis) or top, ring by ring from
+// the outer one, direction 1 fastest.
+void end_surfaces(const LumpedSolid& solid, const CylinderFrame& frame,
+                  bool top, NodeNum& number,
+                  std::vector<LumpedSolid::Surface>& out) {
+    const std::size_t n1 = frame.cells[0];
+    const std::size_t n3 = frame.cells[2];
+    const Point3D centre = top ? solid.points()[1] : solid.points()[0];
+    const Vector3D normal = top ? Vector3D{frame.unit} : Vector3D{-frame.unit};
+    for (std::size_t k = 0; k < n3; ++k) {
+        const auto [inner, outer] = frame.ring(k);
+        for (std::size_t i = 0; i < n1; ++i) {
+            // About the reversed axis of the base the angles run the other
+            // way.
+            const double low = static_cast<double>(i) * frame.span;
+            const double high = static_cast<double>(i + 1U) * frame.span;
+            out.push_back({.node = number,
+                           .primitive = Disc(
+                               centre, centre + normal, centre + frame.radial,
+                               inner, outer, top ? low : full_turn - high,
+                               top ? high : full_turn - low)});
+            number += solid.node_step();
         }
     }
-    if (!solid.is_sector()) {
-        return;
-    }
-    // A sector's flat faces, at the start angle and at its end.
-    for (const bool at_end : {false, true}) {
-        const Vector3D direction =
-            frame.direction(at_end ? solid.sweep() : 0.0);
-        const Vector3D outward =
-            (at_end ? 1.0 : -1.0) * frame.unit.cross(direction);
-        for (std::size_t k = 0; k < n3; ++k) {
-            const auto [inner, outer] = frame.ring(k);
-            for (std::size_t j = 0; j < n2; ++j) {
-                const Point3D corner = frame.base +
-                                       (static_cast<double>(j) /
-                                        static_cast<double>(n2) * frame.axis) +
-                                       (inner * direction);
-                Vector3D edge_1 = (outer - inner) * direction;
-                Vector3D edge_2 = frame.axis / static_cast<double>(n2);
-                if (edge_1.cross(edge_2).dot(outward) < 0.0) {
-                    std::swap(edge_1, edge_2);
-                }
-                out.push_back({.node = number,
-                               .primitive = Rectangle(corner, corner + edge_1,
-                                                      corner + edge_2)});
-                number += solid.node_step();
+}
+
+// A sector's flat face at its start angle or at its end, direction 2
+// fastest, then ring by ring from the outer one.
+void flat_surfaces(const LumpedSolid& solid, const CylinderFrame& frame,
+                   bool at_end, NodeNum& number,
+                   std::vector<LumpedSolid::Surface>& out) {
+    const std::size_t n2 = frame.cells[1];
+    const std::size_t n3 = frame.cells[2];
+    const Vector3D direction = frame.direction(at_end ? solid.sweep() : 0.0);
+    // Outward: against the sweep at the start angle, along it at its end.
+    const Vector3D outward =
+        (at_end ? 1.0 : -1.0) * frame.unit.cross(direction);
+    for (std::size_t k = 0; k < n3; ++k) {
+        const auto [inner, outer] = frame.ring(k);
+        for (std::size_t j = 0; j < n2; ++j) {
+            const Point3D corner = frame.base +
+                                   (static_cast<double>(j) /
+                                    static_cast<double>(n2) * frame.axis) +
+                                   (inner * direction);
+            Vector3D edge_1 = (outer - inner) * direction;
+            Vector3D edge_2 = frame.axis / static_cast<double>(n2);
+            if (edge_1.cross(edge_2).dot(outward) < 0.0) {
+                std::swap(edge_1, edge_2);
             }
+            out.push_back({.node = number,
+                           .primitive = Rectangle(corner, corner + edge_1,
+                                                  corner + edge_2)});
+            number += solid.node_step();
         }
+    }
+}
+
+void cylinder_surfaces(const LumpedSolid& solid,
+                       std::vector<LumpedSolid::Surface>& out) {
+    const CylinderFrame frame = cylinder_frame(solid);
+    NodeNum number = solid.first_surface_node();
+    curved_surfaces(solid, frame, number, out);
+    end_surfaces(solid, frame, false, number, out);
+    end_surfaces(solid, frame, true, number, out);
+    if (solid.is_sector()) {
+        flat_surfaces(solid, frame, false, number, out);
+        flat_surfaces(solid, frame, true, number, out);
     }
 }
 

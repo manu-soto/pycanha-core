@@ -617,6 +617,95 @@ struct LinkCells {
     return half > 0.0 ? angular_extent / half : 0.0;
 }
 
+// One edge of a face-pair grid: the cuts it runs along, the index of the
+// face pairs that border it across, and the fixed parameter it lies at.
+struct GridEdge {
+    std::span<const double> dir1_cuts;
+    std::span<const double> dir2_cuts;
+    unsigned direction = 1U;
+    bool at_end = false;
+    std::size_t fixed_idx = 0;
+    double fixed_fraction = 0.0;
+
+    [[nodiscard]] std::span<const double> along() const {
+        return direction == 1U ? dir2_cuts : dir1_cuts;
+    }
+    // The (dir1, dir2) fractions of the point of the edge at `fraction`
+    // along it.
+    [[nodiscard]] Point2D at(double fraction) const {
+        return direction == 1U ? Point2D{fixed_fraction, fraction}
+                               : Point2D{fraction, fixed_fraction};
+    }
+    // The grid indices of the face pair at `cell` along the edge.
+    [[nodiscard]] std::pair<std::size_t, std::size_t> indices(
+        std::size_t cell) const {
+        return direction == 1U ? std::pair{fixed_idx, cell}
+                               : std::pair{cell, fixed_idx};
+    }
+};
+
+[[nodiscard]] GridEdge grid_edge(const gmm::ThermalMesh& thermal_mesh,
+                                 unsigned direction, bool at_end) {
+    GridEdge edge{.dir1_cuts = thermal_mesh.get_dir1_mesh(),
+                  .dir2_cuts = thermal_mesh.get_dir2_mesh(),
+                  .direction = direction,
+                  .at_end = at_end};
+    const std::span<const double> across =
+        direction == 1U ? edge.dir1_cuts : edge.dir2_cuts;
+    edge.fixed_idx = at_end ? across.size() - 2U : 0U;
+    edge.fixed_fraction = at_end ? across.back() : across.front();
+    return edge;
+}
+
+// The discrete half-conductance of a face pair of a triangle or a
+// quadrilateral to its edge: the edge's length over the distance from the
+// face pair's reference point to the edge's middle.
+[[nodiscard]] double discrete_edge_factor(const gmm::Primitive& primitive,
+                                          const GridEdge& edge,
+                                          std::size_t dir1_idx,
+                                          std::size_t dir2_idx,
+                                          const std::array<Point3D, 2>& ends) {
+    const Point3D reference = gmm::cutting::point_at_fractions(
+        primitive,
+        Point2D{
+            midpoint(edge.dir1_cuts[dir1_idx], edge.dir1_cuts[dir1_idx + 1U]),
+            midpoint(edge.dir2_cuts[dir2_idx], edge.dir2_cuts[dir2_idx + 1U])});
+    const double distance = (reference - (0.5 * (ends[0] + ends[1]))).norm();
+    return distance > 0.0 ? (ends[1] - ends[0]).norm() / distance : 0.0;
+}
+
+// The face pair at `cell` along the edge, or none when its piece of the edge
+// is a point or carries no conductance.
+[[nodiscard]] std::optional<EdgeCell> edge_cell(
+    const gmm::Primitive& primitive,
+    const std::optional<MeridianProfile>& profile, const GridEdge& edge,
+    std::size_t cell) {
+    const std::span<const double> along = edge.along();
+    const auto point = [&](double fraction) {
+        return gmm::cutting::point_at_fractions(primitive, edge.at(fraction));
+    };
+    const std::array<Point3D, 2> ends{point(along[cell]),
+                                      point(along[cell + 1U])};
+    if ((ends[1] - ends[0]).norm() <= LENGTH_TOL) {
+        return std::nullopt;
+    }
+    const auto [dir1_idx, dir2_idx] = edge.indices(cell);
+    const double factor =
+        profile.has_value()
+            ? profile_edge_factor(*profile, edge.dir1_cuts, edge.dir2_cuts,
+                                  dir1_idx, dir2_idx, edge.direction,
+                                  edge.at_end)
+            : discrete_edge_factor(primitive, edge, dir1_idx, dir2_idx, ends);
+    if (!(factor > 0.0) || !std::isfinite(factor)) {
+        return std::nullopt;
+    }
+    return EdgeCell{.face_pair = face_pair_index(dir1_idx, dir2_idx,
+                                                 edge.dir1_cuts.size() - 1U),
+                    .ends = ends,
+                    .middle = point(midpoint(along[cell], along[cell + 1U])),
+                    .factor = factor};
+}
+
 }  // namespace
 
 namespace detail {
@@ -644,63 +733,14 @@ std::vector<EdgeCell> boundary_edge_cells(const gmm::Primitive& primitive,
     if (direction == 1U && profile.has_value() && profile->closes_ring()) {
         return cells;  // the seam of a full revolution is no edge
     }
-    const std::span<const double> dir1_cuts = thermal_mesh.get_dir1_mesh();
-    const std::span<const double> dir2_cuts = thermal_mesh.get_dir2_mesh();
-    const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
-    const std::size_t dir2_face_pairs = dir2_cuts.size() - 1U;
-    const std::size_t along =
-        direction == 1U ? dir2_face_pairs : dir1_face_pairs;
-    const std::size_t fixed_idx =
-        at_end ? (direction == 1U ? dir1_face_pairs : dir2_face_pairs) - 1U
-               : 0U;
-    const double fixed_fraction =
-        direction == 1U ? (at_end ? dir1_cuts.back() : dir1_cuts.front())
-                        : (at_end ? dir2_cuts.back() : dir2_cuts.front());
-    const auto point = [&primitive](double dir1, double dir2) {
-        return gmm::cutting::point_at_fractions(primitive, Point2D{dir1, dir2});
-    };
-    cells.reserve(along);
-    for (std::size_t cell = 0; cell < along; ++cell) {
-        const std::size_t dir1_idx = direction == 1U ? fixed_idx : cell;
-        const std::size_t dir2_idx = direction == 1U ? cell : fixed_idx;
-        const std::array<Point3D, 2> ends =
-            direction == 1U
-                ? std::array<Point3D, 2>{point(fixed_fraction, dir2_cuts[cell]),
-                                         point(fixed_fraction,
-                                               dir2_cuts[cell + 1U])}
-                : std::array<Point3D, 2>{
-                      point(dir1_cuts[cell], fixed_fraction),
-                      point(dir1_cuts[cell + 1U], fixed_fraction)};
-        double factor = 0.0;
-        if (profile.has_value()) {
-            factor = profile_edge_factor(*profile, dir1_cuts, dir2_cuts,
-                                         dir1_idx, dir2_idx, direction, at_end);
-        } else {
-            // The discrete form: the edge's length over the distance from
-            // the face pair's reference point to the edge's middle.
-            const Point3D reference =
-                point(midpoint(dir1_cuts[dir1_idx], dir1_cuts[dir1_idx + 1U]),
-                      midpoint(dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]));
-            const double distance =
-                (reference - (0.5 * (ends[0] + ends[1]))).norm();
-            factor =
-                distance > 0.0 ? (ends[1] - ends[0]).norm() / distance : 0.0;
+    const GridEdge edge = grid_edge(thermal_mesh, direction, at_end);
+    const std::size_t count = edge.along().size() - 1U;
+    cells.reserve(count);
+    for (std::size_t cell = 0; cell < count; ++cell) {
+        if (std::optional<EdgeCell> found =
+                edge_cell(primitive, profile, edge, cell)) {
+            cells.push_back(*found);
         }
-        if (!(factor > 0.0) || !std::isfinite(factor) ||
-            (ends[1] - ends[0]).norm() <= LENGTH_TOL) {
-            continue;
-        }
-        const Point3D middle =
-            direction == 1U
-                ? point(fixed_fraction,
-                        midpoint(dir2_cuts[cell], dir2_cuts[cell + 1U]))
-                : point(midpoint(dir1_cuts[cell], dir1_cuts[cell + 1U]),
-                        fixed_fraction);
-        cells.push_back(EdgeCell{
-            .face_pair = face_pair_index(dir1_idx, dir2_idx, dir1_face_pairs),
-            .ends = ends,
-            .middle = middle,
-            .factor = factor});
     }
     return cells;
 }
