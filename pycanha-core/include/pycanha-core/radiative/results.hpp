@@ -61,6 +61,13 @@ struct TraceStats {
     // sum of their values. Both stay 0 while the cut-off is off.
     std::uint64_t cutoff_removed = 0;
     double cutoff_removed_total = 0.0;
+    // Matrix results of TriangulationMode::ConstrainedLeastSquares: the
+    // couplings the closure projection held at zero (the closest closed
+    // matrix would have made them negative), and whether the row closures
+    // were dependent, so that the rows close in the least-squares sense
+    // (exactly where their closures agree).
+    std::uint64_t closure_held = 0;
+    bool closure_regularized = false;
 };
 
 // Matrix rows are faces (global, both sides); columns are the same

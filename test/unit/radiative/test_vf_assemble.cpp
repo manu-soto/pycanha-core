@@ -611,7 +611,47 @@ TEST_CASE("radiative assemble: the least-squares correction is exact",
             Catch::Approx(8.0 / 13.0).epsilon(1e-12));
     REQUIRE(value_at(projected.vf, 1, 2) ==
             Catch::Approx(8.0 / 13.0).epsilon(1e-12));
+    REQUIRE(projected.stats.closure_held == 0);
+    REQUIRE_FALSE(projected.stats.closure_regularized);
 }
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+TEST_CASE("radiative assemble: least squares keeps every coupling non-negative",
+          "[radiative][vf][assemble][closure]") {
+    // Few rays and estimates that disagree: forward says 29/32 of face 0
+    // (area 1) reaches face 1, backward says 26/32 of face 1 (area 2) reaches
+    // face 0, 1.625 against 0.906. The combination exceeds the whole of row
+    // 0, so the closest closed matrix has a negative space column there. It
+    // is held at zero instead: row 0 is then the coupling alone, which takes
+    // its target, and row 1's space column the rest.
+    Counts counts(2);
+    counts.set_area(0, 1.0);
+    counts.set_area(1, 2.0);
+    counts.set_rays(0, 32);
+    counts.set_rays(1, 32);
+    counts.set(0, 1, 29);
+    counts.set(0, counts.space_column(), 3);
+    counts.set(1, 0, 26);
+    counts.set(1, counts.space_column(), 6);
+
+    const rad::VfResult projected = counts.dense(least_squares());
+    for (Eigen::Index row = 0; row < projected.vf.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(projected.vf, row); entry;
+             ++entry) {
+            INFO("entry (" << row << ", " << entry.col() << ")");
+            REQUIRE(entry.value() >= 0.0);
+        }
+    }
+    REQUIRE(value_at(projected.vf, 0, 1) == Catch::Approx(1.0).epsilon(1e-12));
+    REQUIRE(value_at(projected.vf, 0, 2) == 0.0);
+    REQUIRE(value_at(projected.vf, 1, 2) == Catch::Approx(1.0).epsilon(1e-12));
+    REQUIRE(closure_of(projected.vf, 0, 2) ==
+            Catch::Approx(1.0).epsilon(1e-12));
+    REQUIRE(closure_of(projected.vf, 1, 2) ==
+            Catch::Approx(2.0).epsilon(1e-12));
+    REQUIRE(projected.stats.closure_held == 1);
+}
+// NOLINTEND(readability-function-cognitive-complexity)
 
 TEST_CASE("radiative assemble: a non-emitting row carries no constraint",
           "[radiative][vf][assemble][closure]") {
@@ -630,23 +670,36 @@ TEST_CASE("radiative assemble: a non-emitting row carries no constraint",
             Catch::Approx(counts.area(1)).epsilon(1e-12));
 }
 
-TEST_CASE("radiative assemble: a singular closure system is reported",
-          "[radiative][vf][assemble][closure]") {
-    // Two unequal faces in a closed enclosure: every ray of each lands on the
-    // other and nothing reaches space. The two closure equations then both
-    // constrain the single shared entry, to different values, so no matrix
-    // satisfies them and the dual system is rank deficient.
-    Counts counts(2);
-    counts.set_area(0, 1.0);
-    counts.set_area(1, 2.0);
-    counts.set_rays(0, 1024);
-    counts.set_rays(1, 1024);
-    counts.set(0, 1, 1024);
-    counts.set(1, 0, 1024);
-
-    REQUIRE_THROWS_AS(counts.dense(least_squares()), std::runtime_error);
+TEST_CASE(
+    "radiative assemble: a singular closure system closes in least squares",
+    "[radiative][vf][assemble][closure]") {
+    // Two faces in a closed enclosure: every ray of each lands on the other
+    // and nothing reaches space. The two closure equations both constrain
+    // the single shared entry, so the dual system is rank deficient. It is
+    // regularised instead of refused: the rows close where they agree, and
+    // in the least-squares sense where they do not.
+    const auto enclosure = [](double second_area) {
+        Counts counts(2);
+        counts.set_area(0, 1.0);
+        counts.set_area(1, second_area);
+        counts.set_rays(0, 1024);
+        counts.set_rays(1, 1024);
+        counts.set(0, 1, 1024);
+        counts.set(1, 0, 1024);
+        return counts;
+    };
+    // Equal faces: both closures ask for 1, which the entry takes.
+    const rad::VfResult agreeing = enclosure(1.0).dense(least_squares());
+    REQUIRE(agreeing.stats.closure_regularized);
+    REQUIRE(value_at(agreeing.vf, 0, 1) == Catch::Approx(1.0).epsilon(1e-9));
+    // Areas 1 and 2: the closures ask for 1 and 2; the entry takes the
+    // value closest to both, 3/2.
+    const Counts unequal = enclosure(2.0);
+    const rad::VfResult disagreeing = unequal.dense(least_squares());
+    REQUIRE(disagreeing.stats.closure_regularized);
+    REQUIRE(value_at(disagreeing.vf, 0, 1) == Catch::Approx(1.5).epsilon(1e-6));
     // The same model is perfectly fine for the independent-pair mode.
-    REQUIRE_NOTHROW(counts.dense(ray_density()));
+    REQUIRE_NOTHROW(unequal.dense(ray_density()));
 }
 
 TEST_CASE("radiative assemble: least squares is layout and thread invariant",
