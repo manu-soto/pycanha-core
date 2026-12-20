@@ -82,6 +82,16 @@ struct TmmBuildOptions {
     /// Capacities follow it, and so does assign_node_areas when given these
     /// options.
     std::size_t cut_area_samples = 0;
+    /// How the cells of a lumped solid cylinder (gmm::LumpedSolid) conduct
+    /// across the axis and along it. 0, the default: across the axis by the
+    /// exact far-field conductances of each cell's cross-section, an annular
+    /// sector, and along it over the sector's exact area. N > 0: the
+    /// cross-section's field solved with linear triangles on an N x N polar
+    /// mesh, and the area of each end taken as the sector drawn with N
+    /// facets. A parity setting, not a more accurate one: it follows
+    /// ESATAN-TMS, which takes N = 12. The links around the axis and to a
+    /// sector's flat faces take the exact far field either way.
+    std::size_t solid_cell_divisions = 0;
 };
 
 enum class DiagnosticCode : std::uint8_t {
@@ -134,6 +144,15 @@ enum class DiagnosticCode : std::uint8_t {
     /// formula: a user formula on the target, which stays, or a formula the
     /// collection refused. They keep their value at initial_temperature.
     TableFormulaSkipped,
+    /// Pairs of cells an edge interface joins that share part of an edge
+    /// only: they are not joined, the conductance over part of a cell's
+    /// edge having no form here.
+    PartialEdgeInterface,
+    /// An edge interface, or some of its cells, joined nothing: it names an
+    /// item the model does not hold, no straight edge of an item lies along
+    /// its stretch, the cells do not overlap, or a cell's two conducting
+    /// sides carry different nodes.
+    UnjoinedInterface,
 };
 
 [[nodiscard]] std::string_view to_string(DiagnosticCode code) noexcept;
@@ -168,6 +187,14 @@ struct TmmBuildReport {
     /// of their shared edge that survives (TmmBuildOptions::
     /// cut_face_pair_links).
     std::size_t links_trimmed = 0;
+    /// Radiative conductors written (gmm::ThroughThickness::Effective), at
+    /// node-pair level.
+    std::size_t radiative_conductors_created = 0;
+    /// Nodes without geometry and volume nodes of lumped solids added.
+    std::size_t non_geometric_nodes = 0;
+    std::size_t volume_nodes = 0;
+    /// Conductors the edge interfaces added, before aggregation.
+    std::size_t interface_conductors = 0;
     std::vector<BuildDiagnostic> diagnostics;
 };
 

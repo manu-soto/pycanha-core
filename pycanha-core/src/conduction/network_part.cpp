@@ -46,6 +46,7 @@
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -570,6 +571,43 @@ class RowCollector {
     std::vector<double> _row_values;
 };
 
+// Radiative conductors by local node pair, summed per pair in arrival order
+// into a part's sorted radiative arrays. There are few: one per face pair
+// set to ThroughThickness::Effective.
+class RadiativeCollector {
+  public:
+    void add(std::int32_t local_a, std::int32_t local_b, double value) {
+        _entries.push_back({.row = std::min(local_a, local_b),
+                            .col = std::max(local_a, local_b),
+                            .value = value});
+    }
+
+    void reduce_into(NetworkPart& part) {
+        std::ranges::stable_sort(_entries, {}, [](const Entry& entry) {
+            return std::pair{entry.row, entry.col};
+        });
+        for (std::size_t read = 0; read < _entries.size(); ++read) {
+            const Entry& entry = _entries[read];
+            if (read > 0 && entry.row == _entries[read - 1U].row &&
+                entry.col == _entries[read - 1U].col) {
+                part.radiative_conductance.back() += entry.value;
+                continue;
+            }
+            part.radiative_index_1.push_back(entry.row);
+            part.radiative_index_2.push_back(entry.col);
+            part.radiative_conductance.push_back(entry.value);
+        }
+    }
+
+  private:
+    struct Entry {
+        std::int32_t row;
+        std::int32_t col;
+        double value;
+    };
+    std::vector<Entry> _entries;
+};
+
 // One share of the conductance between two nodes (row < col, as the
 // coupling arrays store them).
 struct PairShare {
@@ -766,10 +804,13 @@ class PartBuilder {
     NodeIndex _index;
     std::vector<FacePairState> _states;
     // Through-thickness conductance of each face pair, kept only when both
-    // sides conduct and can carry different nodes; its area when it follows
-    // a table (_through_laws).
+    // sides feed nodes and the mesh's ThroughThickness asks for one; its
+    // area when it follows a table (_through_laws).
     std::vector<double> _through;
     std::array<std::int32_t, 2> _through_laws{-1, -1};
+    // Radiative conductor through the thickness of each face pair
+    // (ThroughThickness::Effective with an emittance), else empty.
+    std::vector<double> _radiative;
     // Per side, the mass [kg] of each node that follows a specific-heat
     // table; empty for a side that does not.
     std::array<std::vector<double>, 2> _side_mass;
@@ -849,19 +890,37 @@ void PartBuilder::index_nodes() {
             _sides.at(side).capacity_law >= 0 ? num_nodes : 0U, 0.0);
     }
 
+    // Which face pairs get a conductor through the thickness: only those
+    // whose two sides both feed nodes, and then as the mesh's setting says.
+    const gmm::ThroughThickness mode = mesh().get_through_thickness();
+    const bool both_sides = _options->through_thickness_conductors &&
+                            _sides[0].contributes() && _sides[1].contributes();
     const bool through_thickness =
-        _options->through_thickness_conductors && _sides[0].contributes() &&
-        _sides[1].contributes() && _sides[0].conductive && _sides[1].conductive;
+        both_sides && mode != gmm::ThroughThickness::None &&
+        (mode != gmm::ThroughThickness::ConductiveSides ||
+         (_sides[0].conductive && _sides[1].conductive));
     _through.assign(through_thickness ? _face_pairs : 0U, 0.0);
-    _through_laws = through_thickness ? through_laws()
-                                      : std::array<std::int32_t, 2>{-1, -1};
+    _through_laws =
+        through_thickness && mode != gmm::ThroughThickness::Effective
+            ? through_laws()
+            : std::array<std::int32_t, 2>{-1, -1};
+    const bool radiative = both_sides &&
+                           mode == gmm::ThroughThickness::Effective &&
+                           mesh().get_through_emittance() > 0.0;
+    _radiative.assign(radiative ? _face_pairs : 0U, 0.0);
     _states.assign(_face_pairs, FacePairState::WHOLE);
 }
 
 std::array<std::int32_t, 2> PartBuilder::through_laws() {
     constexpr std::array<std::int32_t, 2> none{-1, -1};
+    // A side's table counts whether or not the side conducts in plane: with
+    // ThroughThickness::Bulk a radiative-only side is still a layer.
+    const auto followed = [this](const gmm::BulkMaterial* bulk) {
+        return bulk != nullptr && follows_tables(*_options) &&
+               !bulk->conductivity_table().empty();
+    };
     if (_sides[0].bulk == nullptr || _sides[1].bulk == nullptr ||
-        (_sides[0].conductivity_law < 0 && _sides[1].conductivity_law < 0)) {
+        (!followed(_sides[0].bulk) && !followed(_sides[1].bulk))) {
         return none;
     }
     // Each side's whole thickness, its layer at its own node's temperature,
@@ -874,7 +933,7 @@ std::array<std::int32_t, 2> PartBuilder::through_laws() {
             side == 0U ? mesh().get_side1_thick() : mesh().get_side2_thick();
         law.thickness.at(side) = std::max(thickness, 0.0);
         resists = resists || (thickness > 0.0);
-        if (_sides.at(side).conductivity_law >= 0) {
+        if (followed(&bulk)) {
             law.tables.at(side) = bulk.conductivity_table();
         } else if (bulk.get_conductivity() > 0.0) {
             law.conductivity.at(side) = bulk.get_conductivity();
@@ -941,12 +1000,17 @@ void PartBuilder::accumulate_face_pair(std::size_t i, std::size_t j) {
     }
     const NodeNum node_1 = _sides[0].node_of(face_pair);
     const NodeNum node_2 = _sides[1].node_of(face_pair);
-    if (!_through.empty() && node_1 != NO_NODE && node_2 != NO_NODE &&
-        node_1 != node_2) {
+    if (node_1 == NO_NODE || node_2 == NO_NODE || node_1 == node_2) {
+        return;
+    }
+    if (!_through.empty()) {
         _through[face_pair] =
             _through_laws[0] >= 0
                 ? weight
                 : through_thickness_conductance(mesh(), weight);
+    }
+    if (!_radiative.empty()) {
+        _radiative[face_pair] = through_thickness_radiative(mesh(), weight);
     }
 }
 
@@ -1069,6 +1133,16 @@ void PartBuilder::collect_through(Contributions& contributions) {
         contributions.add(local_1, local_2, _through_laws.at(orientation),
                           _through[face_pair]);
     }
+    RadiativeCollector radiative;
+    for (std::size_t face_pair = 0; face_pair < _radiative.size();
+         ++face_pair) {
+        if (_radiative[face_pair] > 0.0) {
+            radiative.add(_index(_sides[0].node_of(face_pair)),
+                          _index(_sides[1].node_of(face_pair)),
+                          _radiative[face_pair]);
+        }
+    }
+    radiative.reduce_into(_part);
 }
 
 // Per node, its CONSTANT capacity and each side's mass under its law, when
@@ -1242,8 +1316,12 @@ struct MergedNodes {
     NetworkPart& out = merged.part;
     std::vector<std::pair<const gmm::BulkMaterial*, std::uint32_t>> first_bulk;
     std::vector<bool> reported;
+    // The position of the first entry of each node, used when no entry gives
+    // it a weight (a node with no face).
+    std::vector<Point3D> unweighted;
     QuotedNodes mixed;
     for (const Entry& entry : entries) {
+        const NetworkPart& source = *parts[entry.part];
         if (out.node_numbers.empty() ||
             out.node_numbers.back() != entry.number) {
             out.node_numbers.push_back(entry.number);
@@ -1255,11 +1333,13 @@ struct MergedNodes {
             out.node_sides.push_back(0U);
             first_bulk.emplace_back(nullptr, entry.part);
             reported.push_back(false);
+            unweighted.emplace_back(source.position_x[entry.local],
+                                    source.position_y[entry.local],
+                                    source.position_z[entry.local]);
         }
         const std::size_t target = out.node_numbers.size() - 1U;
         merged.to_merged[entry.part][entry.local] =
             static_cast<std::int32_t>(target);
-        const NetworkPart& source = *parts[entry.part];
         const double weight = source.position_weight[entry.local];
         out.thermal_capacity[target] += source.thermal_capacity[entry.local];
         out.position_weight[target] += weight;
@@ -1289,6 +1369,10 @@ struct MergedNodes {
             out.position_x[node] /= out.position_weight[node];
             out.position_y[node] /= out.position_weight[node];
             out.position_z[node] /= out.position_weight[node];
+        } else {
+            out.position_x[node] = unweighted[node].x();
+            out.position_y[node] = unweighted[node].y();
+            out.position_z[node] = unweighted[node].z();
         }
     }
     if (mixed.count() > 0) {
@@ -1387,6 +1471,7 @@ void merge_shares(std::span<const NetworkPart* const> parts,
                                       TmmBuildReport& report) {
     MergedNodes merged = merge_nodes(parts, report);
     RowCollector rows(merged.part.node_numbers.size());
+    RadiativeCollector radiative;
     for (std::size_t part = 0; part < parts.size(); ++part) {
         const NetworkPart& source = *parts[part];
         const auto& to_merged = merged.to_merged[part];
@@ -1398,8 +1483,17 @@ void merge_shares(std::span<const NetworkPart* const> parts,
                          source.coupling_index_2[entry])],
                      source.conductance[entry]);
         }
+        for (std::size_t entry = 0; entry < source.radiative_conductance.size();
+             ++entry) {
+            radiative.add(to_merged[static_cast<std::size_t>(
+                              source.radiative_index_1[entry])],
+                          to_merged[static_cast<std::size_t>(
+                              source.radiative_index_2[entry])],
+                          source.radiative_conductance[entry]);
+        }
     }
     rows.reduce_into(merged.part);
+    radiative.reduce_into(merged.part);
     if (has_laws(parts)) {
         merge_shares(parts, merged.to_merged, merged.part);
     }
@@ -1787,6 +1881,9 @@ void add_part_report(TmmBuildReport& report, const TmmBuildReport& part) {
     report.face_pairs_removed += part.face_pairs_removed;
     report.links_removed += part.links_removed;
     report.links_trimmed += part.links_trimmed;
+    report.non_geometric_nodes += part.non_geometric_nodes;
+    report.volume_nodes += part.volume_nodes;
+    report.interface_conductors += part.interface_conductors;
     report.diagnostics.insert(report.diagnostics.end(),
                               part.diagnostics.begin(), part.diagnostics.end());
 }
@@ -1845,6 +1942,28 @@ void write_parts(ThermalMathematicalModel& tmm,
     std::ranges::fill(nodes.T_vector, options.initial_temperature);
     report.conductors_created =
         tmm.conductive_couplings().append_couplings(chunks).accepted;
+
+    // The radiative conductors, by node number: added to what the
+    // radiative couplings hold.
+    std::vector<NodeNum> first;
+    std::vector<NodeNum> second;
+    std::vector<double> values;
+    for (const NetworkPart* part : order) {
+        for (std::size_t entry = 0; entry < part->radiative_conductance.size();
+             ++entry) {
+            first.push_back(part->node_numbers[static_cast<std::size_t>(
+                part->radiative_index_1[entry])]);
+            second.push_back(part->node_numbers[static_cast<std::size_t>(
+                part->radiative_index_2[entry])]);
+            values.push_back(part->radiative_conductance[entry]);
+        }
+    }
+    if (!values.empty()) {
+        report.radiative_conductors_created =
+            tmm.radiative_couplings()
+                .add_couplings(first, second, values, CouplingMerge::SUM)
+                .accepted;
+    }
 }
 
 // Nodes a cut left without any conductor.

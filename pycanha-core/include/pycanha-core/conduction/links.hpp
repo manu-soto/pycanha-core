@@ -132,13 +132,56 @@ struct CutLinkGeometry {
                                           const CutLinkGeometry& cut);
 
 /**
- * @brief Conductance through the thickness of one face pair of @p pair_area.
+ * @brief Conductance through the thickness of one face pair of @p pair_area,
+ * as the mesh's gmm::ThroughThickness setting asks for it.
  *
- * The two half-slabs are in series: A / (t1/k1 + t2/k2). Returns zero when a
- * side is conductively inactive, has no bulk material, or has zero thickness
- * or conductivity — such a pair simply produces no conductor.
+ * ConductiveSides and Bulk: the two half-slabs in series, A / (t1/k1 +
+ * t2/k2); zero when a side has no bulk material or zero conductivity, or,
+ * for ConductiveSides, when a side does not conduct, and for Bulk, when a
+ * side is inactive. Effective: through_conductance * A when both sides are
+ * active. None: zero. A zero simply produces no conductor. The numbers of the
+ * materials are used, not their tables.
  */
 [[nodiscard]] double through_thickness_conductance(
+    const gmm::ThermalMesh& thermal_mesh, double pair_area);
+
+/// One face pair along a boundary edge of an item's face-pair grid.
+struct EdgeCell {
+    pycanha::MeshIndex face_pair = 0;
+    /// The ends of its piece of the edge, in the item's own frame.
+    std::array<Point3D, 2> ends{Point3D{0.0, 0.0, 0.0}, Point3D{0.0, 0.0, 0.0}};
+    /// The point of the edge halfway along the face pair, on the surface.
+    Point3D middle{0.0, 0.0, 0.0};
+    /// The conductance from the face pair's reference to its piece of the
+    /// edge per unit conductivity-thickness: a sheet of conductivity k and
+    /// thickness t gives k * t * factor [W/K].
+    double factor = 0.0;
+};
+
+/**
+ * @brief The face pairs along one edge of an item's face-pair grid, with the
+ * half-conductances the in-plane conductors measure to it.
+ *
+ * @p direction 1 is an edge where the direction-1 parameter is at its start
+ * (or its end, with @p at_end), so it runs along direction 2; 2 the other
+ * way. Each half is the one intra_primitive_links would take to an edge in
+ * that place: from the face pair's reference line on a surface of revolution
+ * or a rectangle -- the far-field form on the straight edge of a disc or a
+ * cone of varying radius -- and from its reference point on a triangle or a
+ * quadrilateral. Empty for a primitive with no faces, for the seam of a full
+ * revolution, which is no edge, and for an edge that is a point (a disc's
+ * centre, an apex).
+ */
+[[nodiscard]] std::vector<EdgeCell> boundary_edge_cells(
+    const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,
+    unsigned direction, bool at_end);
+
+/**
+ * @brief Radiative conductor [m^2] through the thickness of one face pair:
+ * through_emittance * A for ThroughThickness::Effective when both sides are
+ * active, zero otherwise.
+ */
+[[nodiscard]] double through_thickness_radiative(
     const gmm::ThermalMesh& thermal_mesh, double pair_area);
 
 }  // namespace pycanha::conduction

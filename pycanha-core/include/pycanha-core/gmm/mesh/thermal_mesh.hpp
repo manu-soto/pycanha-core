@@ -47,6 +47,28 @@ enum class ActiveSide : std::uint8_t {
 }
 
 /**
+ * @brief How the conduction build joins the two sides of a face pair whose
+ * sides carry different nodes.
+ *
+ * A face pair of area A, with thickness t_i and conductivity k_i on side i,
+ * scaled by what survives of it when it is cut:
+ */
+enum class ThroughThickness : std::uint8_t {
+    /// The two half-slabs in series, A / (t1 / k1 + t2 / k2), when both
+    /// sides conduct; nothing otherwise. The default.
+    ConductiveSides = 0,
+    /// The two half-slabs in series whenever both sides are active, also
+    /// when a side only radiates (ESATAN-TMS's through_cond = "BULK").
+    Bulk = 1,
+    /// No conductor through the thickness ("NONE").
+    None = 2,
+    /// A conductor of through_conductance * A and a radiative conductor of
+    /// through_emittance * A, each only when not zero, whenever both sides
+    /// are active ("EFFECTIVE": an MLI blanket, a gap).
+    Effective = 3,
+};
+
+/**
  * @brief Per-primitive thermal discretization with full legacy parity.
  *
  * Carries the UV cut vectors in the two parametric directions plus the two
@@ -107,6 +129,25 @@ class ThermalMesh {
     /// True if the side takes part in either physics — the "this side of the
     /// shell exists at all" test.
     [[nodiscard]] bool is_side_active(unsigned side) const;
+
+    // --- Through the thickness ---
+    [[nodiscard]] ThroughThickness get_through_thickness() const noexcept {
+        return _through_thickness;
+    }
+    void set_through_thickness(ThroughThickness mode) noexcept {
+        _through_thickness = mode;
+    }
+    /// ThroughThickness::Effective: conductance per unit area [W/(m^2 K)].
+    [[nodiscard]] double get_through_conductance() const noexcept {
+        return _through_conductance;
+    }
+    void set_through_conductance(double conductance);
+    /// ThroughThickness::Effective: effective emittance of the gap, the
+    /// radiative conductor per unit area.
+    [[nodiscard]] double get_through_emittance() const noexcept {
+        return _through_emittance;
+    }
+    void set_through_emittance(double emittance);
 
     // --- Per-side metadata (side1 = front, side2 = back) ---
 
@@ -248,6 +289,10 @@ class ThermalMesh {
 
     ActiveSide _radiative_active_side = ActiveSide::Both;
     ActiveSide _conductive_active_side = ActiveSide::Both;
+
+    ThroughThickness _through_thickness = ThroughThickness::ConductiveSides;
+    double _through_conductance = 0.0;
+    double _through_emittance = 0.0;
 
     double _side1_thick = 0.0;
     double _side2_thick = 0.0;
