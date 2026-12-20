@@ -1015,6 +1015,7 @@ Couplings::CouplingArrays Couplings::to_arrays() {
 
 Couplings::CouplingArraysSm Couplings::to_arrays_sm() {
     synchronize_structure();
+    _matrices.apply_pending();
     CouplingArraysSm arrays;
     if (_nodes == nullptr) {
         return arrays;

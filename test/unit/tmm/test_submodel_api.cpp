@@ -201,6 +201,22 @@ TEST_CASE("submodel api: bulk couplings with one or many submodels",
             "(radiator:1, panel:2): no such coupling");
 }
 
+TEST_CASE("submodel api: arrays with submodels hold the couplings just added",
+          "[submodels]") {
+    ThermalMathematicalModel tmm("pending");
+    tmm.add_node(1);
+    tmm.add_node(2);
+    const SubmodelId panel = tmm.add_submodel("panel");
+    tmm.add_node(1, panel);
+    pycanha::Couplings couplings(tmm.nodes_ptr());
+    couplings.add_coupling(1, 2, 0.5);
+    couplings.add_coupling(2, 1, 0.25, ROOT_SUBMODEL, panel);
+    // Read first: nothing else has stored the couplings added one at a time.
+    const auto arrays = couplings.to_arrays_sm();
+    REQUIRE(arrays.values == std::vector<double>{0.5, 0.25});
+    REQUIRE(arrays.submodel_2 == std::vector<SubmodelId>{ROOT_SUBMODEL, panel});
+}
+
 TEST_CASE("submodel api: arrays of node numbers are refused with submodels",
           "[submodels]") {
     ThermalMathematicalModel tmm("refuse");
