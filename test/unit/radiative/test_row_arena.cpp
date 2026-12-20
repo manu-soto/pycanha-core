@@ -16,6 +16,7 @@
 #include <numeric>
 #include <random>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -287,26 +288,175 @@ void add_batches(RowPair& rows, std::size_t seed_value, std::size_t batches) {
     return std::ranges::equal(lhs, rhs);
 }
 
+// The first allocations of an arena: two small blocks in the first chunk,
+// then one too large for what is left of it.
+struct GrowthCheck {
+    bool aligned = false;
+    bool distinct = false;
+    std::size_t chunks_small = 0;
+    std::size_t chunks_large = 0;
+    std::size_t live = 0;
+    std::size_t abandoned = 0;
+    std::size_t live_after_free = 0;
+};
+
+[[nodiscard]] GrowthCheck grow_arena() {
+    detail::RowArena arena;
+    GrowthCheck check;
+    void* first = arena.allocate(3, 1);
+    void* second = arena.allocate(40, 16);
+    check.chunks_small = arena.chunk_count();
+    void* big = arena.allocate(detail::RowArena::default_first_chunk, 8);
+    check.chunks_large = arena.chunk_count();
+    check.aligned = aligned(second, 16) && aligned(big, 8);
+    check.distinct = first != second && second != big;
+    check.live = arena.live_bytes();
+    arena.deallocate(second, 40);
+    check.abandoned = arena.abandoned_bytes();
+    check.live_after_free = arena.live_bytes();
+    return check;
+}
+
+// An arena of a small and a large chunk, rewound once while a block is live
+// and once after both are given back, then used again.
+struct RewindCheck {
+    bool refused_while_live = false;
+    std::size_t chunks_while_live = 0;
+    bool rewound = false;
+    std::size_t chunks_after = 0;
+    bool kept_largest = false;
+    bool counters_reset = false;
+    std::size_t chunks_after_reuse = 0;
+};
+
+[[nodiscard]] RewindCheck rewind_arena() {
+    constexpr std::size_t big_bytes = 4 * detail::RowArena::default_first_chunk;
+    detail::RowArena arena;
+    RewindCheck check;
+    void* little_block = arena.allocate(64, 8);
+    void* big_block = arena.allocate(big_bytes, 8);
+    const std::size_t largest =
+        arena.reserved_bytes() - detail::RowArena::default_first_chunk;
+    check.refused_while_live = !arena.rewind();
+    check.chunks_while_live = arena.chunk_count();
+    arena.deallocate(little_block, 64);
+    arena.deallocate(big_block, big_bytes);
+    check.rewound = arena.rewind();
+    check.chunks_after = arena.chunk_count();
+    check.kept_largest = arena.reserved_bytes() == largest;
+    check.counters_reset =
+        arena.live_bytes() == 0 && arena.abandoned_bytes() == 0;
+    // Starts over at the beginning of the kept chunk.
+    check.counters_reset =
+        check.counters_reset && arena.allocate(16, 8) != nullptr;
+    check.chunks_after_reuse = arena.chunk_count();
+    return check;
+}
+
+// `count` accumulator rows, each filled by eight batches; `expected` gets the
+// same rows on the heap.
+void fill_host_rows(detail::HostRows& rows,
+                    std::vector<detail::HostCountRow>& expected,
+                    std::size_t count) {
+    rows.resize(count);
+    expected.assign(count, detail::HostCountRow());
+    for (std::size_t row = 0; row < count; ++row) {
+        RowPair pair{.heap = detail::HostCountRow(),
+                     .arena = std::move(rows[row])};
+        add_batches(pair, row, 8);
+        rows[row] = std::move(pair.arena);
+        expected[row] = std::move(pair.heap);
+    }
+}
+
+[[nodiscard]] bool rows_equal(const detail::HostRows& rows,
+                              std::span<const detail::HostCountRow> expected) {
+    return std::ranges::equal(rows.rows(), expected, same_entries);
+}
+
+struct CompactCheck {
+    bool leftovers_outweigh = false;
+    bool floor_respected = false;
+    bool nothing_left_behind = false;
+    std::size_t chunks = 0;
+    bool rows_kept = false;
+};
+
+[[nodiscard]] CompactCheck compact_rows() {
+    detail::HostRows rows;
+    std::vector<detail::HostCountRow> expected;
+    fill_host_rows(rows, expected, 40);
+    CompactCheck check;
+    const std::size_t abandoned = rows.arena().abandoned_bytes();
+    check.leftovers_outweigh = abandoned > rows.arena().live_bytes();
+    // Below the floor nothing moves.
+    rows.compact(3);
+    check.floor_respected = rows.arena().abandoned_bytes() == abandoned;
+    rows.compact(3, 0);
+    // Nothing of the rows is left behind any more (a checked standard
+    // library's bookkeeping aside).
+    check.nothing_left_behind =
+        rows.arena().abandoned_bytes() < rows.arena().live_bytes();
+    check.chunks = rows.arena().chunk_count();
+    check.rows_kept = rows_equal(rows, expected);
+    return check;
+}
+
+struct ClearCheck {
+    std::size_t rows = 0;
+    bool all_empty = false;
+    std::size_t abandoned = 0;
+    std::size_t chunks = 0;
+};
+
+[[nodiscard]] ClearCheck clear_rows() {
+    detail::HostRows rows;
+    std::vector<detail::HostCountRow> expected;
+    fill_host_rows(rows, expected, 40);
+    rows.clear();
+    return {.rows = rows.size(),
+            .all_empty = std::ranges::all_of(
+                rows.rows(),
+                [](const detail::HostCountRow& row) { return row.empty(); }),
+            .abandoned = rows.arena().abandoned_bytes(),
+            .chunks = rows.arena().chunk_count()};
+}
+
+// The properties of check_bounds that do not hold.
+[[nodiscard]] std::vector<std::string> failed(const BoundCheck& check) {
+    std::vector<std::string> out;
+    if (!check.sparse_pairs_hold) {
+        out.emplace_back("tiled bound below the walk's output");
+    }
+    if (!check.dense_pairs_hold) {
+        out.emplace_back("dense bound below the walk's output");
+    }
+    if (!check.layouts_agree) {
+        out.emplace_back("the layouts' bounds differ");
+    }
+    if (!check.sum_is_stored) {
+        out.emplace_back("the pair bounds do not add up to the stored cells");
+    }
+    if (!check.cells_exact) {
+        out.emplace_back("the cell bounds are not the visited cells");
+    }
+    return out;
+}
+
 }  // namespace
 
 TEST_CASE("radiative row arena: blocks are aligned and grow chunk by chunk",
           "[radiative][assemble][row_arena]") {
-    detail::RowArena arena;
-    REQUIRE(arena.chunk_count() == 0);
-    void* first = arena.allocate(3, 1);
-    void* second = arena.allocate(40, 16);
-    CHECK(aligned(second, 16));
-    CHECK(second != first);
-    CHECK(arena.chunk_count() == 1);
+    const GrowthCheck check = grow_arena();
+    CHECK(check.aligned);
+    CHECK(check.distinct);
+    CHECK(check.chunks_small == 1);
     // More than the first chunk holds: a second, larger one.
-    void* big = arena.allocate(detail::RowArena::default_first_chunk, 8);
-    CHECK(aligned(big, 8));
-    CHECK(arena.chunk_count() == 2);
-    CHECK(arena.live_bytes() ==
+    CHECK(check.chunks_large == 2);
+    CHECK(check.live ==
           std::size_t{43} + detail::RowArena::default_first_chunk);
-    arena.deallocate(second, 40);
-    CHECK(arena.abandoned_bytes() == 40);
-    CHECK(arena.live_bytes() ==
+    CHECK(check.abandoned == 40);
+    CHECK(check.live_after_free ==
           std::size_t{3} + detail::RowArena::default_first_chunk);
 }
 
@@ -328,24 +478,14 @@ TEST_CASE(
     "radiative row arena: rewinding waits for every block and keeps the "
     "largest chunk",
     "[radiative][assemble][row_arena]") {
-    detail::RowArena arena;
-    constexpr std::size_t big_bytes = 4 * detail::RowArena::default_first_chunk;
-    void* little_block = arena.allocate(64, 8);
-    void* big_block = arena.allocate(big_bytes, 8);
-    const std::size_t largest =
-        arena.reserved_bytes() - detail::RowArena::default_first_chunk;
-    CHECK_FALSE(arena.rewind());
-    CHECK(arena.chunk_count() == 2);
-    arena.deallocate(little_block, 64);
-    arena.deallocate(big_block, big_bytes);
-    REQUIRE(arena.rewind());
-    CHECK(arena.chunk_count() == 1);
-    CHECK(arena.reserved_bytes() == largest);
-    CHECK(arena.live_bytes() == 0);
-    CHECK(arena.abandoned_bytes() == 0);
-    // Starts over at the beginning of the kept chunk.
-    CHECK(arena.allocate(16, 8) != nullptr);
-    CHECK(arena.chunk_count() == 1);
+    const RewindCheck check = rewind_arena();
+    CHECK(check.refused_while_live);
+    CHECK(check.chunks_while_live == 2);
+    CHECK(check.rewound);
+    CHECK(check.chunks_after == 1);
+    CHECK(check.kept_largest);
+    CHECK(check.counters_reset);
+    CHECK(check.chunks_after_reuse == 1);
 }
 
 TEST_CASE("radiative row arena: many threads get disjoint blocks",
@@ -403,37 +543,24 @@ TEST_CASE(
     "radiative row arena: an accumulator's rows move to a fresh arena once "
     "their left-overs outweigh them",
     "[radiative][assemble][row_arena]") {
-    constexpr std::size_t count = 40;
-    detail::HostRows rows;
-    rows.resize(count);
-    std::vector<RowPair> expected(count);
-    for (std::size_t row = 0; row < count; ++row) {
-        RowPair pair{.heap = detail::HostCountRow(),
-                     .arena = std::move(rows[row])};
-        add_batches(pair, row, 8);
-        rows[row] = std::move(pair.arena);
-        expected[row].heap = std::move(pair.heap);
-    }
-    REQUIRE(rows.arena().abandoned_bytes() > rows.arena().live_bytes());
-    // Below the floor nothing moves.
-    rows.compact(3);
-    CHECK(rows.arena().abandoned_bytes() > 0);
-    rows.compact(3, 0);
-    // Nothing of the rows is left behind any more (a checked standard
-    // library's bookkeeping aside).
-    CHECK(rows.arena().abandoned_bytes() < rows.arena().live_bytes());
-    CHECK(rows.arena().chunk_count() == 1);
-    for (std::size_t row = 0; row < count; ++row) {
-        CAPTURE(row);
-        CHECK(same_entries(rows[row], expected[row].heap));
-    }
-    rows.clear();
-    CHECK(rows.size() == count);
-    CHECK(std::ranges::all_of(
-        rows.rows(), [](const detail::HostCountRow& r) { return r.empty(); }));
+    const CompactCheck check = compact_rows();
+    CHECK(check.leftovers_outweigh);
+    CHECK(check.floor_respected);
+    CHECK(check.nothing_left_behind);
+    CHECK(check.chunks == 1);
+    CHECK(check.rows_kept);
+}
+
+TEST_CASE(
+    "radiative row arena: clearing an accumulator's rows empties them and "
+    "rewinds their arena",
+    "[radiative][assemble][row_arena]") {
+    const ClearCheck check = clear_rows();
+    CHECK(check.rows == 40);
+    CHECK(check.all_empty);
     // Rewound: one chunk, nothing given up yet.
-    CHECK(rows.arena().abandoned_bytes() == 0);
-    CHECK(rows.arena().chunk_count() <= 1);
+    CHECK(check.abandoned == 0);
+    CHECK(check.chunks <= 1);
 }
 
 TEST_CASE(
@@ -445,12 +572,7 @@ TEST_CASE(
           std::size_t{300}}) {
         for (const unsigned threads : {1U, 4U}) {
             CAPTURE(faces, threads);
-            const BoundCheck check = check_bounds(faces, threads);
-            CHECK(check.sparse_pairs_hold);
-            CHECK(check.dense_pairs_hold);
-            CHECK(check.layouts_agree);
-            CHECK(check.sum_is_stored);
-            CHECK(check.cells_exact);
+            CHECK(failed(check_bounds(faces, threads)).empty());
         }
     }
 }
