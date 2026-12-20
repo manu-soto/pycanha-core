@@ -26,6 +26,7 @@
 #include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
@@ -140,6 +141,28 @@ TEST_CASE("model copy: one-way couplings and the Stefan-Boltzmann constant",
     copy->set_stefan_boltzmann(6.0e-8);
     REQUIRE(model.tmm->one_way_couplings().get_coupling_value(1, 2) == 0.25);
     REQUIRE(model.tmm->stefan_boltzmann() == 5.6e-8);
+}
+
+TEST_CASE("model copy: heater definitions", "[tmm][copy]") {
+    const Model model;
+    pycanha::ThermostatHeater heater;
+    heater.nodes.sensors = {NodeNum{1}};
+    heater.nodes.loads = {NodeNum{2}};
+    heater.on_temperature = 280.0;
+    heater.off_temperature = 290.0;
+    heater.power = 5.0;
+    model.tmm->heaters().define("h", heater);
+    model.tmm->heaters().active = false;
+    const auto copy = model.tmm->copy();
+    REQUIRE(copy->heaters().names() == std::vector<std::string>{"h"});
+    const auto* copied = copy->heaters().find_thermostat("h");
+    REQUIRE(copied != nullptr);
+    REQUIRE(copied->power == 5.0);
+    REQUIRE_FALSE(copy->heaters().active);
+
+    // Removing the copy's heater leaves the original's.
+    REQUIRE(copy->heaters().remove("h"));
+    REQUIRE(model.tmm->heaters().contains("h"));
 }
 
 TEST_CASE("model copy: formulas run on the copy", "[tmm][copy]") {

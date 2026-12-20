@@ -512,6 +512,15 @@ std::shared_ptr<ThermalMathematicalModel> ThermalMathematicalModel::copy(
         std::move(copied_parameters), std::move(copied_formulas),
         std::move(copied_thermal_data));
     model->time = time;
+    // The heaters' definitions; their state and totals start again.
+    for (const std::string& heater : _heaters->names()) {
+        if (const auto* thermostat = _heaters->find_thermostat(heater)) {
+            model->_heaters->define(heater, *thermostat);
+        } else if (const auto* pid = _heaters->find_pid(heater)) {
+            model->_heaters->define(heater, *pid);
+        }
+    }
+    model->_heaters->active = _heaters->active;
     SPDLOG_LOGGER_INFO(get_logger(), "copy: model '{}' copied as '{}'", name,
                        model->name);
     return model;
