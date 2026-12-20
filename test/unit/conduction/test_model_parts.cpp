@@ -575,6 +575,21 @@ TEST_CASE("lumped solid: ESATAN's cell mesh converges to the exact far field",
     REQUIRE(errors[1] > errors[2]);
     // Second order: halving the mesh divides the error by about four.
     REQUIRE(errors[1] / errors[2] == Catch::Approx(4.0).epsilon(0.25));
+}
+
+TEST_CASE("lumped solid: a section's far field, exact and on a 12 x 12 mesh",
+          "[conduction][solid]") {
+    // The 12 x 12 mesh gives what pycanha's earlier solve of the same mesh
+    // gave (scipy sparse, the same triangles and loads).
+    REQUIRE(
+        pycanha::conduction::sector_arc_conductance(2.0 * pi, 0.0, true, 12U) ==
+        Catch::Approx(12.7956767462012).epsilon(1e-12));
+    REQUIRE(pycanha::conduction::sector_arc_conductance(0.25 * pi, 0.5, false,
+                                                        12U) ==
+            Catch::Approx(1.8540053919572).epsilon(1e-12));
+    REQUIRE(pycanha::conduction::sector_arc_conductance(1.5 * pi, 0.25, false,
+                                                        12U) ==
+            Catch::Approx(4.89299913126355).epsilon(1e-12));
     // The section's own function, at the centre: twice the angle exactly.
     REQUIRE(pycanha::conduction::sector_arc_conductance(pi, 0.0, true) ==
             Catch::Approx(2.0 * pi));
