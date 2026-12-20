@@ -218,8 +218,11 @@ TEST_CASE("Dense memory is n^2 doubles and exact", "[solver][memory][dense]") {
     const SolverMemory lu = steady_estimate(config(
         "DENSE EIGEN LU", Storage::DENSE, Backend::EIGEN, Factorization::LU));
     REQUIRE(lu.factors == square + (2 * n * int_bytes));
-    // The matrix and the copy of the last factorized one.
-    REQUIRE(lu.matrix >= 2 * square);
+    // The factorization's input, written from the sparse matrix the network
+    // keeps: one n^2 array besides the factors, and no dense copy of the
+    // last factorized matrix.
+    REQUIRE(lu.matrix >= square);
+    REQUIRE(lu.matrix < 2 * square);
 }
 
 TEST_CASE("A dense run keeps the estimated memory", "[solver][memory][dense]") {

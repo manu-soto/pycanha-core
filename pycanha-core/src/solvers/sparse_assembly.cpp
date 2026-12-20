@@ -271,6 +271,13 @@ class VaryingSparseAssembly final : public SparseAssembly {
         _ones_domain = Eigen::VectorXd::Ones(nd);
         _ones_boundary =
             Eigen::VectorXd::Ones(couplings.conductive_boundary->cols());
+        // Sized as assemble() leaves them, so that a memory estimate made
+        // before the first call holds (they are read only once written).
+        if (options.radiation) {
+            _last_t3.resize(nd);
+            _last_t.resize(nd);
+        }
+        _last_radiation.resize(nd);
     }
 
     bool assemble(SparseMatrix& matrix, const Eigen::VectorXd& t3,
@@ -474,6 +481,12 @@ class FixedSparseAssembly final : public SparseAssembly {
           _base(to_sizet(pattern.nonZeros()), 0.0) {
         if (options.radiation) {
             _g.assign(to_sizet(pattern.nonZeros()), 0.0);
+            // Sized as assemble() leaves them, so that a memory estimate
+            // made before the first call holds (read only once written).
+            const Index nd = pattern.rows();
+            _t3_t.resize(nd);
+            _last_t3.resize(nd);
+            _last_radiation.resize(nd);
         }
     }
 
