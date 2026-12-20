@@ -32,6 +32,7 @@
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
+#include "pycanha-core/solvers/network_audit.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
@@ -290,6 +291,51 @@ void Solver::initialize_common(bool log_warnings) {
     new (&Qd) WrappVectorXd(Q.data(), nd);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     new (&Qb) WrappVectorXd(Q.data() + nd, nb);
+
+    if (log_warnings) {
+        run_audit();
+    }
+}
+
+void Solver::run_audit() {
+    PYCANHA_PROFILE_SCOPE("Network audit");
+    _audit = detail::audit_network(
+        {.conductive = &KLdd,
+         .conductive_boundary = &KLdb,
+         .radiative = &KRdd,
+         .radiative_boundary = &KRdb,
+         .one_way = &_one_way},
+        tmm.nodes(), std::span<const double>(Cd.data(), to_sizet(nd)),
+        detail::AuditEdges::PATTERN);
+    for (const auto& message :
+         _audit.warnings(_solver_type == SolverType::STEADY_STATE)) {
+        warn(message);
+    }
+}
+
+std::string Solver::singular_network_cause() const {
+    const NetworkAudit now = detail::audit_network(
+        {.conductive = &KLdd,
+         .conductive_boundary = &KLdb,
+         .radiative = &KRdd,
+         .radiative_boundary = &KRdb,
+         .one_way = &_one_way},
+        tmm.nodes(), std::span<const double>(Cd.data(), to_sizet(nd)),
+        detail::AuditEdges::NONZERO);
+    return now.singular_cause(_solver_type == SolverType::STEADY_STATE);
+}
+
+std::string Solver::zero_coupling_cause() const {
+    const auto holds_zero = [](const SpMatRow& matrix) {
+        const std::span<const double> values(matrix.valuePtr(),
+                                             to_sizet(matrix.nonZeros()));
+        return std::ranges::find(values, 0.0) != values.end();
+    };
+    const bool zero = holds_zero(KLdd) || holds_zero(KLdb) ||
+                      holds_zero(KRdd) || holds_zero(KRdb) ||
+                      holds_zero(_one_way.domain) ||
+                      holds_zero(_one_way.boundary);
+    return zero ? singular_network_cause() : std::string{};
 }
 
 void Solver::refresh_live_settings() {

@@ -110,6 +110,8 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_model_changed.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_settings.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_report.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_network_audit.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_network_audit_detail.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_submodel_outputs.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_submodel_solvers.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_memory_and_auto.cpp"
