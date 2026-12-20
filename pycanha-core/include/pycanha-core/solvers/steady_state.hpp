@@ -126,6 +126,8 @@ class SteadyState : public Solver {
 
     void assemble_rhs();
     [[nodiscard]] bool factorize_and_solve_step();
+    // The cause of a failed factorization the audit finds, or a hint.
+    [[nodiscard]] std::string singular_cause_or_hint() const;
     // Linearizes the network at the converged temperatures and factorizes
     // it, once per solve(). Throws as jacobian().
     void factorize_tangent();
