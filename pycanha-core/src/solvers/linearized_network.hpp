@@ -150,6 +150,13 @@ class LinearizedNetwork {
     /// Memory of the matrix and of everything else the network holds.
     [[nodiscard]] virtual std::int64_t matrix_bytes() const noexcept = 0;
 
+    /// How many times the values of the sparse matrix were written since
+    /// construction (by linearize(), or when a deferred matrix is factorized
+    /// or read); -1 for a network that does not count them.
+    [[nodiscard]] virtual std::int64_t matrix_writes() const noexcept {
+        return -1;
+    }
+
     /// A + D in compressed row-major storage (the upper triangle in the
     /// Cholesky form) as the last linearize() left it; null for a network
     /// that does not store it so.

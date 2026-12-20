@@ -99,6 +99,12 @@ class PardisoSolver : public Factorizer {
     [[nodiscard]] Eigen::Index factor_nonzeros() const noexcept override;
     [[nodiscard]] bool factors_recomputed() const noexcept override;
     [[nodiscard]] bool reuses_factors() const noexcept override;
+    /// With set_factor_reuse() and no iterative refinement (iparm[7] = 0):
+    /// FGMRES reads the matrix through its products only.
+    [[nodiscard]] bool iterates_with_products() const noexcept override;
+    [[nodiscard]] bool iterate(const SparseMatrix& factorized,
+                               const Product& product, Eigen::VectorXd& b,
+                               Eigen::VectorXd& x) override;
     /// PARDISO's own peak: the larger of the analysis peak (iparm[14]) and
     /// the permanent analysis memory plus the factorization and solve memory
     /// (iparm[15] + iparm[16]), plus the work array of FGMRES with

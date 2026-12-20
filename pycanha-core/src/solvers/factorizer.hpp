@@ -3,6 +3,7 @@
 #include <Eigen/Core>
 #include <Eigen/Sparse>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -63,6 +64,30 @@ class Factorizer {
     }
     /// Whether factorize_and_solve() may iterate on the previous factors.
     [[nodiscard]] virtual bool reuses_factors() const noexcept { return false; }
+
+    /// out = A in, for iterate().
+    using Product = std::function<void(const Eigen::Map<Eigen::VectorXd>& in,
+                                       Eigen::Map<Eigen::VectorXd>& out)>;
+
+    /// Whether iterate() is available: the iteration on the previous factors
+    /// reads the current matrix only through its products (FGMRES on
+    /// PARDISO's factors without iterative refinement), so the matrix need
+    /// not be written.
+    [[nodiscard]] virtual bool iterates_with_products() const noexcept {
+        return false;
+    }
+
+    /// Solves A x = b from the x given by iterating on the factors held,
+    /// with A applied by `product`; `factorized` is the matrix those factors
+    /// were computed from (the solves on them read it). False when there are
+    /// no factors or the iteration does not converge: the factors are then
+    /// left as they are.
+    [[nodiscard]] virtual bool iterate(const SparseMatrix& /*factorized*/,
+                                       const Product& /*product*/,
+                                       Eigen::VectorXd& /*b*/,
+                                       Eigen::VectorXd& /*x*/) {
+        return false;
+    }
     /// The threads its factorizations and solves use (1 for a library that
     /// pycanha does not run on several threads).
     [[nodiscard]] virtual int threads() const noexcept { return 1; }
