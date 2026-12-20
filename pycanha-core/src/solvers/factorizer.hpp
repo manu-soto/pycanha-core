@@ -128,8 +128,9 @@ struct IparmEntry {
                                             bool symmetric) noexcept;
 
 /// The iparm entries make_factorizer() passes for the settings: ordering
-/// (1), iteration on the previous factors (3), two-level factorization (23),
-/// then the pardiso.iparm entries, which replace them. In index order.
+/// (1), iteration on the previous factors (3), iterative refinement (7, with
+/// FGMRES only), two-level factorization (23), then the pardiso.iparm
+/// entries, which replace them. In index order.
 [[nodiscard]] std::vector<IparmEntry> pardiso_iparm(
     const ResolvedSettings& settings, bool symmetric);
 

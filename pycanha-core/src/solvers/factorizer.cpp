@@ -229,6 +229,7 @@ std::unique_ptr<Factorizer> make_eigen(const ResolvedSettings& settings,
 
 constexpr int iparm_ordering = 1;
 constexpr int iparm_iterative = 3;
+constexpr int iparm_refinement = 7;
 constexpr int iparm_two_level = 23;
 
 #if PYCANHA_USE_MKL
@@ -405,6 +406,20 @@ std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
                                 .meaning = two_level
                                                ? "two-level factorization"
                                                : "one-level factorization"};
+    // pardisoinit() asks for two steps of iterative refinement in every solve
+    // phase, and PARDISO takes both even on the factors of the matrix it is
+    // given: each costs a product and a solve. Inside FGMRES, whose
+    // preconditioner is the solve on earlier factors, they triple the cost
+    // of each iteration for nothing that FGMRES does not do itself. With 0,
+    // PARDISO refines only after perturbing pivots.
+    if (settings.reuse_factors && two_level) {
+        entries[iparm_refinement] = {
+            .index = iparm_refinement,
+            .value = 0,
+            .meaning =
+                "iterative refinement only after perturbed pivots: "
+                "FGMRES iterates on the current matrix itself"};
+    }
     for (const auto& [index, value] : settings.pardiso.iparm) {
         entries[index] = {
             .index = index,
