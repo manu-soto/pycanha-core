@@ -4,6 +4,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/thread_pool.hpp"
@@ -123,6 +125,19 @@ constexpr std::uint32_t dropped = std::numeric_limits<std::uint32_t>::max();
 // more than they save on a few formulas. Measured: blocks lose on runs of
 // 2, break even at 3 and win from 4.
 constexpr std::uint32_t block_run_minimum = 4U;
+
+// The first names of a list, for a log line: "a, b, c and 7 more".
+[[nodiscard]] std::string joined_names(std::span<const std::string> names) {
+    constexpr std::size_t shown = 5U;
+    std::string text;
+    for (std::size_t i = 0U; i < std::min(names.size(), shown); ++i) {
+        text += (i == 0U ? "" : ", ") + names[i];
+    }
+    if (names.size() > shown) {
+        text += " and " + std::to_string(names.size() - shown) + " more";
+    }
+    return text;
+}
 
 [[nodiscard]] std::uint32_t to_u32(std::size_t value) {
     return static_cast<std::uint32_t>(value);
@@ -214,7 +229,9 @@ class Formulas::Collisions {
 // slot order.
 struct Formulas::PreparedTemplate {
     std::shared_ptr<const detail::FormulaShape> shape;
+    // Node keys per slot: the slot's own numbers for ROOT, else `keys`.
     std::vector<std::span<const NodeNum>> nodes;
+    std::vector<std::vector<NodeKey>> keys;
     std::vector<std::span<const double>> numbers;
     std::size_t count{1U};
 
@@ -235,10 +252,11 @@ struct Formulas::PreparedTemplate {
 
 std::size_t Formulas::TargetKey::Hash::operator()(
     const TargetKey& key) const noexcept {
+    // Both node numbers are 64-bit: the first is spread by a multiplication
+    // before the second is mixed in, so no bits of either are dropped.
     std::uint64_t value =
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(key.node_1))
-         << 32U) |
-        static_cast<std::uint32_t>(key.node_2);
+        (static_cast<std::uint64_t>(key.node_1) * 0xC2B2AE3D27D4EB4FULL) ^
+        static_cast<std::uint64_t>(key.node_2);
     value ^= (static_cast<std::uint64_t>(std::to_underlying(key.type)) + 1U) *
              0x9E3779B97F4A7C15ULL;
     // A 64-bit finalizer, so nearby node numbers spread over the buckets.
@@ -292,6 +310,67 @@ Formulas::Formulas(std::shared_ptr<ThermalNetwork> network,
       _parameters(std::move(parameters)),
       _parameters_with_derivatives(_parameters) {}
 
+Formulas::Formulas(CopyKey /*key*/, const Formulas& other,
+                   std::shared_ptr<ThermalNetwork> network,
+                   std::shared_ptr<Parameters> parameters)
+    : _network(std::move(network)),
+      _parameters(std::move(parameters)),
+      _parameters_with_derivatives(other._parameters_with_derivatives),
+      _formulas_version(other._formulas_version + 1U) {
+    _parameters_with_derivatives.associate(_parameters);
+
+    // Expression batches are copied with their shapes rebuilt on these
+    // parameters; callable batches (one formula each) are left out.
+    constexpr auto left_out = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> new_batch(other._batches.size(), left_out);
+    std::vector<std::string> callables;
+    _batches.reserve(other._batches.size());
+    for (std::size_t batch = 0U; batch < other._batches.size(); ++batch) {
+        const auto& stored = other._batches[batch];
+        if (stored.callable != nullptr) {
+            if (stored.live > 0U) {
+                callables.push_back(
+                    stored.callable->entity().string_representation());
+            }
+            continue;
+        }
+        new_batch[batch] = to_u32(_batches.size());
+        _batches.push_back(stored);
+        _batches.back().shape = adopt_shape(stored.shape);
+    }
+    const auto moved = [&new_batch](detail::FormulaRef formula) {
+        return detail::FormulaRef{.batch = new_batch[formula.batch],
+                                  .instance = formula.instance};
+    };
+    _order.reserve(other._order.size());
+    for (const auto formula : other._order) {
+        if (new_batch[formula.batch] != left_out) {
+            _order.push_back(moved(formula));
+            _removed += is_alive(_order.back()) ? 0U : 1U;
+        }
+    }
+    _positions.reserve(other._positions.size());
+    for (const auto& [target, formula] : other._positions) {
+        if (new_batch[formula.batch] != left_out) {
+            _positions.emplace(target, moved(formula));
+        }
+    }
+    for (const auto& [key, batch] : other._open) {
+        if (new_batch[batch] != left_out) {
+            const auto& copied = _batches[new_batch[batch]];
+            _open.insert_or_assign(
+                BatchKey{.shape = copied.shape.get(), .origin = key.origin},
+                new_batch[batch]);
+        }
+    }
+    if (!callables.empty()) {
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "copy: {} callable formulas left out (a function "
+                           "cannot be copied): {}",
+                           callables.size(), joined_names(callables));
+    }
+}
+
 void Formulas::associate(std::shared_ptr<ThermalNetwork> network,
                          std::shared_ptr<Parameters> parameters) {
     _network = std::move(network);
@@ -322,8 +401,8 @@ std::optional<Entity> Formulas::try_resolve_entity(
 }
 
 Formulas::TargetKey Formulas::key_of(const Entity& entity) noexcept {
-    return {.node_1 = entity.node_1(),
-            .node_2 = entity.node_2(),
+    return {.node_1 = entity.key_1(),
+            .node_2 = entity.key_2(),
             .type = entity.type()};
 }
 
@@ -629,8 +708,30 @@ Formulas::PreparedTemplate Formulas::prepare_template(
         }
         return found->values;
     };
+    // A slot with submodels gives its node keys; a ROOT slot's numbers are
+    // its keys already.
+    prepared.keys.reserve(named.node_slots.size());
     for (const auto& name : named.node_slots) {
-        prepared.nodes.push_back(take(name, values_of(nodes, name)));
+        const auto values = take(name, values_of(nodes, name));
+        const auto& slot = *std::ranges::find(
+            nodes, name, [](const NodeSlot& node) { return node.name; });
+        const auto& submodels = slot.submodels;
+        if (submodels.array.empty() && (submodels.scalar == ROOT_SUBMODEL)) {
+            prepared.nodes.push_back(values);
+            continue;
+        }
+        if (!submodels.array.empty() &&
+            (submodels.array.size() != values.size())) {
+            throw std::invalid_argument(
+                "Slot '" + name + "' has " + std::to_string(values.size()) +
+                " node numbers and " + std::to_string(submodels.array.size()) +
+                " submodels");
+        }
+        auto& keys = prepared.keys.emplace_back(values.size());
+        for (std::size_t entry = 0U; entry < values.size(); ++entry) {
+            keys[entry] = detail::entity_key(values[entry], submodels[entry]);
+        }
+        prepared.nodes.emplace_back(keys);
     }
     for (const auto& name : named.number_slots) {
         prepared.numbers.push_back(take(name, values_of(numbers, name)));
@@ -680,11 +781,12 @@ void Formulas::add_formulas(const FormulaTemplate& shape,
     });
     if (const auto twice = std::ranges::adjacent_find(keys);
         twice != keys.end()) {
-        throw std::invalid_argument(
-            "The template gives two formulas for '" +
-            Entity::make(*_network, twice->type, twice->node_1, twice->node_2)
-                .string_representation() +
-            "'");
+        throw std::invalid_argument("The template gives two formulas for '" +
+                                    Entity::from_keys(*_network, twice->type,
+                                                      twice->node_1,
+                                                      twice->node_2)
+                                        .string_representation() +
+                                    "'");
     }
 
     if (prepared.shape->reads_target) {
@@ -1014,6 +1116,85 @@ void Formulas::pack(std::uint32_t batch, std::vector<std::uint32_t>& moved) {
         _open.erase(open);
     }
     stored = Batch{};
+}
+
+std::optional<std::string> Formulas::renumbering_conflict(
+    const detail::NodeRenumbering& renumbering) const {
+    if (_network == nullptr) {
+        return std::nullopt;
+    }
+    // A message for the first node of `keys` that does not exist and whose
+    // key a renumbered node would take.
+    const auto first_conflict =
+        [&](std::span<const NodeKey> keys,
+            detail::FormulaRef formula) -> std::optional<std::string> {
+        for (const NodeKey key : keys) {
+            if (renumbering.find(key).has_value()) {
+                continue;
+            }
+            if (const auto taker = renumbering.taker(key)) {
+                const Nodes& nodes = std::as_const(*_network).nodes();
+                return "the formula of " +
+                       target_of(formula).string_representation() +
+                       " uses node " + detail::node_key_label(&nodes, key) +
+                       ", which does not exist, and node " +
+                       detail::node_key_label(&nodes, *taker) +
+                       " would take its number";
+            }
+        }
+        return std::nullopt;
+    };
+    for (const auto formula : _order) {
+        if (!is_alive(formula)) {
+            continue;
+        }
+        const auto& batch = _batches[formula.batch];
+        std::optional<std::string> found;
+        if (batch.shape != nullptr) {
+            found = first_conflict(batch.nodes_of(formula.instance), formula);
+        } else {
+            const auto& entity = batch.callable->entity();
+            const std::array<NodeKey, 2> keys{entity.key_1(), entity.key_2()};
+            found = first_conflict(
+                std::span<const NodeKey>(keys).first(
+                    detail::entity_ops(entity.type()).node_count),
+                formula);
+        }
+        if (found.has_value()) {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
+void Formulas::renumber_nodes(const detail::NodeRenumbering& renumbering) {
+    if (_network == nullptr) {
+        return;
+    }
+    const auto renumbered = [&renumbering](NodeKey key) {
+        return renumbering.find(key).value_or(key);
+    };
+    for (auto& batch : _batches) {
+        if (batch.shape != nullptr) {
+            std::ranges::transform(batch.nodes, batch.nodes.begin(),
+                                   renumbered);
+        } else if (batch.callable != nullptr) {
+            Formula& formula = *batch.callable;
+            const Entity& entity = formula.entity();
+            const auto count = detail::entity_ops(entity.type()).node_count;
+            formula._entity = Entity::from_keys(
+                *_network, entity.type(),
+                count >= 1U ? renumbered(entity.key_1()) : entity.key_1(),
+                count == 2U ? renumbered(entity.key_2()) : entity.key_2());
+        }
+    }
+    _positions.clear();
+    for (const auto formula : _order) {
+        if (is_alive(formula)) {
+            _positions.emplace(key_of(target_of(formula)), formula);
+        }
+    }
+    ++_formulas_version;
 }
 
 void Formulas::compact() {

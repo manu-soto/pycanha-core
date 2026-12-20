@@ -34,10 +34,12 @@ void set_application_threads(int threads);
 // The logical CPUs of the system (at least 1).
 [[nodiscard]] int logical_cpus() noexcept;
 // The logical CPUs that other processes kept busy on average since the
-// previous call, over at least 0.1 s (the first call waits that long). On
-// Windows and Linux from the system's and this process's CPU times;
-// elsewhere the load average less this process's running threads is not
-// known, so the load average itself. Empty when the system does not tell.
+// previous measurement (the first: since the library was loaded). On
+// Windows and Linux from the system's and this process's CPU times, and
+// empty, without waiting, when the previous measurement is less than 0.1 s
+// old (the next call measures from it); elsewhere the load average less this
+// process's running threads is not known, so the load average itself. Empty
+// when the system does not tell.
 [[nodiscard]] std::optional<double> other_busy_cpus();
 
 }  // namespace pycanha

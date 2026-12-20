@@ -128,8 +128,8 @@ class Solver {
      * | SteadyState         | 2 | PARDISO TWO_LEVEL ND         | EIGEN COLAMD |
      * | SteadyState         | 3 | PARDISO ONE_LEVEL MD         | EIGEN AMD    |
      * | CrankNicolson       | 1 | DENSE LAPACK, reuse (rule T) | DENSE EIGEN  |
-     * | CrankNicolson       | 2 | PARDISO ONE_LEVEL MD, reuse  | EIGEN COLAMD |
-     * | CrankNicolson       | 3 | PARDISO TWO_LEVEL ND         | EIGEN AMD    |
+     * | CrankNicolson       | 2 | PARDISO TWO_LEVEL ND, reuse* | EIGEN COLAMD |
+     * | CrankNicolson       | 3 | PARDISO ONE_LEVEL MD, reuse* | EIGEN AMD    |
      * | JacobianPropagation | 1 | DENSE LAPACK (rule T)        | DENSE EIGEN  |
      * | JacobianPropagation | 2 | PARDISO TWO_LEVEL ND         | EIGEN COLAMD |
      * | JacobianPropagation | 3 | PARDISO ONE_LEVEL MD         | EIGEN AMD    |
@@ -147,13 +147,18 @@ class Solver {
      *
      * Every candidate sets factorization = AUTO (Cholesky without radiative
      * couplings, except with sparse Eigen; LU otherwise) and, with MKL,
-     * threads = 0. reuse_factors iterates on the previous factors (PARDISO
-     * CGS, or CG for Cholesky; LAPACK FGMRES) and refactorizes only when that
-     * fails. It needs MKL and never applies to JacobianPropagation, whose
-     * sensitivity solve needs the factors of the current matrix. A steady
-     * state without it still solves an unchanged matrix with the existing
-     * factors. The PARDISO minimum degree analysis is done once, but can
-     * take long on models where a few nodes are coupled to many.
+     * threads = 0. reuse_factors iterates on the previous factors (FGMRES
+     * preconditioned by a solve on them, with LAPACK and on PARDISO's
+     * two-level factors; PARDISO's own CGS, or CG for Cholesky, on its
+     * one-level factors) and refactorizes only when that fails. *On a model
+     * with at least dense_couplings_per_node couplings per node, where
+     * PARDISO's own iteration is faster, CrankNicolson's candidates 2 and 3
+     * swap. reuse_factors needs MKL and never applies to
+     * JacobianPropagation, whose sensitivity solve needs the factors of the
+     * current matrix. A steady state without it still solves an unchanged
+     * matrix with the existing factors. The PARDISO minimum degree analysis
+     * is done once, but can take long on models where a few nodes are
+     * coupled to many.
      *
      * Without max_memory the first candidate is taken. With max_memory
      * [bytes], a candidate whose estimate_memory() exceeds it is skipped, and
@@ -355,8 +360,8 @@ class Solver {
 
     /// Logs a WARN when the factorizations will run on more threads than
     /// the logical CPUs other processes leave free (see
-    /// pycanha::other_busy_cpus(); the first check of a process waits 0.1 s
-    /// to measure). Nothing for one thread.
+    /// pycanha::other_busy_cpus(), which never waits: nothing when the
+    /// previous measurement is too recent). Nothing for one thread.
     void warn_if_cpus_busy(int threads) const;
 
     /// The refactorization rule of reuse_factors, for the linear solves of

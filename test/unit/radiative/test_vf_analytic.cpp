@@ -1,13 +1,22 @@
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+#include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <numbers>
 #include <string>
 #include <vector>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
+#include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/primitives/rectangle.hpp"
+#include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
 #include "pycanha-core/radiative/results.hpp"
@@ -38,6 +47,78 @@ namespace {
     return 2.0 / (std::numbers::pi * x * y) *
            (term_log + term_x + term_y - (x * std::atan(x)) -
             (y * std::atan(y)));
+}
+
+// Adds two coaxial square plates `side` wide and `gap` apart, facing each
+// other, with plate A's first corner at `corner` and the plates' edges and
+// normal along the columns of `axes`. The pair takes the next four faces:
+// plate A's two sides (side 1 along axes.col(2), toward B), then plate B's
+// two sides (side 1 toward A). Pair k of a model owns faces 4k..4k+3.
+void add_square_plates(pycanha::gmm::GeometryModel& model,
+                       const std::string& name, double side, double gap,
+                       const pycanha::Point3D& corner,
+                       const Eigen::Matrix3d& axes) {
+    using pycanha::Point3D;
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    const Point3D ex = side * axes.col(0);
+    const Point3D ey = side * axes.col(1);
+    const Point3D ez = gap * axes.col(2);
+    model.add(std::make_shared<GeometryItem>(
+        name + "_a", Rectangle(corner, corner + ex, corner + ey),
+        ThermalMesh{}));
+    model.add(std::make_shared<GeometryItem>(
+        name + "_b", Rectangle(corner + ez, corner + ez + ey, corner + ez + ex),
+        ThermalMesh{}));
+}
+
+// A rotation with no axis-aligned column. Plates along the world axes have
+// one exactly representable coordinate across their plane, so the smallest
+// origin push already clears them; tilted plates need the push to cover the
+// rounding of every coordinate.
+[[nodiscard]] Eigen::Matrix3d tilted_axes() {
+    return Eigen::AngleAxisd(0.7, Eigen::Vector3d(1.0, 2.0, 3.0).normalized())
+        .toRotationMatrix();
+}
+
+struct PlatesTrace {
+    double vf;         // F_AB: plate A's facing side to plate B's
+    double self_hits;  // what plate A's facing side sent to its own faces
+};
+
+// Traces `rays` rays from plate A's facing side of each of the model's
+// `num_pairs` plate pairs (faces 0, 4, 8, ...) in one batch, one result per
+// pair. One scene per model: on a software Vulkan device building the scene
+// costs far more than tracing these rays.
+[[nodiscard]] std::vector<PlatesTrace> trace_plate_pairs(
+    rad::Device& device, const pycanha::gmm::GeometryModel& model,
+    std::uint32_t num_pairs, std::uint32_t rays) {
+    rad::RadiativeScene scene(device, model.mesh_parts(),
+                              model.material_table());
+    rad::VfAccumulator acc(scene);
+    rad::TraceSettings settings;
+    settings.rays_per_face = rays;
+    settings.seed = 5;
+    std::vector<std::uint32_t> emitters;
+    emitters.reserve(num_pairs);
+    for (std::uint32_t index = 0; index < num_pairs; ++index) {
+        emitters.push_back(4 * index);
+    }
+    scene.accumulate_vf(acc, settings, emitters);
+    const rad::VfResult result = acc.result();
+    std::vector<PlatesTrace> traces;
+    traces.reserve(emitters.size());
+    for (const std::uint32_t face : emitters) {
+        const auto row = static_cast<Eigen::Index>(face);
+        // The matrix stores A_i F_ij.
+        const double area = scene.face_areas()[face];
+        traces.push_back({.vf = csr_value(result.vf, row, row + 2) / area,
+                          .self_hits = (csr_value(result.vf, row, row) +
+                                        csr_value(result.vf, row, row + 1)) /
+                                       area});
+    }
+    return traces;
 }
 
 // The explicit space column closes every emitted row to exactly one.
@@ -201,4 +282,82 @@ TEST_CASE("radiative vf: batches accumulate", "[radiative][gpu][vf]") {
     REQUIRE(result.stats.rays_per_face == 4'000);
     // The explicit space column closes every emitted row exactly.
     REQUIRE(result.row_sums(0) == Catch::Approx(1.0).margin(1e-12));
+}
+
+// The ray origin is pushed off the emitting surface to avoid hitting it
+// again. That push must depend only on the float precision at the emission
+// point: a push that grows with the size of the whole scene moves every
+// emitter toward what it faces, and the view factor between two close plates
+// then rises as far-away geometry is added (+2.6 % with a plate 100 m away
+// when the push was 1e-4 of the scene diagonal).
+//
+// Few rays are needed. The random stream depends only on (face, ray index,
+// seed), so adding a far plate pair leaves the near pair's rays, and so its
+// counts, bit-identical when the push is set by the emission point alone; a
+// push that follows the scene size breaks that equality at any ray count.
+// The far pair checks the other half: 200 m from the origin it still matches
+// the analytic value (+0.1 %), where a push of 1e-4 of the distance to the
+// origin gave none of its rays a path to the opposite plate.
+TEST_CASE("radiative vf: close plates do not depend on the scene extent",
+          "[radiative][gpu][vf]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    constexpr double side = 0.7;
+    constexpr double gap = 0.2;
+    constexpr std::uint32_t rays = 20'000;
+    const double expected = parallel_plates_vf(side, side, gap);
+    // 4-sigma tolerance of the binomial estimate (2.3 % of the value).
+    const double tolerance =
+        4.0 * std::sqrt(expected * (1.0 - expected) / rays);
+    const Eigen::Matrix3d tilted = tilted_axes();
+
+    pycanha::gmm::GeometryModel near_only("near_only");
+    add_square_plates(near_only, "near", side, gap, {0.0, 0.0, 0.0}, tilted);
+    pycanha::gmm::GeometryModel extended("extended");
+    add_square_plates(extended, "near", side, gap, {0.0, 0.0, 0.0}, tilted);
+    add_square_plates(extended, "far", side, gap, {200.0, 0.0, 0.0}, tilted);
+
+    rad::Device device = rad::Device::create();
+    const std::vector<PlatesTrace> alone =
+        trace_plate_pairs(device, near_only, 1, rays);
+    const std::vector<PlatesTrace> both =
+        trace_plate_pairs(device, extended, 2, rays);
+
+    CHECK(alone[0].vf == Catch::Approx(expected).margin(tolerance));
+    CHECK(both[0].vf == alone[0].vf);
+    CHECK(both[1].vf == Catch::Approx(expected).margin(tolerance));
+    CHECK(alone[0].self_hits == 0.0);
+    CHECK(both[0].self_hits == 0.0);
+    CHECK(both[1].self_hits == 0.0);
+}
+
+// The push must stay large enough for the float32 rounding at the emission
+// point, which grows with the distance from the origin, so that no ray hits
+// the plate it leaves. A push one float step long gives a 1.6 % self-hit
+// fraction 1 km away, hundreds of hits at this ray count.
+TEST_CASE("radiative vf: no self hits near or far from the origin",
+          "[radiative][gpu][vf]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    constexpr std::array<double, 3> distances{0.0, 1.0e3, 1.0e4};
+    const Eigen::Matrix3d tilted = tilted_axes();
+    pycanha::gmm::GeometryModel model("spread");
+    for (std::size_t index = 0; index < distances.size(); ++index) {
+        const double distance = distances.at(index);
+        add_square_plates(model, "pair_" + std::to_string(index), 0.7, 0.2,
+                          {distance, distance, distance}, tilted);
+    }
+
+    rad::Device device = rad::Device::create();
+    const std::vector<PlatesTrace> traces = trace_plate_pairs(
+        device, model, static_cast<std::uint32_t>(distances.size()), 20'000);
+    for (std::size_t index = 0; index < distances.size(); ++index) {
+        INFO("tilted plates " << distances.at(index) << " m from the origin");
+        CHECK(traces.at(index).self_hits == 0.0);
+        CHECK(traces.at(index).vf > 0.0);
+    }
 }
