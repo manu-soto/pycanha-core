@@ -108,6 +108,8 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_periodic_state.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_callback_registry.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_model_changed.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_steady_balance.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_steady_balance_report.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_settings.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_report.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_submodel_outputs.cpp"
