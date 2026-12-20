@@ -384,3 +384,41 @@ TEST_CASE("CrankNicolsonSet refuses adaptive time steps",
     set.set_settings(settings);
     REQUIRE_THROWS_AS(set.initialize(), std::invalid_argument);
 }
+
+TEST_CASE("CrankNicolsonSet shares dense factors unless told otherwise",
+          "[solver][crank_nicolson_set]") {
+    const std::vector<Model> cases{plate_case(0), plate_case(1)};
+    CrankNicolsonSet set(cases);
+    Settings settings = settings_for(Storage::SPARSE);
+    settings.storage.reset();
+    settings.backend.reset();
+    set.set_settings(settings);
+    set.initialize();
+    // Dense in builds with MKL; the settings as set keep no storage.
+    const auto resolved = set.resolved_settings();
+    REQUIRE(resolved.storage ==
+            (pycanha::MKL_ENABLED ? Storage::DENSE : Storage::SPARSE));
+    REQUIRE_FALSE(set.settings().storage.has_value());
+    set.solve();
+    REQUIRE(set.converged());
+
+    // A storage or a backend set by the user stays.
+    set.set_settings(settings_for(Storage::SPARSE));
+    set.initialize();
+    REQUIRE(set.resolved_settings().storage == Storage::SPARSE);
+}
+
+TEST_CASE("CrankNicolsonSet keeps sparse factors for large sparse cases",
+          "[solver][crank_nicolson_set]") {
+    // 4096 nodes with a few couplings each: above the size dense storage
+    // takes whatever the coupling.
+    constexpr int side = 64;
+    const std::vector<Model> cases{plate_case(0, side), plate_case(1, side)};
+    CrankNicolsonSet set(cases);
+    Settings settings = settings_for(Storage::SPARSE);
+    settings.storage.reset();
+    settings.backend.reset();
+    set.set_settings(settings);
+    set.initialize();
+    REQUIRE(set.resolved_settings().storage == Storage::SPARSE);
+}
