@@ -29,20 +29,20 @@ AutoField flag(std::string_view name, bool value, std::string_view reason) {
     return {.name = name, .value = value, .reason = std::string(reason)};
 }
 
-// When dense storage is chosen, measured on radiative enclosures, real
-// radiative models and conduction plates of 100 to 5000 nodes: dense
-// factorizes faster wherever each node is coupled to hundreds of others, and
-// it needs no analysis. A sparse transient does its analysis once for all its
-// steps, so its rule asks for a fuller matrix.
+// When dense storage is chosen, for every solver type: a matrix at least
+// 20 % filled, up to 2000 nodes. Measured on radiative enclosures, real
+// radiative models and conduction plates of 100 to 5000 nodes, and again on
+// synthetic radiative networks of 500 to 5000 nodes: dense factorizes and
+// solves faster on such matrices. The steady state once took dense from 100
+// couplings per node up to 5000 nodes; real radiative models of a few
+// hundred couplings per node and about 10 % filled, whose sparse factors fill
+// less than those of random networks, solve their steady states faster
+// sparse.
 struct DenseRule {
-    double min_mean_couplings = 0.0;
     double min_fill = 0.0;
     Index max_nodes = 0;
 };
-constexpr DenseRule steady_dense_rule{
-    .min_mean_couplings = 100.0, .min_fill = 0.0, .max_nodes = 5000};
-constexpr DenseRule transient_dense_rule{
-    .min_mean_couplings = 0.0, .min_fill = 0.2, .max_nodes = 2000};
+constexpr DenseRule dense_rule{.min_fill = 0.2, .max_nodes = 2000};
 
 // Dense storage with the library of the build; it reuses factors where the
 // solver type and the library allow it.
@@ -241,21 +241,8 @@ NetworkShape network_shape(const SparseMatrix& conductive,
             .fill = (n + (2.0 * pairs)) / (n * n)};
 }
 
-std::string dense_reason(SolverType type, const NetworkShape& shape) {
-    if (type == SolverType::STEADY_STATE) {
-        const DenseRule& rule = steady_dense_rule;
-        if (shape.nodes <= rule.max_nodes &&
-            shape.mean_couplings >= rule.min_mean_couplings) {
-            return std::format(
-                "{} nodes, each coupled to {:.0f} others on average: a dense "
-                "factorization is faster from {:.0f} couplings per node up "
-                "to {} nodes",
-                shape.nodes, shape.mean_couplings, rule.min_mean_couplings,
-                rule.max_nodes);
-        }
-        return {};
-    }
-    const DenseRule& rule = transient_dense_rule;
+std::string dense_reason(SolverType /*type*/, const NetworkShape& shape) {
+    const DenseRule& rule = dense_rule;
     if (shape.nodes <= rule.max_nodes && shape.fill >= rule.min_fill) {
         return std::format(
             "{} nodes, {:.0f} % of the matrix filled: a dense factorization "
