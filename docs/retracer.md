@@ -36,7 +36,8 @@ RadiativeRetracer(Device& device, const gmm::GeometryModel& gmm,
                   TraceSettings trace = {}, AccumConfig accum = {},
                   std::set<PatternState> pattern_states = {LOW, MID, HIGH},
                   RetraceThreshold retrace_dT = 0.0, bool write_back = true,
-                  std::optional<double> retrace_d_emissivity = 0.0);
+                  std::optional<double> retrace_d_emissivity = 0.0,
+                  RetraceMethod method = RetraceMethod::Trace);
 ```
 
 | Argument | Meaning |
@@ -51,6 +52,7 @@ RadiativeRetracer(Device& device, const gmm::GeometryModel& gmm,
 | `retrace_dT` | Temperature change [K] above which a checked node may trigger a new trace: one value for every checked node, or a `std::map<NodeNum, double>` checked on the listed nodes only. `0` lets any change through. Must not be negative. |
 | `write_back` | Whether the couplings that had no place in the model are inserted into it after the solve. |
 | `retrace_d_emissivity` | Change of the IR emissivity of a face since the last trace, relative to its value then, above which a node that passed `retrace_dT` triggers a new trace: `0.01` traces again when an emissivity moved by 1 %. Below an emissivity of 0.01 the change is taken relative to 0.01, so an emissivity at or near 0 does not trace on every move. `0` traces again on any change of an emissivity. `std::nullopt` turns the emissivity test off: every node owning an active face is checked on its temperature alone. Must not be negative. |
+| `method` | How the couplings follow the emissivities: `RetraceMethod::Trace` traces the geometry again, `RetraceMethod::Gebhart` traces once and recomputes the couplings without tracing (see [Recomputing instead of tracing](#recomputing-instead-of-tracing)). |
 
 A face takes the optical properties of its material, with the IR emissivity read from the table at the temperature of the face's node. An active face without a node is taken at 273.15 K and its couplings are dropped (one WARN). An active face without a material is a black body (one WARN per item). Only the IR band is traced: solar loads are not touched.
 
@@ -141,6 +143,34 @@ The error is not monotone in the threshold: it depends on when the retraces fall
 
 The traced couplings carry the noise of single-precision sums, about 1e-6 relative. A steep emissivity amplifies it, so a solver `tolerance` far below 1e-4 K may never be met.
 
+## Recomputing instead of tracing
+
+With `RetraceMethod::Gebhart` the retracer traces once and never again. `initialize()` traces the paths the light takes when no face reflects diffusely: every face absorbs all it does not reflect specularly or transmit, `c = 1 - specular - transmissivity`. Those paths, specular reflections and transmissions included, do not depend on the emissivities. Each later update (the pattern states, then every retrace a trigger asks for) solves the radiosity equations for the current emissivities on the CPU:
+
+    GR = diag(A eps) (I - E diag(c - eps))^-1 E diag(eps)
+
+with `E` the share of a face's diffuse emission that reaches each face, directly or through specular paths, summed over the faces of each node. The system is solved in a symmetric positive definite form by Cholesky. The faces whose emissivity never changes (no table, or no node) are eliminated once in `initialize()`; an update then factorizes only the system on the tabled faces. The result is exact for the traced paths: it does not depend on which faces were eliminated, and an update brings no new rays and no new noise.
+
+```cpp
+auto retracer = std::make_shared<rad::RadiativeRetracer>(
+    device, *gmm, tmm, /*space_node=*/1000, trace, rad::AccumConfig{},
+    std::set<rad::PatternState>{rad::PatternState::LOW,
+                                rad::PatternState::MID,
+                                rad::PatternState::HIGH},
+    /*retrace_dT=*/0.0, /*write_back=*/true, /*retrace_d_emissivity=*/0.0,
+    rad::RetraceMethod::Gebhart);
+```
+
+What differs from a trace:
+
+- A face sends out what it reflects diffusely evenly over its area; the trace sends it from where each ray hit. On faces that are large compared with how fast their irradiation varies the two differ by more than the ray noise, as for `gebhart_node_factors()` (a closed cube with each wall one face: about 6 % on the opposite walls). Refining the faces brings the two together; the nodes can stay as they are.
+- Where no face reflects diffusely (every emissivity at its face's `c`), the recompute is the trace, ray for ray.
+- The triggers, thresholds, pattern, overflow and write-back are those of a trace. An update is cheap enough that the thresholds can stay at 0.
+- The sparse threshold of `AccumConfig` also drops node couplings whose intensive value, `GR / min(sum of A eps of either node)`, is at or below it. Every pair of nodes that light can join through diffuse reflections has a coupling, however small; the coupling cut-off (`AccumConfig::cutoff`) keeps the pattern to the pairs that matter.
+- Memory and time grow with the square and the cube of the number of faces that reflect diffusely: the method refuses more than 20 000 such faces, or radiating nodes. An update costs about `n³/3 + n² m + m² n` operations for `n` tabled faces and `m` radiating nodes; the elimination in `initialize()` the same with `n` the faces of fixed emissivity.
+
+`RetracerStatistics` gives, for this method, `recomputes` (the updates since `initialize()`), `variable_faces` (the tabled faces each update solves for) and `eliminated_faces`; `traces` stays 1, and `last_trace_time` and `trace_time` time the recomputes. The solver report's `retraces` counts the recomputes.
+
 ## Steady-state convergence
 
 With a temperature-dependent emissivity, each iteration uses couplings from the previous iteration's temperatures. On a node that loses its heat mostly by radiation, the temperature error is multiplied at each iteration by about
@@ -166,7 +196,7 @@ The same applies without a GPU to any coupling written as a formula of a tempera
 
 | Field | Meaning |
 |---|---|
-| `retraces` | traces made during the solve |
+| `retraces` | traces made during the solve (recomputes with `RetraceMethod::Gebhart`) |
 | `overflow_couplings` | couplings of the last trace without a place in the model |
 | `overflow_share` | their share of the sum of all couplings of the last trace |
 | `min_relaxation`, `last_relaxation` | smallest and last relaxation factor (1 when no damping was needed) |
