@@ -1,3 +1,4 @@
+// NOLINTBEGIN(readability-function-cognitive-complexity)
 #include <Eigen/Core>
 #include <Eigen/Sparse>
 #include <algorithm>
@@ -131,3 +132,4 @@ TEST_CASE("PARDISO's solves under FGMRES reuse refine nothing",
             1e-12);
 #endif
 }
+// NOLINTEND(readability-function-cognitive-complexity)
