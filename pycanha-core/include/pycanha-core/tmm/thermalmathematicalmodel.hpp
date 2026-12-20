@@ -196,7 +196,8 @@ class ThermalMathematicalModel {
      * other. The only way to copy a model (it has no copy constructor), so
      * no copy is made by accident. The copy is named `new_name`, or the
      * name + "_copy"; it has the nodes, couplings, submodels, parameters,
-     * tables, expression formulas and time of this model, and the thermal
+     * tables, expression formulas, heater definitions (their state starts
+     * again) and time of this model, and the thermal
      * data only when `with_thermal_data`. Callable formulas are left out (a
      * function cannot be copied), with a warning; solvers are not copied.
      */
