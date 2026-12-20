@@ -21,6 +21,7 @@
 #include "factorizer.hpp"
 #include "gpu_factors.hpp"
 #include "linearized_network.hpp"
+#include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
@@ -361,6 +362,28 @@ void run_cases(std::size_t count, int threads,
         [&task](std::size_t k, std::size_t /*worker*/) { task(k); });
 }
 
+// Whether cases like `model` get dense shared factors by default: small
+// enough, or coupled enough for their size (see
+// CrankNicolsonSet::dense_default_max_nodes).
+bool dense_suits(const ThermalMathematicalModel& model) {
+    const auto nodes =
+        static_cast<std::int64_t>(model.nodes().get_num_diff_nodes());
+    if (nodes <= CrankNicolsonSet::dense_default_max_nodes) {
+        return true;
+    }
+    if (nodes > CrankNicolsonSet::dense_default_max_coupled_nodes) {
+        return false;
+    }
+    // Couplings between diffusive nodes, conductive plus radiative, each
+    // counted at both of its nodes.
+    const auto& network = model.network();
+    const auto couplings = static_cast<double>(
+        network.conductive_matrices().get_num_diff_diff_couplings() +
+        network.radiative_matrices().get_num_diff_diff_couplings());
+    return 2.0 * couplings / static_cast<double>(nodes) >=
+           CrankNicolsonSet::dense_default_min_couplings;
+}
+
 }  // namespace
 
 std::string CrankNicolsonSetReport::to_string() const {
@@ -459,6 +482,12 @@ void CrankNicolsonSet::set_simulation_time(double start_time, double end_time,
 void CrankNicolsonSet::initialize() {
     deinitialize();
     Settings chosen = _settings;
+    // Dense shared factors unless the user chose a storage or a library:
+    // their solves with one right-hand side per case are faster with LAPACK.
+    if (MKL_ENABLED && !chosen.storage.has_value() &&
+        !chosen.backend.has_value() && dense_suits(member(0).model())) {
+        chosen.storage = Storage::DENSE;
+    }
     for (auto& case_solver : _members) {
         case_solver->set_settings(chosen);
     }
@@ -719,6 +748,10 @@ const SolverReport& CrankNicolsonSet::report(std::size_t index) const {
 
 const CrankNicolsonSetReport& CrankNicolsonSet::set_report() const noexcept {
     return _report;
+}
+
+ResolvedSettings CrankNicolsonSet::resolved_settings() const {
+    return member(0).resolved_settings();
 }
 
 DataModel& CrankNicolsonSet::output_model(std::size_t index) {
