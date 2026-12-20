@@ -509,11 +509,17 @@ struct Stretch {
     [[nodiscard]] double along(const Point3D& point) const {
         return (point - start).dot(direction);
     }
+    // How far apart two points of the stretch may be and still be one: the
+    // points of a model file carry six or seven significant digits, so an
+    // interface's ends and the items' edges agree to about that.
+    [[nodiscard]] double tolerance() const {
+        return 1e-6 * std::max(length, 1.0);
+    }
     // Whether a point lies on the stretch's line.
     [[nodiscard]] bool holds(const Point3D& point) const {
         const Vector3D offset = point - start;
         return (offset - (offset.dot(direction) * direction)).norm() <=
-               1e-6 * std::max(length, 1.0);
+               tolerance();
     }
 };
 
@@ -725,7 +731,7 @@ enum class Overlap : std::uint8_t { NONE, PARTIAL, WHOLE };
 [[nodiscard]] Overlap overlap(const JoinedCell& cell_a,
                               const JoinedCell& cell_b,
                               const Stretch& stretch) {
-    const double tolerance = 1e-9 * (stretch.length + 1.0);
+    const double tolerance = stretch.tolerance();
     const double low = std::max({cell_a.low, cell_b.low, 0.0});
     const double high = std::min({cell_a.high, cell_b.high, stretch.length});
     if (high - low <= tolerance) {
@@ -768,6 +774,8 @@ struct JointCount {
     /// Pairs of split cells whose faces could not be matched: joined side 1
     /// to side 1.
     std::size_t unmatched_faces = 0;
+    /// Pairs of layers that carry one node: nothing to join.
+    std::size_t same_node = 0;
 };
 
 using LayerPair = std::pair<const Layer*, const Layer*>;
@@ -805,7 +813,11 @@ void join_pair(const JoinedCell& cell_a, const JoinedCell& cell_b,
                PartAssembler& part, JointCount& count) {
     for (const std::optional<LayerPair>& pair :
          layer_pairs(cell_a, cell_b, count)) {
-        if (!pair.has_value() || pair->first->node == pair->second->node) {
+        if (!pair.has_value()) {
+            continue;
+        }
+        if (pair->first->node == pair->second->node) {
+            ++count.same_node;
             continue;
         }
         ++count.joined;
@@ -816,7 +828,7 @@ void join_pair(const JoinedCell& cell_a, const JoinedCell& cell_b,
 
 // Whether a cell has a stretch of its own on [0, length].
 [[nodiscard]] bool on_stretch(const JoinedCell& cell, const Stretch& stretch) {
-    const double tolerance = 1e-9 * (stretch.length + 1.0);
+    const double tolerance = stretch.tolerance();
     return std::min(cell.high, stretch.length) - std::max(cell.low, 0.0) >
            tolerance;
 }
@@ -871,7 +883,8 @@ void report_unjoined(const gmm::EdgeInterface& joint,
                " cells along the stretch face no conducting cell of the other "
                "item";
     }
-    if (count.joined == 0U || alone > 0U) {
+    // Cells that carry one node on both items have nothing to join.
+    if ((count.joined == 0U && count.same_node == 0U) || alone > 0U) {
         report_diagnostic(report, DiagnosticCode::UnjoinedInterface, joint.name,
                           "edge interface '" + joint.name + "' joined " +
                               std::to_string(count.joined) + " pairs of cells" +

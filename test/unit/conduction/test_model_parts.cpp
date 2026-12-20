@@ -515,6 +515,26 @@ TEST_CASE("edge interface: each side of a cell with two nodes joins on its own",
     }
 }
 
+TEST_CASE("edge interface: ends rounded as in a model file still join",
+          "[conduction][interface]") {
+    // The ends written with six digits fall a few 1e-7 inside the edge.
+    ThermalModel model("rounded");
+    model.gmm().add(plate("a", strip({0.0, 1.0}, {0.0, 1.0}, 1, 2.0)));
+    model.gmm().add(std::make_shared<GeometryItem>(
+        "b", Rectangle({1.0, 0.0, 0.0}, {1.0, 0.0, 0.5}, {1.0, 1.0, 0.0}),
+        strip({0.0, 1.0}, {0.0, 1.0}, 10, 4.0)));
+    model.gmm().add_edge_interface(
+        EdgeInterface{.name = "fold",
+                      .first = "a",
+                      .second = "b",
+                      .start = {1.0, 3e-7, 0.0},
+                      .end = {1.0, 1.0 - 4e-7, 0.0}});
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.interface_conductors == 1U);
+    REQUIRE_FALSE(has_code(report, DiagnosticCode::PartialEdgeInterface));
+    REQUIRE_FALSE(has_code(report, DiagnosticCode::UnjoinedInterface));
+}
+
 TEST_CASE("edge interface: a cell with nothing across the stretch is reported",
           "[conduction][interface]") {
     ThermalModel model("alone");
