@@ -3,7 +3,10 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -13,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "energy_balance.hpp"
 #include "factorizer.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
@@ -24,6 +28,7 @@
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -202,6 +207,23 @@ ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
         }
     }
     return changes;
+}
+
+// The energy balance of the diffusive nodes at temperatures td, tb and loads
+// qd.
+[[nodiscard]] detail::EnergyBalance network_balance(
+    const SpMatRow& conductive, const SpMatRow& conductive_boundary,
+    const SpMatRow& radiative, const SpMatRow& radiative_boundary,
+    const OneWayMatrices& one_way, double stefan_boltzmann,
+    const Eigen::Ref<const VectorXd>& td, const Eigen::Ref<const VectorXd>& tb,
+    const Eigen::Ref<const VectorXd>& qd) {
+    return detail::energy_balance({.conductive = &conductive,
+                                   .conductive_boundary = &conductive_boundary,
+                                   .radiative = &radiative,
+                                   .radiative_boundary = &radiative_boundary,
+                                   .one_way = &one_way,
+                                   .stefan_boltzmann = stefan_boltzmann},
+                                  td, tb, qd);
 }
 
 // dR_i += sum_j dG_ij (x_j - x_i) over the diffusive nodes j (the upper
@@ -384,6 +406,9 @@ void SteadyState::solve() {
     // the starting couplings and internal load here.
     begin_retracer();
     begin_relaxation();
+    if (_radiation) {
+        start_positive();
+    }
 
     _converged = false;
     _tangent_factorized = false;
@@ -447,7 +472,8 @@ void SteadyState::solve() {
         }
         // Judged now, against the trace this solve used: the callback below
         // may trace again at the new temperatures.
-        const bool accepted = within_tolerance && retracer_accepts();
+        const bool accepted =
+            within_tolerance && retracer_accepts() && residual_accepts();
 
         this->callback_solver_loop();
 
@@ -463,9 +489,79 @@ void SteadyState::solve() {
     }
 
     record_steady_iterations(iterations_done, converged);
+    record_balance();
     record_retracer();
     finish_solve_report(start);
     end_retracer();
+}
+
+void SteadyState::start_positive() {
+    constexpr double fallback = 273.15;
+    constexpr std::int64_t listed_nodes = 10;
+    double hottest = 0.0;
+    if (nb > 0) {
+        hottest = std::max(hottest, Tb.maxCoeff());
+    }
+    if (nd > 0) {
+        hottest = std::max(hottest, Td.maxCoeff());
+    }
+    const double start = hottest > 0.0 ? hottest : fallback;
+    std::int64_t count = 0;
+    std::string listed;
+    for (Index node = 0; node < nd; ++node) {
+        if (Td(node) > 0.0) {
+            continue;
+        }
+        if (count < listed_nodes) {
+            listed += (listed.empty() ? "" : ", ") +
+                      tmm.nodes().node_label_from_idx(node);
+        } else if (count == listed_nodes) {
+            listed += ", ...";
+        }
+        ++count;
+        Td(node) = start;
+    }
+    if (count > 0) {
+        warn(std::format(
+            "{} at or below 0 K, where {} no radiative coupling in the "
+            "linearisation: the iteration starts {} at {:.6g} K: {}",
+            count == 1 ? "1 diffusive node is"
+                       : std::format("{} diffusive nodes are", count),
+            count == 1 ? "it has" : "they have", count == 1 ? "it" : "them",
+            start, listed));
+    }
+}
+
+double SteadyState::relative_residual_now() {
+    sum_loads();
+    return detail::largest_relative_residual(
+               network_balance(KLdd, KLdb, KRdd, KRdb, _one_way,
+                               tnw.stefan_boltzmann(), Td, Tb, Qd))
+        .value;
+}
+
+bool SteadyState::residual_accepts() {
+    return !(_resolved.residual_tolerance > 0.0) ||
+           relative_residual_now() <= _resolved.residual_tolerance;
+}
+
+void SteadyState::record_balance() {
+    if (nd == 0) {
+        return;
+    }
+    sum_loads();
+    const detail::EnergyBalance balance = network_balance(
+        KLdd, KLdb, KRdd, KRdb, _one_way, tnw.stefan_boltzmann(), Td, Tb, Qd);
+    Index node = 0;
+    _report.max_residual = balance.net.cwiseAbs().maxCoeff(&node);
+    _report.max_residual_node = tmm.nodes().node_label_from_idx(node);
+    _report.max_relative_residual =
+        detail::largest_relative_residual(balance).value;
+    _report.energy_imbalance = balance.net.sum();
+    _report.relative_imbalance =
+        balance.external > 0.0
+            ? std::abs(_report.energy_imbalance) / balance.external
+            : 0.0;
 }
 
 void SteadyState::factorize_tangent() {

@@ -89,6 +89,8 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/parameters/test_formula_blocks.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_steady_jacobian.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_steady_state.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_steady_balance.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_steady_balance_report.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_crank_nicolson.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_cn_early_acceptance.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_capacity_scheme.cpp"

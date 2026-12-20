@@ -283,6 +283,7 @@ std::string_view iparm_indices(const std::map<int, int>& value) {
 // ---------------------------------------------------------------------------
 
 constexpr double default_tolerance = 1e-3;
+constexpr double default_residual_tolerance = 0.0;
 constexpr int default_max_iterations = 10;
 constexpr IterationMethod default_iteration_method = IterationMethod::DIRECT;
 constexpr int default_formula_iterations = 0;
@@ -788,13 +789,15 @@ constexpr std::string_view only_adaptive =
     "only with time_step_mode = ADAPTIVE";
 constexpr auto crank_nicolson_type =
     static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON));
+constexpr auto steady_type =
+    static_cast<std::uint8_t>(bit(SolverType::STEADY_STATE));
 
 using S = Settings;
 using R = ResolvedSettings;
 
 // Resolution walks the table in order: a default or an applicability rule
 // may only read fields above it.
-constexpr std::size_t field_count = 31;
+constexpr std::size_t field_count = 32;
 constexpr std::array<FieldEntry, field_count> field_table{
     field<Path<&S::tolerance>, Path<&R::tolerance>,
           &constant<default_tolerance>, &positive>(
@@ -810,6 +813,21 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "stay below it.",
          .mutability = Mutability::LIVE,
          .solver_types = all_types}),
+    field<Path<&S::residual_tolerance>, Path<&R::residual_tolerance>,
+          &constant<default_residual_tolerance>, &non_negative>(
+        {.name = "residual_tolerance",
+         .group = "",
+         .doc = "Energy residual the steady state must also meet to be "
+                "converged: the largest, over the diffusive nodes, of the "
+                "net heat flow into the node over the heat through it (plus "
+                "1e-9 of the largest heat through a node), from the "
+                "couplings at the temperatures reached. Default: 0, which "
+                "judges the convergence on tolerance alone; the residual is "
+                "reported either way (SolverReport::max_relative_residual). "
+                "A value such as 1e-6 keeps iterating where the temperatures "
+                "change less than tolerance but a balance is still open.",
+         .mutability = Mutability::LIVE,
+         .solver_types = steady_type}),
     field<Path<&S::max_iterations>, Path<&R::max_iterations>,
           &constant<default_max_iterations>, &at_least_one>(
         {.name = "max_iterations",
