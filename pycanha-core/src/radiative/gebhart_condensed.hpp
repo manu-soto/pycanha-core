@@ -33,6 +33,7 @@
 // eliminated, only the work does.
 
 #include <Eigen/Dense>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -74,13 +75,33 @@ struct GebhartInput {
     double sparse_threshold = 0.0;
 };
 
+// A face whose emissivity changes between recomputes.
+struct GebhartVariable {
+    Index face = 0;
+    // Node column; a variable face always has a node.
+    Index column = 0;
+    double area = 0.0;
+    double capture = 0.0;
+};
+
+// An entry of a variable face's row of the paths: a node column (or a
+// bucket column, at or above the number of node columns) and the factor;
+// for a variable partner its position among the variable faces, else -1
+// and the factor already holds the partner's emissivity share.
+struct GebhartRowEntry {
+    Index column = 0;
+    Index partner = -1;
+    double value = 0.0;
+};
+
 class CondensedGebhart {
   public:
     // Throws std::invalid_argument for sizes that do not match, a capture or
-    // emissivity outside [0, 1], an emissivity above its face's capture,
-    // and when the system is not positive definite (energy that would be
-    // reflected for ever: every face of a closed group reflecting all it
-    // receives).
+    // emissivity outside [0, 1], an emissivity above its face's capture, a
+    // stored entry below the diagonal, more than 20000 reflecting faces or
+    // radiating nodes, and when the system is not positive definite (energy
+    // reflected for ever: a closed group of faces that reflect all they
+    // receive).
     explicit CondensedGebhart(const GebhartInput& input);
 
     // The faces whose emissivity changes, in face order: the order of the
@@ -88,38 +109,20 @@ class CondensedGebhart {
     [[nodiscard]] std::span<const Index> variable_faces() const noexcept {
         return _variable_faces;
     }
-    // The number of faces the recompute factorizes: those of
-    // variable_faces() that reflect, and how many fixed faces were
-    // eliminated at construction.
+    // How many faces of fixed emissivity that reflect were eliminated at
+    // construction.
     [[nodiscard]] Index eliminated_faces() const noexcept {
         return _eliminated;
     }
 
     // The node couplings for the emissivities of the variable faces, one
-    // per entry of variable_faces(), each in [0, capture]. The
-    // intra-node total counts every pair of faces of a node once and the
-    // coupling of a face with itself half.
+    // per entry of variable_faces(), each in [0, capture]. The intra-node
+    // total counts every pair of faces of a node once and the coupling of a
+    // face with itself half.
     [[nodiscard]] NodeCouplings couplings(
         std::span<const double> emissivity) const;
 
   private:
-    // Per variable face.
-    struct Variable {
-        Index face = 0;
-        Index column = -1;  // node column, -1 without one (never: see .cpp)
-        double area = 0.0;
-        double capture = 0.0;
-    };
-    // An entry of a variable face's row of P: a node column (or a bucket
-    // column at or above the number of node columns), the factor and, for
-    // a variable partner, its position among the variable faces (else -1,
-    // and the factor already holds the partner's a).
-    struct RowEntry {
-        Index column = 0;
-        Index partner = -1;
-        double value = 0.0;
-    };
-
     void add_direct(Eigen::MatrixXd& gr, std::span<const double> a) const;
     void add_eliminated(Eigen::MatrixXd& gr, std::span<const double> a) const;
     void add_schur(Eigen::MatrixXd& gr, std::span<const double> a,
@@ -135,10 +138,10 @@ class CondensedGebhart {
     // Sum of A eps over the fixed faces of each node column.
     std::vector<double> _fixed_emission;
     std::vector<Index> _variable_faces;
-    std::vector<Variable> _variables;
+    std::vector<GebhartVariable> _variables;
     // Start of each variable face's entries in _row_entries.
     std::vector<std::size_t> _row_starts;
-    std::vector<RowEntry> _row_entries;
+    std::vector<GebhartRowEntry> _row_entries;
     Index _eliminated = 0;
     // Node columns x (node columns + buckets): the couplings of the fixed
     // faces alone, direct and through the eliminated faces.

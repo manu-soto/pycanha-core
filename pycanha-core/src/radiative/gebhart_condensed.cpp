@@ -88,6 +88,19 @@ std::pair<double, double> shares(double emissivity, double capture) {
     return {eps / capture, std::sqrt(capture - eps) / capture};
 }
 
+void check_face(double capture, Index node, Index num_nodes) {
+    if (!(capture >= 0.0) || !(capture <= 1.0)) {
+        throw std::invalid_argument(
+            "CondensedGebhart: a capture is outside [0, 1]");
+    }
+    if (node >= num_nodes) {
+        throw std::invalid_argument(
+            "CondensedGebhart: a face node is outside the model");
+    }
+}
+
+// Each face's role, shares and positions; `columns` receives the internal
+// index of every node with a face that takes part, ascending.
 Faces classify(const GebhartInput& input, std::vector<Index>& columns) {
     const auto num_faces = static_cast<std::size_t>(input.paths->rows());
     Faces faces;
@@ -101,15 +114,8 @@ Faces classify(const GebhartInput& input, std::vector<Index>& columns) {
                                    -1);
     for (std::size_t face = 0; face < num_faces; ++face) {
         const double capture = input.capture[face];
-        if (!(capture >= 0.0) || !(capture <= 1.0)) {
-            throw std::invalid_argument(
-                "CondensedGebhart: a capture is outside [0, 1]");
-        }
         const Index node = input.face_node[face];
-        if (node >= input.num_nodes) {
-            throw std::invalid_argument(
-                "CondensedGebhart: a face node is outside the model");
-        }
+        check_face(capture, node, input.num_nodes);
         if (capture == 0.0) {
             continue;
         }
@@ -232,6 +238,136 @@ void solve_lower(const Eigen::MatrixXd& factor, Eigen::MatrixXd& rhs) {
     factor.triangularView<Eigen::Lower>().solveInPlace(rhs);
 }
 
+// What each fixed face emits, A a c = A eps, summed per node column.
+std::vector<double> fixed_emission(const Faces& faces,
+                                   const GebhartInput& input,
+                                   std::size_t num_columns) {
+    std::vector<double> emission(num_columns, 0.0);
+    for (std::size_t face = 0; face < faces.role.size(); ++face) {
+        if (faces.role[face] == Role::Fixed && faces.column[face] >= 0) {
+            emission[static_cast<std::size_t>(faces.column[face])] +=
+                input.area[face] * faces.a[face] * input.capture[face];
+        }
+    }
+    return emission;
+}
+
+// The direct couplings of the fixed faces with each other and the buckets.
+Eigen::MatrixXd fixed_direct(const SparseMatrix& full, const Faces& faces,
+                             Index num_columns) {
+    Eigen::MatrixXd direct =
+        Eigen::MatrixXd::Zero(num_columns, num_columns + num_virtual_columns);
+    for (std::size_t face = 0; face < faces.role.size(); ++face) {
+        if (faces.role[face] == Role::Fixed && faces.column[face] >= 0) {
+            add_fixed_partners(full, faces, static_cast<Index>(face),
+                               num_columns, faces.a[face], direct,
+                               faces.column[face]);
+        }
+    }
+    return direct;
+}
+
+// The partners of a variable face that can take a coupling.
+void add_row_entries(const SparseMatrix& full, const Faces& faces, Index face,
+                     Index num_columns, std::vector<GebhartRowEntry>& entries) {
+    const Index num_faces = full.rows();
+    for (SparseMatrix::InnerIterator it(full, face); it; ++it) {
+        const Index col = it.col();
+        if (col >= num_faces) {
+            entries.push_back({.column = num_columns + (col - num_faces),
+                               .partner = -1,
+                               .value = it.value()});
+            continue;
+        }
+        const auto partner = static_cast<std::size_t>(col);
+        if (faces.role[partner] == Role::Variable) {
+            entries.push_back({.column = faces.column[partner],
+                               .partner = faces.variable[partner],
+                               .value = it.value()});
+        } else if (faces.role[partner] == Role::Fixed &&
+                   faces.column[partner] >= 0) {
+            entries.push_back({.column = faces.column[partner],
+                               .partner = -1,
+                               .value = it.value() * faces.a[partner]});
+        }
+    }
+}
+
+// The variable faces: their data, their partners and the right-hand side of
+// the Schur system before the elimination.
+struct VariableRows {
+    std::vector<GebhartVariable> variables;
+    std::vector<std::size_t> starts;
+    std::vector<GebhartRowEntry> entries;
+    Eigen::MatrixXd rhs;
+};
+
+VariableRows variable_rows(const SparseMatrix& full, const Faces& faces,
+                           const GebhartInput& input, Index num_columns) {
+    const std::size_t count = faces.variable_faces.size();
+    VariableRows rows;
+    rows.variables.resize(count);
+    rows.starts.assign(count + 1, 0);
+    rows.rhs = Eigen::MatrixXd::Zero(static_cast<Index>(count),
+                                     num_columns + num_virtual_columns);
+    for (std::size_t k = 0; k < count; ++k) {
+        const Index face = faces.variable_faces[k];
+        const auto f = static_cast<std::size_t>(face);
+        rows.variables[k] = {.face = face,
+                             .column = faces.column[f],
+                             .area = input.area[f],
+                             .capture = input.capture[f]};
+        add_fixed_partners(full, faces, face, num_columns, 1.0, rows.rhs,
+                           static_cast<Index>(k));
+        add_row_entries(full, faces, face, num_columns, rows.entries);
+        rows.starts[k + 1] = rows.entries.size();
+    }
+    return rows;
+}
+
+// What eliminating the fixed reflecting faces adds: to the fixed couplings
+// (U0' U0), to the variable faces' right-hand side (H0 = B~' U0) and to
+// their matrix (G = B~' B~), with M_ff = L L', U0 = L^-1 X_f0 and
+// B~ = L^-1 B.
+struct Elimination {
+    Eigen::MatrixXd fixed;
+    Eigen::MatrixXd through;
+    Eigen::MatrixXd through_pairs;
+};
+
+Elimination eliminate(const SparseMatrix& full, const Faces& faces,
+                      const GebhartInput& input, Index num_columns) {
+    const auto count = static_cast<Index>(faces.eliminated_faces.size());
+    const auto num_variable = static_cast<Index>(faces.variable_faces.size());
+    // M_ff = diag(A) - diag(b) P_ff diag(b), its right-hand sides b_i y_i
+    // and the coupling to the variable faces, B = diag(b) P_fv.
+    Eigen::MatrixXd system =
+        block(full, faces.eliminated_faces, faces.eliminated, count);
+    Eigen::MatrixXd rhs =
+        Eigen::MatrixXd::Zero(count, num_columns + num_virtual_columns);
+    Eigen::MatrixXd coupling =
+        block(full, faces.eliminated_faces, faces.variable, num_variable);
+    for (Index k = 0; k < count; ++k) {
+        const auto face = static_cast<std::size_t>(
+            faces.eliminated_faces[static_cast<std::size_t>(k)]);
+        const double bk = faces.b[face];
+        add_fixed_partners(full, faces, static_cast<Index>(face), num_columns,
+                           bk, rhs, k);
+        system.row(k) *= -bk;
+        system.col(k) *= bk;
+        system(k, k) += input.area[face];
+        coupling.row(k) *= bk;
+    }
+    factorize(system);
+    solve_lower(system, rhs);
+    solve_lower(system, coupling);
+    Elimination result;
+    result.fixed.noalias() = rhs.leftCols(num_columns).transpose() * rhs;
+    result.through.noalias() = coupling.transpose() * rhs;
+    result.through_pairs.noalias() = coupling.transpose() * coupling;
+    return result;
+}
+
 }  // namespace
 
 CondensedGebhart::CondensedGebhart(const GebhartInput& input)
@@ -241,7 +377,6 @@ CondensedGebhart::CondensedGebhart(const GebhartInput& input)
     check_sizes(input);
     const Faces faces = classify(input, _columns);
     const auto num_columns = static_cast<Index>(_columns.size());
-    const Index width = num_columns + num_virtual_columns;
     const auto num_eliminated =
         static_cast<Index>(faces.eliminated_faces.size());
     const auto num_variable = static_cast<Index>(faces.variable_faces.size());
@@ -253,98 +388,24 @@ CondensedGebhart::CondensedGebhart(const GebhartInput& input)
     _eliminated = num_eliminated;
     _variable_faces = faces.variable_faces;
     const SparseMatrix full = mirrored(*input.paths);
-
-    // What each fixed face emits, per node column.
-    _fixed_emission.assign(_columns.size(), 0.0);
-    for (std::size_t face = 0; face < faces.role.size(); ++face) {
-        if (faces.role[face] == Role::Fixed && faces.column[face] >= 0) {
-            _fixed_emission[static_cast<std::size_t>(faces.column[face])] +=
-                input.area[face] * faces.a[face] * input.capture[face];
-        }
-    }
-
-    // The direct couplings between fixed faces and to the buckets.
-    _fixed = Eigen::MatrixXd::Zero(num_columns, width);
-    for (std::size_t face = 0; face < faces.role.size(); ++face) {
-        if (faces.role[face] == Role::Fixed && faces.column[face] >= 0) {
-            add_fixed_partners(full, faces, static_cast<Index>(face),
-                               num_columns, faces.a[face], _fixed,
-                               faces.column[face]);
-        }
-    }
-
-    // The variable faces: their partners, and the constant parts of the
-    // Schur system before the elimination.
-    _variables.resize(faces.variable_faces.size());
-    _row_starts.assign(faces.variable_faces.size() + 1, 0);
-    _schur_rhs = Eigen::MatrixXd::Zero(num_variable, width);
-    for (std::size_t k = 0; k < faces.variable_faces.size(); ++k) {
-        const Index face = faces.variable_faces[k];
-        const auto f = static_cast<std::size_t>(face);
-        _variables[k] = {.face = face,
-                         .column = faces.column[f],
-                         .area = input.area[f],
-                         .capture = input.capture[f]};
-        add_fixed_partners(full, faces, face, num_columns, 1.0, _schur_rhs,
-                           static_cast<Index>(k));
-        for (SparseMatrix::InnerIterator it(full, face); it; ++it) {
-            const Index col = it.col();
-            if (col >= full.rows()) {
-                _row_entries.push_back(
-                    {.column = num_columns + (col - full.rows()),
-                     .partner = -1,
-                     .value = it.value()});
-                continue;
-            }
-            const auto partner = static_cast<std::size_t>(col);
-            if (faces.role[partner] == Role::Variable) {
-                _row_entries.push_back({.column = faces.column[partner],
-                                        .partner = faces.variable[partner],
-                                        .value = it.value()});
-            } else if (faces.role[partner] == Role::Fixed &&
-                       faces.column[partner] >= 0) {
-                _row_entries.push_back(
-                    {.column = faces.column[partner],
-                     .partner = -1,
-                     .value = it.value() * faces.a[partner]});
-            }
-        }
-        _row_starts[k + 1] = _row_entries.size();
-    }
+    _fixed_emission = fixed_emission(faces, input, _columns.size());
+    _fixed = fixed_direct(full, faces, num_columns);
+    VariableRows rows = variable_rows(full, faces, input, num_columns);
+    _variables = std::move(rows.variables);
+    _row_starts = std::move(rows.starts);
+    _row_entries = std::move(rows.entries);
+    _schur_rhs = std::move(rows.rhs);
     _schur_matrix =
         block(full, faces.variable_faces, faces.variable, num_variable);
-
     if (num_eliminated == 0) {
         return;
     }
-    // M_ff = diag(A) - diag(b) P_ff diag(b), its right-hand sides b_i y_i
-    // and the coupling to the variable faces, b_i P_ij.
-    Eigen::MatrixXd system =
-        block(full, faces.eliminated_faces, faces.eliminated, num_eliminated);
-    Eigen::MatrixXd rhs = Eigen::MatrixXd::Zero(num_eliminated, width);
-    for (Index k = 0; k < num_eliminated; ++k) {
-        const Index face = faces.eliminated_faces[static_cast<std::size_t>(k)];
-        const double bk = faces.b[static_cast<std::size_t>(face)];
-        add_fixed_partners(full, faces, face, num_columns, bk, rhs, k);
-        system.row(k) *= -bk;
-        system.col(k) *= bk;
-        system(k, k) += input.area[static_cast<std::size_t>(face)];
-    }
-    Eigen::MatrixXd coupling =
-        block(full, faces.eliminated_faces, faces.variable, num_variable);
-    for (Index k = 0; k < num_eliminated; ++k) {
-        coupling.row(k) *= faces.b[static_cast<std::size_t>(
-            faces.eliminated_faces[static_cast<std::size_t>(k)])];
-    }
-    factorize(system);
-    solve_lower(system, rhs);
-    solve_lower(system, coupling);
-    system.resize(0, 0);
-    _fixed.noalias() += rhs.leftCols(num_columns).transpose() * rhs;
-    _through.noalias() = coupling.transpose() * rhs;
-    _through_pairs.noalias() = coupling.transpose() * coupling;
-    _schur_rhs += _through;
-    _schur_matrix += _through_pairs;
+    Elimination elimination = eliminate(full, faces, input, num_columns);
+    _fixed += elimination.fixed;
+    _schur_rhs += elimination.through;
+    _schur_matrix += elimination.through_pairs;
+    _through = std::move(elimination.through);
+    _through_pairs = std::move(elimination.through_pairs);
 }
 
 void CondensedGebhart::add_direct(Eigen::MatrixXd& gr,
@@ -354,7 +415,7 @@ void CondensedGebhart::add_direct(Eigen::MatrixXd& gr,
         const Index row = _variables[k].column;
         for (std::size_t entry = _row_starts[k]; entry < _row_starts[k + 1];
              ++entry) {
-            const RowEntry& e = _row_entries[entry];
+            const GebhartRowEntry& e = _row_entries[entry];
             if (e.partner >= 0) {
                 gr(row, e.column) +=
                     a[k] * a[static_cast<std::size_t>(e.partner)] * e.value;

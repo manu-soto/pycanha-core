@@ -401,11 +401,11 @@ TEST_CASE("Without specular paths the recompute is gebhart_node_factors",
 
 TEST_CASE("The condensed Gebhart recompute refuses bad input",
           "[radiative][gebhart][recompute]") {
-    Enclosure e = make_enclosure(
+    const Enclosure e = make_enclosure(
         {.faces = 12, .nodes = 4, .variable_share = 0.5, .seed = 31});
     const std::vector<double> capture = as_vector(e.capture);
     const std::vector<double> area = as_vector(e.area);
-    std::vector<double> emissivity = as_vector(e.emissivity);
+    const std::vector<double> emissivity = as_vector(e.emissivity);
     const rad::detail::CondensedGebhart condensed(
         input_of(e, capture, area, emissivity));
 
