@@ -486,10 +486,16 @@ Point3D point_at_fractions(const Primitive& primitive,
 
 Vector3D normal_at_fractions(const Primitive& primitive,
                              const Point2D& fractions) {
+    // Two visits, as point_at_fractions: native_uv throws for the
+    // cutter-only primitives, and one visit would leave unreachable code.
+    const Point2D uv = std::visit(
+        [&fractions](const auto& concrete_primitive) {
+            return native_uv(concrete_primitive, fractions);
+        },
+        primitive);
     return std::visit(
-        [&fractions](const auto& concrete_primitive) -> Vector3D {
-            return concrete_primitive.normal_at_uv(
-                native_uv(concrete_primitive, fractions));
+        [&uv](const auto& concrete_primitive) -> Vector3D {
+            return concrete_primitive.normal_at_uv(uv);
         },
         primitive);
 }
