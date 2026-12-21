@@ -194,7 +194,7 @@ struct CutFacePairs {
     std::vector<SharedEdgePiece> shared_edges{};
     /// Which points of the root frame the cuts keep, when known: an in-plane
     /// link of a flat primitive touching a face pair cut in part then takes
-    /// the far fields of what is kept (far_field_cut_link), unless
+    /// the far fields of what is kept (far_field_cut_shape), unless
     /// TmmBuildOptions::cut_face_pair_links asks for the trimmed estimate.
     std::function<bool(const Point3D&)> kept{};
 };

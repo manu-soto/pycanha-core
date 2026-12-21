@@ -13,6 +13,7 @@
 #include <variant>
 #include <vector>
 
+#include "engine_detail.hpp"
 #include "far_field.hpp"
 #include "pycanha-core/conduction/cell_far_field.hpp"
 #include "pycanha-core/conduction/options.hpp"
@@ -28,16 +29,11 @@
 
 namespace pycanha::conduction {
 
-namespace {
+namespace detail {
 
-// Conductivity-thickness product of one side: the only material quantity an
-// in-plane conductance depends on. Zero means "this sheet does not conduct".
-// The thickness alone for a sheet whose conductivity follows a table: its
-// links are then per unit conductivity, and the build multiplies them by the
-// table.
-[[nodiscard]] double side_conductance_thickness(
-    const gmm::ThermalMesh& thermal_mesh, unsigned side,
-    const TmmBuildOptions& options) {
+double side_conductance_thickness(const gmm::ThermalMesh& thermal_mesh,
+                                  unsigned side,
+                                  const TmmBuildOptions& options) {
     if (!thermal_mesh.is_conductive_active(side)) {
         return 0.0;
     }
@@ -58,6 +54,12 @@ namespace {
     }
     return conductivity * thickness;
 }
+
+}  // namespace detail
+
+namespace {
+
+using detail::side_conductance_thickness;
 
 [[nodiscard]] double midpoint(double low, double high) noexcept {
     return 0.5 * (low + high);
@@ -990,10 +992,10 @@ double cut_link_conductance(const gmm::Primitive& primitive,
     return std::isfinite(conductance) ? conductance : 0.0;
 }
 
-double far_field_cut_link(const gmm::Primitive& primitive,
-                          const gmm::ThermalMesh& thermal_mesh,
-                          const FacePairLink& link,
-                          const std::function<bool(const Point3D&)>& kept) {
+double far_field_cut_shape(const gmm::Primitive& primitive,
+                           const gmm::ThermalMesh& thermal_mesh,
+                           const FacePairLink& link,
+                           const std::function<bool(const Point3D&)>& kept) {
     const std::optional<MeridianProfile> profile = profile_of(primitive);
     const bool flat = flat_cells(primitive);
     if (!thermal_mesh.is_valid() || (!flat && !profile.has_value())) {
@@ -1005,9 +1007,8 @@ double far_field_cut_link(const gmm::Primitive& primitive,
     const auto point_at = [&primitive](double dir1, double dir2) {
         return gmm::cutting::point_at_fractions(primitive, {dir1, dir2});
     };
-    // The far fields of face pair `end` to the edge of the link, whole and
-    // over what is kept of it.
-    const auto far_fields = [&](std::size_t end) -> std::array<double, 2> {
+    double resistance = 0.0;
+    for (std::size_t end = 0; end < 2U; ++end) {
         const std::size_t dir1_idx = cells.dir1.at(end);
         const std::size_t dir2_idx = cells.dir2.at(end);
         // A link leaves face pair a by its high side and enters b by its low
@@ -1015,30 +1016,25 @@ double far_field_cut_link(const gmm::Primitive& primitive,
         const std::size_t high_side = cells.along_dir1 ? 1U : 2U;
         const std::size_t low_side = cells.along_dir1 ? 3U : 0U;
         const std::size_t side = end == 0U ? high_side : low_side;
-        if (flat) {
-            const std::array<Point3D, 4> corners =
-                facing(cell_corners(point_at, dir1_cuts, dir2_cuts, dir1_idx,
-                                    dir2_idx),
-                       side);
-            return {cell_far_field(corners, 0.0, 1.0, CUT_FAR_FIELD_DIVISIONS),
-                    cell_far_field(corners, 0.0, 1.0, kept)};
+        const double half =
+            flat ? cell_far_field(
+                       facing(cell_corners(point_at, dir1_cuts, dir2_cuts,
+                                           dir1_idx, dir2_idx),
+                              side),
+                       0.0, 1.0, kept)
+                 : surface_far_field(
+                       surface_facing(
+                           primitive, *profile,
+                           {dir1_cuts[dir1_idx], dir1_cuts[dir1_idx + 1U]},
+                           {dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]},
+                           side),
+                       kept);
+        if (!(half > 0.0)) {
+            return 0.0;
         }
-        const CellSurface surface = surface_facing(
-            primitive, *profile,
-            {dir1_cuts[dir1_idx], dir1_cuts[dir1_idx + 1U]},
-            {dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]}, side);
-        return {surface_far_field(surface, CUT_FAR_FIELD_DIVISIONS),
-                surface_far_field(surface, kept)};
-    };
-    const std::array<double, 2> from = far_fields(0U);
-    const std::array<double, 2> into = far_fields(1U);
-    if (!(from[0] > 0.0 && from[1] > 0.0 && into[0] > 0.0 && into[1] > 0.0)) {
-        return 0.0;
+        resistance += 1.0 / half;
     }
-    const double ratio = ((1.0 / from[0]) + (1.0 / into[0])) /
-                         ((1.0 / from[1]) + (1.0 / into[1]));
-    const double conductance = link.conductance * ratio;
-    return std::isfinite(conductance) ? conductance : 0.0;
+    return 1.0 / resistance;
 }
 
 double through_thickness_conductance(const gmm::ThermalMesh& thermal_mesh,

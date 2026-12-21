@@ -772,6 +772,8 @@ class PartBuilder {
     std::span<const Vector3D> _centroid;
     const CutFacePairs* _cut;
     gmm::FacePairGeometryEvaluator _geometry;
+    // The shape factor of each link a cut touches, by its two face pairs.
+    std::map<std::pair<MeshIndex, MeshIndex>, double> _cut_shapes;
     // The pieces of one trimmed link's shared edge, in the item's frame.
     std::vector<std::array<Point3D, 2>> _pieces;
 
@@ -1073,6 +1075,13 @@ void PartBuilder::collect_couplings() {
                     state_b == FacePairState::ABSENT) {
                     return;
                 }
+                const SideProperties& side = _sides.at(link.side - 1U);
+                const NodeNum node_a = side.node_of(link.face_pair_a);
+                const NodeNum node_b = side.node_of(link.face_pair_b);
+                if (node_a == NO_NODE || node_b == NO_NODE ||
+                    node_a == node_b) {
+                    return;  // unassigned, or the same node on both ends
+                }
                 double conductance = link.conductance;
                 if (state_a == FacePairState::CUT ||
                     state_b == FacePairState::CUT) {
@@ -1082,13 +1091,6 @@ void PartBuilder::collect_couplings() {
                         return;
                     }
                     ++report.links_trimmed;
-                }
-                const SideProperties& side = _sides.at(link.side - 1U);
-                const NodeNum node_a = side.node_of(link.face_pair_a);
-                const NodeNum node_b = side.node_of(link.face_pair_b);
-                if (node_a == NO_NODE || node_b == NO_NODE ||
-                    node_a == node_b) {
-                    return;  // unassigned, or the same node on both ends
                 }
                 contributions.add(_index(node_a), _index(node_b),
                                   side.conductivity_law, conductance);
@@ -1165,10 +1167,17 @@ double PartBuilder::trimmed_link(const FacePairLink& link) {
     if (!keeps_cut_links() && _cut != nullptr && _cut->kept) {
         // ESATAN's far fields of what the cut keeps of the two face pairs;
         // cut_face_pair_links asks for the trimmed estimate instead.
-        return far_field_cut_link(primitive, mesh(), link,
-                                  [this](const Point3D& point) {
-                                      return _cut->kept(_to_root->apply(point));
-                                  });
+        // The field is geometry: solved for one side, it serves the other.
+        const auto [found, is_new] = _cut_shapes.try_emplace(
+            std::pair{link.face_pair_a, link.face_pair_b}, 0.0);
+        if (is_new) {
+            found->second = far_field_cut_shape(
+                primitive, mesh(), link, [this](const Point3D& point) {
+                    return _cut->kept(_to_root->apply(point));
+                });
+        }
+        return found->second *
+               detail::side_conductance_thickness(mesh(), link.side, *_options);
     }
     if (!keeps_cut_links()) {
         return 0.0;
