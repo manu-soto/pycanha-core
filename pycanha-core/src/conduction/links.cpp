@@ -558,7 +558,8 @@ class BandFarFields {
     const std::size_t seams = wraps ? dir1_face_pairs : dir1_face_pairs - 1U;
     for (std::size_t band = 0; band < dir2_face_pairs; ++band) {
         for (std::size_t seam = 0; seam < seams; ++seam) {
-            const std::size_t next = (seam + 1U) % dir1_face_pairs;
+            const std::size_t next =
+                seam + 1U < dir1_face_pairs ? seam + 1U : 0U;
             add(seam, band, far_fields.to(seam, band, 1U, share), next, band,
                 far_fields.to(next, band, 3U, share));
         }

@@ -666,7 +666,9 @@ void add_sheet(Layer& layer, const Sheet& sheet) {
     const auto j = static_cast<MeshIndex>(edge.face_pair / dir1_face_pairs);
     const std::array<std::optional<Sheet>, 2> sheets{
         sheet_of(mesh, i, j, 1U, options), sheet_of(mesh, i, j, 2U, options)};
-    if (!sheets[0].has_value() && !sheets[1].has_value()) {
+    const auto& below = sheets[0];
+    const auto& above = sheets[1];
+    if (!below.has_value() && !above.has_value()) {
         return std::nullopt;
     }
     const double first = stretch.along(edge.ends[0]);
@@ -678,8 +680,8 @@ void add_sheet(Layer& layer, const Sheet& sheet) {
                     .corners = edge.corners,
                     .edge_start = stretch.along(edge.corners[3]),
                     .edge_end = stretch.along(edge.corners[2])};
-    cell.split = sheets[0].has_value() && sheets[1].has_value() &&
-                 sheets[0]->node != sheets[1]->node;
+    cell.split =
+        below.has_value() && above.has_value() && below->node != above->node;
     for (std::size_t side = 0; side < 2U; ++side) {
         if (const auto& sheet = sheets.at(side); sheet.has_value()) {
             Layer& layer = cell.layers.at(cell.split ? side : 0U);
