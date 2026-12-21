@@ -42,7 +42,7 @@ namespace {
 using Model = std::shared_ptr<ThermalMathematicalModel>;
 
 constexpr double conductance_12 = 2.0;
-constexpr double conductance_23 = 1.0;
+constexpr double conductance_23 = 0.5;
 constexpr double load = 10.0;
 constexpr double root_sink = 250.0;
 constexpr double submodel_sink = 260.0;
