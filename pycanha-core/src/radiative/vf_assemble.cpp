@@ -369,7 +369,8 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
         walk_sparse_pairs(sparse, faces, tuning, emit);
     }
 
-    if (project) {
+    if (config.triangulation.mode ==
+        TriangulationMode::ConstrainedLeastSquares) {
         project_onto_closure(rows, closure_targets(areas, rays_per_row), faces);
         prune_rows(rows, areas, config.sparse_threshold, faces, scan_threads);
     }
