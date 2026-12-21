@@ -76,6 +76,12 @@ class RowArena {
     // doubles the last up to `max_growth_chunk`.
     static constexpr std::size_t default_first_chunk = std::size_t{1} << 20U;
     static constexpr std::size_t max_growth_chunk = std::size_t{256} << 20U;
+    // Room to reserve per container on top of its entries: its storage can
+    // start up to an alignment past where the last one ended, and a checked
+    // standard library takes a proxy per container (two while one is moved)
+    // from its allocator. What goes unused is the end of the block, never
+    // touched.
+    static constexpr std::size_t container_slack = 64;
 
     RowArena() = default;
     explicit RowArena(ChunkPool* pool) noexcept : _pool(pool) {}

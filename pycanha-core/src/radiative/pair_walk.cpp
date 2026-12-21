@@ -368,21 +368,17 @@ RowBounds row_bounds(const SparseCells& cells, std::size_t faces,
 
 void reserve_rows(const RowBounds& bounds, bool with_variances, RowArena& arena,
                   std::span<RowEntries> rows, std::span<RowEntries> full_rows) {
-    // Room per array beyond its entries: it can start up to an alignment past
-    // where the last one ended, and a checked standard library keeps some
-    // bookkeeping per container with its allocator. Unused room is only
-    // reserved, at the end of the block, never touched.
-    constexpr std::size_t padding = 3 * alignof(std::max_align_t);
+    // A row is three containers, whether or not its variances are used.
+    constexpr std::size_t row_slack = 3 * RowArena::container_slack;
     const std::size_t entry_bytes = sizeof(SparseIndex) + sizeof(double);
     const std::size_t pair_bytes =
         entry_bytes + (with_variances ? sizeof(double) : 0);
-    const std::size_t pair_arrays = with_variances ? 3 : 2;
     std::size_t bytes = 0;
     for (std::size_t row = 0; row < rows.size(); ++row) {
-        bytes += (bounds.pairs[row] * pair_bytes) + (pair_arrays * padding);
+        bytes += (bounds.pairs[row] * pair_bytes) + row_slack;
     }
     for (std::size_t row = 0; row < full_rows.size(); ++row) {
-        bytes += (bounds.cells[row] * entry_bytes) + (2 * padding);
+        bytes += (bounds.cells[row] * entry_bytes) + row_slack;
     }
     arena.reserve(bytes);
     for (std::size_t row = 0; row < rows.size(); ++row) {
@@ -426,10 +422,8 @@ void HostRows::compact(unsigned threads, std::size_t floor) {
     if (abandoned < floor || abandoned <= live) {
         return;
     }
-    // Room per row as in reserve_rows: padding and a checked library's
-    // bookkeeping.
     auto fresh = std::make_unique<RowArena>(_pool);
-    fresh->reserve(live + (_rows.size() * 3 * alignof(std::max_align_t)));
+    fresh->reserve(live + (_rows.size() * RowArena::container_slack));
     _arenas.push_back(std::move(fresh));
     RowArena& target = *_arenas.back();
     // A failure here leaves each row in one of the two arenas, both kept.
