@@ -4,13 +4,16 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -27,11 +30,15 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
+#include "pycanha-core/parameters/formula_derivatives.hpp"
+#include "pycanha-core/parameters/formula_kind.hpp"
 #include "pycanha-core/parameters/formula_program.hpp"
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/thread_pool.hpp"
@@ -121,6 +128,19 @@ constexpr std::uint32_t dropped = std::numeric_limits<std::uint32_t>::max();
 // 2, break even at 3 and win from 4.
 constexpr std::uint32_t block_run_minimum = 4U;
 
+// The first names of a list, for a log line: "a, b, c and 7 more".
+[[nodiscard]] std::string joined_names(std::span<const std::string> names) {
+    constexpr std::size_t shown = 5U;
+    std::string text;
+    for (std::size_t i = 0U; i < std::min(names.size(), shown); ++i) {
+        text += (i == 0U ? "" : ", ") + names[i];
+    }
+    if (names.size() > shown) {
+        text += " and " + std::to_string(names.size() - shown) + " more";
+    }
+    return text;
+}
+
 [[nodiscard]] std::uint32_t to_u32(std::size_t value) {
     return static_cast<std::uint32_t>(value);
 }
@@ -145,6 +165,107 @@ constexpr std::uint32_t block_run_minimum = 4U;
         throw std::runtime_error("Formulas requires parameters");
     }
     return parameters;
+}
+
+// A read that is not the target of a formula.
+constexpr std::uint32_t no_formula = std::numeric_limits<std::uint32_t>::max();
+
+// The readers of each formula's target, each named once:
+// list[first[j], first[j + 1]) read the target of formula j (j itself
+// included when it reads its own target).
+struct Readers {
+    std::vector<std::uint32_t> first;
+    std::vector<std::uint32_t> list;
+};
+
+// read_formula[read_first[i], read_first[i + 1]) are the formulas whose
+// targets formula i reads (no_formula for any other read).
+[[nodiscard]] Readers readers_of(std::span<const std::uint32_t> read_first,
+                                 std::span<const std::uint32_t> read_formula) {
+    const std::size_t count = read_first.size() - 1U;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> edges;
+    for (std::size_t reader = 0U; reader < count; ++reader) {
+        for (std::uint32_t read = read_first[reader];
+             read < read_first[reader + 1U]; ++read) {
+            if (read_formula[read] != no_formula) {
+                edges.emplace_back(read_formula[read], to_u32(reader));
+            }
+        }
+    }
+    std::ranges::sort(edges);
+    const auto repeated = std::ranges::unique(edges);
+    edges.erase(repeated.begin(), repeated.end());
+    Readers readers;
+    readers.first.assign(count + 1U, 0U);
+    readers.list.reserve(edges.size());
+    for (const auto& [source, reader] : edges) {
+        ++readers.first[source + 1U];
+        readers.list.push_back(reader);
+    }
+    std::partial_sum(readers.first.begin(), readers.first.end(),
+                     readers.first.begin());
+    return readers;
+}
+
+// `kept` with every formula that reads the target of a kept one added.
+[[nodiscard]] std::vector<std::uint8_t> with_readers(
+    std::vector<std::uint8_t> kept, const Readers& readers) {
+    std::vector<std::uint32_t> pending;
+    for (std::size_t formula = 0U; formula < kept.size(); ++formula) {
+        if (kept[formula] != 0U) {
+            pending.push_back(to_u32(formula));
+        }
+    }
+    while (!pending.empty()) {
+        const std::uint32_t source = pending.back();
+        pending.pop_back();
+        for (std::uint32_t entry = readers.first[source];
+             entry < readers.first[source + 1U]; ++entry) {
+            const std::uint32_t reader = readers.list[entry];
+            if (kept[reader] == 0U) {
+                kept[reader] = 1U;
+                pending.push_back(reader);
+            }
+        }
+    }
+    return kept;
+}
+
+// The kept formulas, each after the kept formulas whose targets it reads,
+// otherwise in insertion order. A formula in a loop of reads (its own target
+// included), or one that depends on such a loop, is left out.
+[[nodiscard]] std::vector<std::uint32_t> dependency_order(
+    std::span<const std::uint8_t> kept, const Readers& readers) {
+    const std::size_t count = kept.size();
+    // Per kept formula: the kept formulas it reads that are not placed yet.
+    std::vector<std::uint32_t> waiting(count, 0U);
+    for (std::size_t source = 0U; source < count; ++source) {
+        if (kept[source] == 0U) {
+            continue;
+        }
+        for (std::uint32_t entry = readers.first[source];
+             entry < readers.first[source + 1U]; ++entry) {
+            ++waiting[readers.list[entry]];
+        }
+    }
+    std::vector<std::uint32_t> order;
+    order.reserve(count);
+    for (std::size_t formula = 0U; formula < count; ++formula) {
+        if ((kept[formula] != 0U) && (waiting[formula] == 0U)) {
+            order.push_back(to_u32(formula));
+        }
+    }
+    for (std::size_t next = 0U; next < order.size(); ++next) {
+        const std::uint32_t source = order[next];
+        for (std::uint32_t entry = readers.first[source];
+             entry < readers.first[source + 1U]; ++entry) {
+            const std::uint32_t reader = readers.list[entry];
+            if (--waiting[reader] == 0U) {
+                order.push_back(reader);
+            }
+        }
+    }
+    return order;
 }
 
 // Appends `target` to `list` unless it is already its last entry: one
@@ -211,7 +332,9 @@ class Formulas::Collisions {
 // slot order.
 struct Formulas::PreparedTemplate {
     std::shared_ptr<const detail::FormulaShape> shape;
+    // Node keys per slot: the slot's own numbers for ROOT, else `keys`.
     std::vector<std::span<const NodeNum>> nodes;
+    std::vector<std::vector<NodeKey>> keys;
     std::vector<std::span<const double>> numbers;
     std::size_t count{1U};
 
@@ -232,10 +355,11 @@ struct Formulas::PreparedTemplate {
 
 std::size_t Formulas::TargetKey::Hash::operator()(
     const TargetKey& key) const noexcept {
+    // Both node numbers are 64-bit: the first is spread by a multiplication
+    // before the second is mixed in, so no bits of either are dropped.
     std::uint64_t value =
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(key.node_1))
-         << 32U) |
-        static_cast<std::uint32_t>(key.node_2);
+        (static_cast<std::uint64_t>(key.node_1) * 0xC2B2AE3D27D4EB4FULL) ^
+        static_cast<std::uint64_t>(key.node_2);
     value ^= (static_cast<std::uint64_t>(std::to_underlying(key.type)) + 1U) *
              0x9E3779B97F4A7C15ULL;
     // A 64-bit finalizer, so nearby node numbers spread over the buckets.
@@ -289,6 +413,67 @@ Formulas::Formulas(std::shared_ptr<ThermalNetwork> network,
       _parameters(std::move(parameters)),
       _parameters_with_derivatives(_parameters) {}
 
+Formulas::Formulas(CopyKey /*key*/, const Formulas& other,
+                   std::shared_ptr<ThermalNetwork> network,
+                   std::shared_ptr<Parameters> parameters)
+    : _network(std::move(network)),
+      _parameters(std::move(parameters)),
+      _parameters_with_derivatives(other._parameters_with_derivatives),
+      _formulas_version(other._formulas_version + 1U) {
+    _parameters_with_derivatives.associate(_parameters);
+
+    // Expression batches are copied with their shapes rebuilt on these
+    // parameters; callable batches (one formula each) are left out.
+    constexpr auto left_out = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> new_batch(other._batches.size(), left_out);
+    std::vector<std::string> callables;
+    _batches.reserve(other._batches.size());
+    for (std::size_t batch = 0U; batch < other._batches.size(); ++batch) {
+        const auto& stored = other._batches[batch];
+        if (stored.callable != nullptr) {
+            if (stored.live > 0U) {
+                callables.push_back(
+                    stored.callable->entity().string_representation());
+            }
+            continue;
+        }
+        new_batch[batch] = to_u32(_batches.size());
+        _batches.push_back(stored);
+        _batches.back().shape = adopt_shape(stored.shape);
+    }
+    const auto moved = [&new_batch](detail::FormulaRef formula) {
+        return detail::FormulaRef{.batch = new_batch[formula.batch],
+                                  .instance = formula.instance};
+    };
+    _order.reserve(other._order.size());
+    for (const auto formula : other._order) {
+        if (new_batch[formula.batch] != left_out) {
+            _order.push_back(moved(formula));
+            _removed += is_alive(_order.back()) ? 0U : 1U;
+        }
+    }
+    _positions.reserve(other._positions.size());
+    for (const auto& [target, formula] : other._positions) {
+        if (new_batch[formula.batch] != left_out) {
+            _positions.emplace(target, moved(formula));
+        }
+    }
+    for (const auto& [key, batch] : other._open) {
+        if (new_batch[batch] != left_out) {
+            const auto& copied = _batches[new_batch[batch]];
+            _open.insert_or_assign(
+                BatchKey{.shape = copied.shape.get(), .origin = key.origin},
+                new_batch[batch]);
+        }
+    }
+    if (!callables.empty()) {
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "copy: {} callable formulas left out (a function "
+                           "cannot be copied): {}",
+                           callables.size(), joined_names(callables));
+    }
+}
+
 void Formulas::associate(std::shared_ptr<ThermalNetwork> network,
                          std::shared_ptr<Parameters> parameters) {
     _network = std::move(network);
@@ -319,8 +504,8 @@ std::optional<Entity> Formulas::try_resolve_entity(
 }
 
 Formulas::TargetKey Formulas::key_of(const Entity& entity) noexcept {
-    return {.node_1 = entity.node_1(),
-            .node_2 = entity.node_2(),
+    return {.node_1 = entity.key_1(),
+            .node_2 = entity.key_2(),
             .type = entity.type()};
 }
 
@@ -432,7 +617,8 @@ std::uint32_t Formulas::batch_for(
                              .numbers = {},
                              .alive = {},
                              .live = 0U,
-                             .origin = origin});
+                             .origin = origin,
+                             .left = {}});
     const auto batch = to_u32(_batches.size() - 1U);
     _open.emplace(key, batch);
     return batch;
@@ -449,6 +635,11 @@ void Formulas::append(std::uint32_t batch, const Entity& target,
     stored.numbers.insert(stored.numbers.end(), numbers.begin(), numbers.end());
     stored.alive.push_back(1U);
     ++stored.live;
+    if (stored.origin != Origin::user) {
+        // Unknown until recorded: a generator may write the target after
+        // adding its formula.
+        stored.left.push_back(std::numeric_limits<double>::quiet_NaN());
+    }
     _order.push_back(formula);
     ++_formulas_version;
 }
@@ -469,7 +660,8 @@ void Formulas::append_callable(const std::shared_ptr<CallableFormula>& callable,
                              .numbers = {},
                              .alive = {1U},
                              .live = 1U,
-                             .origin = origin});
+                             .origin = origin,
+                             .left = {}});
     const detail::FormulaRef formula{.batch = to_u32(_batches.size() - 1U),
                                      .instance = 0U};
     _positions.emplace(key_of(target), formula);
@@ -619,8 +811,30 @@ Formulas::PreparedTemplate Formulas::prepare_template(
         }
         return found->values;
     };
+    // A slot with submodels gives its node keys; a ROOT slot's numbers are
+    // its keys already.
+    prepared.keys.reserve(named.node_slots.size());
     for (const auto& name : named.node_slots) {
-        prepared.nodes.push_back(take(name, values_of(nodes, name)));
+        const auto values = take(name, values_of(nodes, name));
+        const auto& slot = *std::ranges::find(
+            nodes, name, [](const NodeSlot& node) { return node.name; });
+        const auto& submodels = slot.submodels;
+        if (submodels.array.empty() && (submodels.scalar == ROOT_SUBMODEL)) {
+            prepared.nodes.push_back(values);
+            continue;
+        }
+        if (!submodels.array.empty() &&
+            (submodels.array.size() != values.size())) {
+            throw std::invalid_argument(
+                "Slot '" + name + "' has " + std::to_string(values.size()) +
+                " node numbers and " + std::to_string(submodels.array.size()) +
+                " submodels");
+        }
+        auto& keys = prepared.keys.emplace_back(values.size());
+        for (std::size_t entry = 0U; entry < values.size(); ++entry) {
+            keys[entry] = detail::entity_key(values[entry], submodels[entry]);
+        }
+        prepared.nodes.emplace_back(keys);
     }
     for (const auto& name : named.number_slots) {
         prepared.numbers.push_back(take(name, values_of(numbers, name)));
@@ -670,11 +884,12 @@ void Formulas::add_formulas(const FormulaTemplate& shape,
     });
     if (const auto twice = std::ranges::adjacent_find(keys);
         twice != keys.end()) {
-        throw std::invalid_argument(
-            "The template gives two formulas for '" +
-            Entity::make(*_network, twice->type, twice->node_1, twice->node_2)
-                .string_representation() +
-            "'");
+        throw std::invalid_argument("The template gives two formulas for '" +
+                                    Entity::from_keys(*_network, twice->type,
+                                                      twice->node_1,
+                                                      twice->node_2)
+                                        .string_representation() +
+                                    "'");
     }
 
     if (prepared.shape->reads_target) {
@@ -981,11 +1196,17 @@ void Formulas::pack(std::uint32_t batch, std::vector<std::uint32_t>& moved) {
             std::ranges::copy(
                 numbers, stored.numbers.begin() +
                              static_cast<std::ptrdiff_t>(kept * number_count));
+            if (!stored.left.empty()) {
+                stored.left[kept] = stored.left[instance];
+            }
         }
         ++kept;
     }
     stored.nodes.resize(kept * node_count);
     stored.numbers.resize(kept * number_count);
+    if (!stored.left.empty()) {
+        stored.left.resize(kept);
+    }
     stored.alive.assign(kept, 1U);
     stored.live = kept;
     if (kept > 0U) {
@@ -998,6 +1219,85 @@ void Formulas::pack(std::uint32_t batch, std::vector<std::uint32_t>& moved) {
         _open.erase(open);
     }
     stored = Batch{};
+}
+
+std::optional<std::string> Formulas::renumbering_conflict(
+    const detail::NodeRenumbering& renumbering) const {
+    if (_network == nullptr) {
+        return std::nullopt;
+    }
+    // A message for the first node of `keys` that does not exist and whose
+    // key a renumbered node would take.
+    const auto first_conflict =
+        [&](std::span<const NodeKey> keys,
+            detail::FormulaRef formula) -> std::optional<std::string> {
+        for (const NodeKey key : keys) {
+            if (renumbering.find(key).has_value()) {
+                continue;
+            }
+            if (const auto taker = renumbering.taker(key)) {
+                const Nodes& nodes = std::as_const(*_network).nodes();
+                return "the formula of " +
+                       target_of(formula).string_representation() +
+                       " uses node " + detail::node_key_label(&nodes, key) +
+                       ", which does not exist, and node " +
+                       detail::node_key_label(&nodes, *taker) +
+                       " would take its number";
+            }
+        }
+        return std::nullopt;
+    };
+    for (const auto formula : _order) {
+        if (!is_alive(formula)) {
+            continue;
+        }
+        const auto& batch = _batches[formula.batch];
+        std::optional<std::string> found;
+        if (batch.shape != nullptr) {
+            found = first_conflict(batch.nodes_of(formula.instance), formula);
+        } else {
+            const auto& entity = batch.callable->entity();
+            const std::array<NodeKey, 2> keys{entity.key_1(), entity.key_2()};
+            found = first_conflict(
+                std::span<const NodeKey>(keys).first(
+                    detail::entity_ops(entity.type()).node_count),
+                formula);
+        }
+        if (found.has_value()) {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
+void Formulas::renumber_nodes(const detail::NodeRenumbering& renumbering) {
+    if (_network == nullptr) {
+        return;
+    }
+    const auto renumbered = [&renumbering](NodeKey key) {
+        return renumbering.find(key).value_or(key);
+    };
+    for (auto& batch : _batches) {
+        if (batch.shape != nullptr) {
+            std::ranges::transform(batch.nodes, batch.nodes.begin(),
+                                   renumbered);
+        } else if (batch.callable != nullptr) {
+            Formula& formula = *batch.callable;
+            const Entity& entity = formula.entity();
+            const auto count = detail::entity_ops(entity.type()).node_count;
+            formula._entity = Entity::from_keys(
+                *_network, entity.type(),
+                count >= 1U ? renumbered(entity.key_1()) : entity.key_1(),
+                count == 2U ? renumbered(entity.key_2()) : entity.key_2());
+        }
+    }
+    _positions.clear();
+    for (const auto formula : _order) {
+        if (is_alive(formula)) {
+            _positions.emplace(key_of(target_of(formula)), formula);
+        }
+    }
+    ++_formulas_version;
 }
 
 void Formulas::compact() {
@@ -1064,6 +1364,100 @@ FormulaDependencies Formulas::dependencies() const {
     return dependencies;
 }
 
+std::pair<std::size_t, std::optional<Entity>> Formulas::temperature_formulas_on(
+    std::span<const EntityType> types) const {
+    std::pair<std::size_t, std::optional<Entity>> found{0U, std::nullopt};
+    if (!active) {
+        return found;
+    }
+    const auto reads_temperature = [](const detail::FormulaShape& shape) {
+        return std::ranges::any_of(shape.entities,
+                                   [](const detail::EntityPattern& entity) {
+                                       return entity.type == EntityType::t;
+                                   });
+    };
+    for (const Batch& stored : _batches) {
+        if ((stored.shape == nullptr) || (stored.live == 0U) ||
+            (std::ranges::find(types, stored.shape->text.target.type) ==
+             types.end()) ||
+            !reads_temperature(*stored.shape)) {
+            continue;
+        }
+        found.first += stored.live;
+        if (!found.second.has_value()) {
+            const auto alive =
+                std::ranges::find(stored.alive, std::uint8_t{1U});
+            found.second = target_of(
+                stored, static_cast<std::size_t>(alive - stored.alive.begin()));
+        }
+    }
+    return found;
+}
+
+void Formulas::record_generated_targets() {
+    if (is_compiled_current()) {
+        // The program holds every target's pointer: no lookup.
+        for (std::size_t position = 0U; position < _program.formula_count();
+             ++position) {
+            const auto formula = _program.formula_at(position);
+            auto& stored = _batches[formula.batch];
+            if (!stored.left.empty()) {
+                stored.left[formula.instance] = _program.value_at(position);
+            }
+        }
+    } else {
+        for (const auto formula : _order) {
+            auto& stored = _batches[formula.batch];
+            if (!stored.left.empty() && is_alive(formula)) {
+                stored.left[formula.instance] =
+                    target_of(stored, formula.instance).get_value();
+            }
+        }
+    }
+    _left_current = true;
+}
+
+std::pair<std::size_t, std::vector<Entity>> Formulas::generated_targets_changed(
+    std::size_t limit) const {
+    std::pair<std::size_t, std::vector<Entity>> changed{0U, {}};
+    // Inactive formulas overwrite nothing.
+    if (!_left_current || !active) {
+        return changed;
+    }
+    const auto note = [this, &changed, limit](const Batch& stored,
+                                              std::uint32_t instance,
+                                              double value) {
+        const double left = stored.left[instance];
+        // NaN: not recorded since the formula was added.
+        if (std::isnan(left) || (value == left)) {
+            return;
+        }
+        ++changed.first;
+        if (changed.second.size() < limit) {
+            changed.second.push_back(target_of(stored, instance));
+        }
+    };
+    if (is_compiled_current()) {
+        for (std::size_t position = 0U; position < _program.formula_count();
+             ++position) {
+            const auto formula = _program.formula_at(position);
+            const auto& stored = _batches[formula.batch];
+            if (!stored.left.empty()) {
+                note(stored, formula.instance, _program.value_at(position));
+            }
+        }
+        return changed;
+    }
+    for (const auto formula : _order) {
+        const auto& stored = _batches[formula.batch];
+        if (!stored.left.empty() && is_alive(formula)) {
+            note(stored, formula.instance,
+                 target_of(stored, formula.instance).get_value());
+        }
+    }
+    return changed;
+}
+
 void Formulas::settle_network_storage() {
     if (_network == nullptr) {
         return;
@@ -1074,6 +1468,7 @@ void Formulas::settle_network_storage() {
     _network->synchronize_structure();
     _network->conductive_matrices().compress();
     _network->radiative_matrices().compress();
+    _network->one_way_couplings().compress();
 }
 
 Formulas::Stamp Formulas::current_stamp() const noexcept {
@@ -1346,6 +1741,8 @@ void Formulas::apply_formulas() {
     if (!is_compiled_current()) {
         compile_formulas();
     }
+    // The targets now hold what the formulas write.
+    _left_current = false;
     if (debug_formulas) {
         run_program_logged();
         return;
@@ -1577,9 +1974,253 @@ void Formulas::calculate_derivatives() {
     for (const auto& batch : _batches) {
         if ((batch.shape != nullptr) && (batch.live > 0U) &&
             (batch.shape->kind == FormulaKind::Parameters)) {
-            static_cast<void>(detail::shape_derivatives(*batch.shape));
+            for (std::size_t input = 0U; input < batch.shape->inputs.size();
+                 ++input) {
+                static_cast<void>(
+                    detail::require_derivative(*batch.shape, input));
+            }
         }
     }
+}
+
+struct Formulas::DerivativeGraph {
+    // The live expression formulas in insertion order; a callable formula
+    // has no derivatives, so its target is a constant to them.
+    std::vector<detail::FormulaRef> formulas;
+    std::vector<Entity> targets;
+    // Formula i reads reads[read_first[i], read_first[i + 1]), in the order
+    // of its shape's entities; read_formula holds, per read, the formula
+    // that sets it, or no_formula.
+    std::vector<Entity> reads;
+    std::vector<std::uint32_t> read_first;
+    std::vector<std::uint32_t> read_formula;
+    // Formula i reads a selected parameter or a node temperature.
+    std::vector<std::uint8_t> seeds;
+    // Per input of the result: its formula and that formula's input (LOAD
+    // order).
+    struct Slot {
+        std::uint32_t formula{0U};
+        std::uint32_t input{0U};
+    };
+    std::vector<Slot> slots;
+};
+
+Formulas::DerivativeGraph Formulas::derivative_graph(
+    const std::unordered_map<std::string, std::uint32_t>& selected) const {
+    DerivativeGraph graph;
+    std::unordered_map<const double*, std::uint32_t> by_value;
+    for (const auto formula : _order) {
+        const auto& batch = _batches[formula.batch];
+        if (!is_alive(formula) || (batch.shape == nullptr)) {
+            continue;
+        }
+        graph.targets.push_back(target_of(batch, formula.instance));
+        by_value.emplace(graph.targets.back().get_value_ref(),
+                         to_u32(graph.formulas.size()));
+        graph.formulas.push_back(formula);
+    }
+    const std::size_t count = graph.formulas.size();
+    graph.read_first.reserve(count + 1U);
+    graph.seeds.assign(count, 0U);
+    for (std::size_t formula = 0U; formula < count; ++formula) {
+        const auto ref = graph.formulas[formula];
+        const auto& batch = _batches[ref.batch];
+        const auto& shape = *batch.shape;
+        const auto nodes = batch.nodes_of(ref.instance);
+        graph.read_first.push_back(to_u32(graph.reads.size()));
+        bool seed = std::ranges::any_of(shape.parameter_names,
+                                        [&selected](const std::string& name) {
+                                            return selected.contains(name);
+                                        });
+        for (const auto& pattern : shape.entities) {
+            const Entity read = pattern.resolve(*_network, nodes);
+            const auto found = by_value.find(read.get_value_ref());
+            graph.read_formula.push_back(
+                found == by_value.end() ? no_formula : found->second);
+            seed = seed || (read.type() == EntityType::t);
+            graph.reads.push_back(read);
+        }
+        graph.seeds[formula] = seed ? 1U : 0U;
+    }
+    graph.read_first.push_back(to_u32(graph.reads.size()));
+    return graph;
+}
+
+std::optional<FormulaDerivatives::Input> Formulas::derivative_input(
+    const DerivativeGraph& graph, std::uint32_t formula,
+    const detail::FormulaShape& shape, std::size_t input,
+    const std::unordered_map<std::string, std::uint32_t>& selected,
+    std::span<const std::uint32_t> position) {
+    using Kind = FormulaDerivatives::Input::Kind;
+    const auto& where = shape.inputs[input];
+    if (where.kind == detail::ShapeInput::Kind::Parameter) {
+        const auto found = selected.find(shape.parameter_names[where.index]);
+        if (found == selected.end()) {
+            return std::nullopt;
+        }
+        return FormulaDerivatives::Input{.kind = Kind::PARAMETER,
+                                         .index = found->second};
+    }
+    const std::uint32_t read = graph.read_first[formula] + where.index;
+    const std::uint32_t source = graph.read_formula[read];
+    // A kept formula is placed before its readers, so it has a position.
+    if ((source != no_formula) && (position[source] != no_formula)) {
+        return FormulaDerivatives::Input{.kind = Kind::FORMULA,
+                                         .index = position[source]};
+    }
+    const auto& entity = graph.reads[read];
+    if (entity.type() == EntityType::t) {
+        return FormulaDerivatives::Input{
+            .kind = Kind::TEMPERATURE, .index = 0U, .node = entity.key_1()};
+    }
+    return std::nullopt;
+}
+
+void Formulas::add_derivative_items(
+    DerivativeGraph& graph, std::span<const std::uint32_t> order,
+    const std::unordered_map<std::string, std::uint32_t>& selected,
+    FormulaDerivatives& result) const {
+    using Kind = FormulaDerivatives::Input::Kind;
+    std::vector<std::uint32_t> position(graph.formulas.size(), no_formula);
+    for (std::size_t item = 0U; item < order.size(); ++item) {
+        position[order[item]] = to_u32(item);
+    }
+    for (const std::uint32_t formula : order) {
+        const auto& shape = *_batches[graph.formulas[formula].batch].shape;
+        const auto& derivatives = detail::shape_derivatives(shape);
+        const auto first = to_u32(result._inputs.size());
+        for (std::size_t input = 0U; input < shape.inputs.size(); ++input) {
+            const auto found = derivative_input(graph, formula, shape, input,
+                                                selected, position);
+            if (!found.has_value()) {
+                continue;
+            }
+            if (!derivatives.has(input)) {
+                // A selected parameter needs its derivative; a temperature
+                // left out only loses that part of the sensitivity.
+                if (found->kind == Kind::PARAMETER) {
+                    throw std::runtime_error(derivatives.missing[input]);
+                }
+                if (result._left_out.count++ == 0U) {
+                    result._left_out.example = derivatives.missing[input];
+                }
+                continue;
+            }
+            result._reads_temperatures = result._reads_temperatures ||
+                                         (found->kind == Kind::TEMPERATURE);
+            result._inputs.push_back(*found);
+            graph.slots.push_back({.formula = formula, .input = to_u32(input)});
+        }
+        result._items.push_back(
+            {.target = graph.targets[formula],
+             .first = first,
+             .count = to_u32(result._inputs.size()) - first});
+    }
+}
+
+void Formulas::derivative_pointers(const DerivativeGraph& graph,
+                                   std::uint32_t formula,
+                                   std::vector<const double*>& pointers) const {
+    const auto& shape = *_batches[graph.formulas[formula].batch].shape;
+    pointers.clear();
+    for (const auto& input : shape.inputs) {
+        if (input.kind == detail::ShapeInput::Kind::Parameter) {
+            pointers.push_back(detail::ParameterAccess::value(
+                *_parameters, shape.parameter_indices[input.index]));
+            continue;
+        }
+        pointers.push_back(graph.reads[graph.read_first[formula] + input.index]
+                               .get_value_ref());
+    }
+}
+
+void Formulas::build_derivative_program(const DerivativeGraph& graph,
+                                        FormulaDerivatives& result) const {
+    // The program writes straight into the values: sized once, never moved.
+    result._values.assign(result._inputs.size(), 0.0);
+    // One run per shape and input, its slots in the order first met.
+    std::map<std::pair<const detail::FormulaShape*, std::uint32_t>,
+             std::uint32_t>
+        group_of;
+    std::vector<std::vector<std::uint32_t>> groups;
+    for (std::size_t slot = 0U; slot < graph.slots.size(); ++slot) {
+        const auto& where = graph.slots[slot];
+        const auto* shape =
+            _batches[graph.formulas[where.formula].batch].shape.get();
+        const auto [entry, added] =
+            group_of.try_emplace({shape, where.input}, to_u32(groups.size()));
+        if (added) {
+            groups.emplace_back();
+        }
+        groups[entry->second].push_back(to_u32(slot));
+    }
+
+    detail::FormulaProgram program;
+    program.reserve(graph.slots.size(), graph.slots.size() * 2U,
+                    graph.slots.size());
+    const double* time = _parameters->time_ptr();
+    std::vector<detail::TableView> tables;
+    std::vector<const double*> pointers;
+    for (const auto& group : groups) {
+        const auto& where = graph.slots[group.front()];
+        const auto& batch = _batches[graph.formulas[where.formula].batch];
+        const auto& shape = *batch.shape;
+        const auto& lowered =
+            detail::shape_derivatives(shape).lowered[where.input];
+        tables.clear();
+        std::ranges::transform(lowered.tables, std::back_inserter(tables),
+                               [this, time](const std::string& name) {
+                                   return _parameters->table(name).view(time);
+                               });
+        // No number is folded into the run: every formula keeps its own.
+        const std::vector<std::optional<double>> shared(batch.number_count());
+        program.open_run(lowered, to_u32(shape.inputs.size()), shared, tables);
+        for (const std::uint32_t slot : group) {
+            const auto formula = graph.slots[slot].formula;
+            const auto ref = graph.formulas[formula];
+            derivative_pointers(graph, formula, pointers);
+            program.add_formula(ref, &result._values[slot], pointers,
+                                _batches[ref.batch].numbers_of(ref.instance));
+        }
+    }
+    program.finish();
+    result._program = std::move(program);
+}
+
+FormulaDerivatives Formulas::compile_derivatives(
+    std::span<const std::string> parameters) {
+    validate_for_execution();
+    FormulaDerivatives result;
+    result._parameter_names.assign(parameters.begin(), parameters.end());
+    std::unordered_map<std::string, std::uint32_t> selected;
+    for (std::size_t index = 0U; index < parameters.size(); ++index) {
+        selected.emplace(parameters[index], to_u32(index));
+    }
+
+    DerivativeGraph graph = derivative_graph(selected);
+    const Readers readers = readers_of(graph.read_first, graph.read_formula);
+    const auto kept = with_readers(graph.seeds, readers);
+    const auto order = dependency_order(kept, readers);
+    if (order.size() !=
+        static_cast<std::size_t>(std::ranges::count(kept, 1U))) {
+        std::vector<std::uint8_t> placed(kept.size(), 0U);
+        for (const auto formula : order) {
+            placed[formula] = 1U;
+        }
+        std::size_t first = 0U;
+        while ((kept[first] == 0U) || (placed[first] != 0U)) {
+            ++first;
+        }
+        throw std::invalid_argument(
+            "The derivatives of the formula of " +
+            graph.targets[first].string_representation() +
+            " have no order: it depends, through the targets it reads, on a "
+            "formula that reads its own target, directly or through other "
+            "formulas");
+    }
+    add_derivative_items(graph, order, selected, result);
+    build_derivative_program(graph, result);
+    return result;
 }
 
 void Formulas::lock_parameters_for_execution() {

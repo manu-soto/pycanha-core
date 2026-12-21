@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -177,30 +178,30 @@ std::vector<detail::TableView> ExpressionFormula::table_views(
 }
 
 void ExpressionFormula::calculate_derivatives() {
-    if (kind() == FormulaKind::Entities) {
-        throw std::runtime_error(
-            "ExpressionFormula derivatives are not available for "
-            "entity-dependent expressions");
-    }
-
     if (_derivatives == nullptr) {
         _derivatives = std::make_unique<std::vector<double>>();
     }
     auto& values = *_derivatives;
+    values.assign(_shape->inputs.size(), 0.0);
     if (_shape->inputs.empty()) {
-        values.clear();
         return;
     }
 
-    const auto& derivatives = detail::shape_derivatives(*_shape);
+    // Parameters first, then entities, each in the order of its dependency
+    // list; the shape's inputs interleave them in LOAD order.
     const auto inputs = input_values();
-    values.resize(derivatives.size());
-    std::ranges::transform(
-        derivatives, values.begin(),
-        [this, &inputs](const detail::LoweredExpression& derivative) {
-            return detail::evaluate_lowered(derivative, inputs, _values.numbers,
-                                            table_views(derivative.tables));
-        });
+    const std::size_t parameters = _shape->parameter_names.size();
+    for (std::size_t input = 0U; input < _shape->inputs.size(); ++input) {
+        const auto& derivative = detail::require_derivative(*_shape, input);
+        const auto& where = _shape->inputs[input];
+        const std::size_t position =
+            where.kind == detail::ShapeInput::Kind::Parameter
+                ? where.index
+                : parameters + where.index;
+        values[position] =
+            detail::evaluate_lowered(derivative, inputs, _values.numbers,
+                                     table_views(derivative.tables));
+    }
 }
 
 double ExpressionFormula::get_value() const {
@@ -228,8 +229,11 @@ std::unique_ptr<Formula> ExpressionFormula::clone() const {
 
 const std::string& ExpressionFormula::expression() const {
     if (_expression.empty()) {
-        _expression =
-            detail::print_expression(*_shape, _values.nodes, _values.numbers);
+        _expression = detail::print_expression(
+            *_shape, _values.nodes, _values.numbers,
+            entity().network() != nullptr
+                ? &std::as_const(*entity().network()).nodes()
+                : nullptr);
     }
     return _expression;
 }

@@ -32,6 +32,7 @@
 #include "pycanha-core/parameters/formula_kind.hpp"
 #include "pycanha-core/parameters/formula_program.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
 namespace pycanha::detail {
@@ -235,14 +236,35 @@ constexpr std::string_view default_prefix = "_f";
     return value < 0.0 ? "(" + text + ")" : text;
 }
 
-// The node token of a coupling written GL(a, b) / GR(a, b): digits or,
-// when `named`, {name}. Returns where the token ends (== position when
-// there is none).
+// The end of a node number of a submodel node written name:number, from the
+// ':' at `colon` (a '-' may lead the digits); `colon` when there are no
+// digits.
+[[nodiscard]] std::size_t submodel_number_end(std::string_view text,
+                                              std::size_t colon) {
+    std::size_t digits = colon + 1U;
+    if ((digits < text.size()) && (text[digits] == '-')) {
+        ++digits;
+    }
+    const auto end = scan_digits(text, digits);
+    return end == digits ? colon : end;
+}
+
+// The node token of a coupling written GL(a, b) / GR(a, b): digits, a node
+// of a submodel written name:number or, when `named`, {name}. Returns where
+// the token ends (== position when there is none).
 [[nodiscard]] std::size_t node_token_end(std::string_view text,
                                          std::size_t position, bool named) {
     if (named && (position < text.size()) && (text[position] == '{')) {
         const auto close = text.find('}', position);
         return close == std::string_view::npos ? position : close + 1U;
+    }
+    if ((position < text.size()) && starts_identifier(text[position])) {
+        const auto colon = scan_identifier(text, position);
+        if ((colon >= text.size()) || (text[colon] != ':')) {
+            return position;
+        }
+        const auto end = submodel_number_end(text, colon);
+        return end == colon ? position : end;
     }
     return scan_digits(text, position);
 }
@@ -271,13 +293,15 @@ struct CouplingCall {
     return text.substr(begin, end - begin);
 }
 
-// A coupling GL(a, b) / GR(a, b) whose name is text[position, name_end).
+// A coupling GL(a, b) / GR(a, b) / GF(a, b) whose name is
+// text[position, name_end).
 [[nodiscard]] std::optional<CouplingCall> parse_coupling(std::string_view text,
                                                          std::size_t position,
                                                          std::size_t name_end,
                                                          bool named) {
-    const auto name = upper(text.substr(position, name_end - position));
-    if ((name != "GL") && (name != "GR")) {
+    const auto type =
+        lookup_entity_type(upper(text.substr(position, name_end - position)));
+    if (!type.has_value() || (entity_ops(*type).node_count != 2U)) {
         return std::nullopt;
     }
     std::size_t cursor = skip_blanks(text, name_end);
@@ -293,10 +317,8 @@ struct CouplingCall {
     if (!node_2.has_value()) {
         return std::nullopt;
     }
-    return CouplingCall{.type = name == "GL" ? EntityType::gl : EntityType::gr,
-                        .node_1 = *node_1,
-                        .node_2 = *node_2,
-                        .end = cursor};
+    return CouplingCall{
+        .type = *type, .node_1 = *node_1, .node_2 = *node_2, .end = cursor};
 }
 
 // Writes the two texts of a shape as the formula is read.
@@ -388,25 +410,25 @@ class Templatizer : public ShapeWriter {
         EntityPattern pattern{
             .type = target.type(), .node_1 = {}, .node_2 = {}};
         if (target.node_count() >= 1) {
-            pattern.node_1 = slot_of(target.node_1());
+            pattern.node_1 = slot_of(target.key_1());
         }
         if (target.node_count() == 2) {
-            pattern.node_2 = slot_of(target.node_2());
+            pattern.node_2 = slot_of(target.key_2());
         }
         return pattern;
     }
 
   private:
-    // Equal node numbers share a slot, so a formula reading its target's
+    // Equal node keys share a slot, so a formula reading its target's
     // node refers to the same slot as the target.
-    [[nodiscard]] NodeRef slot_of(NodeNum node) {
+    [[nodiscard]] NodeRef slot_of(NodeKey node) {
         const auto found = std::ranges::find(_values.nodes, node);
         const auto slot = static_cast<std::size_t>(
             std::ranges::distance(_values.nodes.begin(), found));
         if (found == _values.nodes.end()) {
             _values.nodes.push_back(node);
         }
-        return {.value = static_cast<std::int32_t>(slot), .slot = true};
+        return {.value = static_cast<NodeNum>(slot), .slot = true};
     }
 
     [[nodiscard]] std::size_t number(std::size_t position) {
@@ -438,6 +460,10 @@ class Templatizer : public ShapeWriter {
                 call.has_value() && add_coupling(*call)) {
                 return call->end;
             }
+            if (const auto after = submodel_node(name, end);
+                after.has_value()) {
+                return *after;
+            }
         }
         const auto next = skip_blanks(_expression, end);
         const bool called =
@@ -448,11 +474,54 @@ class Templatizer : public ShapeWriter {
         return end;
     }
 
+    // The key of a node written "number" or "name:number"; nothing when a
+    // number does not fit. Throws for a submodel the model does not have.
+    [[nodiscard]] std::optional<NodeKey> node_key_of(std::string_view token) {
+        const auto key = parse_node_ref(_network->nodes(), token);
+        if (!key.has_value() && token.contains(':')) {
+            throw std::invalid_argument(
+                "Formula '" + std::string(_expression) + "' reads node '" +
+                std::string(token) +
+                "', which names no submodel of the model or no node number");
+        }
+        return key;
+    }
+
+    // T:name:number (any one-node entity) at `end`, just past its token
+    // `name`: where it ends, or nothing when the token is not followed by
+    // ':'. Throws when it is malformed or names an unknown submodel.
+    [[nodiscard]] std::optional<std::size_t> submodel_node(
+        std::string_view name, std::size_t end) {
+        if ((end >= _expression.size()) || (_expression[end] != ':')) {
+            return std::nullopt;
+        }
+        const auto type = one_node_type(name);
+        const auto colon = scan_identifier(_expression, end + 1U);
+        const auto stop = submodel_number_end(_expression, colon);
+        if (!type.has_value() || (colon == end + 1U) ||
+            (colon >= _expression.size()) || (_expression[colon] != ':') ||
+            (stop == colon)) {
+            throw std::invalid_argument(
+                "Formula '" + std::string(_expression) +
+                "': a node of a submodel is written T:name:number, as in "
+                "T:panel:5");
+        }
+        const auto key =
+            node_key_of(_expression.substr(end + 1U, stop - end - 1U));
+        if (!key.has_value()) {
+            return std::nullopt;
+        }
+        EntityPattern pattern{.type = *type, .node_1 = {}, .node_2 = {}};
+        pattern.node_1 = slot_of(*key);
+        add_entity(pattern);
+        return stop;
+    }
+
     // False when a node number does not fit, which leaves the call as
     // written.
     [[nodiscard]] bool add_coupling(const CouplingCall& call) {
-        const auto node_1 = parse_node_num(call.node_1);
-        const auto node_2 = parse_node_num(call.node_2);
+        const auto node_1 = node_key_of(call.node_1);
+        const auto node_2 = node_key_of(call.node_2);
         if (!node_1.has_value() || !node_2.has_value()) {
             return false;
         }
@@ -549,7 +618,7 @@ class NamedParser : public ShapeWriter {
         if (found == _node_slots.end()) {
             _node_slots.emplace_back(name);
         }
-        return {.value = static_cast<std::int32_t>(slot), .slot = true};
+        return {.value = static_cast<NodeNum>(slot), .slot = true};
     }
 
     // A node written as {name} or as a node number.
@@ -557,6 +626,12 @@ class NamedParser : public ShapeWriter {
         if (token.starts_with('{')) {
             std::size_t end = 0U;
             return node_slot(slot_name(token, 0U, end));
+        }
+        if (token.contains(':')) {
+            throw std::invalid_argument(
+                "A formula template cannot name a node of a submodel ('" +
+                std::string(token) +
+                "'): give it through a node slot with its submodels");
         }
         const auto node = parse_node_num(token);
         if (!node.has_value()) {
@@ -713,10 +788,10 @@ struct SymbolRole {
             "ExpressionFormula references unknown symbol '" + name + "'");
     }
     EntityPattern pattern{.type = input->type(),
-                          .node_1 = {.value = input->node_1(), .slot = false},
+                          .node_1 = {.value = input->key_1(), .slot = false},
                           .node_2 = {}};
     if (input->node_count() == 2) {
-        pattern.node_2 = {.value = input->node_2(), .slot = false};
+        pattern.node_2 = {.value = input->key_2(), .slot = false};
     }
     return {.parameter = std::nullopt, .pattern = pattern};
 }
@@ -766,7 +841,8 @@ ParsedExpression parse_expression(const std::string& expression,
 
 Entity EntityPattern::resolve(ThermalNetwork& network,
                               std::span<const NodeNum> nodes) const {
-    return Entity::make(network, type, node_1.node(nodes), node_2.node(nodes));
+    return Entity::from_keys(network, type, node_1.node(nodes),
+                             node_2.node(nodes));
 }
 
 std::string ShapeText::key() const {
@@ -856,8 +932,7 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
     return shape;
 }
 
-const std::vector<LoweredExpression>& shape_derivatives(
-    const FormulaShape& shape) {
+const ShapeDerivatives& shape_derivatives(const FormulaShape& shape) {
     if (shape.derivatives != nullptr) {
         return *shape.derivatives;
     }
@@ -865,27 +940,39 @@ const std::vector<LoweredExpression>& shape_derivatives(
     // them until they are.
     const auto parsed = parse_expression(shape.text.expression);
     const auto inputs = input_symbols(shape.text, parsed);
-    auto derivatives = std::make_shared<std::vector<LoweredExpression>>();
-    derivatives->reserve(inputs.size());
-    for (const auto& symbol : inputs) {
+    auto derivatives = std::make_shared<ShapeDerivatives>();
+    derivatives->lowered.resize(inputs.size());
+    derivatives->missing.resize(inputs.size());
+    for (std::size_t input = 0U; input < inputs.size(); ++input) {
+        const auto& symbol = inputs[input];
         const auto derivative = SymEngine::diff(parsed.tree, symbol);
         try {
-            derivatives->push_back(lower_expression(
-                *derivative, inputs, shape.text.numbers, shape.parameters));
+            derivatives->lowered[input] = lower_expression(
+                *derivative, inputs, shape.text.numbers, shape.parameters);
         } catch (const std::invalid_argument& exception) {
-            throw std::runtime_error("Formula '" + shape.key +
-                                     "' has no derivative with respect to '" +
-                                     symbol->get_name() +
-                                     "': " + exception.what());
+            derivatives->missing[input] =
+                "Formula '" + shape.key +
+                "' has no derivative with respect to '" + symbol->get_name() +
+                "': " + exception.what();
         }
     }
     shape.derivatives = std::move(derivatives);
     return *shape.derivatives;
 }
 
+const LoweredExpression& require_derivative(const FormulaShape& shape,
+                                            std::size_t input) {
+    const auto& derivatives = shape_derivatives(shape);
+    if (!derivatives.has(input)) {
+        throw std::runtime_error(derivatives.missing[input]);
+    }
+    return derivatives.lowered[input];
+}
+
 std::string print_expression(const FormulaShape& shape,
                              std::span<const NodeNum> nodes,
-                             std::span<const double> numbers) {
+                             std::span<const double> numbers,
+                             const Nodes* names) {
     const std::string_view print = shape.text.print;
     std::string result;
     result.reserve(print.size() + 16U);
@@ -901,7 +988,15 @@ std::string print_expression(const FormulaShape& shape,
         if (inside.starts_with('#')) {
             result += format_number(numbers[to_index(inside.substr(1U))]);
         } else {
-            result += std::to_string(nodes[to_index(inside)]);
+            const NodeKey key = nodes[to_index(inside)];
+            // A one-node entity (its token ends in a letter) reads
+            // T:panel:5; a coupling GL(panel:5,12).
+            if (node_key::in_submodel(key) && !result.empty() &&
+                (std::isalpha(static_cast<unsigned char>(result.back())) !=
+                 0)) {
+                result += ':';
+            }
+            result += node_key_label(names, key);
         }
         position = close + 1U;
     }

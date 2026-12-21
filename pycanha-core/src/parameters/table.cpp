@@ -143,6 +143,104 @@ struct Segment {
     return nan_value;
 }
 
+// The integral of table_value over [from, to], inside the range (x has at
+// least two points), segment by segment from the one holding `from`. On a
+// linear segment the integral is the length times the mean of the end
+// values; a stepped segment holds one value.
+[[nodiscard]] double integral_inside(const detail::TableView& table,
+                                     double from, double to) {
+    if (!(to > from)) {
+        return 0.0;
+    }
+    const auto x = x_of(table);
+    const auto y = y_of(table);
+    const std::span<const double> slopes(table.slopes, x.size() - 1U);
+    double integral = 0.0;
+    std::size_t lower = find_segment(x, from).lower;
+    double start = from;
+    while (true) {
+        const double end = std::min(to, x[lower + 1U]);
+        const double length = end - start;
+        switch (table.interp) {
+            case InterpolationMethod::Linear: {
+                const double middle = 0.5 * (start + end);
+                integral +=
+                    length * (y[lower] + ((middle - x[lower]) * slopes[lower]));
+                break;
+            }
+            case InterpolationMethod::NearestLower:
+            case InterpolationMethod::Step:
+                integral += length * y[lower];
+                break;
+            case InterpolationMethod::NearestUpper:
+                integral += length * y[lower + 1U];
+                break;
+        }
+        if (end >= to) {
+            return integral;
+        }
+        start = end;
+        ++lower;
+    }
+}
+
+// The integral of table_value over [from, to], which lies wholly below or
+// wholly above the range of a table that is not periodic. Records or throws
+// at the outer end as table_value does there.
+[[nodiscard]] double integral_outside(const detail::TableView& table,
+                                      double from, double to) {
+    const auto x = x_of(table);
+    const auto y = y_of(table);
+    const bool below = to <= x.front();
+    const double outer = below ? from : to;
+    switch (table.extrap) {
+        case ExtrapolationMethod::Linear: {
+            if (x.size() == 1U) {
+                return (to - from) * y.front();
+            }
+            const std::size_t lower = below ? 0U : x.size() - 2U;
+            const double middle = 0.5 * (from + to);
+            return (to - from) * (y[lower] + ((middle - x[lower]) *
+                                              segment_slope(x, y, lower)));
+        }
+        case ExtrapolationMethod::Constant:
+            if (table.range != nullptr) {
+                table.range->note(outer, table.time);
+            }
+            return (to - from) * (below ? y.front() : y.back());
+        case ExtrapolationMethod::Throw:
+            throw_out_of_range(table, outer);
+        case ExtrapolationMethod::Periodic:
+            break;
+    }
+    return nan_value;
+}
+
+// The integral of a periodic table over [from, to]: its whole periods
+// between the two, counted from where each argument wraps to, plus the
+// signed integral between the wrapped arguments.
+[[nodiscard]] double integral_periodic(const detail::TableView& table,
+                                       double from, double to) {
+    const auto x = x_of(table);
+    const double period = x.back() - x.front();
+    const double wrapped_from =
+        detail::wrap_periodic(from, x.front(), x.back());
+    const double wrapped_to = detail::wrap_periodic(to, x.front(), x.back());
+    // From the wrapped arguments themselves, so that a rounding of the wrap
+    // at the seam cannot lose or add a period.
+    const double periods =
+        std::round(((to - wrapped_to) - (from - wrapped_from)) / period);
+    double integral =
+        periods == 0.0 ? 0.0
+                       : periods * integral_inside(table, x.front(), x.back());
+    if (wrapped_to >= wrapped_from) {
+        integral += integral_inside(table, wrapped_from, wrapped_to);
+    } else {
+        integral -= integral_inside(table, wrapped_to, wrapped_from);
+    }
+    return integral;
+}
+
 // Writes through atomic references: note() reads the range without the lock.
 // The flag is set last, so a reader that sees it also sees the range.
 void record_query(detail::TableRangeRecord& record, double argument,
@@ -235,6 +333,61 @@ double table_slope(const TableView& table, double argument) {
     return slopes[find_segment(x, wrapped).lower];
 }
 
+double table_mean(const TableView& table, double from, double to) {
+    if (std::isnan(from) || std::isnan(to)) {
+        return value_outside(table, nan_value);
+    }
+    if ((from == to) || !std::isfinite(from) || !std::isfinite(to)) {
+        return table_value(table, std::isfinite(to) ? from : to);
+    }
+    const double low = std::min(from, to);
+    const double high = std::max(from, to);
+    if (table.extrap == ExtrapolationMethod::Periodic) {
+        return integral_periodic(table, low, high) / (high - low);
+    }
+    const auto x = x_of(table);
+    double integral = 0.0;
+    if (low < x.front()) {
+        integral += integral_outside(table, low, std::min(high, x.front()));
+    }
+    if (high > x.back()) {
+        integral += integral_outside(table, std::max(low, x.back()), high);
+    }
+    if (x.size() > 1U) {
+        integral += integral_inside(table, std::max(low, x.front()),
+                                    std::min(high, x.back()));
+    }
+    return integral / (high - low);
+}
+
+double table_mean_slope(const TableView& table, double from, double to) {
+    if (std::isnan(from) || std::isnan(to)) {
+        return value_outside(table, nan_value);
+    }
+    if (from == to) {
+        return 0.5 * table_slope(table, from);
+    }
+    if (!std::isfinite(from) || !std::isfinite(to)) {
+        return 0.0;
+    }
+    const auto x = x_of(table);
+    // Inside one linear segment the mean is the value at the midpoint, whose
+    // derivative is half the slope: no difference of nearby values there.
+    const bool inside = (std::min(from, to) >= x.front()) &&
+                        (std::max(from, to) <= x.back()) &&
+                        (table.extrap != ExtrapolationMethod::Periodic);
+    if (inside && (x.size() > 1U) &&
+        (table.interp == InterpolationMethod::Linear)) {
+        const std::size_t lower = find_segment(x, from).lower;
+        if (lower == find_segment(x, to).lower) {
+            const std::span<const double> slopes(table.slopes, x.size() - 1U);
+            return 0.5 * slopes[lower];
+        }
+    }
+    return (table_mean(table, from, to) - table_value(table, from)) /
+           (to - from);
+}
+
 }  // namespace detail
 
 Table::Table(std::string name, LookupTable1D lookup_table, Origin origin,
@@ -270,6 +423,12 @@ double Table::slope(double argument) const {
     auto table = view(nullptr);
     table.range = nullptr;
     return detail::table_slope(table, argument);
+}
+
+double Table::mean(double from, double to) const {
+    auto table = view(nullptr);
+    table.range = nullptr;
+    return detail::table_mean(table, from, to);
 }
 
 detail::TableView Table::view(const double* time) const noexcept {

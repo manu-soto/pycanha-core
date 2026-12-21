@@ -77,6 +77,10 @@ enum class OpCode : std::uint8_t {
     // Top = table value or slope at top, tables[arg].
     TABLE,
     TABLE_SLOPE,
+    // Pop b, then a; push the mean of tables[arg] between a and b, or its
+    // derivative with respect to a (detail::table_mean, table_mean_slope).
+    TABLE_MEAN,
+    TABLE_MEAN_SLOPE,
     // Push the value of escapes[arg], an expression the evaluator has no
     // operation for, evaluated by SymEngine from its own inputs.
     ESCAPE,
@@ -103,7 +107,7 @@ struct LoweredEscape {
 
 // A formula expression lowered to evaluator operations. LOAD reads input
 // slots (the expression's input symbols, in the order given), SLOT and the
-// *_SLOT operations read the formula's own numbers, TABLE / TABLE_SLOPE
+// *_SLOT operations read the formula's own numbers, the TABLE operations
 // index `tables` and ESCAPE indexes `escapes`.
 struct LoweredExpression {
     std::vector<Op> ops;
@@ -115,12 +119,14 @@ struct LoweredExpression {
 };
 
 // Lowers `tree`. Its symbols are `inputs` (read with LOAD) and the symbols
-// named in `slots` (read with SLOT, by position in `slots`). A call
-// `name(argument)` must name a table of `parameters` and take exactly one
-// argument. Derivatives of table calls (as produced by differentiation)
-// lower to TABLE_SLOPE. Throws std::invalid_argument for an unknown
-// function, a table call with another number of arguments, and anything
-// neither the evaluator nor SymEngine's double evaluator can run.
+// named in `slots` (read with SLOT, by position in `slots`). A call must
+// name a table of `parameters`: `name(argument)` is its value, lowered to
+// TABLE, and `name(from, to)` its mean between the two, lowered to
+// TABLE_MEAN. Derivatives of table calls (as produced by differentiation)
+// lower to TABLE_SLOPE and TABLE_MEAN_SLOPE. Throws std::invalid_argument
+// for an unknown function, a table call with another number of arguments,
+// and anything neither the evaluator nor SymEngine's double evaluator can
+// run.
 [[nodiscard]] LoweredExpression lower_expression(
     const SymEngine::Basic& tree,
     const std::vector<SymEngine::RCP<const SymEngine::Symbol>>& inputs,
@@ -324,6 +330,10 @@ class FormulaProgram {
     // The plan of the group that starts at run `first_run`.
     [[nodiscard]] GroupPlan& plan(std::size_t first_run) {
         return _plans[first_run];
+    }
+    // How many formulas were compiled.
+    [[nodiscard]] std::size_t formula_count() const noexcept {
+        return _formulas.size();
     }
     // The formula compiled at `position` and the value it wrote.
     [[nodiscard]] FormulaRef formula_at(std::size_t position) const {

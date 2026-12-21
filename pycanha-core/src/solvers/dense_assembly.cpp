@@ -88,6 +88,17 @@ class VaryingDenseAssembly final : public DenseAssembly {
             }
         }
         add_boundary_sums(_row_sums, *_couplings.conductive_boundary);
+        if (_options.one_way) {
+            // Row d holds the couplings into d: -G at the upstream column.
+            for (Index row = 0; row < _size; ++row) {
+                for (SparseMatrix::InnerIterator it(*_couplings.one_way, row);
+                     it; ++it) {
+                    matrix(row, it.col()) -= it.value();
+                    _row_sums[row] += it.value();
+                }
+            }
+            add_boundary_sums(_row_sums, *_couplings.one_way_boundary);
+        }
         matrix.diagonal() += _row_sums;
         if (diagonal.size() != 0) {
             matrix.diagonal() += diagonal;
@@ -101,9 +112,9 @@ class VaryingDenseAssembly final : public DenseAssembly {
 
   private:
     // The entries outside the couplings and the diagonal stay zero, so only
-    // the conductive entries need clearing before they are accumulated: the
-    // radiative ones and the diagonal are assigned. A matrix to rewrite is
-    // cleared in full.
+    // the conductive and one-way entries need clearing before they are
+    // accumulated: the radiative ones and the diagonal are assigned. A matrix
+    // to rewrite is cleared in full.
     void clear_written_entries(DenseMatrix& matrix, bool rewrite) const {
         if (rewrite) {
             matrix.setZero();
@@ -114,6 +125,14 @@ class VaryingDenseAssembly final : public DenseAssembly {
                  it; ++it) {
                 matrix(row, it.col()) = 0.0;
                 matrix(it.col(), row) = 0.0;
+            }
+        }
+        if (_options.one_way) {
+            for (Index row = 0; row < _size; ++row) {
+                for (SparseMatrix::InnerIterator it(*_couplings.one_way, row);
+                     it; ++it) {
+                    matrix(row, it.col()) = 0.0;
+                }
             }
         }
     }
@@ -189,6 +208,9 @@ class FixedDenseAssembly final : public DenseAssembly {
                 _conduction_entries += it.col() != row ? 2 : 0;
             }
         }
+        if (options.one_way) {
+            _conduction_entries += couplings.one_way->nonZeros();
+        }
     }
 
     void allocate() override {
@@ -256,13 +278,20 @@ class FixedDenseAssembly final : public DenseAssembly {
     // this solve().
     void build(const Eigen::VectorXd& diagonal) {
         const SparseMatrix& conductive = *_couplings.conductive;
-        // Both triangles by column, rows in increasing order.
+        // Both triangles by column, rows in increasing order, then the
+        // one-way couplings of the column (as upstream node).
         _starts.assign(to_sizet(_size + 1), 0);
         for (Index row = 0; row < _size; ++row) {
             for (SparseMatrix::InnerIterator it(conductive, row); it; ++it) {
                 if (it.col() != row) {
                     ++_starts[to_sizet(it.col()) + 1];
                     ++_starts[to_sizet(row) + 1];
+                }
+            }
+            if (_options.one_way) {
+                for (SparseMatrix::InnerIterator it(*_couplings.one_way, row);
+                     it; ++it) {
+                    ++_starts[to_sizet(it.col()) + 1];
                 }
             }
         }
@@ -292,6 +321,9 @@ class FixedDenseAssembly final : public DenseAssembly {
             }
         }
         add_boundary_sums(_diagonal, *_couplings.conductive_boundary);
+        if (_options.one_way) {
+            build_one_way(next);
+        }
         if (diagonal.size() != 0) {
             _diagonal += diagonal;
         }
@@ -300,6 +332,21 @@ class FixedDenseAssembly final : public DenseAssembly {
         }
         _built = true;
         _written = false;
+    }
+
+    // -G at (downstream, upstream) in the upstream node's column list, and
+    // the couplings into each node on its diagonal.
+    void build_one_way(std::vector<int>& next) {
+        for (Index row = 0; row < _size; ++row) {
+            for (SparseMatrix::InnerIterator it(*_couplings.one_way, row); it;
+                 ++it) {
+                const auto entry = to_sizet(next[to_sizet(it.col())]++);
+                _rows[entry] = static_cast<int>(row);
+                _values[entry] = -it.value();
+                _diagonal[row] += it.value();
+            }
+        }
+        add_boundary_sums(_diagonal, *_couplings.one_way_boundary);
     }
 
     void build_radiation() {

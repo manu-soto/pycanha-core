@@ -1,14 +1,14 @@
+#include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
-#include <catch2/matchers/catch_matchers.hpp>
-#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <cstddef>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
@@ -260,23 +260,38 @@ TEST_CASE("JacobianPropagation needs a derivative parameter",
     REQUIRE_FALSE(solver.initialized());
 }
 
-TEST_CASE("JacobianPropagation refuses a parameter read with entities",
+TEST_CASE(
+    "JacobianPropagation keeps only the energy warning for capacities that "
+    "follow the temperatures",
+    "[solver][transient][jacobian]") {
+    // dC/dT is in the sensitivities; the capacity scheme's energy warning
+    // stays.
+    auto model = make_python_example_model();
+    model->parameters().add_parameter("c_per_kelvin", 0.01);
+    REQUIRE(model->formulas().remove_formula("C1"));
+    model->formulas().add_formula("C1", "C * (1 + c_per_kelvin * T1)");
+    pycanha::solvers::sensitivity::JacobianPropagation solver(model);
+    solver.set_simulation_time(0.0, end_time, time_step, output_stride);
+    solver.initialize();
+    REQUIRE(solver.initialized());
+    const auto& warnings = solver.report().warnings;
+    REQUIRE(std::ranges::any_of(warnings, [](const std::string& warning) {
+        return warning.contains("C1") && warning.contains("AVERAGE_RATE");
+    }));
+    REQUIRE(std::ranges::none_of(warnings, [](const std::string& warning) {
+        return warning.contains("sensitivities");
+    }));
+}
+
+TEST_CASE("JacobianPropagation takes a parameter read with temperatures",
           "[solver][transient][jacobian]") {
-    // QI1 reads k together with a temperature, so it has no derivatives and
-    // its share of the sensitivity to k would be missing.
+    // QI1 reads k together with a temperature: its derivatives with respect
+    // to both enter the sensitivities.
     auto model = make_python_example_model();
     model->formulas().add_formula("QI1", "k*T1");
     pycanha::solvers::sensitivity::JacobianPropagation solver(model);
     solver.set_simulation_time(0.0, end_time, time_step, output_stride);
-    REQUIRE_THROWS_WITH(solver.initialize(),
-                        Catch::Matchers::ContainsSubstring("'k'") &&
-                            Catch::Matchers::ContainsSubstring("QI1"));
-    REQUIRE_FALSE(solver.initialized());
-
-    // Without k in the derivative set the same model solves.
-    static_cast<void>(
-        model->formulas().parameters_with_derivatives().remove_parameter("k"));
     REQUIRE_NOTHROW(solver.initialize());
-    REQUIRE(solver.derivative_parameter_names().size() == 1);
-    REQUIRE(solver.derivative_parameter_names().at(0) == "C");
+    REQUIRE(solver.derivative_parameter_names().size() == 2);
+    REQUIRE(solver.derivative_parameter_names().at(0) == "k");
 }

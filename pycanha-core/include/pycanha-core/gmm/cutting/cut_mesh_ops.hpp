@@ -30,4 +30,18 @@ void remove_degenerate_triangles(TriMeshD& mesh, double area_tolerance);
     const TriMeshD& mesh, Eigen::Index triangle_index,
     const Primitive& primitive, const ThermalMesh& thermal_mesh);
 
+// The (direction 1, direction 2) cut fractions of `point` projected onto
+// `primitive` (both in the primitive's frame): the values its ThermalMesh cut
+// vectors are written in, as classify_triangle_by_centroid reads them. An
+// angle outside the primitive's range is brought to its nearer end. Throws
+// std::logic_error for a cutter-only primitive.
+[[nodiscard]] Point2D normalized_coordinates(const Primitive& primitive,
+                                             const Point3D& point);
+
+// The point of `primitive` (in its frame) at the given (direction 1,
+// direction 2) cut fractions: the inverse of normalized_coordinates on the
+// surface. Throws std::logic_error for a cutter-only primitive.
+[[nodiscard]] Point3D point_at_fractions(const Primitive& primitive,
+                                         const Point2D& fractions);
+
 }  // namespace pycanha::gmm::cutting

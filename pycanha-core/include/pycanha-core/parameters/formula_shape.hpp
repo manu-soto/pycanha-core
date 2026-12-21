@@ -37,10 +37,13 @@ struct ParsedExpression {
 [[nodiscard]] ParsedExpression parse_expression(const std::string& expression,
                                                 std::string_view display = {});
 
-// A node of an entity in a formula shape: one of the formula's own node
-// numbers (`slot` true, `value` is the slot), or a node fixed by the shape.
+// A node of an entity in a formula shape: one of the formula's own nodes
+// (`slot` true, `value` is the slot), or a node fixed by the shape (`value`
+// is its key). Formulas hold node keys (see node_key), so a node of a
+// submodel stays apart from the ROOT node with the same number and a
+// renamed submodel changes nothing.
 struct NodeRef {
-    std::int32_t value{0};
+    NodeNum value{0};
     bool slot{false};
 
     [[nodiscard]] bool operator==(const NodeRef&) const = default;
@@ -57,7 +60,7 @@ struct EntityPattern {
     NodeRef node_2;
 
     [[nodiscard]] bool operator==(const EntityPattern&) const = default;
-    // The entity of a formula with these node numbers.
+    // The entity of a formula with these node keys.
     [[nodiscard]] Entity resolve(ThermalNetwork& network,
                                  std::span<const NodeNum> nodes) const;
 };
@@ -83,7 +86,7 @@ struct ShapeText {
     [[nodiscard]] std::string key() const;
 };
 
-// The node numbers and numbers of one formula of a shape.
+// The node keys and numbers of one formula of a shape.
 struct ShapeValues {
     std::vector<NodeNum> nodes;
     std::vector<double> numbers;
@@ -129,6 +132,18 @@ struct ShapeInput {
     std::uint32_t index{0U};
 };
 
+// The derivatives of a shape with respect to each of its inputs, in LOAD
+// order. An input without a closed-form derivative (a function the lowering
+// cannot differentiate) has an empty expression and the reason in `missing`.
+struct ShapeDerivatives {
+    std::vector<LoweredExpression> lowered;
+    std::vector<std::string> missing;
+
+    [[nodiscard]] bool has(std::size_t input) const noexcept {
+        return missing[input].empty();
+    }
+};
+
 // A parsed and lowered formula shape, shared by the formulas of that shape.
 struct FormulaShape {
     ShapeText text;
@@ -146,7 +161,7 @@ struct FormulaShape {
     // The parameters' structure version the shape was built against.
     std::uint64_t parameters_version{0U};
     // The derivatives with respect to each input, lowered on first use.
-    mutable std::shared_ptr<const std::vector<LoweredExpression>> derivatives;
+    mutable std::shared_ptr<const ShapeDerivatives> derivatives;
 };
 
 // Parses and lowers a shape. Every name that is not a placeholder must be a
@@ -156,15 +171,22 @@ struct FormulaShape {
     ShapeText text, const Parameters* parameters, ThermalNetwork* network,
     std::string_view display);
 
-// Throws std::runtime_error for an input without a derivative.
-[[nodiscard]] const std::vector<LoweredExpression>& shape_derivatives(
+// The derivatives of `shape`, built on the first call for any formula of the
+// shape and kept with it.
+[[nodiscard]] const ShapeDerivatives& shape_derivatives(
     const FormulaShape& shape);
+// The derivative with respect to input `input` (LOAD order). Throws
+// std::runtime_error, naming the shape and the input, when it has none.
+[[nodiscard]] const LoweredExpression& require_derivative(
+    const FormulaShape& shape, std::size_t input);
 
 // The expression of one formula of `shape`. Negative numbers are put in
-// parentheses.
+// parentheses; a node of a submodel is written with the name `names` gives
+// its submodel now (T:panel:5, GL(panel:5,12)).
 [[nodiscard]] std::string print_expression(const FormulaShape& shape,
                                            std::span<const NodeNum> nodes,
-                                           std::span<const double> numbers);
+                                           std::span<const double> numbers,
+                                           const Nodes* names);
 
 }  // namespace detail
 

@@ -2,17 +2,25 @@
 
 #include <spdlog/spdlog.h>
 
+#include <Eigen/Core>
+#include <format>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
+#include "corrected_solver.hpp"
 #include "factorizer.hpp"
+#include "formula_tangent.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
-#include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 
@@ -39,6 +47,11 @@ void SteadyState::initialize() {
     if (const auto hint = _network->hint(_resolved)) {
         warn(*hint);
     }
+    // A solver that builds no network (an iteration without a matrix) has
+    // no factorization threads to check.
+    if (_network) {
+        warn_if_cpus_busy(_network->threads());
+    }
     SPDLOG_LOGGER_INFO(get_logger(), "{} initializing ({})", name(),
                        detail::describe(_resolved, _symmetric));
     _prepared = false;
@@ -48,6 +61,7 @@ void SteadyState::initialize() {
 
 void SteadyState::prepare(bool log_warnings) {
     release();
+    _derivative_parameter_names.clear();
     // Throws before anything is built when the settings contradict.
     initialize_common(log_warnings);
     _symmetric = _resolved.factorization == Factorization::CHOLESKY;
@@ -57,9 +71,12 @@ void SteadyState::prepare(bool log_warnings) {
                              {.conductive = &KLdd,
                               .conductive_boundary = &KLdb,
                               .radiative = &KRdd,
-                              .radiative_boundary = &KRdb},
+                              .radiative_boundary = &KRdb,
+                              .one_way = &_one_way.domain,
+                              .one_way_boundary = &_one_way.boundary},
                              {.symmetric = _symmetric,
                               .radiation = _radiation,
+                              .one_way = has_one_way(),
                               .skip_unchanged = true,
                               .keep_matrix = false,
                               .fixed_couplings = _resolved.fixed_couplings});
@@ -99,8 +116,13 @@ void SteadyState::assemble_rhs() {
 
     _b = Q.head(nd);
     _b.noalias() += KLdb * Tb;
+    if (has_one_way()) {
+        // Heat carried in from boundary upstream nodes.
+        _b.noalias() += _one_way.boundary * Tb;
+    }
     if (_radiation) {
-        _t_fourth_boundary = STF_BOLTZ * Tb.array().square().square();
+        _t_fourth_boundary =
+            tnw.stefan_boltzmann() * Tb.array().square().square();
         _b.noalias() += KRdb * _t_fourth_boundary;
         _b += _radiation_linear_term;
     }
@@ -169,6 +191,7 @@ void SteadyState::solve() {
     begin_relaxation();
 
     _converged = false;
+    _tangent_factorized = false;
     int iterations_done = 0;
     bool converged = false;
 
@@ -178,8 +201,11 @@ void SteadyState::solve() {
         iterations_done = solver_iter + 1;
 
         if (_radiation) {
-            _t_cubed_domain = (4.0 * STF_BOLTZ) * Td.array().cube();
+            _t_cubed_domain =
+                (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
         }
+        // The values a formula or a callback may have changed.
+        _one_way.refresh();
         {
             PYCANHA_PROFILE_SCOPE("Steady state linearize");
             // No diagonal of its own: the steady state solves -K T = -Qd.
@@ -247,12 +273,134 @@ void SteadyState::solve() {
     end_retracer();
 }
 
+void SteadyState::factorize_tangent() {
+    if (!_initialized) {
+        throw std::logic_error(std::string(name()) +
+                               ": initialize() and solve() before jacobian() "
+                               "or linear_response()");
+    }
+    if (!_converged) {
+        throw std::logic_error(std::string(name()) +
+                               ": the last solve() did not converge, so its "
+                               "temperatures are not a steady state");
+    }
+    if (_tangent_factorized) {
+        return;
+    }
+    PYCANHA_PROFILE_SCOPE("Steady state tangent");
+    // The last iteration linearized the network at the temperatures before
+    // its change: linearize again at the converged ones, which gives the
+    // tangent A = -dR/dT at the couplings' values, and factorize it (no
+    // iteration on older factors). How the formulas move those values with
+    // the temperatures is added by solve_tangent().
+    if (_radiation) {
+        _t_cubed_domain = (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
+    }
+    _network->linearize(_t_cubed_domain, Td, VectorXd{},
+                        _radiation_linear_term);
+    _network->discard_factors();
+    VectorXd rhs = VectorXd::Ones(nd);
+    VectorXd solution = VectorXd::Zero(nd);
+    if (!_network->solve(rhs, solution).succeeded) {
+        throw std::runtime_error(std::string(name()) +
+                                 ": the factorization at the converged "
+                                 "temperatures failed (" +
+                                 _network->error_message() + ")");
+    }
+    _tangent_factorized = true;
+}
+
+Eigen::MatrixXd SteadyState::jacobian() {
+    PYCANHA_PROFILE_SCOPE("Steady state jacobian");
+    factorize_tangent();
+    std::vector<std::string> names =
+        detail::selected_parameters(tmm, "SteadyState::jacobian()");
+    detail::FormulaTangent tangent(tmm, names, nd, nb);
+    // dR/dp at the converged temperatures, through every formula that reads
+    // a selected parameter.
+    evaluate_tangent(tangent);
+    Eigen::MatrixXd derivatives =
+        solve_tangent(tangent.heat_parameters(), tangent, "derivative");
+    _derivative_parameter_names = std::move(names);
+    return derivatives;
+}
+
+void SteadyState::evaluate_tangent(detail::FormulaTangent& tangent) const {
+    tangent.evaluate(
+        {.domain = Td,
+         .boundary = Tb,
+         .sigma = tnw.stefan_boltzmann(),
+         .conductive_boundary = &KLdb,
+         .radiative_boundary = &KRdb,
+         .one_way_boundary = has_one_way() ? &_one_way.boundary : nullptr});
+    if (const auto& left_out = tangent.left_out(); left_out.count > 0U) {
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "{}: {} derivatives of formulas with respect to "
+                           "temperatures are left out ({})",
+                           name(), left_out.count, left_out.example);
+    }
+}
+
+Eigen::MatrixXd SteadyState::solve_tangent(
+    const Eigen::MatrixXd& rhs, const detail::FormulaTangent& tangent,
+    std::string_view what) {
+    // The network holds the factors of A; the formulas that follow the
+    // temperatures make the tangent K = A - df/dT, and A u is what the
+    // factors were solved for. Zero columns are left out of the solves (with
+    // reuse_factors, PARDISO's iteration on the factors fails on a zero
+    // right-hand side, error -4).
+    const detail::SparseRows& follow = tangent.heat_temperatures();
+    const bool follows = tangent.follows_temperatures();
+    const detail::MatrixProduct multiply = [&follow, follows](
+                                               const Eigen::MatrixXd& preimage,
+                                               const Eigen::MatrixXd& block,
+                                               Eigen::MatrixXd& product) {
+        product = preimage;
+        if (follows) {
+            product.noalias() -= follow * block;
+        }
+    };
+    // The factors are those of the converged temperatures.
+    constexpr detail::CorrectedLimits limits{.aim = 1e-10, .most_solves = 300};
+    const std::string solve_name =
+        std::string(name()) + ": the " + std::string(what) + " solve";
+    detail::CorrectedSolver solver;
+    Eigen::MatrixXd solution;
+    const detail::CorrectedSolve outcome =
+        solver.solve(*_network, multiply, rhs, Eigen::MatrixXd{}, limits,
+                     solution, solve_name);
+    if (!outcome.converged) {
+        throw std::runtime_error(
+            std::format("{} did not converge (relative residual {:.1e})",
+                        solve_name, outcome.residual));
+    }
+    return solution;
+}
+
+Eigen::MatrixXd SteadyState::linear_response(const Eigen::MatrixXd& heat) {
+    PYCANHA_PROFILE_SCOPE("Steady state linear response");
+    factorize_tangent();
+    if (heat.rows() != nd) {
+        throw std::invalid_argument(std::string(name()) +
+                                    ": linear_response() needs one row per " +
+                                    "diffusive node (" + std::to_string(nd) +
+                                    "), not " + std::to_string(heat.rows()));
+    }
+    // No parameter: the temperature part of the formulas alone.
+    detail::FormulaTangent tangent(tmm, {}, nd, nb);
+    if (tangent.follows_temperatures()) {
+        evaluate_tangent(tangent);
+    }
+    return solve_tangent(heat, tangent, "response");
+}
+
 void SteadyState::deinitialize() { release(); }
 
 void SteadyState::release() noexcept {
     _network.reset();
     _prepared = false;
     _symmetric = false;
+    _tangent_factorized = false;
     _initialized = false;
 }
 

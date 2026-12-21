@@ -7,6 +7,8 @@
 #include <spdlog/spdlog.h>
 #include <vecLib/Sparse/Solve.h>
 
+#include <Eigen/SparseCore>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -101,6 +103,7 @@ class AccelerateFactorizer final : public Factorizer {
                                            to_sizet(matrix.nonZeros()));
         _column_starts.assign(starts.begin(), starts.end());
         _row_indices.assign(indices.begin(), indices.end());
+        _factorized_values.resize(_symmetric ? 0U : _row_indices.size());
 
         SparseSymbolicFactorOptions options{};
         options.control = SparseDefaultControl;
@@ -148,6 +151,8 @@ class AccelerateFactorizer final : public Factorizer {
             _matrix_norm =
                 (matrix.cwiseAbs() * Eigen::VectorXd::Ones(matrix.cols()))
                     .maxCoeff();
+            std::copy_n(matrix.valuePtr(), _factorized_values.size(),
+                        _factorized_values.begin());
         }
     }
 
@@ -170,13 +175,24 @@ class AccelerateFactorizer final : public Factorizer {
             return;
         }
         x = b;
-        const DenseMatrix_Double xb = {
-            .rowCount = _size,
-            .columnCount = static_cast<int>(x.cols()),
-            .columnStride = static_cast<int>(x.outerStride()),
-            .attributes = {},
-            .data = x.data()};
-        SparseSolve(_numeric, xb);
+        if (_symmetric) {
+            const DenseMatrix_Double xb = {
+                .rowCount = _size,
+                .columnCount = static_cast<int>(x.cols()),
+                .columnStride = static_cast<int>(x.outerStride()),
+                .attributes = {},
+                .data = x.data()};
+            SparseSolve(_numeric, xb);
+        } else {
+            // Given several right-hand sides at once, Accelerate's LU (macOS
+            // 26) solves the first and returns wrong values for the others;
+            // one by one each is right.
+            for (Eigen::Index col = 0; col < x.cols(); ++col) {
+                const DenseVector_Double column = {.count = _size,
+                                                   .data = x.col(col).data()};
+                SparseSolve(_numeric, column);
+            }
+        }
         check_backward_error(matrix, b, x);
     }
 
@@ -205,11 +221,12 @@ class AccelerateFactorizer final : public Factorizer {
     [[nodiscard]] bool factor_bytes_exact() const noexcept override {
         return _symmetric;
     }
-    // The copied index arrays.
+    // The copied index arrays and values.
     [[nodiscard]] std::int64_t matrix_copy_bytes() const noexcept override {
         return static_cast<std::int64_t>(
             (_column_starts.size() * sizeof(_column_starts.front())) +
-            (_row_indices.size() * sizeof(_row_indices.front())));
+            (_row_indices.size() * sizeof(_row_indices.front())) +
+            (_factorized_values.size() * sizeof(_factorized_values.front())));
     }
 
   private:
@@ -222,6 +239,9 @@ class AccelerateFactorizer final : public Factorizer {
     // int64_t, which is long long on macOS).
     std::vector<long> _column_starts;  // NOLINT(runtime/int)
     std::vector<int> _row_indices;
+    // LU: the values last factorized. The matrix a solve is given may have
+    // moved on since.
+    std::vector<double> _factorized_values;
     SparseOpaqueSymbolicFactorization _symbolic{};
     SparseOpaqueFactorization_Double _numeric{};
     bool _analyzed = false;
@@ -231,8 +251,9 @@ class AccelerateFactorizer final : public Factorizer {
 
     // Accelerate's LU does not report a singular matrix: with a zero pivot
     // it returns a status OK and a wrong solution. A backward error
-    // |A x - b| / (|A| |x| + |b|) far above rounding marks it as singular.
-    // Cholesky reports it itself.
+    // |A x - b| / (|A| |x| + |b|) far above rounding marks it as singular,
+    // with the A of the factors: `matrix` only gives its pattern. Cholesky
+    // reports it itself.
     template <typename Dense>
     void check_backward_error(const SparseMatrix& matrix, const Dense& b,
                               const Dense& x) {
@@ -240,7 +261,11 @@ class AccelerateFactorizer final : public Factorizer {
         if (_symmetric || x.size() == 0) {
             return;
         }
-        const Dense residual = (matrix * x) - b;
+        const Eigen::Map<const SparseMatrix> factorized(
+            matrix.rows(), matrix.cols(), matrix.nonZeros(),
+            matrix.outerIndexPtr(), matrix.innerIndexPtr(),
+            _factorized_values.data());
+        const Dense residual = (factorized * x) - b;
         const double error = residual.cwiseAbs().maxCoeff();
         const double scale =
             (_matrix_norm * x.cwiseAbs().maxCoeff()) + b.cwiseAbs().maxCoeff();

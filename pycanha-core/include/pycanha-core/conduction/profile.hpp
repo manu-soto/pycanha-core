@@ -29,6 +29,10 @@ namespace pycanha::conduction {
  * meridian the strips sit end to end, so their resistances add and the
  * direction-2 conductance is inversely proportional to the potential span.
  *
+ * A disc and a cone of varying radius unroll into a plane, where every face
+ * pair is an annular sector; there the conductors follow ESATAN-TMS's
+ * far-field method exactly (sector_angle_ratio, reference_potential).
+ *
  * @c f is always a cut fraction in [0, 1] of the primitive's own native
  * parameter, which is what the ThermalMesh cut vectors store.
  */
@@ -98,6 +102,28 @@ class MeridianProfile {
     /// axis, where the potential itself is unbounded.
     [[nodiscard]] double meridian_length(double low,
                                          double high) const noexcept;
+
+    /// For a primitive that unrolls into a plane with its bands as annular
+    /// sectors -- a disc, or a cone of varying radius -- the ratio of the angle
+    /// a band unrolls to over its angular span: one for a disc, the sine of
+    /// the semi-vertex angle for a cone. Empty for every other kind: a
+    /// cylinder (or a cone of constant radius) unrolls into a rectangle, a
+    /// sphere or a paraboloid does not unroll.
+    [[nodiscard]] std::optional<double> sector_angle_ratio() const noexcept;
+
+    /// Potential of the reference line of the band between cut fractions
+    /// @p low < @p high: where every conductor along the meridian of that band
+    /// starts.
+    ///
+    /// On a disc or a cone of varying radius it is the band's mean potential
+    /// over its area, which is ESATAN-TMS's far-field definition: heat entering
+    /// along the band's far parallel sets up a temperature linear in the
+    /// potential, and the conductor ends at the band's mean temperature. It
+    /// stays finite for a band that reaches the axis. Elsewhere it is the
+    /// potential at the middle cut -- the same mean on a cylinder or a planar
+    /// primitive, an approximation of it on a sphere or a paraboloid.
+    [[nodiscard]] double reference_potential(double low,
+                                             double high) const noexcept;
 
   private:
     Kind _kind = Kind::Planar;

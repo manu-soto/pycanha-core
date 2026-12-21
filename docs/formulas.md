@@ -35,7 +35,7 @@ The compiled program runs some formulas earlier than their position, with exactl
 | Kind | Reads | Notes |
 |---|---|---|
 | `Constant` | nothing | evaluated once, when the formula is created |
-| `Parameters` | parameters only, including `time`, the values of tables evaluated at a parameter, and table calls | the only kind with derivatives |
+| `Parameters` | parameters only, including `time`, the values of tables evaluated at a parameter, and table calls | evaluated again only when what it reads changed |
 | `Entities` | at least one entity | |
 | `Callable` | anything | a C++ callable, see below |
 
@@ -48,7 +48,7 @@ Expressions accept numbers, parameters, entities, table calls and these operatio
 - `sin`, `cos`, `tan`, `cot`, `sec`, `csc`, their inverses (`asin`, ..., `acsc`), the hyperbolic functions and their inverses;
 - the constants `pi` and `E`.
 
-Every other symbol must be a parameter or an entity of the model, and every other call `name(argument)` must call a table (see below). An unknown function, a table call without exactly one argument, or a table named without a call is refused when the formula is added.
+Every other symbol must be a parameter or an entity of the model, and every other call must call a table (see below), `name(argument)` or `name(from, to)`. An unknown function, a table call with another number of arguments, or a table named without a call is refused when the formula is added.
 
 Expressions are lowered to a short sequence of evaluator operations. Integer powers up to 64 are computed by multiplication and `x**1` costs nothing. Functions without an operation of their own (`gamma`, `erf`, `loggamma`, ...) are evaluated by SymEngine's double evaluator; a table call inside such a function is refused.
 
@@ -109,6 +109,14 @@ tm.formulas().add_formula("GL(1,2)", "2.5e-3 * k_al((T1 + T2) / 2)");
 - `set_table_values(name, y)` and `set_table_x(name, x)` overwrite the values in place: the size stays and `x` must stay strictly increasing. They change no structure, so a callback may edit a table during a solve and the next lookup reads the new values.
 - Removing a table that formulas call is allowed. The next validation names those formulas, as for a removed node.
 
+**The mean between two arguments.** Called with two arguments, `name(from, to)` is the mean of the table between them: its integral from `from` to `to` divided by `to - from`, in either order, and `name(from)` when both are equal. The integral is exact, summed over the segments between the two arguments, for every interpolation and extrapolation: outside the range it integrates what the table gives there (`Constant` records the outer argument, `Throw` throws, `Periodic` counts whole periods).
+
+A conductor of conductivity k(T) between two nodes carries, in steady one-dimensional flow, `G0 * k(T1, T2) * (T1 - T2)` exactly, where G0 is its conductance per unit conductivity (the Kirchhoff transform: the flow is G0 times the integral of k between the two temperatures). `G0 * k((T1 + T2) / 2)` is the usual approximation; with linear interpolation both agree while T1 and T2 lie in one segment of the table, and differ by at most |change of slope| · |T1 - T2| / 8 for each breakpoint between them. The mean searches the table once, as a value does, then adds one step per breakpoint between the two arguments.
+
+```cpp
+tm.formulas().add_formula("GL(1,2)", "2.5e-3 * k_al(T1, T2)");   // exact in steady 1-D flow
+```
+
 **Tables evaluated at a parameter.** `add_table(name, data, "time")` looks the table up at the parameter `time` once per callback and publishes the value as a parameter with the table's name. Formulas then read `name` as a parameter: one lookup per callback however many formulas read it, and those formulas keep their derivatives. The same table can still be called with another argument, e.g. `name(time - 60)`. Any parameter that stores a double can serve as the argument.
 
 **Generated tables.** A generator writes its tables with `add_generated_table(origin, name, data)`. A `user` table with that name stays and the call logs a WARN (`kept_user`). A generated table of any origin has its data and origin replaced (`overwritten`), with a WARN when the origin differs. Tables are never removed by a regeneration.
@@ -126,11 +134,30 @@ Recording costs nothing in range: only the out-of-range branch of a lookup write
 
 ## Derivatives
 
-Sensitivity solves (`JacobianPropagation`) use the derivatives of the `Parameters` formulas with respect to the parameters they read. They are built once per shape, on the first `calculate_derivatives()` call of one of its formulas, by parsing and differentiating the shape. The values are kept on the `Formula` object the call was made on. `Formulas::calculate_derivatives()` builds the derivatives of every `Parameters` shape, so a shape without derivatives is reported at once; `calculate_derivatives()` on an `Entities` formula throws.
+Every expression formula has derivatives with respect to what it reads: its parameters (tables evaluated at a parameter included) and its entities. They are built once per shape, on first use, by parsing and differentiating the shape, and lowered to evaluator operations like the formula itself. `calculate_derivatives()` evaluates them at the current values and keeps them on the `Formula` object the call was made on: `get_derivative_values()` then holds one value per parameter of `parameter_dependencies()`, then one per entity of `entity_dependencies()`, in those orders. An input without a closed-form derivative (a function the evaluator cannot differentiate, such as `max` or `abs`) makes `calculate_derivatives()` throw `std::runtime_error`, naming the shape and the input. `Formulas::calculate_derivatives()` builds the derivatives of every `Parameters` shape, so such a shape is reported at once.
 
-`JacobianPropagation::initialize()` refuses a parameter in `parameters_with_derivatives()` that is read by no `Parameters` formula, or that is also read by an `Entities` formula (e.g. `QI1 = k*T1` with `k` selected): an `Entities` formula has no derivatives, so its share of the sensitivity would be missing. The message names the parameter and the target of the formula. Callable formulas list no dependencies and are not checked.
+The sensitivity solvers (`SteadyState::jacobian()` and `linear_response()`, `JacobianPropagation`) take the parameters selected in `parameters_with_derivatives()` and compile what they need with `Formulas::compile_derivatives(parameters)`:
+
+- A formula is kept when it reads a selected parameter, a node temperature, or the target of another kept formula. Its partial derivatives are formed with respect to each selected parameter, each node temperature and each target of a kept formula it reads. Anything else it reads is a constant to the sensitivities: a parameter not selected, a coupling, load or capacity no kept formula sets, and the target of a callable formula (a callable has no derivatives).
+- The kept formulas are ordered so that each comes after the kept formulas whose targets it reads, so the chain rule runs in one pass: `QI2 = 2 * QI1` with `QI1 = k * T1` gives `QI2` the derivatives `2 k` with respect to `T1` and `2 T1` with respect to `k`. Formulas that read each other's targets in a loop, or a formula its own target, have no order and are refused with `std::invalid_argument`, naming one of them.
+- A selected parameter without a closed-form derivative in a formula that reads it is refused (`std::runtime_error`). A temperature or formula target without one is left out of the sensitivities (as zero), and the solver warns, with the count and the first case.
+- The partial derivatives of formulas of one shape share one run of operations and are evaluated 256 formulas at a time, as the formulas are (see Evaluation). A solver evaluates them again at every state it needs, so the derivatives of formulas of `time` follow the time.
+
+A selected parameter read by no formula is refused (`std::invalid_argument`), and so is a selection that is empty. Callable formulas list no dependencies, so a parameter only a callable reads counts as read by no formula.
+
+## Formulas of the temperatures and the solvers
+
+A formula that reads node temperatures makes its target follow the temperatures during a solve: a coupling, a capacity, a load or the temperature of a boundary node (one that reads only parameters, constants or other couplings does not). While the formulas are `active`:
+
+- `fixed_couplings = true`, the promise that couplings and capacities stay as they are during the solve, is refused at `initialize()` and at the start of `solve()`, naming such a formula of a coupling or a capacity;
+- the sensitivities include how those targets change with the temperatures. The energy balance f_i = Σ GL_ij (T_j − T_i) + σ Σ GR_ij (T_j⁴ − T_i⁴) + Σ GF(u → i) (T_u − T_i) + Q_i gains df/dT from every formula of a coupling, load or boundary temperature, and a transient step its capacity term dC/dT, so the derivatives are those of the solved model with temperature-dependent properties. The network's factors hold the tangent without these terms; GMRES on those factors adds them (no second factorization), and needs a few iterations per step when the properties change slowly with the temperatures. A retracer, which changes radiative couplings with the temperatures outside the formulas, is refused by `JacobianPropagation`;
+- a transient with such a capacity and `capacity_scheme = AVERAGE_RATE` (the default) warns at `initialize()`, naming one: averaging the rates dT/dt = Q / C over a step does not keep the energy when C changes, and stores Q·dt·(1 + (C1 − C0)² / (4 C0 C1)) in a step of a lumped node. `AVERAGE_CAPACITY` keeps it exactly while C is linear in T over the step. With `iteration_method = ESATAN` there is no such warning: the capacity scheme does not apply to that iteration.
+
+`JacobianPropagation` differentiates the steps of the capacity scheme the solve uses, so its derivatives match central differences of solves of the same steps to the solver's tolerance.
 
 A table call is differentiated through the table's slope. For `Linear` interpolation that is the slope of the segment that holds the argument, and of the segment above it at a breakpoint, so a derivative jumps where the argument crosses a breakpoint. The stepped interpolations and `Constant` extrapolation have a slope of zero. A `Periodic` table takes the slope at the wrapped argument, so its last point has the slope of the first segment.
+
+The mean `name(from, to)` has the derivative `(name(from, to) - name(from)) / (to - from)` with respect to `from`, and the same with the arguments swapped with respect to `to`; when both are equal, half the slope at that point for each.
 
 ## Callable formulas
 
@@ -165,6 +192,8 @@ A formula added one at a time is always a `user` formula, also when it is a copy
 - an expression that is refused is skipped (`failed`, with the message), and a formula already on the target stays.
 
 One WARN per call sums up the collisions and failures, with the first few targets; DEBUG lists each one. A generator that writes its formulas again first removes all of its own with `remove_formulas(origin)`, so formulas it no longer produces are gone. `add_formula` still throws on a target that has a formula: remove it first.
+
+A value written by hand (`set_C`, a coupling value) on the target of a generated formula is overwritten by that formula's next apply. A solve says so when it starts: one WARN, also in the report's `warnings`, counts the targets whose value changed since their values were last recorded and names the first few. To keep such a value, remove the formula or replace it with a user formula. `record_generated_targets()` and `generated_targets_changed()` do the bookkeeping: a solve checks when it starts and records when it ends, and a generator records once it has written the targets of its formulas. Nothing is checked for a formula added since the last record, while the formulas are not `active`, or once an `apply_formulas()` ran after the record.
 
 A removed formula of a template leaves a hole that costs one byte until more than half of the formulas stored with it are removed; the next compile then packs them. Adding a formula back on that target makes a new formula at the end of the list.
 
