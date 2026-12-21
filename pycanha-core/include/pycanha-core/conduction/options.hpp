@@ -134,6 +134,15 @@ enum class DiagnosticCode : std::uint8_t {
     /// formula: a user formula on the target, which stays, or a formula the
     /// collection refused. They keep their value at initial_temperature.
     TableFormulaSkipped,
+    /// Pairs of cells an edge interface joins that share part of an edge
+    /// only: they are not joined, the conductance over part of a cell's
+    /// edge having no form here.
+    PartialEdgeInterface,
+    /// An edge interface, or some of its cells, joined nothing: it names an
+    /// item the model does not hold, no straight edge of an item lies along
+    /// its stretch, or the cells do not overlap. Also for cells with a node on
+    /// each side whose faces could not be told apart: side 1 joins side 1.
+    UnjoinedInterface,
 };
 
 [[nodiscard]] std::string_view to_string(DiagnosticCode code) noexcept;
@@ -168,6 +177,14 @@ struct TmmBuildReport {
     /// of their shared edge that survives (TmmBuildOptions::
     /// cut_face_pair_links).
     std::size_t links_trimmed = 0;
+    /// Radiative conductors written (gmm::ThroughThickness::Effective), at
+    /// node-pair level.
+    std::size_t radiative_conductors_created = 0;
+    /// Nodes without geometry and volume nodes of lumped solids added.
+    std::size_t non_geometric_nodes = 0;
+    std::size_t volume_nodes = 0;
+    /// Conductors the edge interfaces added, before aggregation.
+    std::size_t interface_conductors = 0;
     std::vector<BuildDiagnostic> diagnostics;
 };
 

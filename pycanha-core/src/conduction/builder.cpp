@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -10,17 +13,21 @@
 
 #include "cut_samples.hpp"
 #include "engine_detail.hpp"
+#include "pycanha-core/conduction/model_parts.hpp"
 #include "pycanha-core/conduction/network_part.hpp"
 #include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
+#include "pycanha-core/gmm/lumped_solid.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
+#include "pycanha-core/gmm/non_geometric_node.hpp"
 #include "pycanha-core/gmm/primitives/face_pair_geometry.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/gmm/scene/resolve.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
 #include "pycanha-core/utils/parallel_for.hpp"
@@ -167,6 +174,65 @@ namespace {
     return survival;
 }
 
+// The nodes that must be the only ones with their number -- nodes without
+// geometry and volume nodes of lumped solids -- against each other and every
+// node the items create. Throws before anything is written.
+void check_own_numbers(const gmm::GeometryModel& gmm,
+                       std::span<const NetworkPart> item_parts) {
+    std::vector<std::pair<NodeNum, std::string>> own;
+    std::ranges::transform(
+        gmm.non_geometric_nodes(), std::back_inserter(own),
+        [](const gmm::NonGeometricNode& node) {
+            return std::pair{node.node_number,
+                             "the node without geometry '" + node.name + "'"};
+        });
+    for (const gmm::LumpedSolid& solid : gmm.lumped_solids()) {
+        const std::string owner =
+            "a volume node of the lumped solid '" + solid.name() + "'";
+        const auto cells = solid.volume_cells();
+        std::ranges::transform(cells, std::back_inserter(own),
+                               [&owner](const gmm::LumpedSolid::Cell& cell) {
+                                   return std::pair{cell.node, owner};
+                               });
+    }
+    if (own.empty()) {
+        return;
+    }
+    std::ranges::stable_sort(own, {},
+                             [](const auto& entry) { return entry.first; });
+    const auto clash = [](NodeNum number, const std::string& what) {
+        throw std::invalid_argument("build_tmm_from_gmm: " + what +
+                                    " has number " + std::to_string(number) +
+                                    ", which another node of the model has");
+    };
+    for (std::size_t entry = 1; entry < own.size(); ++entry) {
+        if (own[entry].first == own[entry - 1U].first) {
+            clash(own[entry].first, own[entry].second);
+        }
+    }
+    for (const NetworkPart& part : item_parts) {
+        for (const auto& [number, what] : own) {
+            if (std::ranges::binary_search(part.node_numbers, number)) {
+                clash(number, what);
+            }
+        }
+    }
+}
+
+// The gmm's temperature tables the parameters do not hold yet, given to
+// them; returns their names, so a build that throws can take them back.
+[[nodiscard]] std::vector<std::string> add_temperature_tables(
+    const gmm::GeometryModel& gmm, Parameters& parameters) {
+    std::vector<std::string> added;
+    for (const auto& [name, table] : gmm.temperature_tables()) {
+        if (!parameters.has_table(name)) {
+            parameters.add_table(name, table);
+            added.push_back(name);
+        }
+    }
+    return added;
+}
+
 }  // namespace
 
 std::string_view to_string(DiagnosticCode code) noexcept {
@@ -197,6 +263,10 @@ std::string_view to_string(DiagnosticCode code) noexcept {
             return "DegenerateFacePair";
         case DiagnosticCode::AxisSingularity:
             return "AxisSingularity";
+        case DiagnosticCode::PartialEdgeInterface:
+            return "PartialEdgeInterface";
+        case DiagnosticCode::UnjoinedInterface:
+            return "UnjoinedInterface";
     }
     return "Unknown";
 }
@@ -249,8 +319,27 @@ TmmBuildReport build_tmm_from_gmm(ThermalModel& model,
             });
     }
 
+    // What the gmm holds beside its scene: nodes without geometry, lumped
+    // solids and edge interfaces, each one part more.
+    {
+        PYCANHA_PROFILE_SCOPE("build_tmm_from_gmm: model parts");
+        check_own_numbers(model.gmm(), parts);
+        std::vector<NetworkPart> extra = model_parts(model.gmm(), options);
+        parts.insert(parts.end(), std::make_move_iterator(extra.begin()),
+                     std::make_move_iterator(extra.end()));
+    }
+
     PYCANHA_PROFILE_SCOPE("build_tmm_from_gmm: commit");
-    return commit_network_parts(tmm, parts, options);
+    const std::vector<std::string> added =
+        add_temperature_tables(model.gmm(), tmm.parameters());
+    try {
+        return commit_network_parts(tmm, parts, options);
+    } catch (...) {
+        for (const std::string& name : added) {
+            static_cast<void>(tmm.parameters().remove_table(name));
+        }
+        throw;
+    }
 }
 
 }  // namespace pycanha::conduction

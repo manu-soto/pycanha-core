@@ -44,4 +44,9 @@ void remove_degenerate_triangles(TriMeshD& mesh, double area_tolerance);
 [[nodiscard]] Point3D point_at_fractions(const Primitive& primitive,
                                          const Point2D& fractions);
 
+// The unit normal of `primitive`'s side 1 (in its frame) at the given cut
+// fractions. Throws std::logic_error for a cutter-only primitive.
+[[nodiscard]] Vector3D normal_at_fractions(const Primitive& primitive,
+                                           const Point2D& fractions);
+
 }  // namespace pycanha::gmm::cutting

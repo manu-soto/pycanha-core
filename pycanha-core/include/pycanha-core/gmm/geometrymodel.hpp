@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -9,15 +10,19 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/gmm/edge_interface.hpp"
 #include "pycanha-core/gmm/ids.hpp"
+#include "pycanha-core/gmm/lumped_solid.hpp"
 #include "pycanha-core/gmm/mesh/mesh_options.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
+#include "pycanha-core/gmm/non_geometric_node.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/scene_part.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 
 namespace pycanha {
 class ThermalModel;
@@ -122,6 +127,40 @@ class GeometryModel {
     // cuts) are -1 and inactive.
     [[nodiscard]] radiative::MaterialTable material_table() const;
 
+    // What the conduction build adds beside the scene tree
+    // (conduction::build_tmm_from_gmm). None of it touches the mesh. Each
+    // kind is named uniquely: adding one whose name is taken throws
+    // std::invalid_argument, removing a name that is not there returns
+    // false.
+
+    // Thermal nodes with no geometry.
+    void add_non_geometric_node(NonGeometricNode node);
+    [[nodiscard]] std::span<const NonGeometricNode> non_geometric_nodes()
+        const noexcept;
+    bool remove_non_geometric_node(const std::string& name);
+
+    // Fused joints between two items along an edge they share.
+    void add_edge_interface(EdgeInterface joint);
+    [[nodiscard]] std::span<const EdgeInterface> edge_interfaces()
+        const noexcept;
+    bool remove_edge_interface(const std::string& name);
+
+    // Lumped-parameter solids: their volume nodes and their conductors (the
+    // surfaces are items of the scene, see LumpedSolid::surface_group).
+    void add_lumped_solid(LumpedSolid solid);
+    [[nodiscard]] std::span<const LumpedSolid> lumped_solids() const noexcept;
+    bool remove_lumped_solid(const std::string& name);
+
+    // Tables of a property against the temperature [K], by name: what a
+    // bulk material's conductivity_table or specific_heat_table names when
+    // the tmm's parameters do not hold it yet. The build gives each to the
+    // parameters unless they hold a table of that name. Setting a name
+    // again replaces its table.
+    void set_temperature_table(std::string name, LookupTable1D table);
+    [[nodiscard]] const std::map<std::string, LookupTable1D>&
+    temperature_tables() const noexcept;
+    bool remove_temperature_table(const std::string& name);
+
   private:
     friend class pycanha::ThermalModel;
 
@@ -155,6 +194,11 @@ class GeometryModel {
     // existing geo_<N> names when loading a foreign format.
     std::uint64_t _auto_name_counter = 0;
     MeshOptions _default_mesh_options{};
+
+    std::vector<NonGeometricNode> _non_geometric_nodes;
+    std::vector<EdgeInterface> _edge_interfaces;
+    std::vector<LumpedSolid> _lumped_solids;
+    std::map<std::string, LookupTable1D> _temperature_tables;
 
     mutable bool _mesh_dirty = true;
     mutable TriMeshF _cached_mesh;

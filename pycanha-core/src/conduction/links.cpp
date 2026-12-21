@@ -4,13 +4,16 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <numbers>
 #include <optional>
 #include <span>
+#include <utility>
 #include <variant>
 #include <vector>
 
+#include "far_field.hpp"
 #include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/conduction/profile.hpp"
 #include "pycanha-core/globals.hpp"
@@ -585,7 +588,180 @@ struct LinkCells {
                               shared_length);
 }
 
+// The half-conductance from face pair (dir1_idx, dir2_idx) to the grid edge
+// it borders, per unit conductivity-thickness, on a primitive with a profile:
+// the same half-resistances profile_links measures to an interior edge.
+[[nodiscard]] double profile_edge_factor(const MeridianProfile& profile,
+                                         std::span<const double> dir1_cuts,
+                                         std::span<const double> dir2_cuts,
+                                         std::size_t dir1_idx,
+                                         std::size_t dir2_idx,
+                                         unsigned direction, bool at_end) {
+    const double dir1_low = dir1_cuts[dir1_idx];
+    const double dir1_high = dir1_cuts[dir1_idx + 1U];
+    const double dir2_low = dir2_cuts[dir2_idx];
+    const double dir2_high = dir2_cuts[dir2_idx + 1U];
+    if (direction == 1U) {
+        const std::optional<double> sector_ratio = profile.sector_angle_ratio();
+        if (sector_ratio.has_value()) {
+            const double rho_low = profile.rho(dir2_low);
+            const double rho_high = profile.rho(dir2_high);
+            const double outer = std::max(rho_low, rho_high);
+            if (outer <= LENGTH_TOL) {
+                return 0.0;
+            }
+            return sector_far_field_conductance(
+                std::min(rho_low, rho_high) / outer,
+                sector_ratio.value() * (profile.dir1_coordinate(dir1_high) -
+                                        profile.dir1_coordinate(dir1_low)));
+        }
+        const double band =
+            band_transverse_extent(profile, dir2_low, dir2_high);
+        const double edge =
+            profile.dir1_coordinate(at_end ? dir1_high : dir1_low);
+        const double half = std::abs(
+            edge - profile.dir1_coordinate(midpoint(dir1_low, dir1_high)));
+        return half > 0.0 ? band / half : 0.0;
+    }
+    const double edge_fraction = at_end ? dir2_high : dir2_low;
+    if (profile.on_axis(edge_fraction)) {
+        return 0.0;  // the edge is a point
+    }
+    const double half =
+        std::abs(profile.potential(edge_fraction) -
+                 profile.reference_potential(dir2_low, dir2_high));
+    const double angular_extent =
+        profile.dir1_coordinate(dir1_high) - profile.dir1_coordinate(dir1_low);
+    return half > 0.0 ? angular_extent / half : 0.0;
+}
+
+// One edge of a face-pair grid: the cuts it runs along, the index of the
+// face pairs that border it across, and the fixed parameter it lies at.
+struct GridEdge {
+    std::span<const double> dir1_cuts;
+    std::span<const double> dir2_cuts;
+    unsigned direction = 1U;
+    bool at_end = false;
+    std::size_t fixed_idx = 0;
+    double fixed_fraction = 0.0;
+
+    [[nodiscard]] std::span<const double> along() const {
+        return direction == 1U ? dir2_cuts : dir1_cuts;
+    }
+    // The (dir1, dir2) fractions of the point of the edge at `fraction`
+    // along it.
+    [[nodiscard]] Point2D at(double fraction) const {
+        return direction == 1U ? Point2D{fixed_fraction, fraction}
+                               : Point2D{fraction, fixed_fraction};
+    }
+    // The grid indices of the face pair at `cell` along the edge.
+    [[nodiscard]] std::pair<std::size_t, std::size_t> indices(
+        std::size_t cell) const {
+        return direction == 1U ? std::pair{fixed_idx, cell}
+                               : std::pair{cell, fixed_idx};
+    }
+};
+
+[[nodiscard]] GridEdge grid_edge(const gmm::ThermalMesh& thermal_mesh,
+                                 unsigned direction, bool at_end) {
+    GridEdge edge{.dir1_cuts = thermal_mesh.get_dir1_mesh(),
+                  .dir2_cuts = thermal_mesh.get_dir2_mesh(),
+                  .direction = direction,
+                  .at_end = at_end};
+    const std::span<const double> across =
+        direction == 1U ? edge.dir1_cuts : edge.dir2_cuts;
+    edge.fixed_idx = at_end ? across.size() - 2U : 0U;
+    edge.fixed_fraction = at_end ? across.back() : across.front();
+    return edge;
+}
+
+// The discrete half-conductance of a face pair of a triangle or a
+// quadrilateral to its edge: the edge's length over the distance from the
+// face pair's reference point to the edge's middle.
+[[nodiscard]] double discrete_edge_factor(const gmm::Primitive& primitive,
+                                          const GridEdge& edge,
+                                          std::size_t dir1_idx,
+                                          std::size_t dir2_idx,
+                                          const std::array<Point3D, 2>& ends) {
+    const Point3D reference = gmm::cutting::point_at_fractions(
+        primitive,
+        Point2D{
+            midpoint(edge.dir1_cuts[dir1_idx], edge.dir1_cuts[dir1_idx + 1U]),
+            midpoint(edge.dir2_cuts[dir2_idx], edge.dir2_cuts[dir2_idx + 1U])});
+    const double distance = (reference - (0.5 * (ends[0] + ends[1]))).norm();
+    return distance > 0.0 ? (ends[1] - ends[0]).norm() / distance : 0.0;
+}
+
+// The face pair at `cell` along the edge, or none when its piece of the edge
+// is a point or carries no conductance.
+[[nodiscard]] std::optional<EdgeCell> edge_cell(
+    const gmm::Primitive& primitive,
+    const std::optional<MeridianProfile>& profile, const GridEdge& edge,
+    std::size_t cell) {
+    const std::span<const double> along = edge.along();
+    const auto point = [&](double fraction) {
+        return gmm::cutting::point_at_fractions(primitive, edge.at(fraction));
+    };
+    const std::array<Point3D, 2> ends{point(along[cell]),
+                                      point(along[cell + 1U])};
+    if ((ends[1] - ends[0]).norm() <= LENGTH_TOL) {
+        return std::nullopt;
+    }
+    const auto [dir1_idx, dir2_idx] = edge.indices(cell);
+    const double factor =
+        profile.has_value()
+            ? profile_edge_factor(*profile, edge.dir1_cuts, edge.dir2_cuts,
+                                  dir1_idx, dir2_idx, edge.direction,
+                                  edge.at_end)
+            : discrete_edge_factor(primitive, edge, dir1_idx, dir2_idx, ends);
+    if (!(factor > 0.0) || !std::isfinite(factor)) {
+        return std::nullopt;
+    }
+    return EdgeCell{.face_pair = face_pair_index(dir1_idx, dir2_idx,
+                                                 edge.dir1_cuts.size() - 1U),
+                    .ends = ends,
+                    .middle = point(midpoint(along[cell], along[cell + 1U])),
+                    .factor = factor};
+}
+
 }  // namespace
+
+namespace detail {
+
+double sector_edge_conductance(double beta, double angle) {
+    return sector_far_field_conductance(beta, angle);
+}
+
+}  // namespace detail
+
+std::vector<EdgeCell> boundary_edge_cells(const gmm::Primitive& primitive,
+                                          const gmm::ThermalMesh& thermal_mesh,
+                                          unsigned direction, bool at_end) {
+    std::vector<EdgeCell> cells;
+    if (!thermal_mesh.is_valid() || (direction != 1U && direction != 2U)) {
+        return cells;
+    }
+    const std::optional<MeridianProfile> profile = profile_of(primitive);
+    const bool planar_patch =
+        std::holds_alternative<gmm::Triangle>(primitive) ||
+        std::holds_alternative<gmm::Quadrilateral>(primitive);
+    if (!profile.has_value() && !planar_patch) {
+        return cells;  // a cutter-only primitive
+    }
+    if (direction == 1U && profile.has_value() && profile->closes_ring()) {
+        return cells;  // the seam of a full revolution is no edge
+    }
+    const GridEdge edge = grid_edge(thermal_mesh, direction, at_end);
+    const std::size_t count = edge.along().size() - 1U;
+    cells.reserve(count);
+    for (std::size_t cell = 0; cell < count; ++cell) {
+        if (std::optional<EdgeCell> found =
+                edge_cell(primitive, profile, edge, cell)) {
+            cells.push_back(*found);
+        }
+    }
+    return cells;
+}
 
 std::vector<FacePairLink> intra_primitive_links(
     const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,
@@ -666,12 +842,29 @@ double cut_link_conductance(const gmm::Primitive& primitive,
 
 double through_thickness_conductance(const gmm::ThermalMesh& thermal_mesh,
                                      double pair_area) {
-    if (pair_area <= 0.0) {
+    if (!(pair_area > 0.0)) {
         return 0.0;
     }
-    if (!thermal_mesh.is_conductive_active(1U) ||
-        !thermal_mesh.is_conductive_active(2U)) {
-        return 0.0;
+    const bool both_active =
+        thermal_mesh.is_side_active(1U) && thermal_mesh.is_side_active(2U);
+    switch (thermal_mesh.get_through_thickness()) {
+        case gmm::ThroughThickness::None:
+            return 0.0;
+        case gmm::ThroughThickness::Effective:
+            return both_active
+                       ? thermal_mesh.get_through_conductance() * pair_area
+                       : 0.0;
+        case gmm::ThroughThickness::Bulk:
+            if (!both_active) {
+                return 0.0;
+            }
+            break;
+        case gmm::ThroughThickness::ConductiveSides:
+            if (!thermal_mesh.is_conductive_active(1U) ||
+                !thermal_mesh.is_conductive_active(2U)) {
+                return 0.0;
+            }
+            break;
     }
     const auto& material_1 = thermal_mesh.get_side1_material();
     const auto& material_2 = thermal_mesh.get_side2_material();
@@ -690,6 +883,17 @@ double through_thickness_conductance(const gmm::ThermalMesh& thermal_mesh,
         return 0.0;
     }
     return pair_area / resistance;
+}
+
+double through_thickness_radiative(const gmm::ThermalMesh& thermal_mesh,
+                                   double pair_area) {
+    if (!(pair_area > 0.0) ||
+        thermal_mesh.get_through_thickness() !=
+            gmm::ThroughThickness::Effective ||
+        !thermal_mesh.is_side_active(1U) || !thermal_mesh.is_side_active(2U)) {
+        return 0.0;
+    }
+    return thermal_mesh.get_through_emittance() * pair_area;
 }
 
 }  // namespace pycanha::conduction

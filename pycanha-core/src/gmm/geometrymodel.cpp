@@ -6,11 +6,13 @@
 #include <cctype>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -18,15 +20,19 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/cutting/cutter.hpp"
+#include "pycanha-core/gmm/edge_interface.hpp"
 #include "pycanha-core/gmm/ids.hpp"
+#include "pycanha-core/gmm/lumped_solid.hpp"
 #include "pycanha-core/gmm/materials/bulk_material.hpp"
 #include "pycanha-core/gmm/materials/optical_material.hpp"
 #include "pycanha-core/gmm/mesh/mesh_options.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/non_geometric_node.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
 namespace pycanha::gmm {
@@ -52,6 +58,12 @@ class SceneCopy {
     [[nodiscard]] const std::shared_ptr<Geometry>& copy_of(
         const Geometry& object) const {
         return _copies.at(&object);
+    }
+
+    // The copy of a bulk material, shared with every item that shares it.
+    [[nodiscard]] std::shared_ptr<BulkMaterial> bulk(
+        const std::shared_ptr<BulkMaterial>& material) {
+        return copied(material, _bulk);
     }
 
   private:
@@ -149,7 +161,108 @@ std::shared_ptr<GeometryModel> GeometryModel::copy(std::string new_name) const {
         }
         model->add(scene.copy_of(*child));
     }
+    for (NonGeometricNode node : _non_geometric_nodes) {
+        node.bulk = scene.bulk(node.bulk);
+        model->_non_geometric_nodes.push_back(std::move(node));
+    }
+    model->_edge_interfaces = _edge_interfaces;
+    for (LumpedSolid solid : _lumped_solids) {
+        solid.set_bulk(scene.bulk(solid.bulk()));
+        model->_lumped_solids.push_back(std::move(solid));
+    }
+    model->_temperature_tables = _temperature_tables;
     return model;
+}
+
+namespace {
+
+// Adds `entry` to `entries` unless its name is taken.
+template <typename Entry>
+void add_named(std::vector<Entry>& entries, Entry entry,
+               const std::string& name, const char* kind) {
+    if (std::ranges::any_of(entries, [&name](const Entry& other) {
+            if constexpr (std::is_same_v<Entry, LumpedSolid>) {
+                return other.name() == name;
+            } else {
+                return other.name == name;
+            }
+        })) {
+        throw std::invalid_argument(std::string("GeometryModel: a ") + kind +
+                                    " named '" + name + "' already exists");
+    }
+    entries.push_back(std::move(entry));
+}
+
+template <typename Entry>
+bool remove_named(std::vector<Entry>& entries, const std::string& name) {
+    const auto removed = std::erase_if(entries, [&name](const Entry& entry) {
+        if constexpr (std::is_same_v<Entry, LumpedSolid>) {
+            return entry.name() == name;
+        } else {
+            return entry.name == name;
+        }
+    });
+    return removed > 0U;
+}
+
+}  // namespace
+
+void GeometryModel::add_non_geometric_node(NonGeometricNode node) {
+    const std::string key = node.name;
+    add_named(_non_geometric_nodes, std::move(node), key, "non-geometric node");
+}
+
+std::span<const NonGeometricNode> GeometryModel::non_geometric_nodes()
+    const noexcept {
+    return _non_geometric_nodes;
+}
+
+bool GeometryModel::remove_non_geometric_node(const std::string& name) {
+    return remove_named(_non_geometric_nodes, name);
+}
+
+void GeometryModel::add_edge_interface(EdgeInterface joint) {
+    const std::string key = joint.name;
+    add_named(_edge_interfaces, std::move(joint), key, "edge interface");
+}
+
+std::span<const EdgeInterface> GeometryModel::edge_interfaces() const noexcept {
+    return _edge_interfaces;
+}
+
+bool GeometryModel::remove_edge_interface(const std::string& name) {
+    return remove_named(_edge_interfaces, name);
+}
+
+void GeometryModel::add_lumped_solid(LumpedSolid solid) {
+    const std::string key = solid.name();
+    add_named(_lumped_solids, std::move(solid), key, "lumped solid");
+}
+
+std::span<const LumpedSolid> GeometryModel::lumped_solids() const noexcept {
+    return _lumped_solids;
+}
+
+bool GeometryModel::remove_lumped_solid(const std::string& name) {
+    return remove_named(_lumped_solids, name);
+}
+
+void GeometryModel::set_temperature_table(std::string name,
+                                          LookupTable1D table) {
+    if (name.empty()) {
+        throw std::invalid_argument(
+            "GeometryModel: a temperature table needs a name");
+    }
+    _temperature_tables.insert_or_assign(std::move(name), std::move(table));
+}
+
+const std::map<std::string, LookupTable1D>& GeometryModel::temperature_tables()
+    const noexcept {
+    return _temperature_tables;
+}
+
+bool GeometryModel::remove_temperature_table(const std::string& name) {
+    return _temperature_tables.erase(name) > 0U;
 }
 
 std::string GeometryModel::canonicalize(const std::string& name) {

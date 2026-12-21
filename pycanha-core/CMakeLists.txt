@@ -79,6 +79,7 @@ endif()
 add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/ids.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/geometrymodel.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/lumped_solid.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/mesh_parts.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/cutting/cutter_proxy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/cutting/manifold_cut_backend.cpp
@@ -116,7 +117,9 @@ add_library(${LIB_NAME} STATIC
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/builder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/cut_samples.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/sector_arc_conductance.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/links.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/model_parts.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/network_part.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/profile.cpp
 

@@ -95,13 +95,22 @@ struct NetworkPart {
     std::vector<double> position_z;
     /// The weight behind each position: the node's (surviving) face area
     /// over its active sides. Parts that share a node combine their
-    /// positions with it.
+    /// positions with it; a position of weight zero (a node with no face: a
+    /// volume node, a node without geometry, a node a conductor only names)
+    /// is used only when no part gives the node a weighted one.
     std::vector<double> position_weight;
 
     std::vector<std::int32_t> coupling_index_1;
     std::vector<std::int32_t> coupling_index_2;
     /// [W/K]
     std::vector<double> conductance;
+
+    /// Radiative conductors the part gives (through the thickness of a face
+    /// pair set to gmm::ThroughThickness::Effective), by node position as the
+    /// conductive ones: index_1 < index_2, sorted and unique. [m^2]
+    std::vector<std::int32_t> radiative_index_1;
+    std::vector<std::int32_t> radiative_index_2;
+    std::vector<double> radiative_conductance;
 
     /// Which sides fed each node (bit 0: side 1, bit 1: side 2), with each
     /// side's bulk material: what tells a node that gathers two different
@@ -205,7 +214,8 @@ struct CutFacePairs {
  * Parts whose node numbers do not interleave are appended one after the
  * other, straight from their arrays, with the bulk calls. Parts that share or
  * interleave node numbers are first merged: capacities and conductances are
- * summed and positions combined with their weights. Every node is diffusive,
+ * summed and positions combined with their weights. The parts' radiative
+ * conductors are added to the radiative couplings. Every node is diffusive,
  * at options.initial_temperature; conductances at or below
  * options.min_conductance are dropped. The node area is not set, see
  * assign_node_areas. The parts' diagnostics are logged here, in part order.
