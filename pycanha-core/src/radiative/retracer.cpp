@@ -37,6 +37,7 @@
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -56,28 +57,50 @@ constexpr double property_sum_slack = 1e-9;
 constexpr std::array<float, 6> black_row{1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
 
 // The stored pairs of an upper-triangular matrix by internal node index, as
-// node numbers, with their values.
+// node numbers with their values, and the submodels of the nodes when the
+// model has nodes in submodels (else empty).
 struct NodePairs {
     std::vector<NodeNum> first;
     std::vector<NodeNum> second;
     std::vector<double> values;
+    std::vector<SubmodelId> first_submodel;
+    std::vector<SubmodelId> second_submodel;
 };
 
 NodePairs node_pairs(const SparseMatrix& matrix, const Nodes& nodes) {
-    const std::vector<NodeNum> numbers = nodes.node_numbers();
+    const bool with_submodels = nodes.has_submodel_nodes();
+    const auto [numbers, submodels] = nodes.node_numbers_sm();
     NodePairs pairs;
     const auto stored = static_cast<std::size_t>(matrix.nonZeros());
     pairs.first.reserve(stored);
     pairs.second.reserve(stored);
     pairs.values.reserve(stored);
     for (Index row = 0; row < matrix.outerSize(); ++row) {
+        const auto first = static_cast<std::size_t>(row);
         for (SparseMatrix::InnerIterator it(matrix, row); it; ++it) {
-            pairs.first.push_back(numbers[static_cast<std::size_t>(row)]);
-            pairs.second.push_back(numbers[static_cast<std::size_t>(it.col())]);
+            const auto second = static_cast<std::size_t>(it.col());
+            pairs.first.push_back(numbers[first]);
+            pairs.second.push_back(numbers[second]);
             pairs.values.push_back(it.value());
+            if (with_submodels) {
+                pairs.first_submodel.push_back(submodels[first]);
+                pairs.second_submodel.push_back(submodels[second]);
+            }
         }
     }
     return pairs;
+}
+
+// Inserts the pairs the model does not hold yet; the others are kept.
+void insert_new_pairs(RadiativeCouplings& couplings, const NodePairs& pairs) {
+    if (pairs.first_submodel.empty()) {
+        static_cast<void>(couplings.add_couplings(
+            pairs.first, pairs.second, pairs.values, CouplingMerge::NEW));
+        return;
+    }
+    static_cast<void>(couplings.add_couplings(
+        pairs.first, pairs.second, pairs.values, CouplingMerge::NEW,
+        pairs.first_submodel, pairs.second_submodel));
 }
 
 double seconds_since(std::chrono::steady_clock::time_point start) {
@@ -227,10 +250,9 @@ void RadiativeRetracer::initialize() {
     const auto num_nodes = static_cast<Index>(_tmm->nodes().T_vector.size());
     // The pattern holds zeros: NEW inserts the pairs the model does not hold
     // yet and keeps the others, which write_couplings() overwrites below.
-    const NodePairs pattern =
-        node_pairs(detail::pattern_union(patterns, num_nodes), _tmm->nodes());
-    static_cast<void>(_tmm->radiative_couplings().add_couplings(
-        pattern.first, pattern.second, pattern.values, CouplingMerge::NEW));
+    insert_new_pairs(
+        _tmm->radiative_couplings(),
+        node_pairs(detail::pattern_union(patterns, num_nodes), _tmm->nodes()));
 
     ThermalNetwork& network = _tmm->network();
     network.synchronize_structure();
@@ -554,9 +576,8 @@ bool RadiativeRetracer::end_solve() {
     if (!_write_back || _overflow.nonZeros() == 0) {
         return false;
     }
-    const NodePairs written = node_pairs(_overflow, _tmm->nodes());
-    static_cast<void>(_tmm->radiative_couplings().add_couplings(
-        written.first, written.second, written.values, CouplingMerge::NEW));
+    insert_new_pairs(_tmm->radiative_couplings(),
+                     node_pairs(_overflow, _tmm->nodes()));
     _overflow = SparseMatrix();
     _load.clear();
     _initialized = false;
