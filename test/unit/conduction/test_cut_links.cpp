@@ -442,7 +442,7 @@ TEST_CASE(
     REQUIRE(links.at({1, 2}) ==
             Catch::Approx(thickness * 0.5 / (pi / 2.0)).epsilon(1e-9));
     // The seam between the last face pair and the first as any other.
-    for (const Pair pair : {Pair{5, 6}, Pair{6, 7}, Pair{5, 8}}) {
+    for (const Pair& pair : {Pair{5, 6}, Pair{6, 7}, Pair{5, 8}}) {
         REQUIRE(links.at(pair) ==
                 Catch::Approx(thickness * 0.25 / (pi / 2.0)).epsilon(2e-3));
     }
