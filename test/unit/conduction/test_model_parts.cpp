@@ -368,9 +368,16 @@ TEST_CASE("edge interface: two plates joined along their shared edge",
                                                  .second = "b",
                                                  .start = {1.0, 0.0, 0.0},
                                                  .end = {1.0, 1.0, 0.0}});
+    // Each of b's cells shares half of a's edge: both pairs join, a's half
+    // its far field to that half, b's to its whole edge (cell_far_field;
+    // the value of the independent Python solve of the same grids).
     const TmmBuildReport report = model.build_tmm_from_gmm();
-    REQUIRE(report.interface_conductors == 0U);
-    REQUIRE(has_code(report, DiagnosticCode::PartialEdgeInterface));
+    REQUIRE(report.interface_conductors == 2U);
+    REQUIRE_FALSE(has_code(report, DiagnosticCode::PartialEdgeInterface));
+    REQUIRE(conductance(model, 1, 10) ==
+            Catch::Approx(0.20645224818561547).epsilon(1e-9));
+    REQUIRE(conductance(model, 1, 11) ==
+            Catch::Approx(0.20645224818561547).epsilon(1e-9));
 
     // b of one cell along the edge: the whole edge on both sides.
     ThermalModel whole("joint_whole");

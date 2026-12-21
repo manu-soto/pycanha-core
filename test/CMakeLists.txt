@@ -12,6 +12,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_revolution.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_links_triangle.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_model_parts.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_cell_far_field.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_network_part.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_profile.cpp"
 #  "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_export_meshes.cpp"

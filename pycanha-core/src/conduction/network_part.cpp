@@ -323,7 +323,7 @@ void report_link_form(const gmm::GeometryItem& item, TmmBuildReport& report) {
             report, DiagnosticCode::DiscreteLinkFallback, item_name,
             "'" + item_name +
                 "' has no closed-form conduction profile, so its conductors "
-                "come from the discrete shared-edge path");
+                "come from ESATAN's far field of each face pair");
         return;
     }
     if (item.thermal_mesh().get_dir1_mesh().size() < 3U) {

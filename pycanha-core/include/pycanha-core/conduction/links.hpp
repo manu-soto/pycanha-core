@@ -156,6 +156,14 @@ struct EdgeCell {
     /// edge per unit conductivity-thickness: a sheet of conductivity k and
     /// thickness t gives k * t * factor [W/K].
     double factor = 0.0;
+    /// Whether the face pair is a flat cell with straight edges (on a
+    /// rectangle, a triangle or a quadrilateral), whose far field to part of
+    /// its edge cell_far_field gives.
+    bool flat = false;
+    /// The flat cell's corners, in the item's own frame, turned as
+    /// cell_far_field reads them: its piece of the edge from corners[3] to
+    /// corners[2].
+    std::array<Point3D, 4> corners{};
 };
 
 /**

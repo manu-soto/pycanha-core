@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "far_field.hpp"
+#include "pycanha-core/conduction/cell_far_field.hpp"
 #include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/conduction/profile.hpp"
 #include "pycanha-core/globals.hpp"
@@ -19,6 +20,7 @@
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/primitive.hpp"
 #include "pycanha-core/gmm/primitives/quadrilateral.hpp"
+#include "pycanha-core/gmm/primitives/rectangle.hpp"
 #include "pycanha-core/gmm/primitives/triangle.hpp"
 
 namespace pycanha::conduction {
@@ -339,70 +341,93 @@ void profile_links(const MeridianProfile& profile,
     }
 }
 
-// Discrete path for a planar primitive whose face grid is not a uniform
-// rectangle: the triangle's fan, whose parametrisation is not orthogonal, and
-// the quadrilateral's bilinear patch, whose faces change width along direction
-// 2. The primitive is planar either way, so the standard finite-difference
-// form applies: the shared edge carries the flow and the two reference points
-// sit at their own distances from its midpoint. `point_at` maps the
-// primitive's normalised (dir1, dir2) parameters to a point on it, which is
-// exactly its to_cartesian.
+/// The corners of face pair (dir1_idx, dir2_idx) of a planar patch, round it
+// from its (low dir1, low dir2) corner: (high, low), (high, high), (low,
+// high). `point_at` maps the primitive's normalised (dir1, dir2) parameters
+// to a point on it. The triangle's fan and the quadrilateral's bilinear patch
+// both have straight face-pair edges.
 template <typename PointFunction>
-void planar_patch_links(const PointFunction& point_at,
-                        std::span<const double> dir1_cuts,
-                        std::span<const double> dir2_cuts, unsigned side,
-                        double conductance_thickness, const LinkSink& links) {
+[[nodiscard]] std::array<Point3D, 4> cell_corners(
+    const PointFunction& point_at, std::span<const double> dir1_cuts,
+    std::span<const double> dir2_cuts, std::size_t dir1_idx,
+    std::size_t dir2_idx) {
+    const double dir1_low = dir1_cuts[dir1_idx];
+    const double dir1_high = dir1_cuts[dir1_idx + 1U];
+    const double dir2_low = dir2_cuts[dir2_idx];
+    const double dir2_high = dir2_cuts[dir2_idx + 1U];
+    return {point_at(dir1_low, dir2_low), point_at(dir1_high, dir2_low),
+            point_at(dir1_high, dir2_high), point_at(dir1_low, dir2_high)};
+}
+
+// The corners turned so that side `side` of the face pair (0 its low-dir2
+// edge, 1 its high-dir1 edge, 2 its high-dir2 edge, 3 its low-dir1 edge)
+// runs from the last corner to the third, as cell_far_field reads them.
+[[nodiscard]] std::array<Point3D, 4> facing(
+    const std::array<Point3D, 4>& corners, std::size_t side) {
+    return {corners.at((side + 2U) % 4U), corners.at((side + 3U) % 4U),
+            corners.at(side % 4U), corners.at((side + 1U) % 4U)};
+}
+
+// One in-plane link of a planar patch per unit conductivity-thickness.
+struct ShapeLink {
+    pycanha::MeshIndex face_pair_a = 0;
+    pycanha::MeshIndex face_pair_b = 0;
+    double shape = 0.0;
+};
+
+// The in-plane links of a planar primitive whose face grid is not a uniform
+// rectangle: the triangle's fan, whose parametrisation is not orthogonal, and
+// the quadrilateral's bilinear patch, whose faces change width. Each half is
+// ESATAN's far field of the face pair to the edge it shares
+// (cell_far_field), the two in series.
+template <typename PointFunction>
+[[nodiscard]] std::vector<ShapeLink> planar_patch_shapes(
+    const PointFunction& point_at, std::span<const double> dir1_cuts,
+    std::span<const double> dir2_cuts) {
     const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
     const std::size_t dir2_face_pairs = dir2_cuts.size() - 1U;
-
-    const auto discrete_link = [&](const Point3D& edge_start,
-                                   const Point3D& edge_end,
-                                   const Point3D& ref_a, const Point3D& ref_b) {
-        const double shared_length = (edge_end - edge_start).norm();
-        const Point3D edge_mid = 0.5 * (edge_start + edge_end);
-        const double distance_a = (ref_a - edge_mid).norm();
-        const double distance_b = (ref_b - edge_mid).norm();
-        return series_conductance(distance_a, distance_b, conductance_thickness,
-                                  shared_length);
+    const auto half = [&](std::size_t dir1_idx, std::size_t dir2_idx,
+                          std::size_t side) {
+        return cell_far_field(facing(
+            cell_corners(point_at, dir1_cuts, dir2_cuts, dir1_idx, dir2_idx),
+            side));
     };
-
+    std::vector<ShapeLink> shapes;
+    const auto add = [&](std::size_t dir1_a, std::size_t dir2_a,
+                         std::size_t dir1_b, std::size_t dir2_b,
+                         bool along_dir1) {
+        const double half_a = half(dir1_a, dir2_a, along_dir1 ? 1U : 2U);
+        const double half_b = half(dir1_b, dir2_b, along_dir1 ? 3U : 0U);
+        if (half_a > 0.0 && half_b > 0.0) {
+            shapes.push_back(ShapeLink{
+                .face_pair_a = face_pair_index(dir1_a, dir2_a, dir1_face_pairs),
+                .face_pair_b = face_pair_index(dir1_b, dir2_b, dir1_face_pairs),
+                .shape = 1.0 / ((1.0 / half_a) + (1.0 / half_b))});
+        }
+    };
     for (std::size_t dir2_idx = 0; dir2_idx < dir2_face_pairs; ++dir2_idx) {
-        const double blend_ref =
-            midpoint(dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]);
         for (std::size_t dir1_idx = 0; dir1_idx + 1U < dir1_face_pairs;
              ++dir1_idx) {
-            const double fan_edge = dir1_cuts[dir1_idx + 1U];
-            append_link(
-                links, face_pair_index(dir1_idx, dir2_idx, dir1_face_pairs),
-                face_pair_index(dir1_idx + 1U, dir2_idx, dir1_face_pairs), side,
-                discrete_link(
-                    point_at(fan_edge, dir2_cuts[dir2_idx]),
-                    point_at(fan_edge, dir2_cuts[dir2_idx + 1U]),
-                    point_at(midpoint(dir1_cuts[dir1_idx], fan_edge),
-                             blend_ref),
-                    point_at(midpoint(fan_edge, dir1_cuts[dir1_idx + 2U]),
-                             blend_ref)));
+            add(dir1_idx, dir2_idx, dir1_idx + 1U, dir2_idx, true);
         }
     }
-
     for (std::size_t dir1_idx = 0; dir1_idx < dir1_face_pairs; ++dir1_idx) {
-        const double fan_ref =
-            midpoint(dir1_cuts[dir1_idx], dir1_cuts[dir1_idx + 1U]);
         for (std::size_t dir2_idx = 0; dir2_idx + 1U < dir2_face_pairs;
              ++dir2_idx) {
-            const double blend_edge = dir2_cuts[dir2_idx + 1U];
-            append_link(
-                links, face_pair_index(dir1_idx, dir2_idx, dir1_face_pairs),
-                face_pair_index(dir1_idx, dir2_idx + 1U, dir1_face_pairs), side,
-                discrete_link(
-                    point_at(dir1_cuts[dir1_idx], blend_edge),
-                    point_at(dir1_cuts[dir1_idx + 1U], blend_edge),
-                    point_at(fan_ref,
-                             midpoint(dir2_cuts[dir2_idx], blend_edge)),
-                    point_at(fan_ref,
-                             midpoint(blend_edge, dir2_cuts[dir2_idx + 2U]))));
+            add(dir1_idx, dir2_idx, dir1_idx, dir2_idx + 1U, false);
         }
     }
+    return shapes;
+}
+
+// The shapes of a planar patch: a triangle or a quadrilateral.
+[[nodiscard]] std::vector<ShapeLink> planar_patch_shapes(
+    const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh) {
+    const auto point_at = [&primitive](double dir1, double dir2) {
+        return gmm::cutting::point_at_fractions(primitive, {dir1, dir2});
+    };
+    return planar_patch_shapes(point_at, thermal_mesh.get_dir1_mesh(),
+                               thermal_mesh.get_dir2_mesh());
 }
 
 // The two face pairs of a link as grid indices, and which edge it crosses.
@@ -657,21 +682,25 @@ struct GridEdge {
     return edge;
 }
 
-// The discrete half-conductance of a face pair of a triangle or a
-// quadrilateral to its edge: the edge's length over the distance from the
-// face pair's reference point to the edge's middle.
-[[nodiscard]] double discrete_edge_factor(const gmm::Primitive& primitive,
-                                          const GridEdge& edge,
-                                          std::size_t dir1_idx,
-                                          std::size_t dir2_idx,
-                                          const std::array<Point3D, 2>& ends) {
-    const Point3D reference = gmm::cutting::point_at_fractions(
-        primitive,
-        Point2D{
-            midpoint(edge.dir1_cuts[dir1_idx], edge.dir1_cuts[dir1_idx + 1U]),
-            midpoint(edge.dir2_cuts[dir2_idx], edge.dir2_cuts[dir2_idx + 1U])});
-    const double distance = (reference - (0.5 * (ends[0] + ends[1]))).norm();
-    return distance > 0.0 ? (ends[1] - ends[0]).norm() / distance : 0.0;
+// Whether a primitive's face pairs are flat cells with straight edges.
+[[nodiscard]] bool flat_cells(const gmm::Primitive& primitive) {
+    return std::holds_alternative<gmm::Rectangle>(primitive) ||
+           std::holds_alternative<gmm::Triangle>(primitive) ||
+           std::holds_alternative<gmm::Quadrilateral>(primitive);
+}
+
+// The corners of a flat face pair on a grid edge, turned to face it.
+[[nodiscard]] std::array<Point3D, 4> edge_corners(
+    const gmm::Primitive& primitive, const GridEdge& edge, std::size_t dir1_idx,
+    std::size_t dir2_idx) {
+    const auto point_at = [&primitive](double dir1, double dir2) {
+        return gmm::cutting::point_at_fractions(primitive, {dir1, dir2});
+    };
+    const std::size_t side = edge.direction == 1U ? (edge.at_end ? 1U : 3U)
+                                                  : (edge.at_end ? 2U : 0U);
+    return facing(cell_corners(point_at, edge.dir1_cuts, edge.dir2_cuts,
+                               dir1_idx, dir2_idx),
+                  side);
 }
 
 // The face pair at `cell` along the edge, or none when its piece of the edge
@@ -690,12 +719,18 @@ struct GridEdge {
         return std::nullopt;
     }
     const auto [dir1_idx, dir2_idx] = edge.indices(cell);
+    const bool flat = flat_cells(primitive);
+    const std::array<Point3D, 4> corners =
+        flat ? edge_corners(primitive, edge, dir1_idx, dir2_idx)
+             : std::array<Point3D, 4>{};
+    // A profile's closed form where it has one (a rectangle's is exact),
+    // ESATAN's far field of the cell on a triangle or a quadrilateral.
     const double factor =
         profile.has_value()
             ? profile_edge_factor(*profile, edge.dir1_cuts, edge.dir2_cuts,
                                   dir1_idx, dir2_idx, edge.direction,
                                   edge.at_end)
-            : discrete_edge_factor(primitive, edge, dir1_idx, dir2_idx, ends);
+            : cell_far_field(corners);
     if (!(factor > 0.0) || !std::isfinite(factor)) {
         return std::nullopt;
     }
@@ -703,7 +738,9 @@ struct GridEdge {
                                                  edge.dir1_cuts.size() - 1U),
                     .ends = ends,
                     .middle = point(midpoint(along[cell], along[cell + 1U])),
-                    .factor = factor};
+                    .factor = factor,
+                    .flat = flat,
+                    .corners = corners};
 }
 
 }  // namespace
@@ -770,6 +807,7 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
         quadrilateral == nullptr) {
         return;  // Cube: cutter-only, it never produces faces.
     }
+    std::optional<std::vector<ShapeLink>> shapes;
 
     for (const unsigned side : {1U, 2U}) {
         const double conductance_thickness =
@@ -781,20 +819,15 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
             profile_links(*profile, thermal_mesh.get_dir1_mesh(),
                           thermal_mesh.get_dir2_mesh(), side,
                           conductance_thickness, options, links);
-        } else if (triangle != nullptr) {
-            planar_patch_links(
-                [triangle](double dir1, double dir2) {
-                    return triangle->to_cartesian({dir1, dir2});
-                },
-                thermal_mesh.get_dir1_mesh(), thermal_mesh.get_dir2_mesh(),
-                side, conductance_thickness, links);
-        } else {
-            planar_patch_links(
-                [quadrilateral](double dir1, double dir2) {
-                    return quadrilateral->to_cartesian({dir1, dir2});
-                },
-                thermal_mesh.get_dir1_mesh(), thermal_mesh.get_dir2_mesh(),
-                side, conductance_thickness, links);
+            continue;
+        }
+        // The far fields are geometry: solved once for both sides.
+        if (!shapes.has_value()) {
+            shapes = planar_patch_shapes(primitive, thermal_mesh);
+        }
+        for (const ShapeLink& link : *shapes) {
+            append_link(links, link.face_pair_a, link.face_pair_b, side,
+                        conductance_thickness * link.shape);
         }
     }
 }
