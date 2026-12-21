@@ -86,7 +86,6 @@ constexpr std::uint32_t flag_solar_band = 2;
 constexpr std::uint32_t flag_qmc = 4;
 constexpr std::uint32_t flag_sun_plane = 8;
 constexpr std::uint32_t flag_scene_has_planet = 16;
-constexpr std::uint32_t flag_robust_offset = 32;
 // exchange.slang's node rows (64 is compact.slang's write pass).
 constexpr std::uint32_t flag_node_rows = 128;
 constexpr std::uint32_t flag_node_forward_only = 256;
@@ -108,11 +107,8 @@ void refuse_normal_emission_tally(std::uint32_t escape_resolution,
     }
 }
 
-// The per-dispatch flags every kernel takes from the settings: the sampler
-// and the ray-origin offset.
 std::uint32_t sampler_flags(const TraceSettings& settings) {
-    return (settings.sampler == Sampler::Sobol ? flag_qmc : 0U) |
-           (settings.robust_offset ? flag_robust_offset : 0U);
+    return settings.sampler == Sampler::Sobol ? flag_qmc : 0U;
 }
 
 // Tolerated float slack when validating that absorptivity + specular +
