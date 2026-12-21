@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <utility>
 
@@ -211,11 +212,11 @@ std::size_t RowArena::chunk_count() const {
 
 std::size_t RowArena::reserved_bytes() const {
     const std::scoped_lock lock(_grow);
-    std::size_t total = 0;
-    for (const auto& chunk : _chunks) {
-        total += chunk->block.size;
-    }
-    return total;
+    return std::accumulate(
+        _chunks.begin(), _chunks.end(), std::size_t{0},
+        [](std::size_t total, const std::unique_ptr<Chunk>& chunk) {
+            return total + chunk->block.size;
+        });
 }
 
 std::size_t RowArena::live_bytes() const noexcept {

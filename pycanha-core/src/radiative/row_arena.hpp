@@ -112,8 +112,6 @@ class RowArena {
     // Bytes given back since the last rewind, still held by the chunks.
     [[nodiscard]] std::size_t abandoned_bytes() const noexcept;
 
-    [[nodiscard]] const ChunkPool* pool() const noexcept { return _pool; }
-
   private:
     struct Chunk {
         explicit Chunk(ChunkPool::Block from) noexcept
