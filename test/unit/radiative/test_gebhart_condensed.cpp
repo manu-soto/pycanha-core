@@ -177,7 +177,7 @@ rad::detail::GebhartInput input_of(const Enclosure& e,
 }
 
 std::vector<double> as_vector(const Eigen::VectorXd& values) {
-    return {values.data(), values.data() + values.size()};
+    return {values.begin(), values.end()};
 }
 
 // The largest difference between condensed and dense, relative to the

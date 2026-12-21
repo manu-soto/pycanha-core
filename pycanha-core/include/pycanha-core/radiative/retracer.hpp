@@ -51,7 +51,7 @@ enum class PatternState : std::uint8_t {
 enum class RetraceMethod : std::uint8_t {
     /// Traces the geometry again (Monte Carlo on the device). Each trace
     /// costs a full trace and brings rays of its own.
-    Trace,
+    TRACE,
     /// Traces once, in initialize(), where the light goes when no face
     /// reflects diffusely (the specular reflections and transmissions, which
     /// do not depend on the emissivities), and from then on solves the
@@ -60,7 +60,7 @@ enum class RetraceMethod : std::uint8_t {
     /// reflects diffusely evenly over its area (the trace sends it from
     /// where the ray hit): on faces large compared with how their
     /// irradiation varies the two differ by more than the ray noise.
-    Gebhart,
+    GEBHART,
 };
 
 /// What a RadiativeRetracer has done since its last initialize().
@@ -95,13 +95,13 @@ struct RetracerStatistics {
     /// Wall time of the last retrace and of every retrace since
     /// initialize() [s], the traces of initialize() not included: the
     /// property rows, the trace on the device, the read back, the reduction
-    /// to nodes and the write into the model. With RetraceMethod::Gebhart,
+    /// to nodes and the write into the model. With RetraceMethod::GEBHART,
     /// the same for the recomputes.
     double last_trace_time = 0.0;
     double trace_time = 0.0;
     /// The ray statistics of the last trace.
     TraceStats last_trace;
-    /// RetraceMethod::Gebhart: the recomputes since initialize(), those of
+    /// RetraceMethod::GEBHART: the recomputes since initialize(), those of
     /// initialize() not included; the faces whose emissivity changes, which
     /// each recompute solves for; the faces of fixed emissivity that
     /// reflect, eliminated once by initialize().
@@ -164,7 +164,7 @@ struct RetracerStatistics {
  * one trace and not from another simply gets 0 in that trace, as any pair
  * of the pattern without a coupling does.
  *
- * With RetraceMethod::Gebhart, initialize() makes one trace in which every
+ * With RetraceMethod::GEBHART, initialize() makes one trace in which every
  * face absorbs all it does not reflect specularly or transmit, and every
  * later "trace" (pattern states, retraces) is a recompute from it: the
  * radiosity equations solved on the CPU, with the faces of fixed emissivity
@@ -200,7 +200,7 @@ class RadiativeRetracer final : public solvers::Retracer {
                                                  PatternState::HIGH},
         RetraceThreshold retrace_dT = 0.0, bool write_back = true,
         std::optional<double> retrace_d_emissivity = 0.0,
-        RetraceMethod method = RetraceMethod::Trace);
+        RetraceMethod method = RetraceMethod::TRACE);
     ~RadiativeRetracer() override;
 
     RadiativeRetracer(const RadiativeRetracer&) = delete;
@@ -276,22 +276,23 @@ class RadiativeRetracer final : public solvers::Retracer {
     [[nodiscard]] std::map<Index, std::vector<pycanha::detail::TableView>>
     checkable_nodes() const;
     void build_checks();
-    // The IR emissivity of a face with a tabled material in `state`.
-    [[nodiscard]] double tabled_emissivity(std::size_t face,
-                                           const Material& material,
-                                           RowState state) const;
+    // The IR emissivity of a face of `material` in `state`: from its table,
+    // or the material's number without one.
+    [[nodiscard]] double face_emissivity(std::size_t face,
+                                         const Material& material,
+                                         RowState state) const;
     void fill_rows(RowState state);
     // The node couplings in `state`: traced, or recomputed with
-    // RetraceMethod::Gebhart.
+    // RetraceMethod::GEBHART.
     [[nodiscard]] SparseMatrix couplings_at(RowState state);
     // Traces with the current rows and reduces the result to nodes.
     [[nodiscard]] SparseMatrix trace_nodes();
-    // RetraceMethod::Gebhart: the trace of the paths without diffuse
+    // RetraceMethod::GEBHART: the trace of the paths without diffuse
     // reflection and the system built from it, and a recompute in `state`.
     void prepare_gebhart();
     [[nodiscard]] SparseMatrix recompute_nodes(RowState state);
     // Totals and cut-off of the node couplings of a trace or recompute.
-    [[nodiscard]] SparseMatrix finish_nodes(detail::NodeCouplings&& nodes);
+    [[nodiscard]] SparseMatrix finish_nodes(detail::NodeCouplings nodes);
     // Traces at the current temperatures and writes every coupling.
     void retrace();
     void write_couplings(const SparseMatrix& couplings);
@@ -359,7 +360,7 @@ class RadiativeRetracer final : public solvers::Retracer {
     std::uint64_t _parameters_structure = 0;
     int _solve_traces = 0;
     RetracerStatistics _statistics;
-    // RetraceMethod::Gebhart, built by initialize().
+    // RetraceMethod::GEBHART, built by initialize().
     std::unique_ptr<detail::CondensedGebhart> _gebhart;
     std::vector<double> _variable_emissivity;
 };

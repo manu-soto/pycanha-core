@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <format>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -227,7 +228,7 @@ double largest_relative_difference(const std::array<double, 15>& values,
 // kernel, with its own seed. `method` is the retracer's.
 double box_gebhart_deviation(
     rad::Device& device, int divisions, std::uint64_t rays_per_face,
-    rad::RetraceMethod method = rad::RetraceMethod::Trace) {
+    rad::RetraceMethod method = rad::RetraceMethod::TRACE) {
     const auto gmm = make_box(divisions, painted_walls());
     const auto& nodes = box_nodes;
     auto model = make_tmm(nodes);
@@ -1016,9 +1017,9 @@ TEST_CASE("The Gebhart method is the trace where no face reflects",
             retracer.statistics());
     };
     const auto [traced, traced_space, trace_statistics] =
-        run(rad::RetraceMethod::Trace);
+        run(rad::RetraceMethod::TRACE);
     const auto [recomputed, recomputed_space, statistics] =
-        run(rad::RetraceMethod::Gebhart);
+        run(rad::RetraceMethod::GEBHART);
     REQUIRE(largest_relative_difference(recomputed, traced) < 1e-12);
     REQUIRE(recomputed_space ==
             Catch::Approx(traced_space).epsilon(1e-12).margin(1e-15));
@@ -1042,7 +1043,7 @@ TEST_CASE("Recomputed couplings of a closed box match the Gebhart method",
     // of the two traces (the paths, the first-hit view factors) separates
     // them.
     REQUIRE(box_gebhart_deviation(device, 6, 10'000,
-                                  rad::RetraceMethod::Gebhart) < 0.01);
+                                  rad::RetraceMethod::GEBHART) < 0.01);
 }
 
 TEST_CASE("A lone plate follows its emissivity table without tracing again",
@@ -1063,8 +1064,8 @@ TEST_CASE("A lone plate follows its emissivity table without tracing again",
         std::set<rad::PatternState>{rad::PatternState::LOW,
                                     rad::PatternState::MID,
                                     rad::PatternState::HIGH},
-        0.0, /*write_back=*/true, 0.0, rad::RetraceMethod::Gebhart);
-    REQUIRE(retracer->method() == rad::RetraceMethod::Gebhart);
+        0.0, /*write_back=*/true, 0.0, rad::RetraceMethod::GEBHART);
+    REQUIRE(retracer->method() == rad::RetraceMethod::GEBHART);
     retracer->initialize();
     REQUIRE(model->radiative_couplings().get_coupling_value(1, space_node) ==
             Catch::Approx(paint_emissivity(300.0)).epsilon(1e-6));
@@ -1119,7 +1120,7 @@ TEST_CASE("A transient with the Gebhart method keeps the couplings exact",
         REQUIRE(solver.report().converged());
         return std::make_pair(model, retracer);
     };
-    const auto [model, retracer] = run(rad::RetraceMethod::Gebhart);
+    const auto [model, retracer] = run(rad::RetraceMethod::GEBHART);
     const rad::RetracerStatistics& statistics = retracer->statistics();
     REQUIRE(statistics.traces == 1);
     REQUIRE(statistics.recomputes > 0);
@@ -1136,13 +1137,13 @@ TEST_CASE("A transient with the Gebhart method keeps the couplings exact",
     rad::RadiativeRetracer fresh(
         device, *gmm, check, space_node, few_rays(), rad::AccumConfig{},
         std::set<rad::PatternState>{}, 0.0,
-        /*write_back=*/true, 0.0, rad::RetraceMethod::Gebhart);
+        /*write_back=*/true, 0.0, rad::RetraceMethod::GEBHART);
     fresh.initialize();
     REQUIRE(largest_relative_difference(wall_couplings(model),
                                         wall_couplings(check)) < 1e-6);
 
     // And the temperatures stay close to those with a trace at every change.
-    const Model traced = run(rad::RetraceMethod::Trace).first;
+    const Model traced = run(rad::RetraceMethod::TRACE).first;
     for (int node = 1; node <= 6; ++node) {
         CAPTURE(node);
         CHECK(std::abs(model->nodes().get_T(node) -
@@ -1181,8 +1182,8 @@ TEST_CASE("The Gebhart method follows specular reflections",
         retracer.initialize();
         return wall_couplings(model);
     };
-    const auto traced = run(rad::RetraceMethod::Trace);
-    const auto recomputed = run(rad::RetraceMethod::Gebhart);
+    const auto traced = run(rad::RetraceMethod::TRACE);
+    const auto recomputed = run(rad::RetraceMethod::GEBHART);
     // As on the painted box: the uniform radiosity of 6 x 6 faces and the
     // noise.
     REQUIRE(largest_relative_difference(recomputed, traced) < 0.02);
@@ -1209,8 +1210,9 @@ Model make_box_faces_tmm(int divisions) {
 
 struct Measured {
     double initialize = 0.0;
-    double update = 0.0;
-    int updates = 0;
+    // The fastest update, and the device's share of it with a trace.
+    double update = std::numeric_limits<double>::infinity();
+    double device = 0.0;
     std::int64_t variable = 0;
     std::int64_t eliminated = 0;
     std::array<double, 15> walls{};
@@ -1243,10 +1245,15 @@ Measured measure(rad::Device& device, const GeometryModel& gmm,
             temperature += 1.0;
         }
         retracer.update();
-        measured.update += retracer.statistics().last_trace_time;
+        const rad::RetracerStatistics& statistics = retracer.statistics();
+        if (statistics.last_trace_time < measured.update) {
+            measured.update = statistics.last_trace_time;
+            measured.device =
+                std::chrono::duration<double>(statistics.last_trace.gpu_time)
+                    .count();
+        }
     }
-    measured.updates = retracer.counters().retraces;
-    measured.update /= std::max(measured.updates, 1);
+    REQUIRE(retracer.counters().retraces == updates);
     return measured;
 }
 
@@ -1298,7 +1305,7 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
                 return measure(device, geometry, model, method, rays, 0).walls;
             };
             const auto reference =
-                couplings(*gmm, rad::RetraceMethod::Trace, 100'000);
+                couplings(*gmm, rad::RetraceMethod::TRACE, 100'000);
             WallMaterials matte_walls = materials;
             matte_walls.front() = matte;
             const auto matte_box = make_box(divisions, matte_walls);
@@ -1309,23 +1316,23 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
                 "{:<8} {:>4} {:>5} | {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} "
                 "{:>9.2e}",
                 name, divisions, 6 * divisions * divisions,
-                distance(couplings(*gmm, rad::RetraceMethod::Trace, 2'000)),
-                distance(couplings(*gmm, rad::RetraceMethod::Gebhart, 2'000)),
-                distance(couplings(*gmm, rad::RetraceMethod::Gebhart, 20'000)),
-                distance(couplings(*gmm, rad::RetraceMethod::Trace, 20'000)),
-                distance(couplings(*matte_box, rad::RetraceMethod::Gebhart,
+                distance(couplings(*gmm, rad::RetraceMethod::TRACE, 2'000)),
+                distance(couplings(*gmm, rad::RetraceMethod::GEBHART, 2'000)),
+                distance(couplings(*gmm, rad::RetraceMethod::GEBHART, 20'000)),
+                distance(couplings(*gmm, rad::RetraceMethod::TRACE, 20'000)),
+                distance(couplings(*matte_box, rad::RetraceMethod::GEBHART,
                                    20'000))));
         }
     }
 
     print(
         "\n== time: one node per face, 2 000 rays per face; initialize "
-        "and mean update [s]");
-    print(
-        std::format("{:<8} {:>4} {:>5} | {:>9} {:>9} | {:>9} {:>9} {:>8} "
-                    "{:>10}",
-                    "walls", "div", "faces", "trace ini", "trace upd",
-                    "geb ini", "geb upd", "variable", "eliminated"));
+        "and fastest update of five [s]");
+    print(std::format(
+        "{:<8} {:>4} {:>5} | {:>9} {:>9} {:>9} | {:>9} {:>9} "
+        "{:>8} {:>10}",
+        "walls", "div", "faces", "trace ini", "trace upd", "on device",
+        "geb ini", "geb upd", "variable", "eliminated"));
     const std::array<std::pair<const char*, WallMaterials>, 2> timed{
         {{"painted", {tabled, tabled, tabled, tabled, tabled, tabled}},
          {"floor", {tabled, grey, grey, grey, grey, grey}}}};
@@ -1336,39 +1343,54 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
             const auto run = [&](rad::RetraceMethod method) {
                 auto model = make_box_faces_tmm(divisions);
                 add_tables(*model);
-                return measure(device, *gmm, model, method, 2'000, 3);
+                return measure(device, *gmm, model, method, 2'000, 5);
             };
-            const Measured traced = run(rad::RetraceMethod::Trace);
-            const Measured recomputed = run(rad::RetraceMethod::Gebhart);
+            const Measured traced = run(rad::RetraceMethod::TRACE);
+            const Measured recomputed = run(rad::RetraceMethod::GEBHART);
             print(std::format(
-                "{:<8} {:>4} {:>5} | {:>9.4f} {:>9.4f} | "
+                "{:<8} {:>4} {:>5} | {:>9.4f} {:>9.4f} {:>9.4f} | "
                 "{:>9.4f} {:>9.4f} {:>8} {:>10}",
                 name, divisions, 6 * divisions * divisions, traced.initialize,
-                traced.update, recomputed.initialize, recomputed.update,
-                recomputed.variable, recomputed.eliminated));
+                traced.update, traced.device, recomputed.initialize,
+                recomputed.update, recomputed.variable, recomputed.eliminated));
         }
     }
 
     print(
-        "\n== transient: one node per face, 8 x 8 faces per wall, every "
-        "wall tabled, 600 s in steps of 30 s, 2 000 rays per face");
-    const auto gmm =
-        make_box(8, {tabled, tabled, tabled, tabled, tabled, tabled},
-                 /*node_per_face=*/true);
+        "\n== transient: one node per face, every wall tabled, 600 s in steps "
+        "of 30 s; largest temperature difference from the first run of the "
+        "box");
+    struct Run {
+        int divisions;
+        rad::RetraceMethod method;
+        std::uint64_t rays;
+    };
+    const std::array<Run, 6> runs{{{8, rad::RetraceMethod::TRACE, 50'000},
+                                   {8, rad::RetraceMethod::TRACE, 2'000},
+                                   {8, rad::RetraceMethod::GEBHART, 2'000},
+                                   {8, rad::RetraceMethod::GEBHART, 50'000},
+                                   {16, rad::RetraceMethod::TRACE, 2'000},
+                                   {16, rad::RetraceMethod::GEBHART, 2'000}}};
     Model reference;
-    for (const auto method :
-         {rad::RetraceMethod::Trace, rad::RetraceMethod::Gebhart}) {
-        auto model = make_box_faces_tmm(8);
+    int reference_divisions = 0;
+    for (const Run& run : runs) {
+        const auto gmm = make_box(
+            run.divisions, {tabled, tabled, tabled, tabled, tabled, tabled},
+            /*node_per_face=*/true);
+        auto model = make_box_faces_tmm(run.divisions);
         add_tables(*model);
-        model->nodes().set_qi(1, 300.0);
-        model->nodes().set_qi(10'001, 100.0);
+        model->nodes().set_qi(1, 30.0);
+        model->nodes().set_qi(10'001, 10.0);
+        rad::TraceSettings trace;
+        trace.rays_per_face = run.rays;
+        trace.seed = 1;
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
+            device, *gmm, model, space_node, trace, rad::AccumConfig{},
             std::set<rad::PatternState>{}, 0.0, /*write_back=*/true, 0.0,
-            method);
+            run.method);
         retracer->initialize();
         CrankNicolson solver(model);
-        Settings settings = converging(50, 1e-6);
+        Settings settings = converging(50, 1e-4);
         settings.output_name = "gebhart_bench_run";
         solver.set_settings(settings);
         solver.set_simulation_time(0.0, 600.0, 30.0, 30.0);
@@ -1379,24 +1401,24 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
         const double seconds = std::chrono::duration<double>(
                                    std::chrono::steady_clock::now() - start)
                                    .count();
+        if (run.divisions != reference_divisions) {
+            reference = model;
+            reference_divisions = run.divisions;
+        }
         double difference = 0.0;
-        if (reference != nullptr) {
-            const auto& mine = model->nodes().T_vector;
-            const auto& traced = reference->nodes().T_vector;
-            for (std::size_t node = 0; node < mine.size(); ++node) {
-                difference =
-                    std::max(difference, std::abs(mine[node] - traced[node]));
-            }
+        const auto& mine = model->nodes().T_vector;
+        const auto& first = reference->nodes().T_vector;
+        for (std::size_t node = 0; node < mine.size(); ++node) {
+            difference =
+                std::max(difference, std::abs(mine[node] - first[node]));
         }
         print(std::format(
-            "{:<8} converged {}, updates {}, solve {:.3f} s, of which "
-            "updates {:.3f} s; largest |T - T_trace| {:.4f} K",
-            method == rad::RetraceMethod::Trace ? "trace" : "gebhart",
-            solver.report().converged(), solver.report().retraces, seconds,
-            retracer->statistics().trace_time, difference));
-        if (method == rad::RetraceMethod::Trace) {
-            reference = model;
-        }
+            "transient {:>5} faces, {:<8} {:>6} rays: converged {}, updates "
+            "{}, solve {:.3f} s, of which updates {:.3f} s; {:.4f} K",
+            6 * run.divisions * run.divisions,
+            run.method == rad::RetraceMethod::TRACE ? "trace" : "gebhart",
+            run.rays, solver.report().converged(), solver.report().retraces,
+            seconds, retracer->statistics().trace_time, difference));
     }
     SUCCEED("measured");
 }

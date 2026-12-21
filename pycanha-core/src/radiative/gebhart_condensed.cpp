@@ -31,7 +31,7 @@ constexpr double capture_slack = 1e-6;
 // rather than left to exhaust the memory.
 constexpr Index max_dense = 20'000;
 
-enum class Role : std::uint8_t { Out, Fixed, Variable };
+enum class Role : std::uint8_t { OUT, FIXED, VARIABLE };
 
 // How each face takes part, and where it sits in each block.
 struct Faces {
@@ -104,7 +104,7 @@ void check_face(double capture, Index node, Index num_nodes) {
 Faces classify(const GebhartInput& input, std::vector<Index>& columns) {
     const auto num_faces = static_cast<std::size_t>(input.paths->rows());
     Faces faces;
-    faces.role.assign(num_faces, Role::Out);
+    faces.role.assign(num_faces, Role::OUT);
     faces.a.assign(num_faces, 0.0);
     faces.b.assign(num_faces, 0.0);
     faces.column.assign(num_faces, -1);
@@ -123,13 +123,13 @@ Faces classify(const GebhartInput& input, std::vector<Index>& columns) {
             node_column[static_cast<std::size_t>(node)] = 0;
         }
         if (input.variable[face] != 0 && node >= 0) {
-            faces.role[face] = Role::Variable;
+            faces.role[face] = Role::VARIABLE;
             faces.variable[face] =
                 static_cast<Index>(faces.variable_faces.size());
             faces.variable_faces.push_back(static_cast<Index>(face));
             continue;
         }
-        faces.role[face] = Role::Fixed;
+        faces.role[face] = Role::FIXED;
         std::tie(faces.a[face], faces.b[face]) =
             shares(input.emissivity[face], capture);
         if (faces.b[face] > 0.0) {
@@ -147,7 +147,7 @@ Faces classify(const GebhartInput& input, std::vector<Index>& columns) {
     }
     for (std::size_t face = 0; face < num_faces; ++face) {
         const Index node = input.face_node[face];
-        if (faces.role[face] != Role::Out && node >= 0) {
+        if (faces.role[face] != Role::OUT && node >= 0) {
             faces.column[face] = node_column[static_cast<std::size_t>(node)];
         }
     }
@@ -196,7 +196,7 @@ void add_fixed_partners(const SparseMatrix& full, const Faces& faces,
             continue;
         }
         const auto partner = static_cast<std::size_t>(col);
-        if (faces.role[partner] == Role::Fixed && faces.column[partner] >= 0) {
+        if (faces.role[partner] == Role::FIXED && faces.column[partner] >= 0) {
             out(row, faces.column[partner]) +=
                 scale * it.value() * faces.a[partner];
         }
@@ -226,7 +226,7 @@ Eigen::MatrixXd block(const SparseMatrix& full, std::span<const Index> rows,
 // Lower Cholesky factor of `matrix`, in place; throws when it is not
 // positive definite.
 void factorize(Eigen::MatrixXd& matrix) {
-    Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> llt(matrix);
+    const Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Lower> llt(matrix);
     if (llt.info() != Eigen::Success) {
         throw std::invalid_argument(
             "CondensedGebhart: the radiosity system is not positive definite "
@@ -244,7 +244,7 @@ std::vector<double> fixed_emission(const Faces& faces,
                                    std::size_t num_columns) {
     std::vector<double> emission(num_columns, 0.0);
     for (std::size_t face = 0; face < faces.role.size(); ++face) {
-        if (faces.role[face] == Role::Fixed && faces.column[face] >= 0) {
+        if (faces.role[face] == Role::FIXED && faces.column[face] >= 0) {
             emission[static_cast<std::size_t>(faces.column[face])] +=
                 input.area[face] * faces.a[face] * input.capture[face];
         }
@@ -258,7 +258,7 @@ Eigen::MatrixXd fixed_direct(const SparseMatrix& full, const Faces& faces,
     Eigen::MatrixXd direct =
         Eigen::MatrixXd::Zero(num_columns, num_columns + num_virtual_columns);
     for (std::size_t face = 0; face < faces.role.size(); ++face) {
-        if (faces.role[face] == Role::Fixed && faces.column[face] >= 0) {
+        if (faces.role[face] == Role::FIXED && faces.column[face] >= 0) {
             add_fixed_partners(full, faces, static_cast<Index>(face),
                                num_columns, faces.a[face], direct,
                                faces.column[face]);
@@ -280,11 +280,11 @@ void add_row_entries(const SparseMatrix& full, const Faces& faces, Index face,
             continue;
         }
         const auto partner = static_cast<std::size_t>(col);
-        if (faces.role[partner] == Role::Variable) {
+        if (faces.role[partner] == Role::VARIABLE) {
             entries.push_back({.column = faces.column[partner],
                                .partner = faces.variable[partner],
                                .value = it.value()});
-        } else if (faces.role[partner] == Role::Fixed &&
+        } else if (faces.role[partner] == Role::FIXED &&
                    faces.column[partner] >= 0) {
             entries.push_back({.column = faces.column[partner],
                                .partner = -1,

@@ -1,7 +1,7 @@
 #pragma once
 
 // The radiative couplings of a RadiativeRetracer recomputed for new
-// emissivities without tracing (RetraceMethod::Gebhart). Kept apart from the
+// emissivities without tracing (RetraceMethod::GEBHART). Kept apart from the
 // retracer so that it can be tested without a GPU.
 //
 // One trace in which every face absorbs all it does not reflect specularly or
