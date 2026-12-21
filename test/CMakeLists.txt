@@ -101,6 +101,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_crank_nicolson_set.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_adaptive_step.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_jacobian_propagation.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_temperature_derivatives.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_periodic_state.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_callback_registry.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_model_changed.cpp"
