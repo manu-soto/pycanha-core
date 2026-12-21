@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -8,6 +9,7 @@
 #include "pycanha-core/thermaldata/dense_time_series.hpp"
 #include "pycanha-core/thermaldata/named_constants.hpp"
 #include "pycanha-core/thermaldata/sparse_time_series.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 
@@ -30,10 +32,27 @@ enum class DataModelAttribute : std::uint8_t {
     JAC = 15,
 };
 
+/**
+ * @brief Time series of a model's attributes, one column per node.
+ *
+ * A column is labelled by its node number and the submodel of that node.
+ * Submodels are the ids of the model the data came from, and the names of
+ * those ids are stored as they were then, so the data keep their labels
+ * after the model renames or removes a submodel. Without a submodel
+ * argument, every function means ROOT.
+ */
 class DataModel {
   public:
-    DataModel() = default;
+    DataModel();
+    /// Every column in ROOT.
     explicit DataModel(std::vector<Index> node_numbers);
+    /// One submodel per column, and the name of each submodel id
+    /// (@c submodel_names[id]; "root" at 0, empty for an id no column
+    /// uses). Throws std::invalid_argument when the sizes differ or a
+    /// column's id has no name.
+    DataModel(std::vector<Index> node_numbers,
+              std::vector<SubmodelId> node_submodels,
+              std::vector<std::string> submodel_names);
 
     [[nodiscard]] DenseTimeSeries& T() noexcept;
     [[nodiscard]] const DenseTimeSeries& T() const noexcept;
@@ -83,12 +102,33 @@ class DataModel {
     [[nodiscard]] const DenseMatrixTimeSeries& get_matrix_attribute(
         DataModelAttribute attr) const;
 
+    /// Labels every column with a ROOT node number.
     void set_node_numbers(std::vector<Index> node_numbers);
-    [[nodiscard]] std::vector<Index>& node_numbers() noexcept;
+    /// Labels the columns with node numbers and submodels; see the
+    /// constructor for the arguments and their checks.
+    void set_node_numbers(std::vector<Index> node_numbers,
+                          std::vector<SubmodelId> node_submodels,
+                          std::vector<std::string> submodel_names);
+    /// The node number of each column.
     [[nodiscard]] const std::vector<Index>& node_numbers() const noexcept;
+    /// The submodel of each column.
+    [[nodiscard]] const std::vector<SubmodelId>& node_submodels()
+        const noexcept;
+    /// The name of each submodel id, as it was when the data were stored:
+    /// "root" at 0, empty for an id no column uses.
+    [[nodiscard]] const std::vector<std::string>& submodel_names()
+        const noexcept;
 
     [[nodiscard]] NamedConstants& constants() noexcept;
     [[nodiscard]] const NamedConstants& constants() const noexcept;
+
+    /// The Stefan-Boltzmann constant [W m^-2 K^-4] that flow_radiative()
+    /// applies to the stored radiative couplings: the one of the model the
+    /// data comes from (a transient solver stores its network's with every
+    /// output). STF_BOLTZ unless set.
+    [[nodiscard]] double stefan_boltzmann() const noexcept;
+    /// Throws std::invalid_argument unless the value is finite and positive.
+    void set_stefan_boltzmann(double value);
 
     [[nodiscard]] std::vector<DataModelAttribute> populated_attributes() const;
 
@@ -112,6 +152,31 @@ class DataModel {
         const std::vector<Index>& node_nums_2, double start_time,
         double end_time) const;
 
+    /// Flows between nodes of submodels: one submodel for each end.
+    [[nodiscard]] Eigen::MatrixXd flow_conductive(Index node_num_1,
+                                                  Index node_num_2,
+                                                  SubmodelId submodel_1,
+                                                  SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_conductive(
+        const std::vector<Index>& node_nums_1,
+        const std::vector<Index>& node_nums_2, SubmodelId submodel_1,
+        SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_conductive(Index node_num_1,
+                                                  Index node_num_2, double time,
+                                                  SubmodelId submodel_1,
+                                                  SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_conductive(
+        const std::vector<Index>& node_nums_1,
+        const std::vector<Index>& node_nums_2, double time,
+        SubmodelId submodel_1, SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_conductive(
+        Index node_num_1, Index node_num_2, double start_time, double end_time,
+        SubmodelId submodel_1, SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_conductive(
+        const std::vector<Index>& node_nums_1,
+        const std::vector<Index>& node_nums_2, double start_time,
+        double end_time, SubmodelId submodel_1, SubmodelId submodel_2) const;
+
     [[nodiscard]] Eigen::MatrixXd flow_radiative(Index node_num_1,
                                                  Index node_num_2) const;
     [[nodiscard]] Eigen::MatrixXd flow_radiative(
@@ -131,6 +196,31 @@ class DataModel {
         const std::vector<Index>& node_nums_1,
         const std::vector<Index>& node_nums_2, double start_time,
         double end_time) const;
+
+    /// Flows between nodes of submodels: one submodel for each end.
+    [[nodiscard]] Eigen::MatrixXd flow_radiative(Index node_num_1,
+                                                 Index node_num_2,
+                                                 SubmodelId submodel_1,
+                                                 SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_radiative(
+        const std::vector<Index>& node_nums_1,
+        const std::vector<Index>& node_nums_2, SubmodelId submodel_1,
+        SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_radiative(Index node_num_1,
+                                                 Index node_num_2, double time,
+                                                 SubmodelId submodel_1,
+                                                 SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_radiative(
+        const std::vector<Index>& node_nums_1,
+        const std::vector<Index>& node_nums_2, double time,
+        SubmodelId submodel_1, SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_radiative(
+        Index node_num_1, Index node_num_2, double start_time, double end_time,
+        SubmodelId submodel_1, SubmodelId submodel_2) const;
+    [[nodiscard]] Eigen::MatrixXd flow_radiative(
+        const std::vector<Index>& node_nums_1,
+        const std::vector<Index>& node_nums_2, double start_time,
+        double end_time, SubmodelId submodel_1, SubmodelId submodel_2) const;
 
   private:
     DenseTimeSeries _T;
@@ -152,7 +242,10 @@ class DataModel {
     DenseMatrixTimeSeries _jacobian;
 
     std::vector<Index> _node_numbers;
+    std::vector<SubmodelId> _node_submodels;
+    std::vector<std::string> _submodel_names;
     NamedConstants _constants;
+    double _stefan_boltzmann = STF_BOLTZ;
 };
 
 }  // namespace pycanha

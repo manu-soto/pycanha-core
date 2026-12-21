@@ -23,6 +23,7 @@
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
@@ -58,8 +59,14 @@ constexpr std::array<std::string_view, 2> names_of(EigenOrdering /*tag*/) {
 constexpr std::array<std::string_view, 2> names_of(AccelerateOrdering /*tag*/) {
     return {"METIS", "AMD"};
 }
+constexpr std::array<std::string_view, 2> names_of(TimeStepMode /*tag*/) {
+    return {"FIXED", "ADAPTIVE"};
+}
 constexpr std::array<std::string_view, 2> names_of(CapacityScheme /*tag*/) {
     return {"AVERAGE_RATE", "AVERAGE_CAPACITY"};
+}
+constexpr std::array<std::string_view, 2> names_of(IterationMethod /*tag*/) {
+    return {"DIRECT", "ESATAN"};
 }
 constexpr std::array<std::string_view, 2> names_of(RelaxationMode /*tag*/) {
     return {"FIXED", "ADAPTIVE"};
@@ -276,14 +283,19 @@ std::string_view iparm_indices(const std::map<int, int>& value) {
 
 constexpr double default_tolerance = 1e-3;
 constexpr int default_max_iterations = 10;
+constexpr IterationMethod default_iteration_method = IterationMethod::DIRECT;
+constexpr int default_formula_iterations = 0;
 constexpr double default_relaxation = 1.0;
 constexpr RelaxationMode default_relaxation_mode = RelaxationMode::ADAPTIVE;
-constexpr bool default_reuse_factors = false;
 constexpr bool default_fixed_couplings = false;
 constexpr int default_threads = 0;
 constexpr double default_time = 0.0;
 constexpr double default_capacity_delta = 1e-7;
 constexpr CapacityScheme default_capacity_scheme = CapacityScheme::AVERAGE_RATE;
+constexpr TimeStepMode default_time_step_mode = TimeStepMode::FIXED;
+constexpr double default_step_tolerance = 1e-2;
+// min_time_step = time_step / min_step_divisor by default.
+constexpr double min_step_divisor = 1e6;
 constexpr bool default_verbose = false;
 constexpr Factorization default_factorization = Factorization::AUTO;
 constexpr EigenOrdering default_eigen_ordering = EigenOrdering::COLAMD;
@@ -338,15 +350,70 @@ std::string default_output_name(const Settings& /*settings*/,
     return name;
 }
 
+// Whether pardiso.iparm sets the iteration on earlier factors or the level
+// itself, which then decide how PARDISO reuses factors.
+bool pardiso_pinned_without_reuse(const Settings& settings) {
+    constexpr int iterative_step = 3;
+    constexpr int two_level_step = 23;
+    return settings.pardiso.iparm.has_value() &&
+           (settings.pardiso.iparm->contains(iterative_step) ||
+            settings.pardiso.iparm->contains(two_level_step));
+}
+
+// Iterating on earlier factors pays off where the matrix changes at every
+// iteration of many time steps: a Crank-Nicolson transient with radiative
+// couplings, whose linearisation follows the temperatures. auto_configure()
+// makes the same choice for such a transient. A steady state keeps its
+// direct factorizations: a few iterations from a far start, where earlier
+// factors help little. Not when pardiso.iparm sets the iteration or the
+// level.
+bool default_reuse_factors(const Settings& settings,
+                           const ResolvedSettings& resolved,
+                           const ResolveContext& context) {
+    if (context.solver_type != SolverType::CRANK_NICOLSON ||
+        !context.has_radiation.value_or(false)) {
+        return false;
+    }
+    if (resolved.backend == Backend::PARDISO) {
+        return resolved.storage == Storage::SPARSE &&
+               !pardiso_pinned_without_reuse(settings);
+    }
+    return resolved.backend == Backend::LAPACK &&
+           resolved.storage == Storage::DENSE;
+}
+
 // The relative residual at which the iteration on old factors stops. It
 // stays in each change, and the loop stops on a change below the tolerance,
-// so the error it leaves scales with the tolerance whatever this value:
-// 1e-2 keeps it near 1 % of the tolerance and is the fastest such value.
-double default_reuse_tolerance(const Settings& /*settings*/,
+// so the error it leaves scales with the tolerance: 1e-2 keeps it near 1 %
+// of the tolerance on nodes with capacity and is the fastest such value.
+// Nodes without capacity that are weakly coupled can carry more of it. When
+// reuse_factors is itself the default, the solver promises the direct
+// solve's answer, so it takes 1e-4, which costs little more than 1e-2: in
+// 60-step transients of a random radiative network of 2 000 nodes and of a
+// 10 000-node grid, 13 % and under 1 % more time with PARDISO's CGS; FGMRES
+// on the two-level factors took as long at both in 100-step transients of
+// the benchmark lattices of 8 000 and 64 000 nodes.
+double default_reuse_tolerance(const Settings& settings,
                                const ResolvedSettings& /*resolved*/,
                                const ResolveContext& /*context*/) {
-    constexpr double relative_residual = 1e-2;
-    return relative_residual;
+    constexpr double chosen_reuse = 1e-2;
+    constexpr double default_reuse = 1e-4;
+    return settings.reuse_factors.has_value() ? chosen_reuse : default_reuse;
+}
+
+// A millionth of the first step.
+double default_min_time_step(const Settings& /*settings*/,
+                             const ResolvedSettings& resolved,
+                             const ResolveContext& /*context*/) {
+    return resolved.time_step / min_step_divisor;
+}
+
+// The whole run, and at least the first step.
+double default_max_time_step(const Settings& /*settings*/,
+                             const ResolvedSettings& resolved,
+                             const ResolveContext& /*context*/) {
+    return std::max(resolved.end_time - resolved.start_time,
+                    resolved.time_step);
 }
 
 std::map<int, int> default_iparm(const Settings& /*settings*/,
@@ -369,53 +436,52 @@ bool iparm_iterates(const Settings& settings) {
            found->second % decimal != 0;
 }
 
-// The reuse route, an iterating iparm[3] and the minimum degree ordering need
-// the one-level factorization.
-bool needs_one_level(const Settings& settings,
-                     const ResolvedSettings& resolved) {
-    return resolved.reuse_factors || iparm_iterates(settings);
-}
-
-// Minimum degree whenever the factorization is one-level: nested dissection
-// one-level can livelock, so it is never a default.
-PardisoOrdering default_pardiso_ordering(const Settings& settings,
-                                         const ResolvedSettings& resolved,
+// Parallel nested dissection on either level.
+PardisoOrdering default_pardiso_ordering(const Settings& /*settings*/,
+                                         const ResolvedSettings& /*resolved*/,
                                          const ResolveContext& /*context*/) {
-    const bool one_level = settings.pardiso.level == PardisoLevel::ONE_LEVEL ||
-                           needs_one_level(settings, resolved);
-    return one_level ? PardisoOrdering::MIN_DEGREE
-                     : PardisoOrdering::NESTED_DISSECTION;
+    return PardisoOrdering::NESTED_DISSECTION;
 }
 
-// One-level only when something needs it.
-PardisoLevel default_pardiso_level(const Settings& settings,
-                                   const ResolvedSettings& resolved,
+// The classic one-level factorization, which MKL 2026 made faster: on the
+// radiative and conductive networks measured with MKL 2026.2.1 it factorized
+// as fast as the two-level one or up to 2.4 times faster (with the
+// factor-phase optimizations of iparm[1] = 43), and solved 20-30 % faster on
+// smaller factors. The livelock of MKL 2025.3's one-level factorization
+// with nested dissection at 4 or more threads was not seen there.
+PardisoLevel default_pardiso_level(const Settings& /*settings*/,
+                                   const ResolvedSettings& /*resolved*/,
                                    const ResolveContext& /*context*/) {
-    const bool one_level =
-        settings.pardiso.ordering == PardisoOrdering::MIN_DEGREE ||
-        needs_one_level(settings, resolved);
-    return one_level ? PardisoLevel::ONE_LEVEL : PardisoLevel::TWO_LEVEL;
+    return PardisoLevel::ONE_LEVEL;
 }
 
 // ---------------------------------------------------------------------------
 // Applicability beyond the solver type
 // ---------------------------------------------------------------------------
 
+// Every solver factorizes the network, except a transient with
+// iteration_method = ESATAN, which iterates node by node.
+bool solves_directly(const ResolvedSettings& resolved) {
+    return resolved.iteration_method == IterationMethod::DIRECT;
+}
 bool reuses_factors(const ResolvedSettings& resolved) {
     return resolved.reuse_factors;
 }
+bool adapts_step(const ResolvedSettings& resolved) {
+    return resolved.time_step_mode == TimeStepMode::ADAPTIVE;
+}
 bool uses_pardiso(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::PARDISO;
+    return solves_directly(resolved) && resolved.backend == Backend::PARDISO;
 }
 bool uses_mkl(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::PARDISO ||
-           resolved.backend == Backend::LAPACK;
+    return solves_directly(resolved) && (resolved.backend == Backend::PARDISO ||
+                                         resolved.backend == Backend::LAPACK);
 }
 bool uses_accelerate(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::ACCELERATE;
+    return solves_directly(resolved) && resolved.backend == Backend::ACCELERATE;
 }
 bool uses_eigen_sparse_lu(const ResolvedSettings& resolved) {
-    return resolved.backend == Backend::EIGEN &&
+    return solves_directly(resolved) && resolved.backend == Backend::EIGEN &&
            resolved.storage == Storage::SPARSE &&
            resolved.factorization != Factorization::CHOLESKY;
 }
@@ -449,24 +515,60 @@ std::string factorization_reason(const Settings& settings,
         return {};
     }
     if (resolved.factorization == Factorization::CHOLESKY) {
-        return "AUTO: no radiative couplings, so the matrix is symmetric";
+        return "AUTO: no radiative or one-way couplings, so the matrix is "
+               "symmetric";
     }
     if (resolved.factorization == Factorization::AUTO) {
         return "AUTO: Cholesky or LU once the model is known";
     }
-    if (!context.has_radiation.value_or(false)) {
-        return "AUTO: Eigen's sparse LU is preferred to its Cholesky";
+    if (context.has_radiation.value_or(false)) {
+        return "AUTO: radiative couplings make the matrix unsymmetric";
     }
-    return "AUTO: radiative couplings make the matrix unsymmetric";
+    if (context.has_one_way.value_or(false)) {
+        return "AUTO: one-way couplings make the matrix unsymmetric";
+    }
+    return "AUTO: Eigen's sparse LU is preferred to its Cholesky";
 }
 
 std::string threads_reason(const Settings& settings,
                            const ResolvedSettings& /*resolved*/,
                            const ResolveContext& /*context*/) {
     return settings.threads.value_or(0) == 0
-               ? "0: the global setting, pycanha::solver_threads() (by "
-                 "default MKL_NUM_THREADS or the physical cores)"
+               ? "0: one thread for factors below a million entries, "
+                 "otherwise the global setting, pycanha::solver_threads() "
+                 "(by default MKL_NUM_THREADS or the physical cores)"
                : std::string{};
+}
+
+std::string reuse_factors_reason(const Settings& settings,
+                                 const ResolvedSettings& resolved,
+                                 const ResolveContext& context) {
+    if (settings.reuse_factors.has_value()) {
+        return {};
+    }
+    if (resolved.reuse_factors) {
+        return "the radiative couplings change the matrix at every "
+               "iteration: iterating on earlier factors avoids most "
+               "factorizations";
+    }
+    if (!context.has_radiation.has_value()) {
+        return "true for a transient with radiative couplings once the "
+               "model is known";
+    }
+    if (!*context.has_radiation) {
+        return "no radiative couplings: the matrix changes only when the "
+               "couplings or the capacities do";
+    }
+    if (context.solver_type == SolverType::STEADY_STATE) {
+        return "a steady state factorizes directly by default";
+    }
+    if (resolved.backend == Backend::EIGEN ||
+        resolved.backend == Backend::ACCELERATE) {
+        return std::format("{} cannot reuse factors",
+                           enum_name(resolved.backend));
+    }
+    return "pardiso.iparm sets the iteration on earlier factors or the "
+           "level itself";
 }
 
 std::string output_name_reason(const Settings& /*settings*/,
@@ -475,12 +577,24 @@ std::string output_name_reason(const Settings& /*settings*/,
     return "the solver type in lower case";
 }
 
+std::string min_time_step_reason(const Settings& settings,
+                                 const ResolvedSettings& /*resolved*/,
+                                 const ResolveContext& /*context*/) {
+    return settings.min_time_step.has_value() ? std::string{}
+                                              : "time_step / 1e6";
+}
+
+std::string max_time_step_reason(const Settings& settings,
+                                 const ResolvedSettings& /*resolved*/,
+                                 const ResolveContext& /*context*/) {
+    return settings.max_time_step.has_value()
+               ? std::string{}
+               : "the whole run (end_time - start_time), at least time_step; "
+                 "the output times also end steps";
+}
+
 // Why the one-level factorization is needed, empty when nothing needs it.
-std::string one_level_cause(const Settings& settings,
-                            const ResolvedSettings& resolved) {
-    if (resolved.reuse_factors) {
-        return "reuse_factors needs the one-level factorization";
-    }
+std::string one_level_cause(const Settings& settings) {
     if (iparm_iterates(settings)) {
         return "pardiso.iparm[3] iterates on the previous factors, which "
                "needs the one-level factorization";
@@ -493,13 +607,15 @@ std::string one_level_cause(const Settings& settings,
 }
 
 std::string pardiso_level_reason(const Settings& settings,
-                                 const ResolvedSettings& resolved,
+                                 const ResolvedSettings& /*resolved*/,
                                  const ResolveContext& /*context*/) {
     if (settings.pardiso.level.has_value()) {
         return {};
     }
-    const std::string cause = one_level_cause(settings, resolved);
-    return cause.empty() ? "the factorization that does not livelock" : cause;
+    const std::string cause = one_level_cause(settings);
+    return cause.empty() ? "the classic factorization, faster with MKL 2026 "
+                           "than the two-level one"
+                         : cause;
 }
 
 std::string pardiso_ordering_reason(const Settings& settings,
@@ -508,9 +624,9 @@ std::string pardiso_ordering_reason(const Settings& settings,
     if (settings.pardiso.ordering.has_value()) {
         return {};
     }
-    return resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE
-               ? "one-level factorization: nested dissection with it can "
-                 "livelock"
+    return resolved.pardiso.level == PardisoLevel::ONE_LEVEL
+               ? "parallel nested dissection, with the factor-phase "
+                 "optimizations of the one-level factorization"
                : "nested dissection, the ordering of the two-level "
                  "factorization";
 }
@@ -640,13 +756,18 @@ constexpr auto relaxation_types = reuse_types;
 
 constexpr std::string_view only_pardiso = "only with backend = PARDISO";
 constexpr std::string_view only_mkl = "only with backend = PARDISO or LAPACK";
+constexpr std::string_view only_direct = "only with iteration_method = DIRECT";
+constexpr std::string_view only_adaptive =
+    "only with time_step_mode = ADAPTIVE";
+constexpr auto crank_nicolson_type =
+    static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON));
 
 using S = Settings;
 using R = ResolvedSettings;
 
 // Resolution walks the table in order: a default or an applicability rule
 // may only read fields above it.
-constexpr std::size_t field_count = 25;
+constexpr std::size_t field_count = 31;
 constexpr std::array<FieldEntry, field_count> field_table{
     field<Path<&S::tolerance>, Path<&R::tolerance>,
           &constant<default_tolerance>, &positive>(
@@ -654,7 +775,12 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .group = "",
          .doc = "Convergence tolerance [K]: the iterations of the steady "
                 "state, or of a time step, stop when no diffusive temperature "
-                "changes by more than this between two iterations.",
+                "changes by more than this between two iterations. A "
+                "Crank-Nicolson step also stops when, after an undamped "
+                "iteration and without reuse_factors, the changes shrink "
+                "to at most half per iteration and the changes still to "
+                "come, estimated as a geometric series from the last two, "
+                "stay below it.",
          .mutability = Mutability::LIVE,
          .solver_types = all_types}),
     field<Path<&S::max_iterations>, Path<&R::max_iterations>,
@@ -667,6 +793,47 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "relaxed iteration (relaxation).",
          .mutability = Mutability::LIVE,
          .solver_types = all_types}),
+    field<Path<&S::iteration_method>, Path<&R::iteration_method>,
+          &constant<default_iteration_method>, &any_value<IterationMethod>>(
+        {.name = "iteration_method",
+         .group = "",
+         .doc = "How the iterations of a time step reach its end "
+                "temperatures. DIRECT: each iteration solves the network "
+                "linearised at the last iterate with a factorization. "
+                "ESATAN: ESATAN-TMS's iteration of its Crank-Nicolson "
+                "routine, node by node and without a matrix: a forward step "
+                "from the start of the step, then Gauss-Seidel sweeps (nodes "
+                "with capacity in ascending node number, then those without, "
+                "which are balanced, radiation included), every fourth sweep "
+                "extrapolated with Aitken's formula for the nodes whose "
+                "iterates rise; a node without capacity has C = 0, "
+                "and the step ends on the first sweep that changes no "
+                "temperature by tolerance or more. A callback before each "
+                "iteration then sees the temperatures ESATAN's user logic "
+                "sees at the same iteration (see CrankNicolson::iteration()). "
+                "The settings of the factorization, the relaxation and the "
+                "capacity scheme do not apply to it. Default: DIRECT.",
+         .mutability = Mutability::INIT,
+         .solver_types =
+             static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON))}),
+    field<Path<&S::formula_iterations>, Path<&R::formula_iterations>,
+          &constant<default_formula_iterations>, &non_negative_count>(
+        {.name = "formula_iterations",
+         .group = "",
+         .doc = "The iterations of a time step before which the formulas are "
+                "applied (in the solver_loop callback): 0 before every "
+                "iteration; N > 0 before the first N only, so that later "
+                "iterations keep the values the formulas gave last, the "
+                "temperature-dependent couplings and capacities of the step "
+                "frozen after its N-th iteration. They are always applied at "
+                "the start of a step, and with N > 0 not at its end: its "
+                "outputs and after_timestep callback see those values. "
+                "ESATAN-TMS refreshes its "
+                "temperature-dependent data this way with N = 2, unless its "
+                "METHOD is 2 (every iteration). Default: 0.",
+         .mutability = Mutability::LIVE,
+         .solver_types =
+             static_cast<std::uint8_t>(bit(SolverType::CRANK_NICOLSON))}),
     field<Path<&S::relaxation>, Path<&R::relaxation>,
           &constant<default_relaxation>, &in_unit_interval>(
         {.name = "relaxation",
@@ -682,7 +849,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "temperature-dependent emissivity, for instance); the "
                 "converged temperatures do not depend on it. Default: 1.",
          .mutability = Mutability::LIVE,
-         .solver_types = relaxation_types}),
+         .solver_types = relaxation_types},
+        &solves_directly, only_direct),
     field<Path<&S::relaxation_mode>, Path<&R::relaxation_mode>,
           &constant<default_relaxation_mode>, &any_value<RelaxationMode>>(
         {.name = "relaxation_mode",
@@ -699,7 +867,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "converge without relaxation gives the same iterations and "
                 "temperatures as FIXED with relaxation = 1.",
          .mutability = Mutability::LIVE,
-         .solver_types = relaxation_types}),
+         .solver_types = relaxation_types},
+        &solves_directly, only_direct),
     field<Path<&S::storage>, Path<&R::storage>, &default_storage,
           &any_value<Storage>>(
         {.name = "storage",
@@ -709,7 +878,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "are coupled to most of the others. Default: SPARSE, or DENSE "
                 "with backend = LAPACK.",
          .mutability = Mutability::INIT,
-         .solver_types = all_types}),
+         .solver_types = all_types},
+        &solves_directly, only_direct),
     field<Path<&S::backend>, Path<&R::backend>, &default_backend,
           &any_value<Backend>>(
         {.name = "backend",
@@ -722,7 +892,7 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "available, EIGEN otherwise.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
-        nullptr, {}, &backend_reason),
+        &solves_directly, only_direct, &backend_reason),
     field<Path<&S::factorization>, Path<&R::factorization>,
           &constant<default_factorization>, &any_value<Factorization>>(
         {.name = "factorization",
@@ -732,32 +902,48 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "PARDISO, ACCELERATE, LAPACK or dense Eigen, LU otherwise.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
-        nullptr, {}, &factorization_reason),
+        &solves_directly, only_direct, &factorization_reason),
     field<Path<&S::reuse_factors>, Path<&R::reuse_factors>,
-          &constant<default_reuse_factors>, &any_value<bool>>(
+          &default_reuse_factors, &any_value<bool>>(
         {.name = "reuse_factors",
          .group = "",
          .doc = "Solve a changed matrix by iterating on the factors of an "
-                "earlier one, and refactorize only when that fails. Faster "
-                "when the matrix changes little between iterations or time "
-                "steps. Each iteration then solves for the temperature "
-                "change, A dT = b - A T, so the iteration's residual "
-                "(reuse_tolerance) stays in a change that shrinks as the "
-                "solve converges, not in the temperatures. PARDISO iterates "
-                "with CGS (iparm[3], overridden by pardiso.iparm) and needs "
-                "the one-level factorization; LAPACK with FGMRES, on 20 "
-                "iterations at most. Not with EIGEN or ACCELERATE.",
+                "earlier one. Faster when the matrix changes little between "
+                "iterations or time steps. Each iteration then solves for "
+                "the temperature change, A dT = b - A T, so the iteration's "
+                "residual (reuse_tolerance) stays in a change that shrinks "
+                "as the solve converges, not in the temperatures. LAPACK "
+                "and PARDISO iterate with FGMRES, preconditioned by a solve "
+                "on the earlier factors (without PARDISO's iterative "
+                "refinement), 20 iterations at most; PARDISO's own CGS on "
+                "one-level factors only when pardiso.iparm sets iparm[3]. "
+                "Not with EIGEN or ACCELERATE. "
+                "The matrix is factorized again when that iteration fails "
+                "and, in a Crank-Nicolson transient, when an iteration on "
+                "earlier factors shrinks the temperature change by less "
+                "than a factor 4, or, with radiative couplings, when the "
+                "temperature of a node with capacity has moved since the "
+                "factorization by enough to change its cube by more than "
+                "15 %. Default: true for a Crank-Nicolson transient of a "
+                "model with radiative "
+                "couplings with PARDISO (unless pardiso.iparm sets iparm[3] "
+                "or iparm[23]) or LAPACK; false otherwise.",
          .mutability = Mutability::INIT,
-         .solver_types = reuse_types}),
+         .solver_types = reuse_types},
+        &solves_directly, only_direct, &reuse_factors_reason),
     field<Path<&S::reuse_tolerance>, Path<&R::reuse_tolerance>,
           &default_reuse_tolerance, &below_one>(
         {.name = "reuse_tolerance",
          .group = "",
          .doc = "Relative residual at which the iteration on old factors "
                 "stops (reuse_factors). It is left in each change, so the "
-                "temperatures keep about reuse_tolerance x tolerance of it. "
-                "PARDISO stops at the decade at or below it (iparm[3] = "
-                "10 L + 1 for 1e-L); LAPACK's FGMRES at it. Default: 1e-2.",
+                "temperatures keep about reuse_tolerance x tolerance of it "
+                "on nodes with capacity, more on weakly coupled nodes "
+                "without capacity. FGMRES stops at it; PARDISO's own CGS, "
+                "when pardiso.iparm sets iparm[3], where iparm[3] says. "
+                "Default: 1e-2 when reuse_factors is set, 1e-4 when "
+                "reuse_factors is true by default (the direct solve's "
+                "answer within the tolerance).",
          .mutability = Mutability::INIT,
          .solver_types = reuse_types},
         &reuses_factors, "only with reuse_factors = true"),
@@ -765,27 +951,41 @@ constexpr std::array<FieldEntry, field_count> field_table{
           &constant<default_fixed_couplings>, &any_value<bool>>(
         {.name = "fixed_couplings",
          .group = "",
-         .doc = "The user's promise that the conductive and radiative "
-                "couplings and the capacities stay as they are when solve() "
-                "starts: no formula or callback changes them during the run. "
+         .doc = "The user's promise that the conductive, radiative and "
+                "one-way couplings and the capacities stay as they are when "
+                "solve() starts: no formula or callback changes them during "
+                "the run. "
                 "The constant part of the matrix is then built once per "
                 "solve(), and the matrix is factorized again only when the "
                 "temperatures change it (never without radiative couplings). "
-                "Trusted, not checked: a change during the run gives wrong "
-                "results. "
+                "initialize() and solve() refuse active formulas of the node "
+                "temperatures that set couplings or capacities; anything "
+                "else is trusted, not checked: a change during the run gives "
+                "wrong results. "
                 "Default: false, every iteration reads the couplings and the "
                 "capacities again. auto_configure() never sets it.",
          .mutability = Mutability::INIT,
-         .solver_types = all_types}),
+         .solver_types = all_types},
+        &solves_directly, only_direct),
     field<Path<&S::threads>, Path<&R::threads>, &constant<default_threads>,
-          &non_negative_count>({.name = "threads",
-                                .group = "",
-                                .doc = "Threads of the PARDISO and LAPACK "
-                                       "calls; 0 uses the global setting, "
-                                       "pycanha::solver_threads().",
-                                .mutability = Mutability::LIVE,
-                                .solver_types = all_types},
-                               &uses_mkl, only_mkl, &threads_reason),
+          &non_negative_count>(
+        {.name = "threads",
+         .group = "",
+         .doc = "Threads of the PARDISO and LAPACK calls. 0: one thread when "
+                "the factors hold fewer than a million entries (PARDISO's "
+                "count at the analysis, n^2 for LAPACK), where more threads "
+                "cost more than they save; the global setting, "
+                "pycanha::solver_threads(), otherwise. With more than one "
+                "thread they sleep as soon as a parallel region ends, so "
+                "that they do not take the CPUs of other processes, and "
+                "initialize() logs a warning when other processes leave "
+                "fewer CPUs free. The sparse matrix assembly runs on this "
+                "count when it is set, on pycanha::solver_threads() "
+                "otherwise (with the other backends too), and on one thread "
+                "below 128k stored entries.",
+         .mutability = Mutability::LIVE,
+         .solver_types = all_types},
+        &uses_mkl, only_mkl, &threads_reason),
     field<Path<&S::start_time>, Path<&R::start_time>, &constant<default_time>,
           &finite>({.name = "start_time",
                     .group = "",
@@ -801,9 +1001,73 @@ constexpr std::array<FieldEntry, field_count> field_table{
     field<Path<&S::time_step>, Path<&R::time_step>, &constant<default_time>,
           &positive>({.name = "time_step",
                       .group = "",
-                      .doc = "Time step [s]. Required.",
+                      .doc = "Time step [s]. Required. When the run is not "
+                             "a whole number of steps, its last one or two "
+                             "steps are shorter, so that it ends at "
+                             "end_time. With time_step_mode = ADAPTIVE, the "
+                             "length of the first step.",
                       .mutability = Mutability::INIT,
                       .solver_types = transient_types}),
+    field<Path<&S::time_step_mode>, Path<&R::time_step_mode>,
+          &constant<default_time_step_mode>, &any_value<TimeStepMode>>(
+        {.name = "time_step_mode",
+         .group = "",
+         .doc = "FIXED: every step is time_step long. ADAPTIVE: the length "
+                "of each step follows an estimate of its local error: each "
+                "step is solved whole and again as two halves, which are "
+                "kept, and a third of their difference estimates their "
+                "error (about three solves per step). The steps grow where "
+                "the temperatures change smoothly and shorten where they "
+                "change fast, as at the entry to and the exit from an "
+                "eclipse. A step whose estimate exceeds step_tolerance on a "
+                "node with capacity, or whose iterations stop at "
+                "max_iterations, is taken again from its start with a "
+                "shorter length; the callbacks before its iterations then "
+                "run again, after_timestep and the outputs only once the "
+                "step is accepted. Steps stay within [min_time_step, "
+                "max_time_step] and end exactly at every output time and at "
+                "end_time. The report gives the shortest and the longest "
+                "step and the rejected ones. Default: FIXED.",
+         .mutability = Mutability::INIT,
+         .solver_types = crank_nicolson_type},
+        &solves_directly, only_direct),
+    field<Path<&S::step_tolerance>, Path<&R::step_tolerance>,
+          &constant<default_step_tolerance>, &positive>(
+        {.name = "step_tolerance",
+         .group = "",
+         .doc = "Largest estimated local error of a time step [K] on any node "
+                "with capacity (time_step_mode = ADAPTIVE). The error over a "
+                "run adds up from these and from the iterations' own error "
+                "(tolerance), which the estimate also reads: keep it ten "
+                "times the tolerance or more. Default: 0.01.",
+         .mutability = Mutability::LIVE,
+         .solver_types = crank_nicolson_type},
+        &adapts_step, only_adaptive),
+    field<Path<&S::min_time_step>, Path<&R::min_time_step>,
+          &default_min_time_step, &positive>(
+        {.name = "min_time_step",
+         .group = "",
+         .doc = "Shortest time step [s] (time_step_mode = ADAPTIVE). A step "
+                "of this length is accepted whatever its error estimate; the "
+                "report counts those steps and the first one logs a WARN. "
+                "Only an output time or end_time closer than it ends a "
+                "step sooner. Default: time_step / 1e6.",
+         .mutability = Mutability::LIVE,
+         .solver_types = crank_nicolson_type},
+        &adapts_step, only_adaptive, &min_time_step_reason),
+    field<Path<&S::max_time_step>, Path<&R::max_time_step>,
+          &default_max_time_step, &positive>(
+        {.name = "max_time_step",
+         .group = "",
+         .doc = "Longest time step [s] (time_step_mode = ADAPTIVE). The "
+                "callbacks see the temperatures only at the ends of the "
+                "steps and of their iterations: bound the step when a "
+                "callback switches heaters or other logic. Default: the "
+                "whole run, at least time_step; the output times also end "
+                "steps.",
+         .mutability = Mutability::LIVE,
+         .solver_types = crank_nicolson_type},
+        &adapts_step, only_adaptive, &max_time_step_reason),
     field<Path<&S::output_interval>, Path<&R::output_interval>,
           &constant<default_time>, &non_negative>(
         {.name = "output_interval",
@@ -835,7 +1099,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .doc = "Added to every thermal capacity [J/K], so that nodes "
                 "without capacity can be integrated.",
          .mutability = Mutability::INIT,
-         .solver_types = transient_types}),
+         .solver_types = transient_types},
+        &solves_directly, only_direct),
     field<Path<&S::capacity_scheme>, Path<&R::capacity_scheme>,
           &constant<default_capacity_scheme>, &any_value<CapacityScheme>>(
         {.name = "capacity_scheme",
@@ -852,14 +1117,16 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "give the same steps for constant capacities. Default: "
                 "AVERAGE_RATE.",
          .mutability = Mutability::LIVE,
-         .solver_types = transient_types}),
+         .solver_types = transient_types},
+        &solves_directly, only_direct),
     field<Path<&S::pardiso, &PardisoSettings::ordering>,
           Path<&R::pardiso, &ResolvedPardiso::ordering>,
           &default_pardiso_ordering, &any_value<PardisoOrdering>>(
         {.name = "pardiso.ordering",
          .group = "pardiso",
-         .doc = "Fill-reducing ordering. Default: NESTED_DISSECTION, or "
-                "MIN_DEGREE with the one-level factorization.",
+         .doc = "Fill-reducing ordering. Default: NESTED_DISSECTION, "
+                "parallel, with the factor-phase optimizations of iparm[1] "
+                "= 43 on the one-level factorization.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
         &uses_pardiso, only_pardiso, &pardiso_ordering_reason),
@@ -868,9 +1135,10 @@ constexpr std::array<FieldEntry, field_count> field_table{
           &any_value<PardisoLevel>>(
         {.name = "pardiso.level",
          .group = "pardiso",
-         .doc = "Numerical factorization. Default: TWO_LEVEL, or ONE_LEVEL "
-                "when reuse_factors is true or pardiso.ordering is "
-                "MIN_DEGREE.",
+         .doc = "Numerical factorization. Default: ONE_LEVEL, the classic "
+                "factorization, faster with MKL 2026 than TWO_LEVEL on the "
+                "networks measured; TWO_LEVEL needs NESTED_DISSECTION and "
+                "cannot take PARDISO's own iteration (iparm[3]).",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
         &uses_pardiso, only_pardiso, &pardiso_level_reason),
@@ -967,9 +1235,10 @@ void resolve_auto_factorization(ResolvedSettings& resolved,
         resolved.storage == Storage::SPARSE) {
         resolved.factorization = Factorization::LU;
     } else if (context.has_radiation.has_value()) {
-        resolved.factorization = *context.has_radiation
-                                     ? Factorization::LU
-                                     : Factorization::CHOLESKY;
+        const bool unsymmetric =
+            *context.has_radiation || context.has_one_way.value_or(false);
+        resolved.factorization =
+            unsymmetric ? Factorization::LU : Factorization::CHOLESKY;
     }
 }
 
@@ -983,11 +1252,6 @@ void check_pardiso(const Settings& settings, const ResolvedSettings& resolved,
         contradictions.emplace_back(
             "backend = PARDISO needs storage = SPARSE; use backend = LAPACK "
             "or EIGEN for dense storage");
-    }
-    if (resolved.reuse_factors &&
-        resolved.pardiso.level == PardisoLevel::TWO_LEVEL) {
-        contradictions.emplace_back(
-            "reuse_factors = true needs pardiso.level = ONE_LEVEL");
     }
     if (iparm_iterates(settings) &&
         resolved.pardiso.level == PardisoLevel::TWO_LEVEL) {
@@ -1035,6 +1299,26 @@ void check_transient(const Settings& settings, const ResolvedSettings& resolved,
     }
 }
 
+// The step bounds of time_step_mode = ADAPTIVE, and a step tolerance that
+// the iterations' own error would blur.
+void check_adaptive_step(Resolution& out) {
+    ResolvedSettings& resolved = out.resolved;
+    if (resolved.time_step_mode != TimeStepMode::ADAPTIVE) {
+        return;
+    }
+    if (resolved.min_time_step > resolved.max_time_step) {
+        out.contradictions.emplace_back("min_time_step is above max_time_step");
+    }
+    constexpr double tolerance_ratio = 10.0;
+    if (resolved.step_tolerance < tolerance_ratio * resolved.tolerance) {
+        resolved.warnings.push_back(std::format(
+            "step_tolerance = {} is below ten times tolerance = {}: the error "
+            "estimate of a step also reads the error its iterations leave, "
+            "which may then shorten the steps",
+            resolved.step_tolerance, resolved.tolerance));
+    }
+}
+
 void check_combinations(const Settings& settings, const ResolveContext& context,
                         Resolution& out) {
     const ResolvedSettings& resolved = out.resolved;
@@ -1063,16 +1347,15 @@ void check_combinations(const Settings& settings, const ResolveContext& context,
             "factorization = CHOLESKY needs a model without radiative "
             "couplings");
     }
+    if (resolved.factorization == Factorization::CHOLESKY &&
+        context.has_one_way.value_or(false)) {
+        contradictions.emplace_back(
+            "factorization = CHOLESKY needs a model without one-way "
+            "couplings: they make the matrix unsymmetric");
+    }
     if (context.solver_type != SolverType::STEADY_STATE) {
         check_transient(settings, resolved, context, contradictions);
-    }
-    if (resolved.backend == Backend::PARDISO &&
-        resolved.pardiso.level == PardisoLevel::ONE_LEVEL &&
-        resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION) {
-        out.resolved.warnings.emplace_back(
-            "pardiso.ordering = NESTED_DISSECTION with pardiso.level = "
-            "ONE_LEVEL can livelock with MKL 2025.3 at 4 or more threads on "
-            "some radiative models; MIN_DEGREE or TWO_LEVEL avoid it");
+        check_adaptive_step(out);
     }
 }
 
@@ -1168,6 +1451,7 @@ std::string print_for_type(const Settings& settings, SolverType type) {
         settings,
         ResolveContext{.solver_type = type,
                        .has_radiation = std::nullopt,
+                       .has_one_way = std::nullopt,
                        .mkl_available = MKL_ENABLED,
                        .accelerate_available = accelerate_available()});
     const ResolvedSettings& resolved = resolution.resolved;
@@ -1238,8 +1522,14 @@ std::string_view to_string(EigenOrdering ordering) noexcept {
 std::string_view to_string(AccelerateOrdering ordering) noexcept {
     return enum_name(ordering);
 }
+std::string_view to_string(TimeStepMode mode) noexcept {
+    return enum_name(mode);
+}
 std::string_view to_string(CapacityScheme scheme) noexcept {
     return enum_name(scheme);
+}
+std::string_view to_string(IterationMethod method) noexcept {
+    return enum_name(method);
 }
 std::string_view to_string(RelaxationMode mode) noexcept {
     return enum_name(mode);
@@ -1337,11 +1627,15 @@ std::string Settings::to_string() const {
 ResolveContext resolve_context(SolverType type,
                                const ThermalMathematicalModel& model) {
     const CouplingMatrices& radiative = model.network().radiative_matrices();
-    return {.solver_type = type,
-            .has_radiation = radiative.get_num_diff_diff_couplings() != 0 ||
-                             radiative.get_num_diff_bound_couplings() != 0,
-            .mkl_available = MKL_ENABLED,
-            .accelerate_available = accelerate_available()};
+    return {
+        .solver_type = type,
+        .has_radiation = radiative.get_num_diff_diff_couplings() != 0 ||
+                         radiative.get_num_diff_bound_couplings() != 0,
+        .has_one_way =
+            model.network().one_way_couplings().get_num_diffusive_couplings() !=
+            0,
+        .mkl_available = MKL_ENABLED,
+        .accelerate_available = accelerate_available()};
 }
 
 bool ResolvedSettings::applies(std::string_view name) const {

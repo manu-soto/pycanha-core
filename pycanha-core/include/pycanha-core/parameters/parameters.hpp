@@ -21,6 +21,7 @@
 namespace pycanha {
 
 class Parameters;
+class ThermalMathematicalModel;
 
 namespace detail {
 // Pointer access to parameter values for the formula evaluator; not part
@@ -80,6 +81,14 @@ class Parameters {
 
     Parameters(const Parameters&) = delete;
     Parameters& operator=(const Parameters&) = delete;
+    /// Lets only ThermalMathematicalModel::copy call the copying
+    /// constructor, so parameters are never copied by accident.
+    class CopyKey {
+        CopyKey() = default;
+        friend class ThermalMathematicalModel;
+    };
+    /// An independent copy of `other`, for ThermalMathematicalModel::copy.
+    Parameters(CopyKey key, const Parameters& other);
     Parameters(Parameters&&) noexcept = default;
     Parameters& operator=(Parameters&&) noexcept = default;
 
@@ -154,7 +163,8 @@ class Parameters {
     // stay strictly increasing and the first and last y of a `Periodic` table
     // equal; nothing is written when a check fails.
     // Not a structural change, so they are safe in a callback during a
-    // solve: the next lookup reads the new values.
+    // solve: the next lookup reads the new values. Writing the values the
+    // table holds is no change.
     void set_table_values(const std::string& name,
                           std::span<const double> values);
     void set_table_x(const std::string& name, std::span<const double> x);

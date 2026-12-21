@@ -34,16 +34,27 @@ namespace pycanha::conduction {
  * area that survives the cut, read off the cut triangulation, and the in-plane
  * conductors touching a cut face pair are removed and reported (a correction
  * model for them is future work). The node area `a` is not set: it is the
- * triangulated area, see assign_node_areas. Radiative couplings, parameters,
- * formulas and thermal data are left untouched. Nothing connects two
- * different geometries -- conductive interfaces need a gmm entity that does
- * not exist yet.
+ * triangulated area, see assign_node_areas. Radiative couplings, parameters
+ * and thermal data are left untouched, and so are the formulas except those
+ * of origin conduction_builder. Nothing connects two different geometries --
+ * conductive interfaces need a gmm entity that does not exist yet.
  *
- * The whole node and coupling set is assembled before anything is written, so
- * a throwing build leaves the tmm untouched.
+ * A bulk material that names a conductivity or a specific-heat table makes
+ * the conductances and capacities it feeds follow the temperatures
+ * (options.bulk_tables): they are written with their
+ * values at options.initial_temperature and as formulas of origin
+ * conduction_builder, which replace every formula of that origin and which
+ * every solve applies. A conductance or capacity that gathers several
+ * materials sums them: G = G_const + sum of G0 * k(T), C = C_const + sum of
+ * mass * cp(T_node).
+ *
+ * The whole node and coupling set is assembled, and the tables checked,
+ * before anything is written, so a throwing build leaves the tmm untouched.
  *
  * @throws std::invalid_argument if the tmm already holds nodes or conductive
- *         couplings. There is no merge semantics and no provenance tracking.
+ *         couplings, or for a table that cannot be followed (see
+ *         commit_network_parts). There is no merge semantics and no
+ *         provenance tracking.
  */
 [[nodiscard]] TmmBuildReport build_tmm_from_gmm(
     ThermalModel& model, const TmmBuildOptions& options = {});

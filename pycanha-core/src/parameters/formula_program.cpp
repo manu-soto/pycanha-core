@@ -556,23 +556,35 @@ class Lowering {
             throw std::invalid_argument("Unknown function '" + name +
                                         "': no table has that name");
         }
-        if (call.get_args().size() != 1U) {
-            throw std::invalid_argument("Table '" + name +
-                                        "' takes exactly one argument, not " +
-                                        std::to_string(call.get_args().size()));
+        const std::size_t count = call.get_args().size();
+        if ((count != 1U) && (count != 2U)) {
+            throw std::invalid_argument(
+                "Table '" + name +
+                "' takes one argument, or two for its mean between them, "
+                "not " +
+                std::to_string(count));
         }
         return name;
     }
 
+    // name(x) is the table's value at x, name(a, b) its mean between a and
+    // b.
     void expand_table_call(const Basic& call, std::vector<Action>& out) {
         const auto slot = table_slot(table_name(call));
-        out.push_back(visit(*call.get_args().front()));
-        out.push_back(emit(make_op(OpCode::TABLE, slot)));
+        const auto arguments = call.get_args();
+        out.push_back(visit(*arguments.front()));
+        if (arguments.size() == 1U) {
+            out.push_back(emit(make_op(OpCode::TABLE, slot)));
+            return;
+        }
+        out.push_back(visit(*arguments.back()));
+        out.push_back(emit(make_op(OpCode::TABLE_MEAN, slot)));
     }
 
     // The derivative of a table call, as differentiation writes it:
     // Derivative(f(x), x) for a symbol argument and
-    // Subs(Derivative(f(_x), _x), _x, argument) otherwise.
+    // Subs(Derivative(f(_x), _x), _x, argument) otherwise; for a mean, the
+    // same with f(x, b) or f(a, x), one derivative per argument.
     void expand_table_slope(const Basic& node, std::vector<Action>& out) {
         const Basic* derivative = &node;
         const Basic* argument = nullptr;
@@ -585,17 +597,29 @@ class Lowering {
             }
         }
         const Basic* call = nullptr;
+        // The argument the derivative is taken with respect to.
+        std::size_t varied = 0U;
         if (derivative->get_type_code() == SymEngine::SYMENGINE_DERIVATIVE) {
             const auto& of =
                 SymEngine::down_cast<const SymEngine::Derivative&>(*derivative);
             const Basic* candidate = of.get_arg().get();
             if ((of.get_symbols().size() == 1U) &&
                 (candidate->get_type_code() ==
-                 SymEngine::SYMENGINE_FUNCTIONSYMBOL) &&
-                (candidate->get_args().size() == 1U) &&
-                SymEngine::eq(*candidate->get_args().front(),
-                              **of.get_symbols().begin())) {
-                call = candidate;
+                 SymEngine::SYMENGINE_FUNCTIONSYMBOL)) {
+                const auto arguments = candidate->get_args();
+                const Basic& symbol = **of.get_symbols().begin();
+                const auto is_symbol = [&symbol](const auto& entry) {
+                    return SymEngine::eq(*entry, symbol);
+                };
+                // Exactly one argument is the symbol: f(x, x) is not a
+                // derivative of one argument.
+                if (((arguments.size() == 1U) || (arguments.size() == 2U)) &&
+                    (std::ranges::count_if(arguments, is_symbol) == 1)) {
+                    call = candidate;
+                    varied = static_cast<std::size_t>(
+                        std::ranges::find_if(arguments, is_symbol) -
+                        arguments.begin());
+                }
             }
         }
         if (call == nullptr) {
@@ -603,9 +627,18 @@ class Lowering {
                                         "'");
         }
         const auto slot = table_slot(table_name(*call));
+        const auto arguments = call->get_args();
         out.push_back(
-            visit(argument == nullptr ? *call->get_args().front() : *argument));
-        out.push_back(emit(make_op(OpCode::TABLE_SLOPE, slot)));
+            visit(argument == nullptr ? *arguments[varied] : *argument));
+        if (arguments.size() == 1U) {
+            out.push_back(emit(make_op(OpCode::TABLE_SLOPE, slot)));
+            return;
+        }
+        // The mean is symmetric in its arguments: its derivative with
+        // respect to either is the one with respect to the first, with that
+        // argument put first.
+        out.push_back(visit(*arguments[1U - varied]));
+        out.push_back(emit(make_op(OpCode::TABLE_MEAN_SLOPE, slot)));
     }
 
     // A node without an operation: SymEngine's double evaluator runs it from
@@ -666,6 +699,8 @@ class Lowering {
                 case OpCode::ATAN2:
                 case OpCode::MAX:
                 case OpCode::MIN:
+                case OpCode::TABLE_MEAN:
+                case OpCode::TABLE_MEAN_SLOPE:
                 case OpCode::STORE:
                     --depth;
                     break;
@@ -863,6 +898,23 @@ void binary_columns(OpCode code, std::span<double> left,
     }
 }
 
+// from[k] = mean of the table between from[k] and to[k], or its derivative
+// with respect to from[k].
+void mean_columns(OpCode code, TableView table, std::span<double> from,
+                  std::span<const double> to) {
+    if (code == OpCode::TABLE_MEAN) {
+        std::ranges::transform(from, to, from.begin(),
+                               [&table](double low, double high) {
+                                   return table_mean(table, low, high);
+                               });
+        return;
+    }
+    std::ranges::transform(from, to, from.begin(),
+                           [&table](double low, double high) {
+                               return table_mean_slope(table, low, high);
+                           });
+}
+
 // values[k] = values[k] op numbers[k * stride], for the *_SLOT operations.
 void slot_columns(OpCode code, std::span<double> values,
                   std::span<const double> numbers, std::size_t stride) {
@@ -974,6 +1026,13 @@ double run_formulas(const ProgramView& program, const ProgramRun& run) {
             case OpCode::TABLE_SLOPE:
                 top = table_slope(program.tables[op.arg], top);
                 break;
+            case OpCode::TABLE_MEAN:
+                top = table_mean(program.tables[op.arg], below[--depth], top);
+                break;
+            case OpCode::TABLE_MEAN_SLOPE:
+                top = table_mean_slope(program.tables[op.arg], below[--depth],
+                                       top);
+                break;
             case OpCode::ESCAPE:
                 below[depth++] = top;
                 // The visitor writes into storage the analyzers cannot
@@ -1083,6 +1142,12 @@ void run_block(const ProgramView& program, const ProgramRun& run,
                 });
                 break;
             }
+            case OpCode::TABLE_MEAN:
+            case OpCode::TABLE_MEAN_SLOPE:
+                --depth;
+                mean_columns(op.code, program.tables[op.arg],
+                             column(depth - 1U), column(depth));
+                break;
             case OpCode::ESCAPE: {
                 const auto values = column(depth++);
                 const auto& escape = program.escapes[op.arg];
@@ -1345,6 +1410,8 @@ void FormulaProgram::open_run(const LoweredExpression& lowered,
                 break;
             case OpCode::TABLE:
             case OpCode::TABLE_SLOPE:
+            case OpCode::TABLE_MEAN:
+            case OpCode::TABLE_MEAN_SLOPE:
                 op.arg = table_slots[op.arg];
                 break;
             case OpCode::ESCAPE:

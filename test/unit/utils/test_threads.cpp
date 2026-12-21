@@ -1,6 +1,12 @@
 #include <algorithm>
+#include <atomic>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+#include <chrono>
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -10,10 +16,6 @@
 using namespace pycanha;  // NOLINT(build/namespaces)
 
 namespace {
-
-[[nodiscard]] int logical_cpus() {
-    return std::max(static_cast<int>(std::thread::hardware_concurrency()), 1);
-}
 
 // Leaves both counts at their defaults, also when an assertion fails.
 class RestoreThreads {
@@ -30,9 +32,38 @@ class RestoreThreads {
 
 TEST_CASE("The default solver threads are at least one", "[threads]") {
     const RestoreThreads restore;
+    REQUIRE(logical_cpus() ==
+            std::max(static_cast<int>(std::thread::hardware_concurrency()), 1));
     REQUIRE(physical_cores() >= 1);
     REQUIRE(physical_cores() <= logical_cpus());
     REQUIRE(solver_threads() >= 1);
+}
+
+TEST_CASE("The CPUs other processes keep busy are measured", "[threads]") {
+    using Clock = std::chrono::steady_clock;
+    // More than 0.1 s after the previous measurement.
+    constexpr std::chrono::milliseconds pause{150};
+    std::this_thread::sleep_for(pause);
+    const std::optional<double> busy = other_busy_cpus();
+    // Right after it there is nothing to measure over, and the call returns
+    // at once: waiting there made the first initialize() of each process
+    // 0.1 s slower.
+    const auto start = Clock::now();
+    const std::optional<double> again = other_busy_cpus();
+    const std::chrono::duration<double> took = Clock::now() - start;
+    REQUIRE(took.count() < 0.05);
+#if defined(_WIN32) || defined(__linux__)
+    REQUIRE_FALSE(again.has_value());
+    // This process's own CPU time is left out, and the rest cannot exceed
+    // every CPU busy for the whole interval (with room for the system's
+    // clock ticks). A missing value reads as -1.
+    const double measured = busy.value_or(-1.0);
+    REQUIRE(measured >= 0.0);
+    REQUIRE(measured <= 2.0 * static_cast<double>(logical_cpus()));
+#else
+    REQUIRE(busy.value_or(0.0) >= 0.0);
+    REQUIRE(again.value_or(0.0) >= 0.0);
+#endif
 }
 
 TEST_CASE("The default application threads are the logical CPUs", "[threads]") {
@@ -93,4 +124,25 @@ TEST_CASE("Independent tasks use at most the application threads",
     set_application_threads(many);
     REQUIRE(utils::workers_for(static_cast<std::size_t>(many) + 1U) ==
             static_cast<unsigned>(many));
+}
+
+TEST_CASE("An exception of a parallel item reaches the caller", "[threads]") {
+    constexpr std::size_t items = 1000;
+    constexpr std::size_t failing = 500;
+    std::atomic<std::size_t> started{0};
+    const auto run = [&](unsigned threads) {
+        utils::parallel_for_index(items, threads, [&](std::size_t index) {
+            started.fetch_add(1);
+            if (index == failing) {
+                throw std::runtime_error("item 500 failed");
+            }
+        });
+    };
+    for (const unsigned threads : {1U, 2U, 8U, 64U}) {
+        CAPTURE(threads);
+        started = 0;
+        CHECK_THROWS_WITH(run(threads), Catch::Matchers::ContainsSubstring(
+                                            "item 500 failed"));
+        CHECK(started.load() <= items);
+    }
 }

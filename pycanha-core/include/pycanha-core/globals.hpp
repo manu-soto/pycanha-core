@@ -32,8 +32,31 @@ using Vector2D = Eigen::Vector2d;
 using Vector3D = Eigen::Vector3d;
 
 using Index = Eigen::Index;
-using NodeNum = std::int32_t;
+/**
+ * User node number. Stored as 64 bits, but a node number must lie strictly
+ * between -2^47 and 2^47 (see is_valid_node_num): the upper bits of the
+ * internal node key hold the submodel. The range is checked when a node is
+ * inserted; a lookup of a number outside it simply finds no node.
+ */
+using NodeNum = std::int64_t;
 using MeshIndex = std::uint32_t;
+
+/// Largest valid node number, 2^47 - 1. The smallest is its negative.
+inline constexpr NodeNum MAX_NODE_NUM = 140'737'488'355'327;
+/// Smallest valid node number, -(2^47 - 1).
+inline constexpr NodeNum MIN_NODE_NUM = -MAX_NODE_NUM;
+
+/// Whether `node_num` can be the number of a node: -2^47 < n < 2^47.
+[[nodiscard]] constexpr bool is_valid_node_num(NodeNum node_num) noexcept {
+    return node_num >= MIN_NODE_NUM && node_num <= MAX_NODE_NUM;
+}
+
+/**
+ * Largest number of nodes a model can hold. Internal node indices are stored
+ * as 32-bit integers in the node lookup tables and in the coupling matrices,
+ * so the count is checked once per insertion call instead of at every use.
+ */
+inline constexpr Index MAX_NUM_NODES = std::numeric_limits<std::int32_t>::max();
 using IntAddress = std::uint64_t;  // Unsigned 64 bit integer to pass memory
                                    // addresses
 

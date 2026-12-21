@@ -230,7 +230,7 @@ TEST_CASE("SteadyState defaults", "[solver][steady]") {
     SteadyState solver(model);
     const auto resolved = solver.resolved_settings();
     REQUIRE(resolved.backend == models::default_sparse_backend());
-    REQUIRE(resolved.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE_FALSE(resolved.reuse_factors);
     REQUIRE(solver.settings().solver_type ==
             pycanha::solvers::SolverType::STEADY_STATE);
@@ -577,7 +577,7 @@ TEST_CASE(
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // A relative residual of 1e-1 (iparm[3] = 11) stays in each change, which
+    // A relative residual of 1e-1 (reuse_tolerance) stays in each change, which
     // shrinks with every iteration, and every iteration after the first
     // still reuses the factors.
     const LooseReuse loose = solve_loose_reuse(1e-1);
@@ -672,11 +672,15 @@ TEST_CASE("SteadyState refuses LAPACK in a build without MKL",
     REQUIRE_FALSE(solver.initialized());
 }
 
-TEST_CASE("Factor reuse uses Cholesky and CG on a conduction model",
+TEST_CASE("Factor reuse uses Cholesky on a conduction model",
           "[solver][steady][reuse]") {
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
+    // FGMRES on the factors of either level, multiplying by the upper
+    // triangle the Cholesky form stores.
+    const auto level =
+        GENERATE(PardisoLevel::ONE_LEVEL, PardisoLevel::TWO_LEVEL);
     const auto model = models::make_plate(15, /*radiation=*/false);
     const auto reference = solve_reference(model, 1e-6);
     models::reset_temperatures(model, 293.15);
@@ -684,11 +688,10 @@ TEST_CASE("Factor reuse uses Cholesky and CG on a conduction model",
     SteadyState solver(model);
     Settings settings;
     settings.reuse_factors = true;
+    settings.pardiso.level = level;
     solver.set_settings(settings);
     solver.initialize();
     REQUIRE(solver.uses_cholesky());
-    REQUIRE(solver.resolved_settings().pardiso.level ==
-            PardisoLevel::ONE_LEVEL);
     solver.solve();
     REQUIRE(solver.converged());
     REQUIRE(models::max_difference(models::temperatures(model), reference) <

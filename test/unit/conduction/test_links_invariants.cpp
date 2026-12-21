@@ -79,12 +79,12 @@ void check_telescoping(const Primitive& primitive,
         throw std::logic_error(
             "primitive has no closed-form conduction profile");
     }
-    const double first_reference = 0.5 * (dir2_cuts[0] + dir2_cuts[1]);
-    const double last_reference =
-        0.5 * (dir2_cuts[dir2_cuts.size() - 2U] + dir2_cuts.back());
-    const double expected = (profile.value().potential(last_reference) -
-                             profile.value().potential(first_reference)) /
-                            profile.value().dir1_extent();
+    const double first_reference =
+        profile.value().reference_potential(dir2_cuts[0], dir2_cuts[1]);
+    const double last_reference = profile.value().reference_potential(
+        dir2_cuts[dir2_cuts.size() - 2U], dir2_cuts.back());
+    const double expected =
+        (last_reference - first_reference) / profile.value().dir1_extent();
 
     REQUIRE(series_resistance(links) == Catch::Approx(expected).epsilon(1e-12));
 }

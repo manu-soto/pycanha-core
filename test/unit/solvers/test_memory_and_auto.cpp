@@ -84,13 +84,14 @@ TEST_CASE("Invalid memory sizes are refused", "[solver][memory]") {
     REQUIRE_THROWS_AS(parse_memory_size("GB"), std::invalid_argument);
 }
 
-TEST_CASE("A PARDISO estimate is exact and initialize() reuses it",
+TEST_CASE("A two-level PARDISO estimate is exact and initialize() reuses it",
           "[solver][memory]") {
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
     SteadyState solver(model);
+    solver.set("pardiso.level", std::string("TWO_LEVEL"));
     const SolverMemory estimate = solver.estimate_memory();
     REQUIRE((estimate.exact && estimate.factors > 0 && estimate.output == 0));
     REQUIRE_FALSE(solver.initialized());
@@ -99,6 +100,7 @@ TEST_CASE("A PARDISO estimate is exact and initialize() reuses it",
     solver.solve();
     const auto reference = models::make_plate(plate_size, /*radiation=*/true);
     SteadyState direct(reference);
+    direct.set("pardiso.level", std::string("TWO_LEVEL"));
     direct.initialize();
     direct.solve();
     REQUIRE(same_temperatures(model, reference, 1e-12));
@@ -113,6 +115,7 @@ TEST_CASE("A one-level PARDISO estimate is exact only after factorizing",
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
     auto solver = plate_transient(model);
     solver->set("reuse_factors", true);
+    solver->set("pardiso.level", std::string("ONE_LEVEL"));
     const SolverMemory estimate = solver->estimate_memory();
     REQUIRE_FALSE(estimate.exact);
 
@@ -259,7 +262,7 @@ TEST_CASE("auto_configure() reuses factors in a transient", "[solver][auto]") {
     const Settings chosen = solver->auto_configure();
     REQUIRE(chosen.reuse_factors == true);
     REQUIRE((chosen.pardiso.level == PardisoLevel::ONE_LEVEL &&
-             chosen.pardiso.ordering == PardisoOrdering::MIN_DEGREE));
+             chosen.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION));
 
     solver->initialize();
     solver->solve();
@@ -279,7 +282,7 @@ TEST_CASE("auto_configure() reuses factors on a hub too", "[solver][auto]") {
     auto solver = plate_transient(model);
     const Settings chosen = solver->auto_configure();
     REQUIRE(chosen.reuse_factors == true);
-    REQUIRE(solver->explain().contains("a few nodes are coupled to many"));
+    REQUIRE(solver->explain().contains("FGMRES on the previous factors"));
     solver->initialize();
     solver->solve();
     REQUIRE(solver->converged());

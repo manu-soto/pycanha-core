@@ -5,6 +5,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -25,6 +26,7 @@ using pycanha::solvers::Backend;
 using pycanha::solvers::CapacityScheme;
 using pycanha::solvers::EigenOrdering;
 using pycanha::solvers::Factorization;
+using pycanha::solvers::IterationMethod;
 using pycanha::solvers::Mutability;
 using pycanha::solvers::NotApplied;
 using pycanha::solvers::Origin;
@@ -37,6 +39,7 @@ using pycanha::solvers::Settings;
 using pycanha::solvers::SettingValue;
 using pycanha::solvers::SolverType;
 using pycanha::solvers::Storage;
+using pycanha::solvers::TimeStepMode;
 namespace solvers = pycanha::solvers;
 
 // Contexts that do not depend on how the library was built or where it runs:
@@ -128,6 +131,8 @@ Settings fully_set() {
     settings.solver_type = SolverType::CRANK_NICOLSON;
     settings.tolerance = 1e-4;
     settings.max_iterations = 20;
+    settings.iteration_method = IterationMethod::ESATAN;
+    settings.formula_iterations = 2;
     settings.relaxation = 0.5;
     settings.relaxation_mode = RelaxationMode::FIXED;
     settings.storage = Storage::DENSE;
@@ -140,6 +145,10 @@ Settings fully_set() {
     settings.start_time = 10.0;
     settings.end_time = 100.0;
     settings.time_step = 5.0;
+    settings.time_step_mode = TimeStepMode::ADAPTIVE;
+    settings.step_tolerance = 0.05;
+    settings.min_time_step = 0.01;
+    settings.max_time_step = 50.0;
     settings.output_interval = 20.0;
     settings.output_attributes =
         std::set{DataModelAttribute::T, DataModelAttribute::QI};
@@ -174,7 +183,7 @@ TEST_CASE("Unset settings resolve to the defaults", "[solver][settings]") {
     REQUIRE(with_mkl.tolerance == Catch::Approx(1e-3));
     REQUIRE(with_mkl.max_iterations == 10);
     REQUIRE(with_mkl.backend == Backend::PARDISO);
-    REQUIRE(with_mkl.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(with_mkl.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE(with_mkl.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(with_mkl.origin("backend") == Origin::DEFAULT);
 
@@ -233,16 +242,21 @@ TEST_CASE("Transient defaults", "[solver][settings]") {
     REQUIRE(resolved.factorization == Factorization::CHOLESKY);
 }
 
-TEST_CASE("Factor reuse selects a stall-safe one-level factorization",
+TEST_CASE("Factor reuse keeps the one-level factorization",
           "[solver][settings]") {
     Settings settings;
     settings.reuse_factors = true;
     settings.tolerance = 1e-4;
     const ResolvedSettings resolved = solvers::resolve(settings, steady());
     REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
-    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(resolved.origin("pardiso.level") == Origin::DEFAULT);
     REQUIRE(resolved.warnings.empty());
+    // Reuse also works on the two-level factors.
+    settings.pardiso.level = PardisoLevel::TWO_LEVEL;
+    const ResolvedSettings two_level = solvers::resolve(settings, steady());
+    REQUIRE(two_level.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
+    REQUIRE(two_level.warnings.empty());
 }
 
 TEST_CASE("reuse_tolerance applies only with factor reuse",
@@ -266,12 +280,13 @@ TEST_CASE("An iterating iparm[3] selects the one-level factorization",
     settings.pardiso.iparm = std::map<int, int>{{3, 61}};
     const ResolvedSettings resolved = solvers::resolve(settings, steady());
     REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
-    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
 
-    // iparm[3] = 0 does not iterate.
+    // iparm[3] = 0 does not iterate: the two-level factorization is allowed.
     settings.pardiso.iparm = std::map<int, int>{{3, 0}};
-    REQUIRE(solvers::resolve(settings, steady()).pardiso.level ==
-            PardisoLevel::TWO_LEVEL);
+    settings.pardiso.level = PardisoLevel::TWO_LEVEL;
+    REQUIRE(contradiction_of(settings, steady()).empty());
+    settings.pardiso.level.reset();
 
     settings.pardiso.iparm = std::map<int, int>{{3, 61}};
     settings.pardiso.level = PardisoLevel::TWO_LEVEL;
@@ -279,23 +294,22 @@ TEST_CASE("An iterating iparm[3] selects the one-level factorization",
                      "pardiso.iparm[3] iterates"));
 }
 
-TEST_CASE("PARDISO level and ordering default from each other",
-          "[solver][settings]") {
+TEST_CASE("PARDISO level and ordering defaults", "[solver][settings]") {
     Settings min_degree;
     min_degree.pardiso.ordering = PardisoOrdering::MIN_DEGREE;
     REQUIRE(solvers::resolve(min_degree, steady()).pardiso.level ==
             PardisoLevel::ONE_LEVEL);
 
-    Settings one_level;
-    one_level.pardiso.level = PardisoLevel::ONE_LEVEL;
-    REQUIRE(solvers::resolve(one_level, steady()).pardiso.ordering ==
-            PardisoOrdering::MIN_DEGREE);
+    Settings two_level;
+    two_level.pardiso.level = PardisoLevel::TWO_LEVEL;
+    REQUIRE(solvers::resolve(two_level, steady()).pardiso.ordering ==
+            PardisoOrdering::NESTED_DISSECTION);
 
-    // Explicit nested dissection one-level is accepted, with a warning.
-    one_level.pardiso.ordering = PardisoOrdering::NESTED_DISSECTION;
-    const ResolvedSettings risky = solvers::resolve(one_level, steady());
-    REQUIRE(risky.warnings.size() == 1);
-    REQUIRE(contains(risky.warnings.front(), "livelock"));
+    // Nested dissection one-level, the default, warns of nothing.
+    const ResolvedSettings defaults = solvers::resolve({}, steady());
+    REQUIRE(defaults.pardiso.level == PardisoLevel::ONE_LEVEL);
+    REQUIRE(defaults.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
+    REQUIRE(defaults.warnings.empty());
 }
 
 namespace {
@@ -370,12 +384,6 @@ TEST_CASE("Contradictions are refused", "[solver][settings]") {
                  settings.reuse_factors = true;
              },
              steady(), "Eigen cannot reuse factors"},
-        Case{"reuse with two-level",
-             [](Settings& settings) {
-                 settings.reuse_factors = true;
-                 settings.pardiso.level = PardisoLevel::TWO_LEVEL;
-             },
-             steady(), "reuse_factors = true needs pardiso.level = ONE_LEVEL"},
         Case{"minimum degree with two-level",
              [](Settings& settings) {
                  settings.pardiso.ordering = PardisoOrdering::MIN_DEGREE;
@@ -548,6 +556,89 @@ TEST_CASE("Set fields that do not apply are ignored with the reason",
     REQUIRE(resolved.origin(test_case.field) == Origin::DEFAULT);
 }
 
+TEST_CASE("ESATAN's iteration leaves out the settings of the factorization",
+          "[solver][settings]") {
+    Settings settings = with_time_step();
+    settings.iteration_method = IterationMethod::ESATAN;
+    settings.relaxation = 0.5;
+    settings.relaxation_mode = RelaxationMode::FIXED;
+    settings.storage = Storage::DENSE;
+    settings.backend = Backend::LAPACK;
+    settings.reuse_factors = true;
+    settings.fixed_couplings = true;
+    settings.threads = 2;
+    settings.capacity_delta = 1e-6;
+    settings.capacity_scheme = CapacityScheme::AVERAGE_CAPACITY;
+    settings.pardiso.level = PardisoLevel::ONE_LEVEL;
+    settings.eigen.ordering = EigenOrdering::AMD;
+    // Contradictions that no longer matter: LAPACK without MKL, Cholesky
+    // with radiation.
+    ResolveContext radiative = crank_nicolson_with_radiation();
+    radiative.mkl_available = false;
+    settings.factorization = Factorization::CHOLESKY;
+    const ResolvedSettings resolved = solvers::resolve(settings, radiative);
+    REQUIRE(resolved.iteration_method == IterationMethod::ESATAN);
+    REQUIRE(resolved.applies("iteration_method"));
+    const std::vector<std::string> left_out{
+        "backend",        "capacity_delta", "capacity_scheme",
+        "eigen.ordering", "factorization",  "fixed_couplings",
+        "pardiso.level",  "relaxation",     "relaxation_mode",
+        "reuse_factors",  "storage",        "threads"};
+    std::vector<std::string> listed;
+    std::ranges::transform(resolved.not_applied, std::back_inserter(listed),
+                           &NotApplied::name);
+    std::ranges::sort(listed);
+    REQUIRE(listed == left_out);
+    REQUIRE(std::ranges::none_of(left_out, [&resolved](const auto& name) {
+        return resolved.applies(name);
+    }));
+    const std::vector<std::string> kept{"tolerance", "max_iterations",
+                                        "time_step"};
+    REQUIRE(std::ranges::all_of(kept, [&resolved](const auto& name) {
+        return resolved.applies(name);
+    }));
+}
+
+TEST_CASE("Only the Crank-Nicolson transient has iteration_method",
+          "[solver][settings]") {
+    REQUIRE(
+        solvers::resolve(with_time_step(), crank_nicolson()).iteration_method ==
+        IterationMethod::DIRECT);
+    REQUIRE(solvers::setting_field("iteration_method").mutability ==
+            Mutability::INIT);
+    REQUIRE(solvers::to_string(IterationMethod::ESATAN) == "ESATAN");
+
+    const auto type =
+        GENERATE(SolverType::STEADY_STATE, SolverType::JACOBIAN_PROPAGATION);
+    INFO(solvers::to_string(type));
+    Settings settings = with_time_step();
+    settings.iteration_method = IterationMethod::ESATAN;
+    const ResolvedSettings other = solvers::resolve(settings, context(type));
+    REQUIRE(other.iteration_method == IterationMethod::DIRECT);
+    REQUIRE_FALSE(other.applies("iteration_method"));
+    REQUIRE(other.applies("storage"));
+}
+
+TEST_CASE("formula_iterations is a count of the Crank-Nicolson transient",
+          "[solver][settings]") {
+    REQUIRE(solvers::resolve(with_time_step(), crank_nicolson())
+                .formula_iterations == 0);
+    Settings settings = with_time_step();
+    settings.formula_iterations = 2;
+    // With either iteration method.
+    settings.iteration_method = IterationMethod::ESATAN;
+    const ResolvedSettings esatan =
+        solvers::resolve(settings, crank_nicolson());
+    REQUIRE(esatan.formula_iterations == 2);
+    REQUIRE(esatan.applies("formula_iterations"));
+    REQUIRE_FALSE(
+        solvers::resolve(settings, context(SolverType::JACOBIAN_PROPAGATION))
+            .applies("formula_iterations"));
+    REQUIRE_THROWS_AS(
+        settings.set("formula_iterations", SettingValue{std::int64_t{-1}}),
+        std::invalid_argument);
+}
+
 TEST_CASE("Settings are read and written by name", "[solver][settings]") {
     Settings settings;
     settings.set("pardiso.level", SettingValue{std::string("ONE_LEVEL")});
@@ -703,8 +794,9 @@ TEST_CASE("Explaining settings gives each applicable field a reason",
     };
     REQUIRE(field("reuse_factors").origin == Origin::USER);
     REQUIRE(field("pardiso.level").reason ==
-            "reuse_factors needs the one-level factorization");
-    REQUIRE(field("pardiso.ordering").value_text == "MIN_DEGREE");
+            "the classic factorization, faster with MKL 2026 than the "
+            "two-level one");
+    REQUIRE(field("pardiso.ordering").value_text == "NESTED_DISSECTION");
     REQUIRE(explanation.contradictions.empty());
 }
 
