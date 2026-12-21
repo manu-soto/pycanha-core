@@ -83,10 +83,10 @@ TEST_CASE("PARDISO is asked for no iterative refinement",
     direct.reuse_factors = false;
     REQUIRE(refinement(radiative_transient(direct)) == 0);
 
-    // PARDISO's own iteration on one-level factors keeps PARDISO's default.
-    REQUIRE_FALSE(
-        refinement(radiative_transient(reuse_on(PardisoLevel::ONE_LEVEL)))
-            .has_value());
+    // PARDISO's own iteration (pardiso.iparm[3]) keeps PARDISO's default.
+    Settings cgs = reuse_on(PardisoLevel::ONE_LEVEL);
+    cgs.pardiso.iparm = std::map<int, int>{{3, 41}};
+    REQUIRE_FALSE(refinement(radiative_transient(cgs)).has_value());
 
     // pardiso.iparm still has the last word.
     Settings pinned = reuse_on(PardisoLevel::TWO_LEVEL);
@@ -106,7 +106,9 @@ TEST_CASE("PARDISO's solves refine only after perturbed pivots",
     // without refinement leaves a residual of 6e-3.
     const bool perturbed = GENERATE(false, true);
     const bool reuse = GENERATE(false, true);
-    CAPTURE(perturbed, reuse);
+    const auto level =
+        GENERATE(PardisoLevel::ONE_LEVEL, PardisoLevel::TWO_LEVEL);
+    CAPTURE(perturbed, reuse, level);
     constexpr Eigen::Index size = 200;
     std::vector<Eigen::Triplet<double>> entries;
     for (Eigen::Index i = 0; i < size; ++i) {
@@ -121,7 +123,7 @@ TEST_CASE("PARDISO's solves refine only after perturbed pivots",
     matrix.setFromTriplets(entries.begin(), entries.end());
     matrix.makeCompressed();
 
-    Settings settings = reuse_on(PardisoLevel::TWO_LEVEL);
+    Settings settings = reuse_on(level);
     settings.reuse_factors = reuse;
     auto factorizer = pycanha::solvers::detail::make_factorizer(
         radiative_transient(settings), /*symmetric=*/false);

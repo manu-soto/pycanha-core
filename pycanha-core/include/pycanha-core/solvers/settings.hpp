@@ -71,22 +71,29 @@ enum class Factorization : std::uint8_t {
 enum class PardisoOrdering : std::uint8_t {
     /// Parallel nested dissection (METIS).
     NESTED_DISSECTION,
-    /// Minimum degree. It seems faster on nearly dense models (many radiative
-    /// couplings per node); its analysis is slow on models where a few nodes
-    /// are coupled to many.
+    /// Minimum degree, with the one-level factorization only. As fast as
+    /// nested dissection or faster on nearly dense models (many radiative
+    /// couplings per node), slower on sparse ones; its analysis is slow on
+    /// models where a few nodes are coupled to many.
     MIN_DEGREE,
 };
 
 /// Numerical factorisation of PARDISO.
 enum class PardisoLevel : std::uint8_t {
-    /// Two-level factorisation, with nested dissection only. The safe
-    /// choice.
+    /// Two-level factorisation, with nested dissection only. MKL documents
+    /// it as the more scalable beyond eight threads; the factor-phase
+    /// optimizations of iparm[1] do not apply to it.
     TWO_LEVEL,
-    /// Classic one-level factorisation, needed by the minimum degree ordering
-    /// and by PARDISO's own iteration on earlier factors (iparm[3]), which
-    /// reuse_factors takes on it. With
-    /// nested dissection it can livelock (never finish) with MKL 2025.3 at 4
-    /// or more threads on some radiative models.
+    /// Classic one-level factorisation, the default: with MKL 2026 and its
+    /// factor-phase optimizations it factorized synthetic networks of 64 000
+    /// nodes or of 300 and more couplings per node up to 1.6 times as fast
+    /// as the two-level one; on 8 000 nodes with 17 couplings each it was a
+    /// quarter slower, some milliseconds. Needed by the minimum degree
+    /// ordering and by PARDISO's own iteration on earlier factors
+    /// (iparm[3]). With nested
+    /// dissection the factorisation of MKL 2025.3 could livelock (never
+    /// finish) at 4 or more threads on some radiative models; not seen with
+    /// MKL 2026.2.1.
     ONE_LEVEL,
 };
 
@@ -352,16 +359,6 @@ struct SettingField {
 /// Throws std::invalid_argument for an unknown name.
 [[nodiscard]] const SettingField& setting_field(std::string_view name);
 
-/// Couplings per diffusive node (ResolveContext::couplings_per_node) from
-/// which reuse_factors iterates with PARDISO's own CGS on the one-level,
-/// minimum degree factors instead of with FGMRES on the two-level ones. In
-/// 100-step transients on one PC of synthetic networks of 5 000 nodes with
-/// random radiative couplings, FGMRES took 107 s against 129 s for CGS at
-/// about 100 couplings per node, 179 s against 183 s at 660 and 260 s
-/// against 220 s at 1 300: they break even near 700. On the benchmark
-/// lattice of 8 000 nodes, at 17, 9.3 s against 36.5 s.
-inline constexpr double dense_couplings_per_node = 700.0;
-
 /// What the defaults and the checks depend on besides the settings.
 struct ResolveContext {
     SolverType solver_type = SolverType::STEADY_STATE;
@@ -372,11 +369,6 @@ struct ResolveContext {
     /// Whether the model has one-way couplings, which make the matrix
     /// unsymmetric like radiation does; unset is read as none.
     std::optional<bool> has_one_way{};
-    /// Couplings between diffusive nodes, conductive plus radiative, per
-    /// diffusive node, each counted at both of its nodes; unset when no model
-    /// is known. From dense_couplings_per_node on, a radiative transient
-    /// reuses factors on the one-level factorization.
-    std::optional<double> couplings_per_node{};
     /// Whether this build has MKL (PARDISO and LAPACK).
     bool mkl_available = MKL_ENABLED;
     /// Whether ACCELERATE can be used (see accelerate_available()).

@@ -230,7 +230,7 @@ TEST_CASE("SteadyState defaults", "[solver][steady]") {
     SteadyState solver(model);
     const auto resolved = solver.resolved_settings();
     REQUIRE(resolved.backend == models::default_sparse_backend());
-    REQUIRE(resolved.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE_FALSE(resolved.reuse_factors);
     REQUIRE(solver.settings().solver_type ==
             pycanha::solvers::SolverType::STEADY_STATE);
@@ -577,7 +577,7 @@ TEST_CASE(
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // A relative residual of 1e-1 (iparm[3] = 11) stays in each change, which
+    // A relative residual of 1e-1 (reuse_tolerance) stays in each change, which
     // shrinks with every iteration, and every iteration after the first
     // still reuses the factors.
     const LooseReuse loose = solve_loose_reuse(1e-1);
@@ -677,8 +677,8 @@ TEST_CASE("Factor reuse uses Cholesky on a conduction model",
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // PARDISO's CG on the one-level factors, FGMRES on the two-level ones,
-    // multiplying by the upper triangle the Cholesky form stores.
+    // FGMRES on the factors of either level, multiplying by the upper
+    // triangle the Cholesky form stores.
     const auto level =
         GENERATE(PardisoLevel::ONE_LEVEL, PardisoLevel::TWO_LEVEL);
     const auto model = models::make_plate(15, /*radiation=*/false);
