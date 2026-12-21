@@ -602,8 +602,10 @@ namespace {
 // Heat entering through the inner arc of a ring of radii beta and 1, the
 // outer arc held: span over the arc's drop below the mean of ln r.
 [[nodiscard]] double to_outer(double span, double beta) {
-    // The logarithm's term goes to zero with beta.
+    // The logarithm's term goes to zero with beta; cppcheck does not follow the
+    // condition.
     const double drop =
+        // cppcheck-suppress invalidFunctionArg
         beta > 0.0 ? beta * beta * std::log(beta) / (1.0 - (beta * beta)) : 0.0;
     return span / (0.5 + drop);
 }
