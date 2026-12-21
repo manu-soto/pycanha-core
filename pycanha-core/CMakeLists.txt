@@ -179,6 +179,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/corrected_solver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/formula_tangent.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/steady_state.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/energy_balance.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson_set.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/shared_radiation.cpp

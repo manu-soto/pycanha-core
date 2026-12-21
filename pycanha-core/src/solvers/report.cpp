@@ -175,6 +175,14 @@ std::string SolverReport::to_string() const {
         line("iterations", std::format("{}", iterations));
     }
     line("max. dT", std::format("{:.3g} K (last iteration)", max_dT));
+    if (!max_residual_node.empty()) {
+        line("energy balance",
+             std::format("largest residual {:.3g} W at node {} ({:.3g} of "
+                         "the heat through a node); imbalance {:.3g} W "
+                         "({:.3g} of the heat in and out)",
+                         max_residual, max_residual_node, max_relative_residual,
+                         energy_imbalance, relative_imbalance));
+    }
     if (reuse_error > 0.0) {
         line("reuse error",
              std::format("{:.3g} K (estimated: reuse_tolerance x max. dT)",
@@ -263,6 +271,11 @@ ReportDict SolverReport::to_dict() const {
         {"nonconverged.node", nodes},
         {"nonconverged.submodel", submodels},
         {"max_dT", max_dT},
+        {"max_residual", max_residual},
+        {"max_residual_node", max_residual_node},
+        {"max_relative_residual", max_relative_residual},
+        {"energy_imbalance", energy_imbalance},
+        {"relative_imbalance", relative_imbalance},
         {"reuse_error", reuse_error},
         {"min_relaxation", min_relaxation},
         {"last_relaxation", last_relaxation},

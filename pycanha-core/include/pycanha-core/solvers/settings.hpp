@@ -285,6 +285,7 @@ struct Settings {
     std::optional<SolverType> solver_type;
 
     std::optional<double> tolerance;
+    std::optional<double> residual_tolerance;
     std::optional<int> max_iterations;
     std::optional<IterationMethod> iteration_method;
     std::optional<int> formula_iterations;
@@ -416,6 +417,7 @@ struct ResolvedSettings {
     SolverType solver_type = SolverType::STEADY_STATE;
 
     double tolerance = 0.0;
+    double residual_tolerance = 0.0;
     int max_iterations = 0;
     IterationMethod iteration_method = IterationMethod::DIRECT;
     int formula_iterations = 0;
