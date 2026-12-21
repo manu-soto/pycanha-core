@@ -29,10 +29,10 @@ struct NonGeometricNode {
     double capacitance = 0.0;
     /// [m^3], used with the bulk.
     double volume = 0.0;
-    std::shared_ptr<BulkMaterial> bulk;
+    std::shared_ptr<BulkMaterial> bulk{};
     /// Where the node is shown and reported; it carries no area.
     Point3D position{0.0, 0.0, 0.0};
-    std::string label;
+    std::string label{};
 
     /// The capacity [J/K] from the numbers (the bulk's specific heat, not its
     /// table).

@@ -119,8 +119,9 @@ void number_nodes(Grid& grid) {
 
 [[nodiscard]] Grid make_grid(const CellSurface& surface, std::size_t divisions,
                              double from, double to) {
-    Grid grid{.along = along_fractions(divisions, from, to),
-              .rings = divisions};
+    Grid grid;
+    grid.along = along_fractions(divisions, from, to);
+    grid.rings = divisions;
     grid.places.reserve((grid.rings + 1U) * grid.columns());
     for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
         const double across =
