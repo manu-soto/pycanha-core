@@ -406,20 +406,6 @@ std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
                                 .meaning = two_level
                                                ? "two-level factorization"
                                                : "one-level factorization"};
-    // pardisoinit() asks for two steps of iterative refinement in every solve
-    // phase, and PARDISO takes both even on the factors of the matrix it is
-    // given: each costs a product and a solve. Inside FGMRES, whose
-    // preconditioner is the solve on earlier factors, they triple the cost
-    // of each iteration for nothing that FGMRES does not do itself. With 0,
-    // PARDISO refines only after perturbing pivots.
-    if (settings.reuse_factors && two_level) {
-        entries[iparm_refinement] = {
-            .index = iparm_refinement,
-            .value = 0,
-            .meaning =
-                "iterative refinement only after perturbed pivots: "
-                "FGMRES iterates on the current matrix itself"};
-    }
     for (const auto& [index, value] : settings.pardiso.iparm) {
         entries[index] = {
             .index = index,
@@ -427,6 +413,22 @@ std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
                          ? pardiso_iterative_control(value, symmetric)
                          : value,
             .meaning = "set by pardiso.iparm"};
+    }
+    // pardisoinit() asks for two steps of iterative refinement in every solve
+    // phase, and PARDISO takes both even on the factors of the matrix it is
+    // given: each costs a product and a solve, so a solve takes two to three
+    // times as long, for a scaled residual of 5e-16 instead of 5e-15. On
+    // earlier factors, inside FGMRES, they repeat what FGMRES does itself.
+    // PardisoSolver takes them all the same after perturbed pivots.
+    // PARDISO's own iteration (iparm[3]) keeps PARDISO's default.
+    if (entries[iparm_iterative].value == 0 &&
+        !settings.pardiso.iparm.contains(iparm_refinement)) {
+        entries[iparm_refinement] = {
+            .index = iparm_refinement,
+            .value = 0,
+            .meaning =
+                "no iterative refinement, except two steps after "
+                "perturbed pivots"};
     }
     std::vector<IparmEntry> result;
     result.reserve(entries.size());
