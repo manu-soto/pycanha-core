@@ -19,6 +19,7 @@
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
 namespace pycanha {
@@ -73,10 +74,14 @@ struct FormulaTemplate {
     std::string expression;
 };
 
-// The values of a template slot, one per formula.
+// The values of a template slot, one per formula. A node slot holds node
+// numbers and their submodels: ROOT by default, one submodel for every
+// value (`submodels.scalar`) or one per value (`submodels.array`, as long as
+// `values`).
 struct NodeSlot {
     std::string name;
     std::span<const NodeNum> values;
+    SubmodelColumn submodels{};
 };
 struct NumberSlot {
     std::string name;
@@ -166,6 +171,18 @@ class Formulas {
 
     Formulas(const Formulas&) = delete;
     Formulas& operator=(const Formulas&) = delete;
+    /// Lets only ThermalMathematicalModel::copy call the copying
+    /// constructor, so formulas are never copied by accident.
+    class CopyKey {
+        CopyKey() = default;
+        friend class ThermalMathematicalModel;
+    };
+    /// A copy of the formulas of `other` on `network` and `parameters`.
+    /// Callable formulas are left out (a function cannot be copied), with a
+    /// warning.
+    Formulas(CopyKey key, const Formulas& other,
+             std::shared_ptr<ThermalNetwork> network,
+             std::shared_ptr<Parameters> parameters);
     Formulas(Formulas&&) noexcept = default;
     Formulas& operator=(Formulas&&) noexcept = default;
     ~Formulas() = default;
@@ -312,7 +329,38 @@ class Formulas {
     // Built on each call by one pass over the formulas.
     [[nodiscard]] FormulaDependencies dependencies() const;
 
+    // The formulas that read node temperatures, so that their values follow
+    // the temperatures during a solve, and whose target is of one of
+    // `types`: how many, and the target of one of them. Callable formulas
+    // are not counted, and nothing is while the formulas are not `active`.
+    // For a solver to refuse, by name, what it cannot follow.
+    [[nodiscard]] std::pair<std::size_t, std::optional<Entity>>
+    temperature_formulas_on(std::span<const EntityType> types) const;
+
+    // A value written by hand on the target of a generated formula (any
+    // origin but user) is overwritten by that formula's next apply.
+    // record_generated_targets() keeps the value every such target holds;
+    // generated_targets_changed() counts the targets whose value differs
+    // from the kept one and lists the first `limit` of them. It finds
+    // nothing while the formulas are not `active`, once they were applied
+    // after the values were kept, and for a formula added since: a
+    // generator calls record_generated_targets() once it has written the
+    // targets of its formulas, and a solve checks when it starts and
+    // records when it ends.
+    void record_generated_targets();
+    [[nodiscard]] std::pair<std::size_t, std::vector<Entity>>
+    generated_targets_changed(std::size_t limit) const;
+
   private:
+    // Renumbering nodes (flattening a model) rewrites the formulas' keys.
+    friend class ThermalMathematicalModel;
+
+    // Why the formulas cannot follow `renumbering`: a formula reads or writes
+    // a node that does not exist, whose key a renumbered node would take.
+    [[nodiscard]] std::optional<std::string> renumbering_conflict(
+        const detail::NodeRenumbering& renumbering) const;
+    // Gives every node key of the formulas its new key.
+    void renumber_nodes(const detail::NodeRenumbering& renumbering);
     // The counters a validation or compile was done against.
     struct Stamp {
         std::uint64_t formulas{0U};
@@ -322,7 +370,8 @@ class Formulas {
         [[nodiscard]] bool operator==(const Stamp&) const = default;
     };
 
-    // A target as the index stores it; the network is the collection's.
+    // A target as the index stores it (node keys); the network is the
+    // collection's.
     struct TargetKey {
         NodeNum node_1{0};
         NodeNum node_2{0};
@@ -340,13 +389,16 @@ class Formulas {
     struct Batch {
         std::shared_ptr<const detail::FormulaShape> shape;
         std::shared_ptr<CallableFormula> callable;
-        // Per formula, shape->text.node_slots node numbers and
+        // Per formula, shape->text.node_slots node keys and
         // shape->text.numbers.size() numbers.
         std::vector<NodeNum> nodes;
         std::vector<double> numbers;
         std::vector<std::uint8_t> alive;
         std::size_t live{0U};
         Origin origin{Origin::user};
+        // Generated formulas only: per formula, the value its target held at
+        // the last record_generated_targets(), NaN before the first.
+        std::vector<double> left;
 
         [[nodiscard]] std::size_t node_count() const noexcept;
         [[nodiscard]] std::size_t number_count() const noexcept;
@@ -479,6 +531,9 @@ class Formulas {
     std::uint64_t _formulas_version{0U};
     std::optional<Stamp> _validated;
     std::optional<Stamp> _compiled;
+    // Whether the values in Batch::left are what the targets held after the
+    // last write by a formula: false once the formulas are applied again.
+    bool _left_current{true};
     detail::FormulaProgram _program;
     // Reused by every run_group call.
     std::vector<detail::BlockTask> _block_tasks;

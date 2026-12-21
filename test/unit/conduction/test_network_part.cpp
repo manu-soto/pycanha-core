@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <numbers>
@@ -24,6 +25,7 @@
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/cube.hpp"
 #include "pycanha-core/gmm/primitives/cylinder.hpp"
+#include "pycanha-core/gmm/primitives/disc.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
 #include "pycanha-core/gmm/primitives/sphere.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
@@ -56,6 +58,7 @@ using pycanha::gmm::CoordinateTransformation;
 using pycanha::gmm::Cube;
 using pycanha::gmm::CutSense;
 using pycanha::gmm::Cylinder;
+using pycanha::gmm::Disc;
 using pycanha::gmm::GeometryGroup;
 using pycanha::gmm::GeometryGroupCutted;
 using pycanha::gmm::GeometryItem;
@@ -92,6 +95,18 @@ constexpr double pi = std::numbers::pi;
     mesh.set_node1_step(1);
     mesh.set_node2_start(start);
     mesh.set_node2_step(1);
+    return mesh;
+}
+
+// As shared_shell, numbered start + i * dir1_step + j * dir2_step.
+[[nodiscard]] ThermalMesh stepped_shell(int dir1, int dir2, NodeNum start,
+                                        std::int32_t dir1_step,
+                                        std::int32_t dir2_step) {
+    ThermalMesh mesh = shared_shell(dir1, dir2, start);
+    mesh.set_node1_step(dir1_step);
+    mesh.set_node1_dir2_step(dir2_step);
+    mesh.set_node2_step(dir1_step);
+    mesh.set_node2_dir2_step(dir2_step);
     return mesh;
 }
 
@@ -269,6 +284,118 @@ TEST_CASE("network part: many items give the same network in any order",
     REQUIRE(serial.nodes().C_vector == model.tmm().nodes().C_vector);
 }
 
+TEST_CASE("network part: widely spread node numbers keep their own nodes",
+          "[conduction][network_part]") {
+    // Node numbers too far apart for the flat node index, so the sorted one
+    // is used: a large step, and the two sides in distant ranges.
+    ThermalModel consecutive("consecutive");
+    consecutive.gmm().add(unit_plate("plate", shared_shell(3, 2, 1)));
+    static_cast<void>(consecutive.build_tmm_from_gmm());
+
+    ThermalMesh stepped = shared_shell(3, 2, 1);
+    stepped.set_node1_step(1000);
+    stepped.set_node2_step(1000);
+    ThermalModel spread("spread");
+    spread.gmm().add(unit_plate("plate", stepped));
+    REQUIRE(spread.build_tmm_from_gmm().nodes_created == 6U);
+    for (NodeNum face_pair = 0; face_pair < 6; ++face_pair) {
+        REQUIRE(spread.tmm().nodes().get_C(1 + (1000 * face_pair)) ==
+                consecutive.tmm().nodes().get_C(1 + face_pair));
+    }
+    REQUIRE(couplings(spread.tmm()).size() == 7U);
+
+    ThermalMesh sides = shared_shell(3, 2, 1);
+    sides.set_node2_start(1000000);
+    ThermalModel apart("apart");
+    apart.gmm().add(unit_plate("plate", sides));
+    const TmmBuildReport report = apart.build_tmm_from_gmm();
+    REQUIRE(report.nodes_created == 12U);
+    // Seven in-plane conductors on each side, one through the thickness of
+    // each face pair.
+    REQUIRE(report.conductors_created == 20U);
+    REQUIRE(apart.tmm().nodes().get_C(1000005) ==
+            Catch::Approx(apart.tmm().nodes().get_C(6)));
+}
+
+TEST_CASE("network part: per-direction node steps only rename the nodes",
+          "[conduction][network_part]") {
+    // A 3 x 2 plate numbered consecutively from 0, against the same plate
+    // numbered start + i * d1 + j * d2: the same network under the new names.
+    // The last numbering spreads the nodes too far for the dense node index.
+    ThermalModel consecutive("consecutive");
+    consecutive.gmm().add(unit_plate("plate", shared_shell(3, 2, 0)));
+    static_cast<void>(consecutive.build_tmm_from_gmm());
+    const PairValues reference = couplings(consecutive.tmm());
+    REQUIRE(reference.size() == 7U);
+
+    struct Numbering {
+        NodeNum start = 0;
+        std::int32_t dir1_step = 0;
+        std::int32_t dir2_step = 0;
+    };
+    const std::vector<Numbering> numberings{
+        {.start = 100, .dir1_step = 1, .dir2_step = 10},
+        {.start = 500, .dir1_step = -1, .dir2_step = -10},
+        {.start = 7, .dir1_step = 2, .dir2_step = -1},
+        {.start = 1, .dir1_step = 1, .dir2_step = 100000}};
+    for (const Numbering& numbering : numberings) {
+        INFO("start " << numbering.start << ", steps " << numbering.dir1_step
+                      << ", " << numbering.dir2_step);
+        const auto renamed = [&numbering](NodeNum face_pair) {
+            return numbering.start + ((face_pair % 3) * numbering.dir1_step) +
+                   ((face_pair / 3) * numbering.dir2_step);
+        };
+        ThermalModel stepped("stepped");
+        stepped.gmm().add(unit_plate(
+            "plate", stepped_shell(3, 2, numbering.start, numbering.dir1_step,
+                                   numbering.dir2_step)));
+        const TmmBuildReport report = stepped.build_tmm_from_gmm();
+        REQUIRE(report.nodes_created == 6U);
+
+        PairValues expected;
+        for (const auto& [pair, value] : reference) {
+            const NodeNum first = renamed(pair.first);
+            const NodeNum second = renamed(pair.second);
+            expected[{std::min(first, second), std::max(first, second)}] =
+                value;
+        }
+        const PairValues built = couplings(stepped.tmm());
+        REQUIRE(built.size() == expected.size());
+        for (const auto& [pair, value] : expected) {
+            REQUIRE(built.contains(pair));
+            REQUIRE(built.at(pair) == Catch::Approx(value).epsilon(1e-14));
+        }
+        for (NodeNum face_pair = 0; face_pair < 6; ++face_pair) {
+            REQUIRE(stepped.tmm().nodes().get_C(renamed(face_pair)) ==
+                    consecutive.tmm().nodes().get_C(face_pair));
+        }
+    }
+}
+
+TEST_CASE("network part: a zero node step lumps a row of face pairs",
+          "[conduction][network_part]") {
+    // A 3 x 2 plate with one node per row (zero step along direction 1): two
+    // nodes with half the capacity each, and one conductor, the three
+    // parallel links between the rows on both sides.
+    ThermalModel model("rows");
+    const auto plate = unit_plate("plate", stepped_shell(3, 2, 100, 0, 1));
+    model.gmm().add(plate);
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.nodes_created == 2U);
+    REQUIRE(model.tmm().nodes().node_numbers() ==
+            std::vector<NodeNum>{100, 101});
+    const double half = 2700.0 * 900.0 * 0.002 * 0.5;
+    REQUIRE(model.tmm().nodes().get_C(100) == Catch::Approx(half));
+    REQUIRE(model.tmm().nodes().get_C(101) == Catch::Approx(half));
+
+    const PairValues built = couplings(model.tmm());
+    REQUIRE(built.size() == 1U);
+    REQUIRE(built.at({100, 101}) ==
+            Catch::Approx(2.0 * 3.0 * 160.0 * 0.001 * (1.0 / 3.0) * 2.0));
+    REQUIRE(built.at({100, 101}) ==
+            Catch::Approx(reference_links(*plate).at({100, 101})));
+}
+
 TEST_CASE("cut items: whole face pairs cut away leave the rest untouched",
           "[conduction][network_part][cut]") {
     // A 4 x 4 plate and a box through its central 2 x 2 face pairs.
@@ -413,7 +540,7 @@ TEST_CASE("cut items: a hole through face pairs scales and isolates them",
     }
 }
 
-TEST_CASE("node areas are the triangulated ones, on demand",
+TEST_CASE("node areas of an uncut item are exact, on demand",
           "[conduction][network_part]") {
     ThermalModel model("areas");
     ThermalMesh mesh = shared_shell(8, 3, 1);
@@ -432,10 +559,47 @@ TEST_CASE("node areas are the triangulated ones, on demand",
     const std::vector<double> areas =
         model.tmm().nodes().get_values(pycanha::NodeAttribute::A);
     const double area = std::accumulate(areas.begin(), areas.end(), 0.0);
-    // One side only, and below the exact area by the tessellation error.
+    // One side only, and exact: the triangulation would fall short of it by
+    // the tessellation error.
     const double exact = 2.0 * pi * 0.5;
-    REQUIRE(area < exact);
-    REQUIRE(area > 0.99 * exact);
+    REQUIRE(area == Catch::Approx(exact).epsilon(1e-12));
+    // Every node holds the same exact share, and matches its capacity's area.
+    for (const double share : areas) {
+        REQUIRE(share == Catch::Approx(exact / 24.0).epsilon(1e-12));
+    }
+}
+
+TEST_CASE("node areas of the bands of an annulus are exact",
+          "[conduction][network_part]") {
+    // Each node's area is the closed form of its band, which a polygonal
+    // tessellation undershoots. Direction 1 runs around, direction 2 outwards.
+    ThermalModel model("bands");
+    ThermalMesh disc_mesh({0.0, 0.5, 1.0}, {0.0, 0.25, 1.0});
+    disc_mesh.set_side1_material(aluminium());
+    disc_mesh.set_side2_material(aluminium());
+    disc_mesh.set_side1_thick(0.001);
+    disc_mesh.set_side2_thick(0.001);
+    disc_mesh.set_node1_start(1);
+    disc_mesh.set_node1_step(1);
+    disc_mesh.set_node2_start(101);
+    disc_mesh.set_node2_step(1);
+    model.gmm().add(std::make_shared<GeometryItem>(
+        "washer",
+        Disc({0, 0, 0}, {0, 0, 1}, {1, 0, 0}, 0.1, 0.5, 0.0, 2.0 * pi),
+        std::move(disc_mesh)));
+    static_cast<void>(model.build_tmm_from_gmm());
+    static_cast<void>(pycanha::conduction::assign_node_areas(model));
+    // Radii 0.1 .. 0.2 .. 0.5, half a turn per node.
+    const double inner = 0.5 * pi * ((0.2 * 0.2) - (0.1 * 0.1));
+    const double outer = 0.5 * pi * ((0.5 * 0.5) - (0.2 * 0.2));
+    for (const NodeNum node : {1, 2, 101, 102}) {
+        REQUIRE(model.tmm().nodes().get_a(node) ==
+                Catch::Approx(inner).epsilon(1e-12));
+    }
+    for (const NodeNum node : {3, 4, 103, 104}) {
+        REQUIRE(model.tmm().nodes().get_a(node) ==
+                Catch::Approx(outer).epsilon(1e-12));
+    }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
