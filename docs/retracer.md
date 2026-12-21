@@ -167,7 +167,7 @@ What differs from a trace:
 - Where no face reflects diffusely (every emissivity at its face's `c`), the recompute is the trace, ray for ray.
 - The triggers, thresholds, pattern, overflow and write-back are those of a trace. An update is cheap enough that the thresholds can stay at 0.
 - The sparse threshold of `AccumConfig` also drops node couplings whose intensive value, `GR / min(sum of A eps of either node)`, is at or below it. Every pair of nodes that light can join through diffuse reflections has a coupling, however small; the coupling cut-off (`AccumConfig::cutoff`) keeps the pattern to the pairs that matter.
-- An update does not depend on the number of rays, but its memory and time grow with the square and the cube of the number of tabled faces, where a trace grows about in proportion to the faces. The fewer the tabled faces, the more the recompute gains; on a large model with every face tabled a trace of few rays may be as fast. More than 20 000 faces that reflect diffusely, or radiating nodes, are refused.
+- An update does not depend on the number of rays, but its memory and time grow with the square and the cube of the number of tabled faces, where a trace grows about in proportion to the faces. The fewer the tabled faces, the more the recompute gains. More than 20 000 faces that reflect diffusely, or radiating nodes, are refused.
 
 `RetracerStatistics` gives, for this method, `recomputes` (the updates since `initialize()`), `variable_faces` (the tabled faces each update solves for) and `eliminated_faces`; `traces` stays 1, and `last_trace_time` and `trace_time` time the recomputes. The solver report's `retraces` counts the recomputes.
 
@@ -183,6 +183,25 @@ Measured on a closed unit cube whose walls are split into equal faces, painted w
 | 10 × 10 | 0.51 % | 0.55 % | 0.13 % | 0.13 % |
 
 With whole walls as faces the even radiosity costs 7 %; from 6 × 6 faces per wall it is below the noise of 2 000 rays, and at 10 × 10 it no longer shows. A half-specular floor gives about the same figures; taking its specular share as diffuse instead puts the couplings 7.5 % off.
+
+Time of one update, the fastest of five, with one node per face so that every pair of faces is a coupling (trace of 2 000 rays per face; desktop PC with an RTX 4070 and 24 threads; both include writing the couplings into the model):
+
+| faces | trace | recompute, every wall tabled | recompute, one wall in six tabled |
+|---|---|---|---|
+| 384 | 6.8 ms | 1.7 ms | 0.8 ms |
+| 864 | 23 ms | 11 ms | 5.4 ms |
+| 1 536 | 61 ms | 36 ms | 18 ms |
+| 2 400 | 158 ms | 92 ms | 48 ms |
+| 3 456 | 331 ms | 242 ms | 102 ms |
+
+A transient of 60 updates on the 384-face cube, every wall tabled, against the same run with traces of 50 000 rays per face:
+
+| method | rays per face | time in updates | largest temperature difference |
+|---|---|---|---|
+| trace | 50 000 | 2.16 s | (reference) |
+| trace | 2 000 | 0.42 s | 0.11 K |
+| recompute | 2 000 | 0.10 s | 0.12 K |
+| recompute | 50 000 | 0.11 s | 0.035 K |
 
 ## Steady-state convergence
 
