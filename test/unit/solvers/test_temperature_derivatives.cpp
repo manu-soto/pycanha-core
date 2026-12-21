@@ -54,15 +54,6 @@ struct Parameter {
     double value;
 };
 
-std::vector<std::string> names_of(const std::vector<Parameter>& parameters) {
-    std::vector<std::string> names;
-    names.reserve(parameters.size());
-    for (const auto& parameter : parameters) {
-        names.push_back(parameter.name);
-    }
-    return names;
-}
-
 void add_parameters(const Model& model,
                     const std::vector<Parameter>& parameters) {
     for (const auto& parameter : parameters) {
