@@ -308,8 +308,8 @@ struct RewindCheck {
     constexpr std::size_t big_bytes = 4 * detail::RowArena::default_first_chunk;
     detail::RowArena arena;
     RewindCheck check;
-    void* little_block = arena.allocate(64, 8);
-    void* big_block = arena.allocate(big_bytes, 8);
+    const void* little_block = arena.allocate(64, 8);
+    const void* big_block = arena.allocate(big_bytes, 8);
     const std::size_t largest =
         arena.reserved_bytes() - detail::RowArena::default_first_chunk;
     check.refused_while_live = !arena.rewind();
