@@ -30,6 +30,7 @@
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -550,6 +551,21 @@ void CrankNicolsonSet::initialize() {
 // A formula may change a radiative coupling at any time: such a case keeps
 // its own.
 namespace {
+// Whether two models have the same node at internal index `idx`. Equal
+// submodels may have other ids in another model, so they compare by name.
+[[nodiscard]] bool same_node(const Nodes& nodes, const Nodes& reference,
+                             Index idx) {
+    const auto node = nodes.get_node_num_sm_from_idx(idx);
+    const auto expected = reference.get_node_num_sm_from_idx(idx);
+    if (!node.has_value() || !expected.has_value()) {
+        return false;
+    }
+    if (node->second == ROOT_SUBMODEL && expected->second == ROOT_SUBMODEL) {
+        return node->first == expected->first;
+    }
+    return nodes.node_label_from_idx(idx) == reference.node_label_from_idx(idx);
+}
+
 [[nodiscard]] bool formulas_set_radiation(ThermalMathematicalModel& model) {
     return std::ranges::any_of(
         model.formulas().formulas(), [](const auto& formula) {
@@ -662,14 +678,13 @@ void CrankNicolsonSet::check_same_nodes() const {
                 first.diffusive_nodes()));
         }
         for (Index idx = 0; idx < count; ++idx) {
-            if (nodes.get_node_num_from_idx(idx) !=
-                reference.get_node_num_from_idx(idx)) {
+            if (!same_node(nodes, reference, idx)) {
                 throw std::invalid_argument(std::format(
                     "CrankNicolsonSet: case {} has node {} where case 0 has "
                     "node {} (position {}); the cases need the same nodes in "
                     "the same order",
-                    index, nodes.get_node_num_from_idx(idx).value_or(-1),
-                    reference.get_node_num_from_idx(idx).value_or(-1), idx));
+                    index, nodes.node_label_from_idx(idx),
+                    reference.node_label_from_idx(idx), idx));
             }
         }
     }

@@ -24,6 +24,7 @@
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -56,12 +57,15 @@ struct ParameterChanges {
            type == EntityType::qr;
 }
 
-[[nodiscard]] Index node_index(const Nodes& nodes, NodeNum node_num) {
-    const auto resolved = nodes.get_idx_from_node_num(node_num);
+// The index of the node with key `key` (see node_key).
+[[nodiscard]] Index node_index(const Nodes& nodes, NodeKey key) {
+    const auto number = node_key::number(key);
+    const auto submodel = node_key::submodel(key);
+    const auto resolved = nodes.get_idx_from_node_num(number, submodel);
     if (!resolved.has_value()) {
         throw std::invalid_argument(
             "A parameter formula references the missing node " +
-            std::to_string(node_num));
+            nodes.node_label(number, submodel));
     }
     return *resolved;
 }
@@ -72,8 +76,8 @@ void add_change(const Entity& entity, Index column, double value,
     const auto parameter = to_sizet(column);
     if (type == EntityType::gl || type == EntityType::gr) {
         const bool conductive = type == EntityType::gl;
-        const Index first = node_index(nodes, entity.node_1());
-        const Index second = node_index(nodes, entity.node_2());
+        const Index first = node_index(nodes, entity.key_1());
+        const Index second = node_index(nodes, entity.key_2());
         if (first < nd && second < nd) {
             auto& matrix = conductive ? changes.conductive[parameter]
                                       : changes.radiative[parameter];
@@ -89,7 +93,7 @@ void add_change(const Entity& entity, Index column, double value,
         // Between two boundary nodes: no effect on the diffusive nodes.
         return;
     }
-    const Index index = node_index(nodes, entity.node_1());
+    const Index index = node_index(nodes, entity.key_1());
     if (is_heat_flux_entity(type)) {
         if (index < nd) {
             changes.heat(index, column) += value;
