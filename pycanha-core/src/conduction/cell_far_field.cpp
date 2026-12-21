@@ -1,14 +1,14 @@
 #include "pycanha-core/conduction/cell_far_field.hpp"
 
 #include <Eigen/Dense>
-#include <Eigen/Sparse>
-#include <Eigen/SparseCholesky>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -18,8 +18,6 @@ namespace pycanha::conduction {
 namespace {
 
 using Point2 = Eigen::Vector2d;
-using SparseMatrix = Eigen::SparseMatrix<double>;
-using Triplet = Eigen::Triplet<double>;
 using Corners = std::array<std::size_t, 3>;
 
 // Two points closer than this, relative to the cell's size, are one.
@@ -70,11 +68,15 @@ struct Grid {
     std::vector<Point2> points;
     std::vector<Point3D> places;
     std::vector<Eigen::Index> node;
+    std::vector<bool> collapsed;  // which nodes are a whole side
     Eigen::Index nodes = 0;
 
     [[nodiscard]] std::size_t columns() const { return along.size(); }
     [[nodiscard]] std::size_t at(std::size_t ring, std::size_t column) const {
         return (ring * columns()) + column;
+    }
+    [[nodiscard]] std::size_t node_at(std::size_t point) const {
+        return static_cast<std::size_t>(node[point]);
     }
 };
 
@@ -118,6 +120,13 @@ void number_nodes(const std::array<Point2, 4>& corners, double size,
             }
             grid.node[grid.at(ring, column)] = grid.node[owner];
         }
+    }
+    grid.collapsed.assign(static_cast<std::size_t>(grid.nodes), false);
+    if (first_ring || first_column) {
+        grid.collapsed[grid.node_at(grid.at(0, 0))] = true;
+    }
+    if (last_column) {
+        grid.collapsed[grid.node_at(grid.at(0, last))] = true;
     }
 }
 
@@ -219,108 +228,204 @@ template <typename Point>
     return boundary;
 }
 
-// The stiffness of the free nodes, every node's share of the area, which
-// nodes are free (reduced index, -1 for a node held or out of the cell) and
-// the area the triangles cover.
-struct System {
-    SparseMatrix stiffness;
-    Eigen::VectorXd share;
-    std::vector<Eigen::Index> free;
+// A symmetric positive matrix by rows of its lower triangle, each from its
+// first column with an entry to the diagonal. With the nodes numbered ring by
+// ring a row is about a ring long, and its Cholesky factor fills nothing
+// outside the rows, so both stay small.
+class Envelope {
+  public:
+    explicit Envelope(std::size_t count)
+        : _first(count), _start(count + 1U, 0U) {
+        std::iota(_first.begin(), _first.end(), std::size_t{0});
+    }
+
+    [[nodiscard]] std::size_t rows() const { return _first.size(); }
+
+    void reach(std::size_t row, std::size_t column) {
+        _first[row] = std::min(_first[row], column);
+    }
+
+    // Lays the rows out, zeroed, once every reach is known.
+    void allocate() {
+        for (std::size_t row = 0; row < rows(); ++row) {
+            _start[row + 1U] = _start[row] + (row - _first[row] + 1U);
+        }
+        _value.assign(_start.back(), 0.0);
+    }
+
+    [[nodiscard]] double& at(std::size_t row, std::size_t column) {
+        return _value[_start[row] + (column - _first[row])];
+    }
+
+    // The Cholesky factor in place; false when the matrix is not positive.
+    [[nodiscard]] bool factorize() {
+        for (std::size_t row = 0; row < rows(); ++row) {
+            for (std::size_t column = _first[row]; column <= row; ++column) {
+                const double rest = at(row, column) - dot(row, column, column);
+                if (column < row) {
+                    at(row, column) = rest / at(column, column);
+                } else if (rest > 0.0) {
+                    at(row, row) = std::sqrt(rest);
+                } else {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Solves in place with the factor.
+    void solve(std::vector<double>& x) {
+        for (std::size_t row = 0; row < rows(); ++row) {
+            const auto length = static_cast<Eigen::Index>(row - _first[row]);
+            const double known =
+                length > 0 ? Eigen::Map<const Eigen::VectorXd>(
+                                 &_value[_start[row]], length)
+                                 .dot(Eigen::Map<const Eigen::VectorXd>(
+                                     &x[_first[row]], length))
+                           : 0.0;
+            x[row] = (x[row] - known) / at(row, row);
+        }
+        for (std::size_t row = rows(); row-- > 0U;) {
+            x[row] /= at(row, row);
+            for (std::size_t column = _first[row]; column < row; ++column) {
+                x[column] -= at(row, column) * x[row];
+            }
+        }
+    }
+
+  private:
+    // Sum over k < end of factor(row, k) * factor(other, k).
+    [[nodiscard]] double dot(std::size_t row, std::size_t other,
+                             std::size_t end) {
+        const std::size_t begin = std::max(_first[row], _first[other]);
+        if (begin >= end) {
+            return 0.0;
+        }
+        const auto length = static_cast<Eigen::Index>(end - begin);
+        return Eigen::Map<const Eigen::VectorXd>(&at(row, begin), length)
+            .dot(Eigen::Map<const Eigen::VectorXd>(&at(other, begin), length));
+    }
+
+    std::vector<std::size_t> _first;
+    std::vector<std::size_t> _start;
+    std::vector<double> _value;
+};
+
+// Each node's place in the system: its free index, HELD on the segment or
+// OUTSIDE what is kept, and its share of the area.
+constexpr std::int32_t HELD = -1;
+constexpr std::int32_t OUTSIDE = -2;
+
+struct Places {
+    std::vector<std::int32_t> row;
+    std::vector<double> share;
+    std::size_t free = 0;
+    bool held = false;
     double area = 0.0;
 };
 
-// The nodes of the triangles, and of them those of the segment, on the last
-// ring, held at zero.
-void number_free(const Grid& grid, const std::vector<Corners>& triangles,
-                 double from, double to, System& system) {
+// The free nodes numbered in the grid's order, the collapsed ones last: a
+// node of a whole side touches every ring, and last it lengthens one row
+// only.
+[[nodiscard]] Places place_nodes(const Grid& grid,
+                                 const std::vector<Corners>& triangles,
+                                 double from, double to) {
+    Places places;
+    places.row.assign(static_cast<std::size_t>(grid.nodes), OUTSIDE);
+    places.share.assign(static_cast<std::size_t>(grid.nodes), 0.0);
     std::vector<bool> used(static_cast<std::size_t>(grid.nodes), false);
     for (const Corners& corner : triangles) {
+        const double share = triangle_area(grid, corner) / 3.0;
         for (const std::size_t point : corner) {
-            used[static_cast<std::size_t>(grid.node[point])] = true;
+            const std::size_t node = grid.node_at(point);
+            used[node] = true;
+            places.share[node] += share;
         }
+        places.area += 3.0 * share;
     }
     for (std::size_t column = 0; column < grid.columns(); ++column) {
         const double u = grid.along[column];
-        if (u >= from - 1e-12 && u <= to + 1e-12) {
-            const auto held = static_cast<std::size_t>(
-                grid.node[grid.at(grid.rings, column)]);
-            if (used[held]) {
-                system.free[held] = -2;  // held, and part of the cell
+        const std::size_t node = grid.node_at(grid.at(grid.rings, column));
+        if (u >= from - 1e-12 && u <= to + 1e-12 && used[node]) {
+            places.row[node] = HELD;
+            places.held = true;
+        }
+    }
+    for (const bool collapsed : {false, true}) {
+        for (std::size_t point = 0; point < grid.points.size(); ++point) {
+            const std::size_t node = grid.node_at(point);
+            if (used[node] && places.row[node] == OUTSIDE &&
+                grid.collapsed[node] == collapsed) {
+                places.row[node] = static_cast<std::int32_t>(places.free++);
             }
         }
     }
-    Eigen::Index count = 0;
-    for (std::size_t k = 0; k < used.size(); ++k) {
-        if (used[k] && system.free[k] == -1) {
-            system.free[k] = count++;
-        }
-    }
-    system.stiffness.resize(count, count);
+    return places;
 }
 
-void add_triangle(const Grid& grid, const Corners& corner,
-                  std::vector<Triplet>& triplets, System& system) {
-    const Point2& p0 = grid.points[corner[0]];
-    const Eigen::Matrix2d edges{{grid.points[corner[1]].x() - p0.x(),
-                                 grid.points[corner[2]].x() - p0.x()},
-                                {grid.points[corner[1]].y() - p0.y(),
-                                 grid.points[corner[2]].y() - p0.y()}};
-    const double area = 0.5 * std::abs(edges.determinant());
-    system.area += area;
-    const Eigen::Matrix<double, 2, 3> reference{{-1.0, 1.0, 0.0},
-                                                {-1.0, 0.0, 1.0}};
-    const Eigen::Matrix<double, 2, 3> gradients =
-        edges.transpose().partialPivLu().solve(reference);
-    const Eigen::Matrix3d local = area * (gradients.transpose() * gradients);
-    for (std::size_t a = 0; a < 3U; ++a) {
-        const Eigen::Index node_a = grid.node[corner.at(a)];
-        system.share[node_a] += area / 3.0;
-        const Eigen::Index row = system.free[static_cast<std::size_t>(node_a)];
-        if (row < 0) {
-            continue;
-        }
-        for (std::size_t b = 0; b < 3U; ++b) {
-            const Eigen::Index col =
-                system.free[static_cast<std::size_t>(grid.node[corner.at(b)])];
-            if (col >= 0) {
-                triplets.emplace_back(static_cast<int>(row),
-                                      static_cast<int>(col),
-                                      local(static_cast<Eigen::Index>(a),
-                                            static_cast<Eigen::Index>(b)));
-            }
-        }
-    }
-}
-
-[[nodiscard]] System assemble(const Grid& grid,
-                              const std::vector<Corners>& triangles,
-                              double from, double to) {
-    System system;
-    system.share = Eigen::VectorXd::Zero(grid.nodes);
-    system.free.assign(static_cast<std::size_t>(grid.nodes), -1);
-    number_free(grid, triangles, from, to, system);
-    std::vector<Triplet> triplets;
-    triplets.reserve(triangles.size() * 9U);
+// The stiffness of the free nodes: linear triangles.
+[[nodiscard]] Envelope stiffness(const Grid& grid,
+                                 const std::vector<Corners>& triangles,
+                                 const Places& places) {
+    Envelope matrix(places.free);
+    const auto rows_of = [&](const Corners& corner) {
+        return std::array<std::int32_t, 3>{places.row[grid.node_at(corner[0])],
+                                           places.row[grid.node_at(corner[1])],
+                                           places.row[grid.node_at(corner[2])]};
+    };
     for (const Corners& corner : triangles) {
-        add_triangle(grid, corner, triplets, system);
-    }
-    system.stiffness.setFromTriplets(triplets.begin(), triplets.end());
-    return system;
-}
-
-// The highest temperature on the cell's boundary: where the flow enters, the
-// boundary point the greatest thermal distance from the segment.
-[[nodiscard]] double boundary_peak(const std::vector<bool>& boundary,
-                                   const System& system,
-                                   const Eigen::VectorXd& temperature) {
-    double peak = 0.0;
-    for (std::size_t k = 0; k < boundary.size(); ++k) {
-        const Eigen::Index row = system.free[k];
-        if (boundary[k] && row >= 0) {
-            peak = std::max(peak, temperature[row]);
+        const std::array<std::int32_t, 3> rows = rows_of(corner);
+        const std::int32_t lowest =
+            std::ranges::min(rows, {}, [](std::int32_t row) {
+                return row < 0 ? std::numeric_limits<std::int32_t>::max() : row;
+            });
+        for (const std::int32_t row : rows) {
+            if (row >= 0) {
+                matrix.reach(static_cast<std::size_t>(row),
+                             static_cast<std::size_t>(lowest));
+            }
         }
     }
-    return peak;
+    matrix.allocate();
+    for (const Corners& corner : triangles) {
+        const std::array<std::int32_t, 3> rows = rows_of(corner);
+        // The edge opposite each corner, turned: the gradient of its shape
+        // function times twice the area.
+        std::array<Point2, 3> opposite{};
+        for (std::size_t k = 0; k < 3U; ++k) {
+            opposite.at(k) = grid.points[corner.at((k + 2U) % 3U)] -
+                             grid.points[corner.at((k + 1U) % 3U)];
+        }
+        const double scale = 0.25 / triangle_area(grid, corner);
+        for (std::size_t a = 0; a < 3U; ++a) {
+            for (std::size_t b = 0; b <= a; ++b) {
+                const std::int32_t high = std::max(rows.at(a), rows.at(b));
+                const std::int32_t low = std::min(rows.at(a), rows.at(b));
+                if (low >= 0) {
+                    matrix.at(static_cast<std::size_t>(high),
+                              static_cast<std::size_t>(low)) +=
+                        scale * opposite.at(a).dot(opposite.at(b));
+                }
+            }
+        }
+    }
+    return matrix;
+}
+
+// The boundary of a whole cell: the outer lines of its grid.
+[[nodiscard]] std::vector<bool> outer_nodes(const Grid& grid) {
+    std::vector<bool> boundary(static_cast<std::size_t>(grid.nodes), false);
+    const std::size_t last = grid.columns() - 1U;
+    for (std::size_t column = 0; column <= last; ++column) {
+        boundary[grid.node_at(grid.at(0, column))] = true;
+        boundary[grid.node_at(grid.at(grid.rings, column))] = true;
+    }
+    for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
+        boundary[grid.node_at(grid.at(ring, 0))] = true;
+        boundary[grid.node_at(grid.at(ring, last))] = true;
+    }
+    return boundary;
 }
 
 [[nodiscard]] double solve_far_field(const std::array<Point3D, 4>& corners,
@@ -343,26 +448,34 @@ void add_triangle(const Grid& grid, const Corners& corner,
     const Grid grid = make_grid(flat, corners, size, divisions, from, to);
     const std::vector<Corners> triangles =
         kept_triangles(grid, SAME_POINT * size * size, kept);
-    const System system = assemble(grid, triangles, from, to);
-    if (system.stiffness.rows() == 0 ||
-        std::ranges::none_of(system.free,
-                             [](Eigen::Index row) { return row == -2; })) {
+    const Places places = place_nodes(grid, triangles, from, to);
+    if (places.free == 0U || !places.held) {
         return 0.0;  // nothing of the cell, or of the segment, survives
     }
-    Eigen::VectorXd source(system.stiffness.rows());
-    for (std::size_t k = 0; k < system.free.size(); ++k) {
-        if (system.free[k] >= 0) {
-            source[system.free[k]] = system.share[static_cast<Eigen::Index>(k)];
-        }
-    }
-    const Eigen::SimplicialLDLT<SparseMatrix> solver(system.stiffness);
-    if (solver.info() != Eigen::Success) {
+    Envelope matrix = stiffness(grid, triangles, places);
+    if (!matrix.factorize()) {
         return 0.0;
     }
-    const Eigen::VectorXd temperature = solver.solve(source);
-    const double peak =
-        boundary_peak(boundary_nodes(grid, triangles), system, temperature);
-    const double conductance = peak > 0.0 ? system.area / peak : 0.0;
+    // By reciprocity the field of a unit heat generation, whose peak on the
+    // boundary is where the flow enters.
+    std::vector<double> temperature(places.free, 0.0);
+    for (std::size_t node = 0; node < places.row.size(); ++node) {
+        if (places.row[node] >= 0) {
+            temperature[static_cast<std::size_t>(places.row[node])] =
+                places.share[node];
+        }
+    }
+    matrix.solve(temperature);
+    const std::vector<bool> boundary =
+        kept == nullptr ? outer_nodes(grid) : boundary_nodes(grid, triangles);
+    double peak = 0.0;
+    for (std::size_t node = 0; node < boundary.size(); ++node) {
+        if (boundary[node] && places.row[node] >= 0) {
+            peak = std::max(
+                peak, temperature[static_cast<std::size_t>(places.row[node])]);
+        }
+    }
+    const double conductance = peak > 0.0 ? places.area / peak : 0.0;
     return std::isfinite(conductance) ? conductance : 0.0;
 }
 
