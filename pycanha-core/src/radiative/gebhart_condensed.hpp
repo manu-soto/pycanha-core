@@ -31,6 +31,24 @@
 // then factorizes only the Schur complement on the faces whose emissivity
 // changes. That is exact: the result does not depend on which faces were
 // eliminated, only the work does.
+//
+// What the elimination leaves, for the variable faces, is C (their rows at
+// the columns that do not change: the nodes with a fixed face, the buckets)
+// and G (their matrix), so that with N = diag(A) - diag(b) G diag(b)
+//
+//     GR = F + a C + (a C)' + a G a + Z' N^-1 Z,   Z = diag(b) (C + G a),
+//
+// F the couplings of the fixed faces, a = diag(a) S. Two ways to get there:
+// as written, one right-hand side per node, or, since G diag(b) N^-1
+// diag(b) G = diag(1/b) (A N^-1 A - A) diag(1/b) - G, from the inverse of N,
+//
+//     variable x variable:  a/b (A N^-1 A - A) a/b
+//     variable x constant:  a/b A N^-1 diag(b) C
+//     constant x constant:  F + C' diag(b) N^-1 diag(b) C,
+//
+// which needs no right-hand side for the nodes of variable faces. It is
+// taken when those nodes are at least two for every three variable faces
+// and no b is near 0.
 
 #include <Eigen/Dense>
 #include <cstddef>
@@ -77,21 +95,10 @@ struct GebhartInput {
 
 // A face whose emissivity changes between recomputes.
 struct GebhartVariable {
-    Index face = 0;
     // Node column; a variable face always has a node.
     Index column = 0;
     double area = 0.0;
     double capture = 0.0;
-};
-
-// An entry of a variable face's row of the paths: a node column (or a
-// bucket column, at or above the number of node columns) and the factor;
-// for a variable partner its position among the variable faces, else -1
-// and the factor already holds the partner's emissivity share.
-struct GebhartRowEntry {
-    Index column = 0;
-    Index partner = -1;
-    double value = 0.0;
 };
 
 class CondensedGebhart {
@@ -123,10 +130,26 @@ class CondensedGebhart {
         std::span<const double> emissivity) const;
 
   private:
-    void add_direct(Eigen::MatrixXd& gr, std::span<const double> a) const;
-    void add_eliminated(Eigen::MatrixXd& gr, std::span<const double> a) const;
-    void add_schur(Eigen::MatrixXd& gr, std::span<const double> a,
-                   std::span<const double> b) const;
+    // `gr` is node columns x (node columns + buckets); only the lower
+    // triangle of its node block is filled.
+    //
+    // The lower Cholesky factor of N.
+    [[nodiscard]] Eigen::MatrixXd schur_factor(std::span<const double> b) const;
+    // Adds a coupling between two node columns, seen from one of them.
+    static void add_pair(Eigen::MatrixXd& gr, Index first, Index second,
+                         double value);
+    // Adds a block constant columns x (constant columns + buckets).
+    void add_constant(Eigen::MatrixXd& gr,
+                      const Eigen::MatrixXd& constant) const;
+    // Adds diag(scale) rows and diag(scale) pairs diag(scale) (its lower
+    // triangle is read) at the columns of the variable faces.
+    void add_variable(Eigen::MatrixXd& gr, std::span<const double> scale,
+                      const Eigen::MatrixXd& rows,
+                      const Eigen::MatrixXd& pairs) const;
+    void add_by_solve(Eigen::MatrixXd& gr, std::span<const double> a,
+                      std::span<const double> b) const;
+    void add_by_inverse(Eigen::MatrixXd& gr, std::span<const double> a,
+                        std::span<const double> b) const;
     [[nodiscard]] NodeCouplings to_nodes(const Eigen::MatrixXd& gr,
                                          std::span<const double> a) const;
 
@@ -135,24 +158,21 @@ class CondensedGebhart {
     double _sparse_threshold = 0.0;
     // Node columns: the internal node index of each, ascending.
     std::vector<Index> _columns;
-    // Sum of A eps over the fixed faces of each node column.
+    // The node columns with a fixed face, ascending, and what those faces
+    // emit, A eps.
+    std::vector<Index> _constant_columns;
     std::vector<double> _fixed_emission;
     std::vector<Index> _variable_faces;
     std::vector<GebhartVariable> _variables;
-    // Start of each variable face's entries in _row_entries.
-    std::vector<std::size_t> _row_starts;
-    std::vector<GebhartRowEntry> _row_entries;
+    // How many node columns have a variable face.
+    Index _variable_columns = 0;
     Index _eliminated = 0;
-    // Node columns x (node columns + buckets): the couplings of the fixed
-    // faces alone, direct and through the eliminated faces.
+    // F: constant columns x (constant columns + buckets).
     Eigen::MatrixXd _fixed;
-    // Variable faces x (node columns + buckets), and variable x variable:
-    // what the eliminated faces add to the variable faces' rows.
-    Eigen::MatrixXd _through;
-    Eigen::MatrixXd _through_pairs;
-    // The Schur system's constant parts: right-hand side and matrix.
-    Eigen::MatrixXd _schur_rhs;
-    Eigen::MatrixXd _schur_matrix;
+    // C: variable faces x (constant columns + buckets).
+    Eigen::MatrixXd _rows;
+    // G: variable faces x variable faces.
+    Eigen::MatrixXd _pairs;
 };
 
 }  // namespace pycanha::radiative::detail

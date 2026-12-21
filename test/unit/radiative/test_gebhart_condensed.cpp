@@ -235,7 +235,14 @@ TEST_CASE("The condensed Gebhart recompute equals the dense solve",
          .nodes = 50,
          .variable_share = 0.9,
          .specular_share = 0.2,
-         .seed = 7}};
+         .seed = 7},
+        // A node per face, every face variable: solved through the inverse,
+        // over more than one of its blocks.
+        {.faces = 260,
+         .nodes = 260,
+         .variable_share = 1.0,
+         .specular_share = 0.2,
+         .seed = 8}};
     for (const Shape& shape : shapes) {
         CAPTURE(shape.seed);
         Enclosure e = make_enclosure(shape);
@@ -270,6 +277,36 @@ TEST_CASE("The condensed Gebhart recompute equals the dense solve",
                 got.inactive_total + got.lost_total;
             CHECK(balance == Catch::Approx(emitted).epsilon(1e-12));
         }
+    }
+}
+
+TEST_CASE("The recompute holds while faces turn black",
+          "[radiative][gebhart][recompute]") {
+    // The inverse form divides by the root of the diffuse reflectance, so
+    // near a black face the recompute takes the other form: both sides of
+    // the change, and the face exactly black, against the dense solve.
+    Enclosure e = make_enclosure({.faces = 90,
+                                  .nodes = 90,
+                                  .variable_share = 0.7,
+                                  .specular_share = 0.3,
+                                  .seed = 41});
+    const std::vector<double> capture = as_vector(e.capture);
+    const std::vector<double> area = as_vector(e.area);
+    const std::vector<double> built_with = as_vector(e.emissivity);
+    const rad::detail::CondensedGebhart condensed(
+        input_of(e, capture, area, built_with));
+    REQUIRE(condensed.variable_faces().size() > 30);
+    for (const double reflected : {1e-2, 1e-6, 2e-8, 5e-9, 1e-12, 0.0}) {
+        CAPTURE(reflected);
+        std::vector<double> emissivity;
+        for (const Index face : condensed.variable_faces()) {
+            if (emissivity.size() % 3 == 0) {
+                e.emissivity(face) = e.capture(face) * (1.0 - reflected);
+            }
+            emissivity.push_back(e.emissivity(face));
+        }
+        CHECK(compare(condensed.couplings(emissivity), dense_reference(e)) <
+              1e-10);
     }
 }
 
