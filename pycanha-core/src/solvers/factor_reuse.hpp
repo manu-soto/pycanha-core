@@ -77,9 +77,7 @@ class FactorReuse {
         _ipar[zero_norm_test] = 1;
         _ipar[restart] = max_iterations;
         _dpar[relative_tolerance] = _tolerance;
-        dfgmres_check(&size, x.data(), b.data(), &request, _ipar.data(),
-                      _dpar.data(), work.data());
-        if (request == check_failed) {
+        if (!divide_work(size, b, x)) {
             return false;
         }
         while (true) {
@@ -111,9 +109,32 @@ class FactorReuse {
     }
 
   private:
+    // Divides the work array for the restart set in ipar; false when MKL
+    // finds anything else to change. dfgmres_init divided it (ipar[15..20])
+    // for MKL's default restart, min(150, n), whose parts can lie beyond this
+    // array. dfgmres_check divides it again, but reports that as parameters
+    // it corrected, with a printed warning at every solve: so it runs first
+    // with the warnings off, accepting that correction only, and then again
+    // with them on, when nothing may be left to correct.
+    [[nodiscard]] bool divide_work(MKL_INT size, const Eigen::VectorXd& b,
+                                   const Eigen::VectorXd& x) {
+        MKL_INT request = 0;
+        _ipar[print_warnings] = 0;
+        dfgmres_check(&size, x.data(), b.data(), &request, _ipar.data(),
+                      _dpar.data(), _work.data());
+        _ipar[print_warnings] = 1;
+        if (request != 0 && request != work_divided_again) {
+            return false;
+        }
+        dfgmres_check(&size, x.data(), b.data(), &request, _ipar.data(),
+                      _dpar.data(), _work.data());
+        return request == 0;
+    }
+
     // Indices into ipar and dpar (zero-based) and the request codes, from
     // MKL's FGMRES interface.
     static constexpr std::size_t maximum_iterations = 4;
+    static constexpr std::size_t print_warnings = 6;
     static constexpr std::size_t stop_at_maximum = 7;
     static constexpr std::size_t residual_test = 8;
     static constexpr std::size_t user_test = 9;
@@ -127,7 +148,7 @@ class FactorReuse {
     static constexpr std::size_t relative_tolerance = 0;
     static constexpr MKL_INT multiply_request = 1;
     static constexpr MKL_INT precondition_request = 3;
-    static constexpr MKL_INT check_failed = -1100;
+    static constexpr MKL_INT work_divided_again = -1001;
 
     // The size of tmp that FGMRES needs for a restart length m:
     // (2 m + 1) n + m (m + 9) / 2 + 1.
