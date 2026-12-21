@@ -406,6 +406,7 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
     // Filled once the cells are in hand; the emitter reads it through a
     // pointer, so it gives up nothing until then (or ever, when off).
     DirectionalCut cut;
+    ClosureOutcome closure;
     const ExchangeEmit emit(scales, weighting, scan_in.inv_scale,
                             config.sparse_threshold, scan_in.lost_column, rows,
                             residual, cut);
@@ -440,7 +441,8 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
                     targets[face] = scales.emissive_area[face];
                 }
             }
-            project_onto_closure(rows, targets, faces);
+            closure =
+                project_onto_closure(rows, targets, faces, scan_in.lost_column);
             prune_rows(rows, scales.emissive_area, config.sparse_threshold,
                        faces, scan_threads);
         }
@@ -457,6 +459,8 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
     reduce_stats(row_stats, in.rays_per_row, result.stats);
     result.stats.reciprocity_residual =
         residual.empty() ? 0.0 : *std::ranges::max_element(residual);
+    result.stats.closure_held = closure.held;
+    result.stats.closure_regularized = closure.regularized;
     cut.record(scales.emission, scan_in.inv_scale, result.stats);
     apply_cutoff(result.factors, config.cutoff, result.stats, scan_threads);
     return result;
