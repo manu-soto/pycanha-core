@@ -18,6 +18,7 @@
 
 #include "engine_detail.hpp"
 #include "far_field.hpp"
+#include "pycanha-core/conduction/cell_far_field.hpp"
 #include "pycanha-core/conduction/links.hpp"
 #include "pycanha-core/conduction/network_part.hpp"
 #include "pycanha-core/conduction/options.hpp"
@@ -539,15 +540,15 @@ struct Stretch {
 struct Layer {
     NodeNum node = gmm::NO_NODE;
     Point3D middle{0.0, 0.0, 0.0};
-    /// factor * sum of k t over the sheets with a number conductivity.
+    /// Sum of k t over the sheets with a number conductivity: times the
+    /// cell's factor, the layer's half-conductance.
     double conductance = 0.0;
-    /// factor * sum of k t over every sheet, each by its number: what the
-    /// layer gives when it cannot follow its table.
+    /// Sum of k t over every sheet, each by its number: what the layer gives
+    /// when it cannot follow its table.
     double numbers = 0.0;
-    /// The one sheet that follows a table, else empty: its table and
-    /// factor * t.
+    /// The one sheet that follows a table, else empty: its table and t.
     std::string table;
-    double table_factor = 0.0;
+    double table_thickness = 0.0;
     /// More than one sheet with a table, or a table beside a number: the
     /// layer's conductance cannot be one layer of a formula.
     bool mixed = false;
@@ -564,6 +565,15 @@ struct Layer {
 struct JoinedCell {
     double low = 0.0;
     double high = 0.0;
+    /// The half-conductance to its whole piece of the edge per unit k t.
+    double factor = 0.0;
+    /// A flat cell (EdgeCell::flat): its corners in the root frame, and where
+    /// its piece of the edge starts (corners[3]) and ends (corners[2]) on the
+    /// stretch, for the far field to part of it.
+    bool flat = false;
+    std::array<Point3D, 4> corners{};
+    double edge_start = 0.0;
+    double edge_end = 0.0;
     std::array<Layer, 2> layers{};
     bool split = false;
     /// Which way side 1 turns about the stretch: the sign of (into the cell
@@ -605,16 +615,15 @@ struct Sheet {
                  .table = table};
 }
 
-void add_sheet(Layer& layer, const Sheet& sheet, double factor) {
+void add_sheet(Layer& layer, const Sheet& sheet) {
     layer.node = sheet.node;
-    const double number =
-        factor * sheet.thickness * sheet.bulk->get_conductivity();
+    const double number = sheet.thickness * sheet.bulk->get_conductivity();
     layer.numbers += number;
     if (sheet.table) {
         layer.mixed =
             layer.mixed || !layer.table.empty() || layer.conductance > 0.0;
         layer.table = sheet.bulk->conductivity_table();
-        layer.table_factor = factor * sheet.thickness;
+        layer.table_thickness = sheet.thickness;
         return;
     }
     layer.mixed = layer.mixed || !layer.table.empty();
@@ -669,14 +678,19 @@ void add_sheet(Layer& layer, const Sheet& sheet, double factor) {
     const double first = stretch.along(edge.ends[0]);
     const double second = stretch.along(edge.ends[1]);
     JoinedCell cell{.low = std::min(first, second),
-                    .high = std::max(first, second)};
+                    .high = std::max(first, second),
+                    .factor = edge.factor,
+                    .flat = edge.flat,
+                    .corners = edge.corners,
+                    .edge_start = stretch.along(edge.corners[3]),
+                    .edge_end = stretch.along(edge.corners[2])};
     cell.split =
         below.has_value() && above.has_value() && below->node != above->node;
     for (std::size_t side = 0; side < 2U; ++side) {
         if (const auto& sheet = sheets.at(side); sheet.has_value()) {
             Layer& layer = cell.layers.at(cell.split ? side : 0U);
             layer.middle = edge.middle;
-            add_sheet(layer, *sheet, edge.factor);
+            add_sheet(layer, *sheet);
         }
     }
     if (cell.split) {
@@ -698,6 +712,7 @@ void add_sheet(Layer& layer, const Sheet& sheet, double factor) {
     for (EdgeCell& cell : cells) {
         std::ranges::transform(cell.ends, cell.ends.begin(), placed);
         cell.middle = placed(cell.middle);
+        std::ranges::transform(cell.corners, cell.corners.begin(), placed);
         if (!stretch.holds(cell.ends[0]) || !stretch.holds(cell.ends[1]) ||
             !stretch.holds(cell.middle)) {
             return {};
@@ -727,42 +742,74 @@ void add_sheet(Layer& layer, const Sheet& sheet, double factor) {
     return cells;
 }
 
-// The term of a THROUGH law that a layer gives: 1 / g = thickness / k.
-void law_term(const Layer& layer, std::size_t term, BulkLaw& law) {
-    if (!layer.table.empty()) {
-        law.tables.at(term) = layer.table;
-        law.thickness.at(term) = 1.0 / layer.table_factor;
+// A layer and the half-conductance per unit k t of its cell to the piece of
+// edge it is joined over.
+struct Half {
+    const Layer* layer = nullptr;
+    double factor = 0.0;
+};
+
+// The term of a THROUGH law that a half gives: 1 / g = thickness / k.
+void law_term(const Half& half, std::size_t term, BulkLaw& law) {
+    if (!half.layer->table.empty()) {
+        law.tables.at(term) = half.layer->table;
+        law.thickness.at(term) =
+            1.0 / (half.factor * half.layer->table_thickness);
     } else {
         law.thickness.at(term) = 1.0;
-        law.conductivity.at(term) = layer.conductance;
+        law.conductivity.at(term) = half.factor * half.layer->conductance;
     }
 }
 
 enum class Overlap : std::uint8_t { NONE, PARTIAL, WHOLE };
 
 // How two cells share the stretch: not at all, over part of an edge of one of
-// them, or over the whole edge of both.
-[[nodiscard]] Overlap overlap(const JoinedCell& cell_a,
-                              const JoinedCell& cell_b,
-                              const Stretch& stretch) {
+// them, or over the whole edge of both; and where.
+struct Shared {
+    Overlap kind = Overlap::NONE;
+    double low = 0.0;
+    double high = 0.0;
+};
+
+[[nodiscard]] Shared overlap(const JoinedCell& cell_a, const JoinedCell& cell_b,
+                             const Stretch& stretch) {
     const double tolerance = stretch.tolerance();
     const double low = std::max({cell_a.low, cell_b.low, 0.0});
     const double high = std::min({cell_a.high, cell_b.high, stretch.length});
     if (high - low <= tolerance) {
-        return Overlap::NONE;
+        return {};
     }
     const bool whole = std::abs(low - cell_a.low) <= tolerance &&
                        std::abs(high - cell_a.high) <= tolerance &&
                        std::abs(low - cell_b.low) <= tolerance &&
                        std::abs(high - cell_b.high) <= tolerance;
-    return whole ? Overlap::WHOLE : Overlap::PARTIAL;
+    return {.kind = whole ? Overlap::WHOLE : Overlap::PARTIAL,
+            .low = low,
+            .high = high};
 }
 
-/// The conductor joining two layers, their halves in series: a formula when
+// A flat cell's far field to the part [low, high] of the stretch of its piece
+// of edge (ESATAN's way across an interface whose meshes do not match); 0
+// when it is not flat.
+[[nodiscard]] double partial_factor(const JoinedCell& cell, double low,
+                                    double high) {
+    const double span = cell.edge_end - cell.edge_start;
+    if (!cell.flat || std::abs(span) <= 0.0) {
+        return 0.0;
+    }
+    const double first = std::clamp((low - cell.edge_start) / span, 0.0, 1.0);
+    const double second = std::clamp((high - cell.edge_start) / span, 0.0, 1.0);
+    const double from = std::min(first, second);
+    const double to = std::max(first, second);
+    return to > from ? cell_far_field(cell.corners, from, to) : 0.0;
+}
+
+// The conductor joining two layers, their halves in series: a formula when
 // one follows a table and both can be one term of it. Returns false when a
 // table had to give way to the materials' numbers.
-bool join_layers(const Layer& layer_a, const Layer& layer_b,
-                 PartAssembler& part) {
+bool join_layers(const Half& half_a, const Half& half_b, PartAssembler& part) {
+    const Layer& layer_a = *half_a.layer;
+    const Layer& layer_b = *half_b.layer;
     part.node(layer_a.node, 0.0, layer_a.middle, 0.0);
     part.node(layer_b.node, 0.0, layer_b.middle, 0.0);
     const bool tables = !layer_a.table.empty() || !layer_b.table.empty();
@@ -770,13 +817,14 @@ bool join_layers(const Layer& layer_a, const Layer& layer_b,
         // Term 0 reads the lower-numbered node.
         const bool a_first = layer_a.node < layer_b.node;
         BulkLaw law{.kind = BulkLaw::Kind::THROUGH};
-        law_term(a_first ? layer_a : layer_b, 0U, law);
-        law_term(a_first ? layer_b : layer_a, 1U, law);
+        law_term(a_first ? half_a : half_b, 0U, law);
+        law_term(a_first ? half_b : half_a, 1U, law);
         part.coupling(layer_a.node, layer_b.node, 1.0, part.law(law));
         return true;
     }
     part.coupling(layer_a.node, layer_b.node,
-                  series(layer_a.numbers, layer_b.numbers));
+                  series(half_a.factor * layer_a.numbers,
+                         half_b.factor * layer_b.numbers));
     return !tables;
 }
 
@@ -822,9 +870,11 @@ using LayerPair = std::pair<const Layer*, const Layer*>;
     return {LayerPair{&a0, &b0}, LayerPair{&a1, &b1}};
 }
 
-// Joins two cells that share a whole edge.
-void join_pair(const JoinedCell& cell_a, const JoinedCell& cell_b,
-               PartAssembler& part, JointCount& count) {
+// Joins two cells over what they share, each with its half-conductance per
+// unit k t to it.
+void join_pair(const JoinedCell& cell_a, double factor_a,
+               const JoinedCell& cell_b, double factor_b, PartAssembler& part,
+               JointCount& count) {
     for (const std::optional<LayerPair>& pair :
          layer_pairs(cell_a, cell_b, count)) {
         if (!pair.has_value()) {
@@ -836,8 +886,25 @@ void join_pair(const JoinedCell& cell_a, const JoinedCell& cell_b,
         }
         ++count.joined;
         count.numbers_only +=
-            join_layers(*pair->first, *pair->second, part) ? 0U : 1U;
+            join_layers(Half{.layer = pair->first, .factor = factor_a},
+                        Half{.layer = pair->second, .factor = factor_b}, part)
+                ? 0U
+                : 1U;
     }
+}
+
+// Joins two flat cells over the part of their edges they share, each with
+// its far field to that part; counts the pair as refused when either is not
+// flat.
+void join_partly(const JoinedCell& cell_a, const JoinedCell& cell_b,
+                 const Shared& shared, PartAssembler& part, JointCount& count) {
+    const double factor_a = partial_factor(cell_a, shared.low, shared.high);
+    const double factor_b = partial_factor(cell_b, shared.low, shared.high);
+    if (factor_a > 0.0 && factor_b > 0.0) {
+        join_pair(cell_a, factor_a, cell_b, factor_b, part, count);
+        return;
+    }
+    ++count.partial;
 }
 
 // Whether a cell has a stretch of its own on [0, length].
@@ -860,17 +927,18 @@ void join_pair(const JoinedCell& cell_a, const JoinedCell& cell_b,
     for (const JoinedCell& cell_a : side_a) {
         bool a_met = false;
         for (std::size_t k = 0; k < side_b.size(); ++k) {
-            const Overlap shared = overlap(cell_a, side_b[k], stretch);
-            if (shared == Overlap::NONE) {
+            const Shared shared = overlap(cell_a, side_b[k], stretch);
+            if (shared.kind == Overlap::NONE) {
                 continue;
             }
             a_met = true;
             b_met[k] = true;
-            if (shared == Overlap::PARTIAL) {
-                ++count.partial;
+            if (shared.kind == Overlap::WHOLE) {
+                join_pair(cell_a, cell_a.factor, side_b[k], side_b[k].factor,
+                          part, count);
                 continue;
             }
-            join_pair(cell_a, side_b[k], part, count);
+            join_partly(cell_a, side_b[k], shared, part, count);
         }
         alone += !a_met && on_stretch(cell_a, stretch) ? 1U : 0U;
     }
@@ -917,7 +985,8 @@ void report_joint(const gmm::EdgeInterface& joint,
                           joint.name,
                           name + ": " + std::to_string(count.partial) +
                               " pairs of cells share part of an edge only and "
-                              "are not joined");
+                              "are not joined: a curved cell has no far field "
+                              "to part of its edge here");
     }
     report_unjoined(joint, side_a, side_b, count, alone, report);
     if (count.unmatched_faces > 0U) {

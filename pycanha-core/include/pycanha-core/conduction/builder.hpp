@@ -41,9 +41,10 @@ namespace pycanha::conduction {
  * An item inside a boolean-cut group gets its nodes too: each face pair's
  * capacity and through-thickness conductance are scaled by the fraction of its
  * area that survives the cut, read off the cut triangulation, and the in-plane
- * conductors touching a cut face pair are removed and reported (a correction
- * model for them is future work). The node area `a` is not set: it is the
- * triangulated area, see assign_node_areas. Thermal data are left untouched,
+ * conductors touching a cut face pair are taken over what the cut keeps
+ * (options.cut_face_pair_links chooses the form) and reported. The node area
+ * `a` is not set: it is the triangulated area, see assign_node_areas. Thermal
+ * data are left untouched,
  * and so are the radiative couplings but for the Effective ones, which are
  * added to them, the parameters but for the tables the gmm gives, and the
  * formulas but for those of origin conduction_builder.

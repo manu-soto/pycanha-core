@@ -43,6 +43,12 @@ inline constexpr double removed_fraction = 1e-9;
 void sample_cut_fractions(const gmm::detail::ResolvedTarget& target,
                           std::size_t samples, std::span<double> fraction);
 
+/// Whether the cuts of @p target keep a point of the root frame: inside every
+/// cutter that keeps what it encloses and outside every other, each cutter
+/// taken as its exact solid.
+[[nodiscard]] bool kept_by_cuts(const gmm::detail::ResolvedTarget& target,
+                                const Point3D& point);
+
 /// The face pairs a cut leaves in part, by their surviving fraction.
 [[nodiscard]] std::vector<std::uint8_t> partly_cut(
     std::span<const double> fraction);

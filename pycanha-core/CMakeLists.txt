@@ -117,6 +117,7 @@ add_library(${LIB_NAME} STATIC
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/builder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/cut_samples.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/cell_far_field.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/sector_arc_conductance.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/links.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/model_parts.cpp

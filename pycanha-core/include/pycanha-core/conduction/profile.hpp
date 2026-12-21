@@ -125,6 +125,12 @@ class MeridianProfile {
     [[nodiscard]] double reference_potential(double low,
                                              double high) const noexcept;
 
+    /// The cut fraction at @p share (0 to 1) of the meridian arc from @p low to
+    /// @p high. The fraction itself runs even along the arc on every kind but
+    /// a paraboloid, whose cuts are heights.
+    [[nodiscard]] double arc_fraction(double low, double high,
+                                      double share) const noexcept;
+
   private:
     Kind _kind = Kind::Planar;
     bool _closes_ring = false;
@@ -146,7 +152,7 @@ class MeridianProfile {
 /// closed form: a Triangle (its fan parametrisation is not orthogonal), a
 /// Quadrilateral (a bilinear patch, so its faces vary in width along direction
 /// 2 and no constant-width planar profile represents it) -- both handled by
-/// the discrete shared-edge path -- or a Cube, which is cutter-only and never
+/// the far field of each face pair -- or a Cube, which is cutter-only and never
 /// meshes.
 [[nodiscard]] std::optional<MeridianProfile> profile_of(
     const gmm::Primitive& primitive);

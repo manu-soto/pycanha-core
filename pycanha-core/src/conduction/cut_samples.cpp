@@ -178,6 +178,11 @@ std::vector<std::vector<std::uint8_t>> kept_samples(
     return flags;
 }
 
+bool kept_by_cuts(const gmm::detail::ResolvedTarget& target,
+                  const Point3D& point) {
+    return kept_by(target.cutters, point);
+}
+
 std::vector<std::uint8_t> partly_cut(std::span<const double> fraction) {
     std::vector<std::uint8_t> wanted(fraction.size(), 0U);
     for (std::size_t face_pair = 0; face_pair < fraction.size(); ++face_pair) {

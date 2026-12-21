@@ -33,6 +33,7 @@
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/primitives/face_pair_geometry.hpp"
+#include "pycanha-core/gmm/primitives/primitive.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
@@ -311,41 +312,17 @@ void describe_side(const gmm::ThermalMesh& thermal_mesh, unsigned side,
     assign_capacity_and_laws(*material, thickness, options, laws, properties);
 }
 
-// A band reaching the axis of revolution is the one place the plain
-// around-the-axis integral does not apply, because the temperature difference
-// between two neighbouring angular face pairs vanishes there instead of staying
-// constant across the band. Worth recording which form was used.
+// Worth recording: which items take their conductors from a solved far field
+// instead of a closed form.
 void report_link_form(const gmm::GeometryItem& item, TmmBuildReport& report) {
     const std::string& item_name = item.name();
-    const std::optional<MeridianProfile> profile = profile_of(item.primitive());
-    if (!profile.has_value()) {
+    if (!profile_of(item.primitive()).has_value()) {
         report_diagnostic(
             report, DiagnosticCode::DiscreteLinkFallback, item_name,
             "'" + item_name +
                 "' has no closed-form conduction profile, so its conductors "
-                "come from the discrete shared-edge path");
-        return;
+                "come from ESATAN's far field of each face pair");
     }
-    if (item.thermal_mesh().get_dir1_mesh().size() < 3U) {
-        // A single angular face pair has no around-the-axis conductor at all,
-        // not even a ring closure, so nothing is truncated.
-        return;
-    }
-    if (!profile->on_axis(0.0) && !profile->on_axis(1.0)) {
-        return;
-    }
-    if (profile->sector_angle_ratio().has_value()) {
-        // A disc reaching its centre or a cone its apex takes the far-field
-        // form, which is regular there: nothing to record.
-        return;
-    }
-    report_diagnostic(
-        report, DiagnosticCode::AxisSingularity, item_name,
-        "'" + item_name +
-            "' has a face-pair band reaching the axis of revolution; its "
-            "around-the-axis conductance uses the near-axis form (meridian "
-            "length over the reference radius), since the temperature "
-            "difference between angular face pairs vanishes at the axis");
 }
 
 // Every node number a side hands out, NO_NODE excluded.
@@ -794,6 +771,8 @@ class PartBuilder {
     std::span<const Vector3D> _centroid;
     const CutFacePairs* _cut;
     gmm::FacePairGeometryEvaluator _geometry;
+    // The shape factor of each link a cut touches, by its two face pairs.
+    std::map<std::pair<MeshIndex, MeshIndex>, double> _cut_shapes;
     // The pieces of one trimmed link's shared edge, in the item's frame.
     std::vector<std::array<Point3D, 2>> _pieces;
 
@@ -1095,6 +1074,13 @@ void PartBuilder::collect_couplings() {
                     state_b == FacePairState::ABSENT) {
                     return;
                 }
+                const SideProperties& side = _sides.at(link.side - 1U);
+                const NodeNum node_a = side.node_of(link.face_pair_a);
+                const NodeNum node_b = side.node_of(link.face_pair_b);
+                if (node_a == NO_NODE || node_b == NO_NODE ||
+                    node_a == node_b) {
+                    return;  // unassigned, or the same node on both ends
+                }
                 double conductance = link.conductance;
                 if (state_a == FacePairState::CUT ||
                     state_b == FacePairState::CUT) {
@@ -1104,13 +1090,6 @@ void PartBuilder::collect_couplings() {
                         return;
                     }
                     ++report.links_trimmed;
-                }
-                const SideProperties& side = _sides.at(link.side - 1U);
-                const NodeNum node_a = side.node_of(link.face_pair_a);
-                const NodeNum node_b = side.node_of(link.face_pair_b);
-                if (node_a == NO_NODE || node_b == NO_NODE ||
-                    node_a == node_b) {
-                    return;  // unassigned, or the same node on both ends
                 }
                 contributions.add(_index(node_a), _index(node_b),
                                   side.conductivity_law, conductance);
@@ -1183,6 +1162,22 @@ void PartBuilder::collect_capacity_shares() {
 // A link touching a cut face pair: its conductance over what the cut leaves,
 // or zero when it is removed.
 double PartBuilder::trimmed_link(const FacePairLink& link) {
+    const gmm::Primitive& primitive = _item->primitive();
+    if (!keeps_cut_links() && _cut != nullptr && _cut->kept) {
+        // ESATAN's far fields of what the cut keeps of the two face pairs;
+        // cut_face_pair_links asks for the trimmed estimate instead.
+        // The field is geometry: solved for one side, it serves the other.
+        const auto [found, is_new] = _cut_shapes.try_emplace(
+            std::pair{link.face_pair_a, link.face_pair_b}, 0.0);
+        if (is_new) {
+            found->second = far_field_cut_shape(
+                primitive, mesh(), link, [this](const Point3D& point) {
+                    return _cut->kept(_to_root->apply(point));
+                });
+        }
+        return found->second *
+               detail::side_conductance_thickness(mesh(), link.side, *_options);
+    }
     if (!keeps_cut_links()) {
         return 0.0;
     }

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -175,9 +176,10 @@ struct SharedEdgePiece {
  * @brief What a cut leaves of each face pair of one item, read from its cut
  * triangulation; per face pair, direction 1 fastest, points in the root frame.
  *
- * The fraction and centroid are what the overload above takes. The rest is
- * what keeps the in-plane conductors of face pairs a cut leaves in part
- * (TmmBuildOptions::cut_face_pair_links); without it they are removed as
+ * The fraction and centroid are what the overload above takes. The rest gives
+ * the in-plane conductors of face pairs a cut leaves in part: `kept` by far
+ * fields, the whole centroids and shared edges the trimmed estimate
+ * (TmmBuildOptions::cut_face_pair_links); without either they are removed as
  * above.
  */
 struct CutFacePairs {
@@ -191,15 +193,22 @@ struct CutFacePairs {
     /// Every surviving piece of a shared edge, sorted by (face_pair_a,
     /// face_pair_b).
     std::vector<SharedEdgePiece> shared_edges{};
+    /// Which points of the root frame the cuts keep, when known: an in-plane
+    /// link touching a face pair cut in part then takes the far fields of
+    /// what is kept (far_field_cut_shape), unless
+    /// TmmBuildOptions::cut_face_pair_links asks for the trimmed estimate.
+    std::function<bool(const Point3D&)> kept{};
 };
 
 /**
  * @brief The network part of one item cut by other geometry.
  *
- * As the overload above, from @p cut. With options.cut_face_pair_links and
- * the whole centroids of @p cut, an in-plane link touching a face pair that
- * is cut in part is kept over the surviving pieces of its shared edge, with
- * the value cut_link_conductance gives; a link with no piece left is removed.
+ * As the overload above, from @p cut. An in-plane link touching a face pair
+ * that is cut in part takes the far fields of what cut.kept keeps
+ * (far_field_cut_shape). With options.cut_face_pair_links and the whole
+ * centroids of @p cut it is taken over the surviving pieces of its shared edge
+ * instead, with the value cut_link_conductance gives. A link with nothing left
+ * is removed.
  *
  * @throws std::invalid_argument if a non-empty fraction, centroid or whole
  *         centroid array does not have one entry per face pair.

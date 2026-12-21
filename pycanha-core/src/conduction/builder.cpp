@@ -169,6 +169,9 @@ namespace {
                 ? std::clamp(surviving / uncut_area[face_pair], 0.0, 1.0)
                 : 0.0;
     }
+    survival.kept = [&target](const Point3D& point) {
+        return detail::kept_by_cuts(target, point);
+    };
     detail::sample_cut_fractions(target, options.cut_area_samples,
                                  survival.fraction);
     return survival;

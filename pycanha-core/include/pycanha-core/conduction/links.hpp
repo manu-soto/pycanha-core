@@ -41,9 +41,9 @@ struct FacePairLink {
  * material with non-zero conductivity and a non-zero thickness; with
  * options.bulk_tables = FORMULAS, a material that names a conductivity table
  * gives its links per unit conductivity, whatever its number. A Triangle and
- * a Quadrilateral go through the discrete shared-edge path -- the fan
- * parametrisation is not orthogonal and the bilinear patch's face pairs vary
- * in width, so no closed form applies to either -- while a Cube and a
+ * a Quadrilateral take the far field of each face pair (cell_far_field) -- the
+ * fan parametrisation is not orthogonal and the bilinear patch's face pairs
+ * vary in width, so no closed form applies to either -- while a Cube and a
  * TriangularPrism are cutter-only and produce nothing at all.
  *
  * The link between two face pairs is two Fourier half-resistances in series,
@@ -55,12 +55,15 @@ struct FacePairLink {
  * A disc and a cone of varying radius, whose face pairs unroll to annular
  * sectors, follow ESATAN-TMS's far-field method instead, the one its
  * Workbench User Manual describes for lumped-parameter conductors: the heat
- * enters a face pair at the point of its boundary farthest from the shared
- * edge, and the half-resistance runs from the face pair's mean temperature to
- * that edge. Along the meridian that puts the reference line at the band's
+ * enters a face pair where its boundary is farthest from the shared edge, and
+ * the half-resistance runs from the face pair's mean temperature to that
+ * edge. Along the meridian that puts the reference line at the band's
  * mean potential (MeridianProfile::reference_potential), and a chain still
  * telescopes; around the axis it has a closed form. Near the centre of a disc
- * or the apex of a cone it departs most from the midpoint form.
+ * or the apex of a cone it departs most from the midpoint form. The face
+ * pairs of a sphere and a paraboloid do not unroll: the same field is solved
+ * on each (surface_far_field), as on a triangle's or a quadrilateral's
+ * (cell_far_field).
  *
  * A full revolution of only two face pairs joins them along both seams, which
  * count as one interface: each seam carries the link of the halves beside it.
@@ -135,6 +138,22 @@ struct CutLinkGeometry {
                                           const CutLinkGeometry& cut);
 
 /**
+ * @brief The shape factor [-] of an in-plane link touching face pairs a cut
+ * leaves in part, as ESATAN takes it: in series, the far fields of what the
+ * cut keeps of its two face pairs (cell_far_field on a flat primitive,
+ * surface_far_field on a curved one, `kept` telling which points of the
+ * primitive's frame survive). A side conducts it times its conductivity and
+ * thickness.
+ *
+ * @p link comes as intra_primitive_links gives it: from the high side of its
+ * first face pair to the low side of the second; its conductance is not read.
+ * Returns zero when nothing of one face pair or of the shared edge is kept.
+ */
+[[nodiscard]] double far_field_cut_shape(
+    const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,
+    const FacePairLink& link, const std::function<bool(const Point3D&)>& kept);
+
+/**
  * @brief Conductance through the thickness of one face pair of @p pair_area,
  * as the mesh's gmm::ThroughThickness setting asks for it.
  *
@@ -159,6 +178,14 @@ struct EdgeCell {
     /// edge per unit conductivity-thickness: a sheet of conductivity k and
     /// thickness t gives k * t * factor [W/K].
     double factor = 0.0;
+    /// Whether the face pair is a flat cell with straight edges (on a
+    /// rectangle, a triangle or a quadrilateral), whose far field to part of
+    /// its edge cell_far_field gives.
+    bool flat = false;
+    /// The flat cell's corners, in the item's own frame, turned as
+    /// cell_far_field reads them: its piece of the edge from corners[3] to
+    /// corners[2].
+    std::array<Point3D, 4> corners{};
 };
 
 /**
