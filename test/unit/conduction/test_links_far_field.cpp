@@ -18,8 +18,10 @@
 #include "pycanha-core/gmm/materials/bulk_material.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/cone.hpp"
+#include "pycanha-core/gmm/primitives/cylinder.hpp"
 #include "pycanha-core/gmm/primitives/disc.hpp"
 #include "pycanha-core/gmm/primitives/primitive.hpp"
+#include "pycanha-core/gmm/primitives/sphere.hpp"
 
 // The far-field conductors of discs and cones: the face pairs of either unroll
 // to annular sectors, where ESATAN-TMS's far-field problem has a closed form.
@@ -32,8 +34,10 @@ using pycanha::conduction::TmmBuildOptions;
 using pycanha::gmm::ActiveSide;
 using pycanha::gmm::BulkMaterial;
 using pycanha::gmm::Cone;
+using pycanha::gmm::Cylinder;
 using pycanha::gmm::Disc;
 using pycanha::gmm::Primitive;
+using pycanha::gmm::Sphere;
 using pycanha::gmm::ThermalMesh;
 
 constexpr double pi = std::numbers::pi;
@@ -160,17 +164,22 @@ TEST_CASE("far-field links: narrow sectors run the heat along the face pair",
 TEST_CASE(
     "far-field links: two face pairs of a full turn meet as one interface",
     "[conduction][links][far-field]") {
-    // Each half-turn face pair touches the other along both seams. Fed from
-    // the middle of its outer arc, it splits into two quarter-turn halves, so
-    // the pair carries what two seams of a ring of four carry: twice the
-    // quarter-turn link, not twice a half-turn one.
+    // Each half-turn face pair touches the other along both seams. Fed along
+    // its middle -- a disc's from the middle of its outer arc -- it splits into
+    // two quarter-turn halves, so the pair carries what two seams of a ring of
+    // four carry: twice the quarter-turn link, not twice a half-turn one.
     const TmmBuildOptions options{};
-    for (const double inner : {0.0, 0.5}) {
-        const Primitive annulus = disc(inner, 1.0, 2.0 * pi);
+    const std::vector<Primitive> primitives{
+        disc(0.0, 1.0, 2.0 * pi), disc(0.5, 1.0, 2.0 * pi),
+        Cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 2.0}, {1.0, 0.0, 0.0}, 1.0, 0.0,
+                 2.0 * pi),
+        Sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0, -0.5,
+               0.5, 0.0, 2.0 * pi)};
+    for (const Primitive& primitive : primitives) {
         const auto two = intra_primitive_links(
-            annulus, shell(even_cuts(2), even_cuts(1)), options);
+            primitive, shell(even_cuts(2), even_cuts(1)), options);
         const auto four = intra_primitive_links(
-            annulus, shell(even_cuts(4), even_cuts(1)), options);
+            primitive, shell(even_cuts(4), even_cuts(1)), options);
         REQUIRE(two.size() == 2U);  // both seams
         REQUIRE(link_value(two, 0U, 1U) ==
                 Catch::Approx(2.0 * link_value(four, 0U, 1U)).epsilon(1e-12));

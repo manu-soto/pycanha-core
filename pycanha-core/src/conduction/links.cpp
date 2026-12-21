@@ -185,13 +185,27 @@ void append_link(const LinkSink& links, pycanha::MeshIndex face_pair_a,
     return angle * angle * -std::expm1(2.0 * log_beta) / (4.0 * sum);
 }
 
+// Whether the last angular face pair is joined to the first.
+[[nodiscard]] bool wraps_around(const MeridianProfile& profile,
+                                const TmmBuildOptions& options,
+                                std::size_t dir1_face_pairs) {
+    return options.close_full_revolution && profile.closes_ring() &&
+           dir1_face_pairs >= 2U;
+}
+
+// The share of an angular face pair that feeds each of its seams. A full
+// revolution of only two joins them along both, one interface for ESATAN-TMS:
+// the heat enters each face pair along its middle and leaves half by each
+// seam, so what a seam sees is the half next to it, the whole of its flow
+// from half as far.
+[[nodiscard]] double seam_share(bool wraps, std::size_t dir1_face_pairs) {
+    return wraps && dir1_face_pairs == 2U ? 0.5 : 1.0;
+}
+
 // Direction 1 on a disc or a cone of varying radius, whose face pairs unroll
 // to annular sectors: the far-field conductances from the two face pairs to
 // their shared edge, in series. A full revolution of only two face pairs joins
-// them along both seams, so each face pair has both straight edges on the same
-// neighbour; ESATAN-TMS then feeds the whole pair of edges from the middle of
-// the outer arc, and by symmetry each seam carries the conductance of the two
-// half-sectors either side of it.
+// them along both seams, which count as one interface (seam_share).
 void sector_angular_links(const MeridianProfile& profile, double angle_ratio,
                           std::span<const double> dir1_cuts, double band_low,
                           double band_high, std::size_t dir2_idx, unsigned side,
@@ -206,9 +220,8 @@ void sector_angular_links(const MeridianProfile& profile, double angle_ratio,
         return;  // a band with no extent at all
     }
     const double radius_ratio = std::min(rho_low, rho_high) / outer;
-    const bool wraps = options.close_full_revolution && profile.closes_ring() &&
-                       dir1_face_pairs >= 2U;
-    const double share = (wraps && dir1_face_pairs == 2U) ? 0.5 : 1.0;
+    const bool wraps = wraps_around(profile, options, dir1_face_pairs);
+    const double share = seam_share(wraps, dir1_face_pairs);
 
     const auto half_resistance = [&](std::size_t cell) {
         const double angle = angle_ratio * share *
@@ -244,6 +257,8 @@ void profile_links(const MeridianProfile& profile,
     const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
     const std::size_t dir2_face_pairs = dir2_cuts.size() - 1U;
     const std::optional<double> sector_ratio = profile.sector_angle_ratio();
+    const bool wraps = wraps_around(profile, options, dir1_face_pairs);
+    const double share = seam_share(wraps, dir1_face_pairs);
 
     // Direction 1: heat flows around the axis. The strips at different rho are
     // parallel resistors, so the band's potential span multiplies the
@@ -266,7 +281,8 @@ void profile_links(const MeridianProfile& profile,
                 midpoint(dir1_cuts[cell_lo], dir1_cuts[cell_lo + 1U]));
             const double ref_hi = profile.dir1_coordinate(
                 midpoint(dir1_cuts[cell_hi], dir1_cuts[cell_hi + 1U]));
-            return series_conductance(edge - ref_lo, ref_hi - edge,
+            return series_conductance(share * (edge - ref_lo),
+                                      share * (ref_hi - edge),
                                       conductance_thickness, band);
         };
 
@@ -282,8 +298,7 @@ void profile_links(const MeridianProfile& profile,
         // A full revolution wraps: the seam at the start angle is an ordinary
         // interior edge, with the last face pair's half-distance measured to
         // the end of the range and the first face pair's from its start.
-        if (options.close_full_revolution && profile.closes_ring() &&
-            dir1_face_pairs >= 2U) {
+        if (wraps) {
             const double last_ref = profile.dir1_coordinate(midpoint(
                 dir1_cuts[dir1_face_pairs - 1U], dir1_cuts[dir1_face_pairs]));
             const double first_ref =
@@ -292,12 +307,13 @@ void profile_links(const MeridianProfile& profile,
                 profile.dir1_coordinate(dir1_cuts[dir1_face_pairs]) - last_ref;
             const double half_first =
                 first_ref - profile.dir1_coordinate(dir1_cuts[0]);
-            append_link(links,
-                        face_pair_index(dir1_face_pairs - 1U, dir2_idx,
-                                        dir1_face_pairs),
-                        face_pair_index(0U, dir2_idx, dir1_face_pairs), side,
-                        series_conductance(half_last, half_first,
-                                           conductance_thickness, band));
+            append_link(
+                links,
+                face_pair_index(dir1_face_pairs - 1U, dir2_idx,
+                                dir1_face_pairs),
+                face_pair_index(0U, dir2_idx, dir1_face_pairs), side,
+                series_conductance(share * half_last, share * half_first,
+                                   conductance_thickness, band));
         }
     }
 

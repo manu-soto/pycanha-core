@@ -147,9 +147,11 @@ TEST_CASE("builder: parallel paths between the same node pair are summed",
     // The interior seam and the wrap, reduced onto the single node pair.
     REQUIRE(report.face_pair_links_computed == 2U);
     REQUIRE(report.conductors_created == 1U);
-    // Each seam carries height / (radius * PI), and the two add.
+    // The two seams are one interface: each half-shell is fed along its middle
+    // and gives half its flow to each seam from a quarter turn away at most, so
+    // a seam carries height / (radius * PI / 2), and the two add.
     REQUIRE(model.tmm().conductive_couplings().get_coupling_value(1, 2) ==
-            Catch::Approx(2.0 * (2.0 / (1.0 * std::numbers::pi))));
+            Catch::Approx(2.0 * (2.0 / (0.5 * std::numbers::pi))));
 }
 
 TEST_CASE("builder: a self-coupling is dropped", "[conduction][builder]") {

@@ -56,6 +56,9 @@ struct FacePairLink {
  * mean potential (MeridianProfile::reference_potential), and a chain still
  * telescopes; around the axis it has a closed form. Near the centre of a disc
  * or the apex of a cone it departs most from the midpoint form.
+ *
+ * A full revolution of only two face pairs joins them along both seams, which
+ * count as one interface: each seam carries the link of the halves beside it.
  */
 [[nodiscard]] std::vector<FacePairLink> intra_primitive_links(
     const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,
