@@ -75,7 +75,7 @@ std::string printed_by(const Run& run) {
     close(ends[1]);
     std::string text;
     std::array<char, 4096> chunk{};
-    ssize_t got = read(ends[0], chunk.data(), chunk.size());
+    auto got = read(ends[0], chunk.data(), chunk.size());
     while (got > 0) {
         text.append(chunk.data(), static_cast<std::size_t>(got));
         got = read(ends[0], chunk.data(), chunk.size());
