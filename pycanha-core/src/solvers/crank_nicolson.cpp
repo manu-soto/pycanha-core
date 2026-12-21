@@ -1194,8 +1194,13 @@ void CrankNicolson::solve_step() {
         outcome = _network->solve(_rhs, Td_solver);
     }
     if (!outcome.succeeded) {
-        throw std::runtime_error(std::string(name()) + ": solve failed (" +
-                                 _network->error_message() + ")");
+        std::string message = std::string(name()) + ": solve failed (" +
+                              _network->error_message() + ")";
+        if (const std::string cause = singular_network_cause();
+            !cause.empty()) {
+            message += ". The matrix is singular: " + cause;
+        }
+        throw std::runtime_error(message);
     }
     record_reuse_solve(outcome.factorized, outcome.iterated);
     if (_resolved.reuse_factors) {

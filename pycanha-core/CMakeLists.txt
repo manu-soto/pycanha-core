@@ -164,6 +164,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/utils/SparseUtils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/callback_registry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/solver.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/network_audit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/settings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/report.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/auto_configure.cpp
