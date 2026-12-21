@@ -6,10 +6,8 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cstddef>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -18,7 +16,6 @@
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/crank_nicolson_set.hpp"
 #include "pycanha-core/solvers/periodic_state.hpp"
-#include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
