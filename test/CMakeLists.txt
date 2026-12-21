@@ -106,6 +106,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_settings.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_report.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_submodel_outputs.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_submodel_solvers.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_memory_and_auto.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_solver_threads.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_dense_storage.cpp"

@@ -11,6 +11,7 @@
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/solver.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha::solvers::detail {
 class LinearizedNetwork;
@@ -108,8 +109,11 @@ struct PeriodicReport {
     std::vector<double> changes;
     std::vector<double> predicted_errors;
     std::vector<double> load_changes;
-    /// The node with the largest change in the last period.
+    /// The node with the largest change in the last period, its submodel and
+    /// the submodel's name at the time of the solve.
     std::int64_t change_node = -1;
+    SubmodelId change_submodel = ROOT_SUBMODEL;
+    std::string change_submodel_name = "root";
     /// With mass_scaling: the multipliers of the slow modes found and the
     /// nodes whose capacities were scaled during settling.
     std::vector<double> slow_multipliers;
@@ -247,7 +251,8 @@ class PeriodicState : public CrankNicolson {
     // What a period did, measured at its end.
     struct PeriodFigures {
         double change = 0.0;
-        std::int64_t change_node = -1;
+        // Internal index of the node with that change; -1 without nodes.
+        Index change_index = -1;
         double predicted = 0.0;
         double load_change = 0.0;
         bool corrected = false;
