@@ -30,7 +30,7 @@ namespace {
 // factorizer: the network builds and multiplies its matrix only.
 //
 // When the factorizer iterates on its previous factors through products
-// (FGMRES on PARDISO's two-level factors) and the assembly can defer, the
+// (FGMRES on PARDISO's factors) and the assembly can defer, the
 // matrix is written only when it is factorized or read: linearize() defers
 // it, and the products of multiply() and of the iteration are computed from
 // the couplings, equal to those of the written matrix to rounding. Most
