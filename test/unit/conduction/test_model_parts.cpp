@@ -375,9 +375,9 @@ TEST_CASE("edge interface: two plates joined along their shared edge",
     REQUIRE(report.interface_conductors == 2U);
     REQUIRE_FALSE(has_code(report, DiagnosticCode::PartialEdgeInterface));
     REQUIRE(conductance(model, 1, 10) ==
-            Catch::Approx(0.20645224818561547).epsilon(1e-9));
+            Catch::Approx(0.20691973346694392).epsilon(1e-9));
     REQUIRE(conductance(model, 1, 11) ==
-            Catch::Approx(0.20645224818561547).epsilon(1e-9));
+            Catch::Approx(0.20691973346694392).epsilon(1e-9));
 
     // b of one cell along the edge: the whole edge on both sides.
     ThermalModel whole("joint_whole");

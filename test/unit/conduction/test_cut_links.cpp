@@ -394,6 +394,36 @@ TEST_CASE("cut links: a cylinder cut across its axis",
             Catch::Approx(thickness * (pi / 2.0) / 0.375).epsilon(1e-9));
 }
 
+TEST_CASE(
+    "cut links: by default a curved item's cut face pairs take far fields",
+    "[conduction][cut_links]") {
+    // The tube above without cut_face_pair_links. What the cut keeps unrolls
+    // to rectangles, whose far fields are the plain forms up to the grid.
+    ThermalModel model("tube_default");
+    model.gmm().add(cut_item("tube",
+                             Cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
+                                      {1.0, 0.0, 0.0}, 1.0, 0.0, 2.0 * pi),
+                             grid(4, 2, 1),
+                             Cube({0.0, 0.0, 1.25}, {3.0, 3.0, 1.0}),
+                             CutSense::KeepOutside));
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.face_pairs_cut == 4U);
+    REQUIRE(report.links_trimmed == 8U);
+    REQUIRE(report.links_removed == 0U);
+
+    const PairValues links = couplings(model);
+    REQUIRE(links.size() == 12U);
+    REQUIRE(links.at({1, 2}) ==
+            Catch::Approx(thickness * 0.5 / (pi / 2.0)).epsilon(1e-9));
+    // The seam between the last face pair and the first as any other.
+    for (const Pair pair : {Pair{5, 6}, Pair{6, 7}, Pair{5, 8}}) {
+        REQUIRE(links.at(pair) ==
+                Catch::Approx(thickness * 0.25 / (pi / 2.0)).epsilon(2e-3));
+    }
+    REQUIRE(links.at({1, 5}) ==
+            Catch::Approx(thickness * (pi / 2.0) / 0.375).epsilon(2e-3));
+}
+
 TEST_CASE("cut links: the discrete shared-edge path",
           "[conduction][cut_links]") {
     // A unit square as a quadrilateral, two face pairs along x, that keeps

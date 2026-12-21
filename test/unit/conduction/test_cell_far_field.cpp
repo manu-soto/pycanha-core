@@ -88,19 +88,19 @@ using pycanha::gmm::ThermalMesh;
 TEST_CASE("cell far field: whole edges of flat cells",
           "[conduction][far_field]") {
     CHECK(cell_far_field(unit_square()) ==
-          Catch::Approx(1.9988432620026537).epsilon(1e-10));
+          Catch::Approx(1.999910972624192).epsilon(1e-10));
     CHECK(cell_far_field(tapering_cell()) ==
-          Catch::Approx(5.325639032866056).epsilon(1e-10));
+          Catch::Approx(5.340303189747081).epsilon(1e-10));
     CHECK(cell_far_field(skewed_cell()) ==
           Catch::Approx(2.856293816268818).epsilon(1e-10));
 }
 
 TEST_CASE("cell far field: part of an edge", "[conduction][far_field]") {
     CHECK(cell_far_field(unit_square(), 0.0, 0.5) ==
-          Catch::Approx(1.3915902301301546).epsilon(1e-10));
+          Catch::Approx(1.3955814002113849).epsilon(1e-10));
     // An end off the twelfths is a line of the grid of its own.
     CHECK(cell_far_field(skewed_cell(), 0.3, 1.0) ==
-          Catch::Approx(1.9027540032956596).epsilon(1e-10));
+          Catch::Approx(1.9061580444260806).epsilon(1e-10));
 }
 
 TEST_CASE("cell far field: a rectangle to its whole edge is k t L / (W / 2)",
@@ -156,13 +156,13 @@ TEST_CASE("cell far field: the in-plane links of a quadrilateral",
     CHECK(report.nodes_created == 4U);
     auto& couplings = model.tmm().conductive_couplings();
     CHECK(couplings.get_coupling_value(1, 2) ==
-          Catch::Approx(0.5882428613481945).epsilon(1e-10));
+          Catch::Approx(0.5894000257396019).epsilon(1e-10));
     CHECK(couplings.get_coupling_value(1, 3) ==
-          Catch::Approx(1.3048719419038304).epsilon(1e-10));
+          Catch::Approx(1.3058945517760334).epsilon(1e-10));
     CHECK(couplings.get_coupling_value(2, 4) ==
           Catch::Approx(1.6829466713572716).epsilon(1e-10));
     CHECK(couplings.get_coupling_value(3, 4) ==
-          Catch::Approx(0.5483787407073221).epsilon(1e-10));
+          Catch::Approx(0.5493066173412704).epsilon(1e-10));
 }
 
 TEST_CASE("cell far field: an interface whose meshes do not match is joined",
@@ -187,27 +187,34 @@ TEST_CASE("cell far field: an interface whose meshes do not match is joined",
     CHECK_FALSE(has_code(report, DiagnosticCode::PartialEdgeInterface));
     auto& couplings = model.tmm().conductive_couplings();
     CHECK(couplings.get_coupling_value(1, 10) ==
-          Catch::Approx(0.8462385845544261).epsilon(1e-10));
+          Catch::Approx(0.8475566851959228).epsilon(1e-10));
     CHECK(couplings.get_coupling_value(2, 10) ==
-          Catch::Approx(0.8462385845544261).epsilon(1e-10));
+          Catch::Approx(0.8475566851959228).epsilon(1e-10));
 }
 
 TEST_CASE("cell far field: what a cut keeps of a cell",
           "[conduction][far_field][cut]") {
-    // The unit square with a hole in its middle: the triangles
-    // whose centroid the hole takes are out.
+    // The unit square with a hole in its middle: the quadrilaterals of the
+    // grid whose centre the hole takes are out.
     const pycanha::conduction::PointFilter kept = [](const Point3D& point) {
         return !(point.x() > 0.3 && point.x() < 0.7 && point.y() > 0.25 &&
                  point.y() < 0.75);
     };
     const double holed = cell_far_field(unit_square(), 0.0, 1.0, kept);
-    CHECK(holed == Catch::Approx(1.2687725641362562).epsilon(1e-10));
+    CHECK(holed == Catch::Approx(1.2903804582111025).epsilon(1e-10));
+    // A slot down to the edge lets go of the part of it that it crosses.
+    const pycanha::conduction::PointFilter slotted = [](const Point3D& point) {
+        return !(point.x() > 0.4 && point.x() < 0.7 && point.y() < 0.55);
+    };
+    CHECK(cell_far_field(unit_square(), 0.0, 1.0, slotted) ==
+          Catch::Approx(1.3446915993181587).epsilon(1e-10));
     CHECK(holed < cell_far_field(unit_square()));
-    // A cut that keeps all of the cell changes nothing, one that keeps
-    // nothing leaves no conductance.
-    CHECK(cell_far_field(skewed_cell(), 0.0, 1.0, [](const Point3D& /*point*/) {
-              return true;
-          }) == Catch::Approx(cell_far_field(skewed_cell())).epsilon(1e-12));
+    // A cut that keeps all of the cell changes nothing but the nodes the flow
+    // enters by, one that keeps nothing leaves no conductance.
+    CHECK(cell_far_field(skewed_cell(), 0.0, 1.0,
+                         [](const Point3D& /*point*/) { return true; }) ==
+          Catch::Approx(cell_far_field(skewed_cell(), 0.0, 1.0, 24U))
+              .epsilon(5e-3));
     CHECK(cell_far_field(unit_square(), 0.0, 1.0, [](const Point3D& /*point*/) {
               return false;
           }) == 0.0);

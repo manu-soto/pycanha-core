@@ -137,7 +137,7 @@ TEST_CASE("planar links: a trapezoid conducts across its own shared edges",
             make_trapezoid(), unit_shell({0.0, 1.0}, {0.0, 0.5, 1.0}),
             TmmBuildOptions{});
         REQUIRE(link_value(links, 0U, 1U) ==
-                Catch::Approx(2.6546719126659553).epsilon(1e-9));
+                Catch::Approx(2.658310526972918).epsilon(1e-9));
     }
 }
 
@@ -157,7 +157,7 @@ TEST_CASE("planar links: a trapezoid is not its equivalent rectangle",
 
     REQUIRE(link_value(rectangle_links, 0U, 1U) == Catch::Approx(4.0));
     REQUIRE(link_value(trapezoid_links, 0U, 1U) ==
-            Catch::Approx(2.6546719126659553).epsilon(1e-9));
+            Catch::Approx(2.658310526972918).epsilon(1e-9));
 }
 
 TEST_CASE("planar links: the two sides are independent sheets",

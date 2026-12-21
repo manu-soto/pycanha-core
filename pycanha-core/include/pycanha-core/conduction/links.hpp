@@ -55,12 +55,18 @@ struct FacePairLink {
  * A disc and a cone of varying radius, whose face pairs unroll to annular
  * sectors, follow ESATAN-TMS's far-field method instead, the one its
  * Workbench User Manual describes for lumped-parameter conductors: the heat
- * enters a face pair at the point of its boundary farthest from the shared
- * edge, and the half-resistance runs from the face pair's mean temperature to
- * that edge. Along the meridian that puts the reference line at the band's
+ * enters a face pair where its boundary is farthest from the shared edge, and
+ * the half-resistance runs from the face pair's mean temperature to that
+ * edge. Along the meridian that puts the reference line at the band's
  * mean potential (MeridianProfile::reference_potential), and a chain still
  * telescopes; around the axis it has a closed form. Near the centre of a disc
- * or the apex of a cone it departs most from the midpoint form.
+ * or the apex of a cone it departs most from the midpoint form. The face
+ * pairs of a sphere and a paraboloid do not unroll: the same field is solved
+ * on each (surface_far_field), as on a triangle's or a quadrilateral's
+ * (cell_far_field).
+ *
+ * A full revolution of only two face pairs joins them along both seams, which
+ * count as one interface: each seam carries the link of the halves beside it.
  */
 [[nodiscard]] std::vector<FacePairLink> intra_primitive_links(
     const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,
@@ -132,14 +138,15 @@ struct CutLinkGeometry {
                                           const CutLinkGeometry& cut);
 
 /**
- * @brief An in-plane link of a flat primitive (a rectangle, a triangle or a
- * quadrilateral) touching face pairs a cut leaves in part, as ESATAN takes
- * it: @p link's conductance times the far fields of what the cut keeps of
- * its two face pairs over those of the whole ones (cell_far_field, `kept`
- * telling which points of the primitive's frame survive).
+ * @brief An in-plane link touching face pairs a cut leaves in part, as ESATAN
+ * takes it: @p link's conductance times the far fields of what the cut keeps
+ * of its two face pairs over those of the whole ones (cell_far_field on a flat
+ * primitive, surface_far_field on a curved one, `kept` telling which points of
+ * the primitive's frame survive).
  *
- * Returns zero when nothing of one face pair or of the shared edge is kept,
- * and for a primitive that is not flat.
+ * @p link comes as intra_primitive_links gives it: from the high side of its
+ * first face pair to the low side of the second. Returns zero when nothing of
+ * one face pair or of the shared edge is kept.
  */
 [[nodiscard]] double far_field_cut_link(
     const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,

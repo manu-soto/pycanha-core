@@ -9,64 +9,34 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
+
+#include "pycanha-core/conduction/surface_far_field.hpp"
 
 namespace pycanha::conduction {
 
 namespace {
 
-using Point2 = Eigen::Vector2d;
 using Corners = std::array<std::size_t, 3>;
 
 // Two points closer than this, relative to the cell's size, are one.
 constexpr double SAME_POINT = 1e-12;
 
-// The cell's corners in a frame of its own plane, its edge to the segment
-// along the first axis.
-[[nodiscard]] std::array<Point2, 4> in_plane(
-    const std::array<Point3D, 4>& corners) {
-    const Vector3D axis = (corners[2] - corners[3]).normalized();
-    const Vector3D normal =
-        (corners[2] - corners[0]).cross(corners[3] - corners[1]).normalized();
-    const Vector3D across = normal.cross(axis);
-    std::array<Point2, 4> flat{};
-    for (std::size_t k = 0; k < 4U; ++k) {
-        const Vector3D offset = corners.at(k) - corners[3];
-        flat.at(k) = Point2{offset.dot(axis), offset.dot(across)};
-    }
-    return flat;
-}
+// The nodes that take the flow: those at this share of the peak of the field a
+// unit heat generation makes, each the same part of it.
+constexpr double FAR_SHARE = 0.995;
 
-[[nodiscard]] double cell_size(const std::array<Point2, 4>& corners) {
-    double size = 0.0;
-    for (std::size_t k = 0; k < 4U; ++k) {
-        size =
-            std::max(size, (corners.at((k + 1U) % 4U) - corners.at(k)).norm());
-    }
-    return size;
-}
-
-[[nodiscard]] double polygon_area(const std::array<Point2, 4>& corners) {
-    double twice = 0.0;
-    for (std::size_t k = 0; k < 4U; ++k) {
-        const Point2& a = corners.at(k);
-        const Point2& b = corners.at((k + 1U) % 4U);
-        twice += (a.x() * b.y()) - (b.x() * a.y());
-    }
-    return 0.5 * std::abs(twice);
-}
-
-// The grid of the cell's bilinear map: `along` fractions of the edge (and of
-// the opposite one), `rings` rows from the opposite edge (row 0) to the
-// segment's edge (row `rings`), each point in the plane and in space. A
-// collapsed side of a triangle is one node.
+// The cell's grid: `along` fractions of the segment's edge (and of the opposite
+// one), `rings` rows from the opposite edge (row 0) to the segment's edge (row
+// `rings`). A side of no length -- a triangle's, a pole, an apex -- is one
+// node.
 struct Grid {
     std::vector<double> along;
     std::size_t rings = 0;
-    std::vector<Point2> points;
     std::vector<Point3D> places;
+    double size = 0.0;  // the diagonal of the box round the places
     std::vector<Eigen::Index> node;
     std::vector<bool> collapsed;  // which nodes are a whole side
     Eigen::Index nodes = 0;
@@ -99,14 +69,25 @@ struct Grid {
 }
 
 // Which grid points are one node: a side of the cell of no length.
-void number_nodes(const std::array<Point2, 4>& corners, double size,
-                  Grid& grid) {
-    const double same = SAME_POINT * size;
-    const bool first_column = (corners[0] - corners[3]).norm() <= same;
-    const bool last_column = (corners[1] - corners[2]).norm() <= same;
-    const bool first_ring = (corners[0] - corners[1]).norm() <= same;
+void number_nodes(Grid& grid) {
+    const double same = SAME_POINT * grid.size;
+    const auto one_place = [&grid, same](std::size_t first, std::size_t step,
+                                         std::size_t count) {
+        for (std::size_t k = 1; k < count; ++k) {
+            const Point3D& place = grid.places[first + (k * step)];
+            if ((place - grid.places[first]).norm() > same) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const std::size_t rows = grid.rings + 1U;
+    const std::size_t columns = grid.columns();
+    const bool first_column = one_place(0U, columns, rows);
+    const bool last_column = one_place(columns - 1U, columns, rows);
+    const bool first_ring = one_place(0U, 1U, columns);
     const std::size_t last = grid.columns() - 1U;
-    grid.node.assign(grid.points.size(), -1);
+    grid.node.assign(grid.places.size(), -1);
     for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
         for (std::size_t column = 0; column <= last; ++column) {
             std::size_t owner = grid.at(ring, column);
@@ -130,60 +111,46 @@ void number_nodes(const std::array<Point2, 4>& corners, double size,
     }
 }
 
-template <typename Point>
-[[nodiscard]] Point bilinear(const std::array<Point, 4>& corners, double u,
-                             double v) {
-    const Point far_side = corners[0] + (u * (corners[1] - corners[0]));
-    const Point near_side = corners[3] + (u * (corners[2] - corners[3]));
-    return far_side + (v * (near_side - far_side));
-}
-
-[[nodiscard]] Grid make_grid(const std::array<Point2, 4>& flat,
-                             const std::array<Point3D, 4>& corners, double size,
-                             std::size_t divisions, double from, double to) {
+[[nodiscard]] Grid make_grid(const CellSurface& surface, std::size_t divisions,
+                             double from, double to) {
     Grid grid{.along = along_fractions(divisions, from, to),
               .rings = divisions};
-    grid.points.reserve((grid.rings + 1U) * grid.columns());
     grid.places.reserve((grid.rings + 1U) * grid.columns());
     for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
-        const double v =
+        const double across =
             static_cast<double>(ring) / static_cast<double>(grid.rings);
-        for (const double u : grid.along) {
-            grid.points.push_back(bilinear(flat, u, v));
-            grid.places.push_back(bilinear(corners, u, v));
+        for (const double along : grid.along) {
+            grid.places.push_back(surface(along, across));
         }
     }
-    number_nodes(flat, size, grid);
+    Point3D low = grid.places.front();
+    Point3D high = low;
+    for (const Point3D& place : grid.places) {
+        low = low.cwiseMin(place);
+        high = high.cwiseMax(place);
+    }
+    grid.size = (high - low).norm();
+    number_nodes(grid);
     return grid;
 }
 
 [[nodiscard]] double triangle_area(const Grid& grid, const Corners& corner) {
-    const Point2 first = grid.points[corner[1]] - grid.points[corner[0]];
-    const Point2 second = grid.points[corner[2]] - grid.points[corner[0]];
-    return 0.5 * std::abs((first.x() * second.y()) - (first.y() * second.x()));
+    const Vector3D first = grid.places[corner[1]] - grid.places[corner[0]];
+    const Vector3D second = grid.places[corner[2]] - grid.places[corner[0]];
+    return 0.5 * first.cross(second).norm();
 }
 
-// The triangles of the grid, the diagonals alternating, with area and, for a
-// cut cell, kept by the cut at their centroid.
+// The triangles of the grid, the diagonals alternating, with an area. A cut
+// keeps or takes each quadrilateral of the grid whole, by its centre.
 [[nodiscard]] std::vector<Corners> kept_triangles(const Grid& grid,
-                                                  double least_area,
-                                                  const PointFilter* kept) {
+                                                  const PointFilter& kept) {
+    const double least_area = SAME_POINT * grid.size * grid.size;
     std::vector<Corners> triangles;
     triangles.reserve(2U * grid.rings * grid.columns());
     const auto add = [&](const Corners& corner) {
-        if (triangle_area(grid, corner) <= least_area) {
-            return;  // a corner of a triangle: no area, no conduction
+        if (triangle_area(grid, corner) > least_area) {
+            triangles.push_back(corner);  // else at a point: conducts nothing
         }
-        if (kept != nullptr) {
-            const Point3D centroid =
-                (grid.places[corner[0]] + grid.places[corner[1]] +
-                 grid.places[corner[2]]) /
-                3.0;
-            if (!(*kept)(centroid)) {
-                return;
-            }
-        }
-        triangles.push_back(corner);
     };
     for (std::size_t ring = 0; ring < grid.rings; ++ring) {
         for (std::size_t column = 0; column + 1U < grid.columns(); ++column) {
@@ -191,6 +158,10 @@ template <typename Point>
             const std::size_t b = grid.at(ring + 1U, column);
             const std::size_t c = grid.at(ring + 1U, column + 1U);
             const std::size_t d = grid.at(ring, column + 1U);
+            if (kept && !kept(0.25 * (grid.places[a] + grid.places[b] +
+                                      grid.places[c] + grid.places[d]))) {
+                continue;
+            }
             if ((ring + column) % 2U == 1U) {
                 add({a, b, d});
                 add({b, c, d});
@@ -201,31 +172,6 @@ template <typename Point>
         }
     }
     return triangles;
-}
-
-// The nodes on the boundary of the kept triangles: those of an edge that one
-// triangle only has.
-[[nodiscard]] std::vector<bool> boundary_nodes(
-    const Grid& grid, const std::vector<Corners>& triangles) {
-    std::unordered_map<std::uint64_t, int> edges;
-    const auto key = [&grid](std::size_t a, std::size_t b) {
-        const auto node_a = static_cast<std::uint64_t>(grid.node[a]);
-        const auto node_b = static_cast<std::uint64_t>(grid.node[b]);
-        return (std::min(node_a, node_b) << 32U) | std::max(node_a, node_b);
-    };
-    for (const Corners& corner : triangles) {
-        for (std::size_t k = 0; k < 3U; ++k) {
-            ++edges[key(corner.at(k), corner.at((k + 1U) % 3U))];
-        }
-    }
-    std::vector<bool> boundary(static_cast<std::size_t>(grid.nodes), false);
-    for (const auto& [edge, count] : edges) {
-        if (count == 1) {
-            boundary[static_cast<std::size_t>(edge >> 32U)] = true;
-            boundary[static_cast<std::size_t>(edge & 0xFFFFFFFFU)] = true;
-        }
-    }
-    return boundary;
 }
 
 // A symmetric positive matrix by rows of its lower triangle, each from its
@@ -330,7 +276,8 @@ struct Places {
 // only.
 [[nodiscard]] Places place_nodes(const Grid& grid,
                                  const std::vector<Corners>& triangles,
-                                 double from, double to) {
+                                 double from, double to,
+                                 const PointFilter& kept) {
     Places places;
     places.row.assign(static_cast<std::size_t>(grid.nodes), OUTSIDE);
     places.share.assign(static_cast<std::size_t>(grid.nodes), 0.0);
@@ -346,14 +293,17 @@ struct Places {
     }
     for (std::size_t column = 0; column < grid.columns(); ++column) {
         const double u = grid.along[column];
-        const std::size_t node = grid.node_at(grid.at(grid.rings, column));
-        if (u >= from - 1e-12 && u <= to + 1e-12 && used[node]) {
+        const std::size_t point = grid.at(grid.rings, column);
+        const std::size_t node = grid.node_at(point);
+        // Of a cut edge, only the nodes the cut leaves in place.
+        if (u >= from - 1e-12 && u <= to + 1e-12 && used[node] &&
+            (!kept || kept(grid.places[point]))) {
             places.row[node] = HELD;
             places.held = true;
         }
     }
     for (const bool collapsed : {false, true}) {
-        for (std::size_t point = 0; point < grid.points.size(); ++point) {
+        for (std::size_t point = 0; point < grid.places.size(); ++point) {
             const std::size_t node = grid.node_at(point);
             if (used[node] && places.row[node] == OUTSIDE &&
                 grid.collapsed[node] == collapsed) {
@@ -392,10 +342,10 @@ struct Places {
         const std::array<std::int32_t, 3> rows = rows_of(corner);
         // The edge opposite each corner, turned: the gradient of its shape
         // function times twice the area.
-        std::array<Point2, 3> opposite{};
+        std::array<Vector3D, 3> opposite{};
         for (std::size_t k = 0; k < 3U; ++k) {
-            opposite.at(k) = grid.points[corner.at((k + 2U) % 3U)] -
-                             grid.points[corner.at((k + 1U) % 3U)];
+            opposite.at(k) = grid.places[corner.at((k + 2U) % 3U)] -
+                             grid.places[corner.at((k + 1U) % 3U)];
         }
         const double scale = 0.25 / triangle_area(grid, corner);
         for (std::size_t a = 0; a < 3U; ++a) {
@@ -428,27 +378,49 @@ struct Places {
     return boundary;
 }
 
-[[nodiscard]] double solve_far_field(const std::array<Point3D, 4>& corners,
-                                     double from, double to,
-                                     const PointFilter* kept,
+// The mean of the field over the nodes the flow enters by: of `candidates`,
+// those at FAR_SHARE of their peak, all alike.
+[[nodiscard]] double far_mean(const std::vector<double>& temperature,
+                              const std::vector<bool>& candidates,
+                              const Places& places) {
+    double peak = 0.0;
+    std::vector<double> there;
+    for (std::size_t node = 0; node < candidates.size(); ++node) {
+        if (candidates[node] && places.row[node] >= 0) {
+            there.push_back(
+                temperature[static_cast<std::size_t>(places.row[node])]);
+            peak = std::max(peak, there.back());
+        }
+    }
+    double sum = 0.0;
+    std::size_t count = 0;
+    for (const double value : there) {
+        if (value >= FAR_SHARE * peak) {
+            sum += value;
+            ++count;
+        }
+    }
+    return peak > 0.0 ? sum / static_cast<double>(count) : 0.0;
+}
+
+[[nodiscard]] double solve_far_field(const CellSurface& surface, double from,
+                                     double to, const PointFilter& kept,
                                      std::size_t divisions) {
     if (!(from >= 0.0 && from < to && to <= 1.0) || divisions == 0U) {
         throw std::invalid_argument(
             "cell_far_field: needs 0 <= from < to <= 1 and divisions > 0");
     }
-    if ((corners[2] - corners[3]).norm() <= 0.0) {
+    const Grid grid = make_grid(surface, divisions, from, to);
+    const std::size_t edge = grid.at(grid.rings, 0);
+    const bool no_edge = std::ranges::all_of(
+        std::span(grid.places).subspan(edge), [&](const Point3D& place) {
+            return (place - grid.places[edge]).norm() <= SAME_POINT * grid.size;
+        });
+    if (no_edge || !std::isfinite(grid.size)) {
         return 0.0;
     }
-    const std::array<Point2, 4> flat = in_plane(corners);
-    const double size = cell_size(flat);
-    const double area = polygon_area(flat);
-    if (!(area > SAME_POINT * size * size) || !std::isfinite(area)) {
-        return 0.0;
-    }
-    const Grid grid = make_grid(flat, corners, size, divisions, from, to);
-    const std::vector<Corners> triangles =
-        kept_triangles(grid, SAME_POINT * size * size, kept);
-    const Places places = place_nodes(grid, triangles, from, to);
+    const std::vector<Corners> triangles = kept_triangles(grid, kept);
+    const Places places = place_nodes(grid, triangles, from, to, kept);
     if (places.free == 0U || !places.held) {
         return 0.0;  // nothing of the cell, or of the segment, survives
     }
@@ -456,8 +428,8 @@ struct Places {
     if (!matrix.factorize()) {
         return 0.0;
     }
-    // By reciprocity the field of a unit heat generation, whose peak on the
-    // boundary is where the flow enters.
+    // By reciprocity the field of a unit heat generation: the flow enters where
+    // it peaks, on the boundary of a whole cell and anywhere on a cut one.
     std::vector<double> temperature(places.free, 0.0);
     for (std::size_t node = 0; node < places.row.size(); ++node) {
         if (places.row[node] >= 0) {
@@ -466,31 +438,45 @@ struct Places {
         }
     }
     matrix.solve(temperature);
-    const std::vector<bool> boundary =
-        kept == nullptr ? outer_nodes(grid) : boundary_nodes(grid, triangles);
-    double peak = 0.0;
-    for (std::size_t node = 0; node < boundary.size(); ++node) {
-        if (boundary[node] && places.row[node] >= 0) {
-            peak = std::max(
-                peak, temperature[static_cast<std::size_t>(places.row[node])]);
-        }
-    }
-    const double conductance = peak > 0.0 ? places.area / peak : 0.0;
+    const std::vector<bool> candidates =
+        kept ? std::vector<bool>(static_cast<std::size_t>(grid.nodes), true)
+             : outer_nodes(grid);
+    const double far = far_mean(temperature, candidates, places);
+    const double conductance = far > 0.0 ? places.area / far : 0.0;
     return std::isfinite(conductance) ? conductance : 0.0;
+}
+
+// The flat cell of four corners: their bilinear map.
+[[nodiscard]] CellSurface bilinear(const std::array<Point3D, 4>& corners) {
+    return [&corners](double along, double across) -> Point3D {
+        const Point3D far_side =
+            corners[0] + (along * (corners[1] - corners[0]));
+        const Point3D near_side =
+            corners[3] + (along * (corners[2] - corners[3]));
+        return far_side + (across * (near_side - far_side));
+    };
 }
 
 }  // namespace
 
 double cell_far_field(const std::array<Point3D, 4>& corners, double from,
                       double to, std::size_t divisions) {
-    return solve_far_field(corners, from, to, nullptr, divisions);
+    return solve_far_field(bilinear(corners), from, to, {}, divisions);
 }
 
 double cell_far_field(const std::array<Point3D, 4>& corners, double from,
                       double to, const PointFilter& kept,
                       std::size_t divisions) {
-    return solve_far_field(corners, from, to, kept ? &kept : nullptr,
-                           divisions);
+    return solve_far_field(bilinear(corners), from, to, kept, divisions);
+}
+
+double surface_far_field(const CellSurface& surface, std::size_t divisions) {
+    return solve_far_field(surface, 0.0, 1.0, {}, divisions);
+}
+
+double surface_far_field(const CellSurface& surface, const PointFilter& kept,
+                         std::size_t divisions) {
+    return solve_far_field(surface, 0.0, 1.0, kept, divisions);
 }
 
 }  // namespace pycanha::conduction

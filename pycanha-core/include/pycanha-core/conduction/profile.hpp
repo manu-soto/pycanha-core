@@ -125,6 +125,12 @@ class MeridianProfile {
     [[nodiscard]] double reference_potential(double low,
                                              double high) const noexcept;
 
+    /// The cut fraction at @p share (0 to 1) of the meridian arc from @p low to
+    /// @p high. The fraction itself runs even along the arc on every kind but
+    /// a paraboloid, whose cuts are heights.
+    [[nodiscard]] double arc_fraction(double low, double high,
+                                      double share) const noexcept;
+
   private:
     Kind _kind = Kind::Planar;
     bool _closes_ring = false;

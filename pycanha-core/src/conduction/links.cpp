@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <optional>
 #include <span>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -15,6 +17,7 @@
 #include "pycanha-core/conduction/cell_far_field.hpp"
 #include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/conduction/profile.hpp"
+#include "pycanha-core/conduction/surface_far_field.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/cutting/cut_mesh_ops.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
@@ -73,7 +76,7 @@ namespace {
 // Away from the axis that is the band's potential span, which assumes the
 // around-the-axis temperature difference is the same at every rho of the band.
 // That assumption fails where the band reaches the axis (a paraboloid apex, a
-// sphere pole; a disc or a cone takes the far-field form below instead): the
+// sphere pole; only the trimmed estimate of a cut link still asks for it): the
 // temperature field is analytic there, so the difference between two
 // neighbouring angular face pairs vanishes linearly with rho instead of
 // staying constant, and the naive integral diverges. Imposing the correct
@@ -197,13 +200,27 @@ void append_link(const LinkSink& links, pycanha::MeshIndex face_pair_a,
     return angle * angle * -std::expm1(2.0 * log_beta) / (4.0 * sum);
 }
 
+// Whether the last angular face pair is joined to the first.
+[[nodiscard]] bool wraps_around(const MeridianProfile& profile,
+                                const TmmBuildOptions& options,
+                                std::size_t dir1_face_pairs) {
+    return options.close_full_revolution && profile.closes_ring() &&
+           dir1_face_pairs >= 2U;
+}
+
+// The share of an angular face pair that feeds each of its seams. A full
+// revolution of only two joins them along both, one interface for ESATAN-TMS:
+// the heat enters each face pair along its middle and leaves half by each
+// seam, so what a seam sees is the half next to it, the whole of its flow
+// from half as far.
+[[nodiscard]] double seam_share(bool wraps, std::size_t dir1_face_pairs) {
+    return wraps && dir1_face_pairs == 2U ? 0.5 : 1.0;
+}
+
 // Direction 1 on a disc or a cone of varying radius, whose face pairs unroll
 // to annular sectors: the far-field conductances from the two face pairs to
 // their shared edge, in series. A full revolution of only two face pairs joins
-// them along both seams, so each face pair has both straight edges on the same
-// neighbour; ESATAN-TMS then feeds the whole pair of edges from the middle of
-// the outer arc, and by symmetry each seam carries the conductance of the two
-// half-sectors either side of it.
+// them along both seams, which count as one interface (seam_share).
 void sector_angular_links(const MeridianProfile& profile, double angle_ratio,
                           std::span<const double> dir1_cuts, double band_low,
                           double band_high, std::size_t dir2_idx, unsigned side,
@@ -218,9 +235,8 @@ void sector_angular_links(const MeridianProfile& profile, double angle_ratio,
         return;  // a band with no extent at all
     }
     const double radius_ratio = std::min(rho_low, rho_high) / outer;
-    const bool wraps = options.close_full_revolution && profile.closes_ring() &&
-                       dir1_face_pairs >= 2U;
-    const double share = (wraps && dir1_face_pairs == 2U) ? 0.5 : 1.0;
+    const bool wraps = wraps_around(profile, options, dir1_face_pairs);
+    const double share = seam_share(wraps, dir1_face_pairs);
 
     const auto half_resistance = [&](std::size_t cell) {
         const double angle = angle_ratio * share *
@@ -256,6 +272,8 @@ void profile_links(const MeridianProfile& profile,
     const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
     const std::size_t dir2_face_pairs = dir2_cuts.size() - 1U;
     const std::optional<double> sector_ratio = profile.sector_angle_ratio();
+    const bool wraps = wraps_around(profile, options, dir1_face_pairs);
+    const double share = seam_share(wraps, dir1_face_pairs);
 
     // Direction 1: heat flows around the axis. The strips at different rho are
     // parallel resistors, so the band's potential span multiplies the
@@ -278,7 +296,8 @@ void profile_links(const MeridianProfile& profile,
                 midpoint(dir1_cuts[cell_lo], dir1_cuts[cell_lo + 1U]));
             const double ref_hi = profile.dir1_coordinate(
                 midpoint(dir1_cuts[cell_hi], dir1_cuts[cell_hi + 1U]));
-            return series_conductance(edge - ref_lo, ref_hi - edge,
+            return series_conductance(share * (edge - ref_lo),
+                                      share * (ref_hi - edge),
                                       conductance_thickness, band);
         };
 
@@ -294,8 +313,7 @@ void profile_links(const MeridianProfile& profile,
         // A full revolution wraps: the seam at the start angle is an ordinary
         // interior edge, with the last face pair's half-distance measured to
         // the end of the range and the first face pair's from its start.
-        if (options.close_full_revolution && profile.closes_ring() &&
-            dir1_face_pairs >= 2U) {
+        if (wraps) {
             const double last_ref = profile.dir1_coordinate(midpoint(
                 dir1_cuts[dir1_face_pairs - 1U], dir1_cuts[dir1_face_pairs]));
             const double first_ref =
@@ -304,12 +322,13 @@ void profile_links(const MeridianProfile& profile,
                 profile.dir1_coordinate(dir1_cuts[dir1_face_pairs]) - last_ref;
             const double half_first =
                 first_ref - profile.dir1_coordinate(dir1_cuts[0]);
-            append_link(links,
-                        face_pair_index(dir1_face_pairs - 1U, dir2_idx,
-                                        dir1_face_pairs),
-                        face_pair_index(0U, dir2_idx, dir1_face_pairs), side,
-                        series_conductance(half_last, half_first,
-                                           conductance_thickness, band));
+            append_link(
+                links,
+                face_pair_index(dir1_face_pairs - 1U, dir2_idx,
+                                dir1_face_pairs),
+                face_pair_index(0U, dir2_idx, dir1_face_pairs), side,
+                series_conductance(share * half_last, share * half_first,
+                                   conductance_thickness, band));
         }
     }
 
@@ -428,6 +447,126 @@ template <typename PointFunction>
     };
     return planar_patch_shapes(point_at, thermal_mesh.get_dir1_mesh(),
                                thermal_mesh.get_dir2_mesh());
+}
+
+// Whether a primitive's face pairs are flat cells with straight edges.
+[[nodiscard]] bool flat_cells(const gmm::Primitive& primitive) {
+    return std::holds_alternative<gmm::Rectangle>(primitive) ||
+           std::holds_alternative<gmm::Triangle>(primitive) ||
+           std::holds_alternative<gmm::Quadrilateral>(primitive);
+}
+
+// The surface between two cuts of each direction as seen from side `side`
+// (numbered as in facing()), the grid on it even along the meridian.
+[[nodiscard]] CellSurface surface_facing(const gmm::Primitive& primitive,
+                                         const MeridianProfile& profile,
+                                         const std::array<double, 2>& dir1,
+                                         const std::array<double, 2>& dir2,
+                                         std::size_t side) {
+    return [&primitive, &profile, dir1, dir2, side](double along,
+                                                    double across) -> Point3D {
+        const bool around = side == 1U || side == 3U;
+        const double depth = side == 1U || side == 2U ? across : 1.0 - across;
+        const double share1 = around ? depth : along;
+        const double share2 = around ? along : depth;
+        return gmm::cutting::point_at_fractions(
+            primitive, {dir1[0] + (share1 * (dir1[1] - dir1[0])),
+                        profile.arc_fraction(dir2[0], dir2[1], share2)});
+    };
+}
+
+// The far fields of the face pairs of a sphere or a paraboloid, which do not
+// unroll and have no closed form near their axis. The face pairs of one band
+// differ in their angular width only, so each width is solved once.
+class BandFarFields {
+  public:
+    BandFarFields(const gmm::Primitive& primitive,
+                  const MeridianProfile& profile,
+                  std::span<const double> dir1_cuts,
+                  std::span<const double> dir2_cuts)
+        : _primitive(&primitive),
+          _profile(&profile),
+          _dir1_cuts(dir1_cuts),
+          _dir2_cuts(dir2_cuts) {}
+
+    // From `share` of face pair (dir1_idx, dir2_idx), as wide as that, to its
+    // side `side`: its two meridians are mirror images.
+    [[nodiscard]] double to(std::size_t dir1_idx, std::size_t dir2_idx,
+                            std::size_t side, double share = 1.0) {
+        const std::size_t like = side == 3U ? 1U : side;
+        const double low = _dir1_cuts[dir1_idx];
+        const double width = share * (_dir1_cuts[dir1_idx + 1U] - low);
+        auto& solved = _solved[{dir2_idx, like}];
+        const auto found = std::ranges::find_if(
+            solved, [width](const std::array<double, 2>& entry) {
+                return std::abs(entry[0] - width) <= 1e-12;
+            });
+        if (found != solved.end()) {
+            return (*found)[1];
+        }
+        const double factor = surface_far_field(surface_facing(
+            *_primitive, *_profile, {low, low + width},
+            {_dir2_cuts[dir2_idx], _dir2_cuts[dir2_idx + 1U]}, like));
+        solved.push_back({width, factor});
+        return factor;
+    }
+
+  private:
+    const gmm::Primitive* _primitive;
+    const MeridianProfile* _profile;
+    std::span<const double> _dir1_cuts;
+    std::span<const double> _dir2_cuts;
+    // (band, side) -> the angular widths solved, each with its far field.
+    std::map<std::pair<std::size_t, std::size_t>,
+             std::vector<std::array<double, 2>>>
+        _solved;
+};
+
+// Whether the in-plane links of a primitive with a profile are far fields
+// solved on its face pairs instead of a closed form.
+[[nodiscard]] bool solved_far_fields(const MeridianProfile& profile) {
+    return profile.kind() == MeridianProfile::Kind::Sphere ||
+           profile.kind() == MeridianProfile::Kind::Paraboloid;
+}
+
+// The in-plane links of a sphere or a paraboloid, in the order profile_links
+// gives them.
+[[nodiscard]] std::vector<ShapeLink> band_shapes(
+    const gmm::Primitive& primitive, const MeridianProfile& profile,
+    const gmm::ThermalMesh& thermal_mesh, const TmmBuildOptions& options) {
+    const std::span<const double> dir1_cuts = thermal_mesh.get_dir1_mesh();
+    const std::span<const double> dir2_cuts = thermal_mesh.get_dir2_mesh();
+    const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
+    const std::size_t dir2_face_pairs = dir2_cuts.size() - 1U;
+    const bool wraps = wraps_around(profile, options, dir1_face_pairs);
+    const double share = seam_share(wraps, dir1_face_pairs);
+    BandFarFields far_fields(primitive, profile, dir1_cuts, dir2_cuts);
+    std::vector<ShapeLink> shapes;
+    const auto add = [&](std::size_t dir1_a, std::size_t dir2_a, double half_a,
+                         std::size_t dir1_b, std::size_t dir2_b,
+                         double half_b) {
+        if (half_a > 0.0 && half_b > 0.0) {
+            shapes.push_back(ShapeLink{
+                .face_pair_a = face_pair_index(dir1_a, dir2_a, dir1_face_pairs),
+                .face_pair_b = face_pair_index(dir1_b, dir2_b, dir1_face_pairs),
+                .shape = 1.0 / ((1.0 / half_a) + (1.0 / half_b))});
+        }
+    };
+    const std::size_t seams = wraps ? dir1_face_pairs : dir1_face_pairs - 1U;
+    for (std::size_t band = 0; band < dir2_face_pairs; ++band) {
+        for (std::size_t seam = 0; seam < seams; ++seam) {
+            const std::size_t next = (seam + 1U) % dir1_face_pairs;
+            add(seam, band, far_fields.to(seam, band, 1U, share), next, band,
+                far_fields.to(next, band, 3U, share));
+        }
+    }
+    for (std::size_t dir1_idx = 0; dir1_idx < dir1_face_pairs; ++dir1_idx) {
+        for (std::size_t band = 0; band + 1U < dir2_face_pairs; ++band) {
+            add(dir1_idx, band, far_fields.to(dir1_idx, band, 2U), dir1_idx,
+                band + 1U, far_fields.to(dir1_idx, band + 1U, 0U));
+        }
+    }
+    return shapes;
 }
 
 // The two face pairs of a link as grid indices, and which edge it crosses.
@@ -682,13 +821,6 @@ struct GridEdge {
     return edge;
 }
 
-// Whether a primitive's face pairs are flat cells with straight edges.
-[[nodiscard]] bool flat_cells(const gmm::Primitive& primitive) {
-    return std::holds_alternative<gmm::Rectangle>(primitive) ||
-           std::holds_alternative<gmm::Triangle>(primitive) ||
-           std::holds_alternative<gmm::Quadrilateral>(primitive);
-}
-
 // The corners of a flat face pair on a grid edge, turned to face it.
 [[nodiscard]] std::array<Point3D, 4> edge_corners(
     const gmm::Primitive& primitive, const GridEdge& edge, std::size_t dir1_idx,
@@ -815,7 +947,7 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
         if (conductance_thickness <= 0.0) {
             continue;
         }
-        if (profile.has_value()) {
+        if (profile.has_value() && !solved_far_fields(*profile)) {
             profile_links(*profile, thermal_mesh.get_dir1_mesh(),
                           thermal_mesh.get_dir2_mesh(), side,
                           conductance_thickness, options, links);
@@ -823,7 +955,10 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
         }
         // The far fields are geometry: solved once for both sides.
         if (!shapes.has_value()) {
-            shapes = planar_patch_shapes(primitive, thermal_mesh);
+            shapes =
+                profile.has_value()
+                    ? band_shapes(primitive, *profile, thermal_mesh, options)
+                    : planar_patch_shapes(primitive, thermal_mesh);
         }
         for (const ShapeLink& link : *shapes) {
             append_link(links, link.face_pair_a, link.face_pair_b, side,
@@ -859,38 +994,49 @@ double far_field_cut_link(const gmm::Primitive& primitive,
                           const gmm::ThermalMesh& thermal_mesh,
                           const FacePairLink& link,
                           const std::function<bool(const Point3D&)>& kept) {
-    if (!flat_cells(primitive) || !thermal_mesh.is_valid()) {
+    const std::optional<MeridianProfile> profile = profile_of(primitive);
+    const bool flat = flat_cells(primitive);
+    if (!thermal_mesh.is_valid() || (!flat && !profile.has_value())) {
         return 0.0;
     }
     const std::span<const double> dir1_cuts = thermal_mesh.get_dir1_mesh();
     const std::span<const double> dir2_cuts = thermal_mesh.get_dir2_mesh();
     const LinkCells cells = link_cells(link, dir1_cuts.size() - 1U);
-    // The side of each face pair the link crosses: a's high side when it is
-    // the lower of the two along the link.
-    const bool a_low = cells.along_dir1 ? cells.dir1[0] < cells.dir1[1]
-                                        : cells.dir2[0] < cells.dir2[1];
-    const std::size_t high_side = cells.along_dir1 ? 1U : 2U;
-    const std::size_t low_side = cells.along_dir1 ? 3U : 0U;
     const auto point_at = [&primitive](double dir1, double dir2) {
         return gmm::cutting::point_at_fractions(primitive, {dir1, dir2});
     };
-    std::array<double, 2> whole{};
-    std::array<double, 2> kept_part{};
-    for (std::size_t end = 0; end < 2U; ++end) {
-        const std::size_t side = (end == 0U) == a_low ? high_side : low_side;
-        const std::array<Point3D, 4> corners =
-            facing(cell_corners(point_at, dir1_cuts, dir2_cuts,
-                                cells.dir1.at(end), cells.dir2.at(end)),
-                   side);
-        whole.at(end) = cell_far_field(corners);
-        kept_part.at(end) = cell_far_field(corners, 0.0, 1.0, kept);
-    }
-    if (!(whole[0] > 0.0 && whole[1] > 0.0 && kept_part[0] > 0.0 &&
-          kept_part[1] > 0.0)) {
+    // The far fields of face pair `end` to the edge of the link, whole and
+    // over what is kept of it.
+    const auto far_fields = [&](std::size_t end) -> std::array<double, 2> {
+        const std::size_t dir1_idx = cells.dir1.at(end);
+        const std::size_t dir2_idx = cells.dir2.at(end);
+        // A link leaves face pair a by its high side and enters b by its low
+        // one, the wrap of a full revolution too.
+        const std::size_t high_side = cells.along_dir1 ? 1U : 2U;
+        const std::size_t low_side = cells.along_dir1 ? 3U : 0U;
+        const std::size_t side = end == 0U ? high_side : low_side;
+        if (flat) {
+            const std::array<Point3D, 4> corners =
+                facing(cell_corners(point_at, dir1_cuts, dir2_cuts, dir1_idx,
+                                    dir2_idx),
+                       side);
+            return {cell_far_field(corners, 0.0, 1.0, CUT_FAR_FIELD_DIVISIONS),
+                    cell_far_field(corners, 0.0, 1.0, kept)};
+        }
+        const CellSurface surface = surface_facing(
+            primitive, *profile,
+            {dir1_cuts[dir1_idx], dir1_cuts[dir1_idx + 1U]},
+            {dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]}, side);
+        return {surface_far_field(surface, CUT_FAR_FIELD_DIVISIONS),
+                surface_far_field(surface, kept)};
+    };
+    const std::array<double, 2> from = far_fields(0U);
+    const std::array<double, 2> into = far_fields(1U);
+    if (!(from[0] > 0.0 && from[1] > 0.0 && into[0] > 0.0 && into[1] > 0.0)) {
         return 0.0;
     }
-    const double ratio = ((1.0 / whole[0]) + (1.0 / whole[1])) /
-                         ((1.0 / kept_part[0]) + (1.0 / kept_part[1]));
+    const double ratio = ((1.0 / from[0]) + (1.0 / into[0])) /
+                         ((1.0 / from[1]) + (1.0 / into[1]));
     const double conductance = link.conductance * ratio;
     return std::isfinite(conductance) ? conductance : 0.0;
 }
