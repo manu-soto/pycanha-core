@@ -203,12 +203,9 @@ TEST_CASE("PeriodicState names a node of no submodel by its number",
 TEST_CASE("CrankNicolsonSet solves cases with submodels as single runs",
           "[solver][crank_nicolson_set][submodels]") {
     const std::array<double, 2> scales = {2.0, 5.0};
-    std::vector<Model> cases;
-    cases.reserve(scales.size());
-    for (const double scale : scales) {
-        cases.push_back(make_two_chains("panel", scale));
-    }
-    CrankNicolsonSet set(cases);
+    CrankNicolsonSet set(
+        std::vector<Model>{make_two_chains("panel", scales.front()),
+                           make_two_chains("panel", scales.back())});
     set.set_settings(transient_settings());
     set.initialize();
     set.solve();
