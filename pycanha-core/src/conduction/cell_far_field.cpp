@@ -6,8 +6,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -28,11 +26,11 @@ struct Triangle {
 };
 
 // Two points closer than this, relative to the cell's size, are one.
-constexpr double SAME_POINT = 1e-12;
+constexpr double same_point = 1e-12;
 
 // The nodes that take the flow: those at this share of the peak of the field a
 // unit heat generation makes, each the same part of it.
-constexpr double FAR_SHARE = 0.995;
+constexpr double far_share = 0.995;
 
 // The cell's grid: `along` fractions of the segment's edge (and of the opposite
 // one), `rings` rows from the opposite edge (row 0) to the segment's edge (row
@@ -67,16 +65,15 @@ struct Grid {
     along.push_back(from);
     along.push_back(to);
     std::ranges::sort(along);
-    const auto last =
-        std::unique(along.begin(), along.end(),
-                    [](double a, double b) { return std::abs(a - b) <= 1e-9; });
-    along.erase(last, along.end());
+    const auto repeated = std::ranges::unique(
+        along, [](double a, double b) { return std::abs(a - b) <= 1e-9; });
+    along.erase(repeated.begin(), repeated.end());
     return along;
 }
 
 // Which grid points are one node: a side of the cell of no length.
 void number_nodes(Grid& grid) {
-    const double same = SAME_POINT * grid.size;
+    const double same = same_point * grid.size;
     const auto one_place = [&grid, same](std::size_t first, std::size_t step,
                                          std::size_t count) {
         for (std::size_t k = 1; k < count; ++k) {
@@ -168,7 +165,7 @@ void number_nodes(Grid& grid) {
 // keeps or takes each quadrilateral of the grid whole, by its centre.
 [[nodiscard]] std::vector<Triangle> kept_triangles(const Grid& grid,
                                                    const PointFilter& kept) {
-    const double least_area = SAME_POINT * grid.size * grid.size;
+    const double least_area = same_point * grid.size * grid.size;
     std::vector<Triangle> triangles;
     triangles.reserve(2U * grid.rings * grid.columns());
     const auto add = [&](const std::array<std::size_t, 3>& corner) {
@@ -208,7 +205,9 @@ class Envelope {
   public:
     explicit Envelope(std::size_t count)
         : _first(count), _start(count + 1U, 0U) {
-        std::iota(_first.begin(), _first.end(), std::size_t{0});
+        for (std::size_t row = 0; row < count; ++row) {
+            _first[row] = row;
+        }
     }
 
     [[nodiscard]] std::size_t rows() const { return _first.size(); }
@@ -298,10 +297,10 @@ class Envelope {
 };
 // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 
-// Each node's place in the system: its free index, HELD on the segment or
-// OUTSIDE what is kept, and its share of the area.
-constexpr std::int32_t HELD = -1;
-constexpr std::int32_t OUTSIDE = -2;
+// Each node's place in the system: its free index, or one of these two for a
+// node on the segment or outside what is kept, and its share of the area.
+constexpr std::int32_t held_row = -1;
+constexpr std::int32_t outside_row = -2;
 
 struct Places {
     std::vector<std::int32_t> row;
@@ -319,7 +318,7 @@ struct Places {
                                  double from, double to,
                                  const PointFilter& kept) {
     Places places;
-    places.row.assign(static_cast<std::size_t>(grid.nodes), OUTSIDE);
+    places.row.assign(static_cast<std::size_t>(grid.nodes), outside_row);
     places.share.assign(static_cast<std::size_t>(grid.nodes), 0.0);
     std::vector<bool> used(static_cast<std::size_t>(grid.nodes), false);
     for (const Triangle& triangle : triangles) {
@@ -336,14 +335,14 @@ struct Places {
         // Of a cut edge, only the nodes the cut leaves in place.
         if (u >= from - 1e-12 && u <= to + 1e-12 && used[node] &&
             (!kept || kept(grid.places[point]))) {
-            places.row[node] = HELD;
+            places.row[node] = held_row;
             places.held = true;
         }
     }
     for (const bool collapsed : {false, true}) {
         for (std::size_t point = 0; point < grid.places.size(); ++point) {
             const std::size_t node = grid.node_at(point);
-            if (used[node] && places.row[node] == OUTSIDE &&
+            if (used[node] && places.row[node] == outside_row &&
                 grid.collapsed[node] == collapsed) {
                 places.row[node] = static_cast<std::int32_t>(places.free++);
             }
@@ -403,7 +402,7 @@ struct Places {
 }
 
 // The mean of the field over the nodes the flow enters by: of `candidates`,
-// those at FAR_SHARE of their peak, all alike.
+// those at far_share of their peak, all alike.
 [[nodiscard]] double far_mean(const std::vector<double>& temperature,
                               const std::vector<bool>& candidates,
                               const Places& places) {
@@ -419,7 +418,7 @@ struct Places {
     double sum = 0.0;
     std::size_t count = 0;
     for (const double value : there) {
-        if (value >= FAR_SHARE * peak) {
+        if (value >= far_share * peak) {
             sum += value;
             ++count;
         }
@@ -439,7 +438,7 @@ struct Places {
     const std::size_t edge = grid.at(grid.rings, 0);
     const bool no_edge = std::ranges::all_of(
         std::span(grid.places).subspan(edge), [&](const Point3D& place) {
-            return (place - grid.places[edge]).norm() <= SAME_POINT * grid.size;
+            return (place - grid.places[edge]).norm() <= same_point * grid.size;
         });
     if (no_edge || !std::isfinite(grid.size)) {
         return 0.0;

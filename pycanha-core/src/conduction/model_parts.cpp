@@ -468,9 +468,10 @@ void box_face_links(const gmm::LumpedSolid& solid,
                 for (std::size_t a = 0; a < cells.at(across_0); ++a) {
                     index.at(across_0) = a;
                     index.at(across_1) = b;
-                    links.push_back(
-                        {solid.volume_node(index[0], index[1], index[2]), face,
-                         factor});
+                    links.push_back({.node_a = solid.volume_node(
+                                         index[0], index[1], index[2]),
+                                     .node_b = face,
+                                     .factor = factor});
                     face += solid.node_step();
                 }
             }
@@ -488,7 +489,7 @@ void box_face_links(const gmm::LumpedSolid& solid,
         std::reference_wrapper<const gmm::Geometry> node;
         gmm::CoordinateTransformation to_root;
     };
-    std::vector<Visit> stack{{root, root.transform()}};
+    std::vector<Visit> stack{{.node = root, .to_root = root.transform()}};
     while (!stack.empty()) {
         const Visit visit = stack.back();
         stack.pop_back();
@@ -500,7 +501,8 @@ void box_face_links(const gmm::LumpedSolid& solid,
         const auto children = cut != nullptr ? cut->targets() : node.children();
         for (const auto& child : children) {
             stack.push_back(
-                {*child, child->transform().compose(visit.to_root)});
+                {.node = *child,
+                 .to_root = child->transform().compose(visit.to_root)});
         }
     }
     return root.transform();
