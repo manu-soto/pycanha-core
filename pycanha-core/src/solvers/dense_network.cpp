@@ -16,6 +16,7 @@
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "row_blocks.hpp"
 #include "sparse_assembly.hpp"
 
 #if PYCANHA_USE_MKL
@@ -314,7 +315,8 @@ class DenseNetwork final : public LinearizedNetwork {
           _reuse(settings.reuse_factors),
           _factors(make_factors(settings, options.symmetric)),
           _matrix(sparse_pattern(couplings, options)),
-          _assembly(make_sparse_assembly(_matrix, couplings, options)) {
+          _assembly(make_sparse_assembly(_matrix, couplings, options)),
+          _blocks(_matrix) {
 #if PYCANHA_USE_MKL
         _factor_reuse.set_tolerance(settings.reuse_tolerance);
 #endif
@@ -345,19 +347,13 @@ class DenseNetwork final : public LinearizedNetwork {
     }
 
     void multiply(const Eigen::VectorXd& x, Eigen::VectorXd& y) const override {
-        if (_options.symmetric) {
-            y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
-        } else {
-            y.noalias() = _matrix * x;
-        }
+        y.resize(_size);
+        product(x, y);
     }
 
     void multiply(const Eigen::MatrixXd& x, Eigen::MatrixXd& y) const override {
-        if (_options.symmetric) {
-            y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
-        } else {
-            y.noalias() = _matrix * x;
-        }
+        y.resize(_size, x.cols());
+        product(x, y);
     }
 
     SolveOutcome solve(Eigen::VectorXd& b, Eigen::VectorXd& x) override {
@@ -400,6 +396,8 @@ class DenseNetwork final : public LinearizedNetwork {
         const auto size = static_cast<double>(_size);
         _threads = factor_threads(settings.threads, size * size);
         _factors->set_threads(_threads);
+        _assembly_threads = settings.threads;
+        _assembly->set_threads(_assembly_threads);
     }
 
     [[nodiscard]] int threads() const noexcept override {
@@ -449,6 +447,23 @@ class DenseNetwork final : public LinearizedNetwork {
         return _compare && std::ranges::equal(values, _factorized_values);
     }
 
+    // y = matrix x, y already sized. Each block of rows is multiplied as the
+    // whole matrix multiplies it, so the product does not depend on the
+    // thread count; the upper triangle of the Cholesky form adds each entry
+    // to two rows and stays on the calling thread.
+    template <typename In, typename Out>
+    void product(const In& x, Out& y) const {
+        if (_options.symmetric) {
+            y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
+            return;
+        }
+        _blocks.run(resolved_threads(_assembly_threads),
+                    [&](Index first, Index last) {
+                        y.middleRows(first, last - first).noalias() =
+                            _matrix.middleRows(first, last - first) * x;
+                    });
+    }
+
     // Iterates on the current factors; false when it does not converge.
     bool iterate(Eigen::VectorXd& b, Eigen::VectorXd& x) {
 #if PYCANHA_USE_MKL
@@ -456,14 +471,7 @@ class DenseNetwork final : public LinearizedNetwork {
         return _factor_reuse.solve(
             b, x, _threads,
             [this](const Eigen::Map<Eigen::VectorXd>& in,
-                   Eigen::Map<Eigen::VectorXd>& out) {
-                if (_options.symmetric) {
-                    out.noalias() =
-                        _matrix.selfadjointView<Eigen::Upper>() * in;
-                } else {
-                    out.noalias() = _matrix * in;
-                }
-            },
+                   Eigen::Map<Eigen::VectorXd>& out) { product(in, out); },
             [&factors](const Eigen::Map<Eigen::VectorXd>& in,
                        // The factors write the solve into it.
                        // cppcheck-suppress constParameterReference
@@ -487,6 +495,7 @@ class DenseNetwork final : public LinearizedNetwork {
     std::unique_ptr<DenseFactors> _factors;
     SparseMatrix _matrix;
     std::unique_ptr<SparseAssembly> _assembly;
+    RowBlocks _blocks;
     // The factorization's input, written from _matrix before each
     // factorization; LAPACK swaps it with its factor storage.
     DenseMatrix _dense;
@@ -495,7 +504,10 @@ class DenseNetwork final : public LinearizedNetwork {
 #if PYCANHA_USE_MKL
     FactorReuse _factor_reuse;
 #endif
+    // Of the factors.
     int _threads = 0;
+    // The solver's `threads` setting (0: pycanha::solver_threads()).
+    int _assembly_threads = 0;
     bool _has_factors = false;
     // The factors belong to the matrix as it is now (not to an earlier one).
     bool _factors_current = false;

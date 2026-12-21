@@ -4,6 +4,7 @@
 #include <bit>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -94,9 +95,10 @@ Enclosure enclosure(Index nodes) {
 }
 
 std::unique_ptr<LinearizedNetwork> network(const Enclosure& model, int threads,
-                                           bool fixed) {
+                                           bool fixed,
+                                           Storage storage = Storage::SPARSE) {
     ResolvedSettings settings;
-    settings.storage = Storage::SPARSE;
+    settings.storage = storage;
     settings.backend = Backend::EIGEN;
     settings.threads = threads;
     auto out = make_network(settings, model.couplings(),
@@ -157,9 +159,9 @@ Linearized linearize(LinearizedNetwork& net, const Eigen::VectorXd& t) {
 // Two linearisations: the second at other temperatures, which the fixed
 // assembly writes from its kept constants.
 std::vector<Linearized> two_linearizations(const Enclosure& model, int threads,
-                                           bool fixed) {
+                                           bool fixed, Storage storage) {
     const Index nodes = model.radiative.rows();
-    auto net = network(model, threads, fixed);
+    auto net = network(model, threads, fixed, storage);
     std::vector<Linearized> out;
     out.push_back(linearize(*net, temperatures(nodes, 200.0)));
     out.push_back(linearize(*net, temperatures(nodes, 260.0)));
@@ -225,17 +227,20 @@ bool close(const Eigen::MatrixXd& value, const Eigen::MatrixXd& expected) {
 
 TEST_CASE("The sparse linearization runs on the solver's threads",
           "[solvers][threads]") {
+    // Dense storage keeps its matrix sparse too, until it factorizes it.
+    const auto storage = GENERATE(Storage::SPARSE, Storage::DENSE);
+    CAPTURE(pycanha::solvers::to_string(storage));
     auto& pool = pycanha::detail::ThreadPool::shared();
     const auto model = enclosure(threaded_nodes);
     const Eigen::VectorXd t = temperatures(threaded_nodes, 200.0);
     for (const bool fixed : {false, true}) {
         CAPTURE(fixed);
-        auto serial = network(model, 1, fixed);
+        auto serial = network(model, 1, fixed, storage);
         const auto before = pool.jobs();
         static_cast<void>(linearize(*serial, t));
         REQUIRE(pool.jobs() == before);
 
-        auto threaded = network(model, 4, fixed);
+        auto threaded = network(model, 4, fixed, storage);
         Eigen::VectorXd radiation = Eigen::VectorXd::Zero(threaded_nodes);
         const auto start = pool.jobs();
         threaded->linearize(cubes(t), t, capacities(threaded_nodes), radiation);
@@ -259,13 +264,16 @@ TEST_CASE("A small sparse network is linearized on the calling thread",
 
 TEST_CASE("The sparse linearization gives the same bits on any thread count",
           "[solvers][threads]") {
+    const auto storage = GENERATE(Storage::SPARSE, Storage::DENSE);
+    CAPTURE(pycanha::solvers::to_string(storage));
     const auto model = enclosure(threaded_nodes);
     for (const bool fixed : {false, true}) {
         CAPTURE(fixed);
-        const auto reference = two_linearizations(model, 1, fixed);
+        const auto reference = two_linearizations(model, 1, fixed, storage);
         for (const int threads : {2, 3, 4, 7}) {
             CAPTURE(threads);
-            const auto threaded = two_linearizations(model, threads, fixed);
+            const auto threaded =
+                two_linearizations(model, threads, fixed, storage);
             REQUIRE(same_bits(threaded[0], reference[0]));
             REQUIRE(same_bits(threaded[1], reference[1]));
         }
