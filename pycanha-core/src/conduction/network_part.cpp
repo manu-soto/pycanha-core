@@ -333,6 +333,11 @@ void report_link_form(const gmm::GeometryItem& item, TmmBuildReport& report) {
     if (!profile->on_axis(0.0) && !profile->on_axis(1.0)) {
         return;
     }
+    if (profile->sector_angle_ratio().has_value()) {
+        // A disc reaching its centre or a cone its apex takes the far-field
+        // form, which is regular there: nothing to record.
+        return;
+    }
     report_diagnostic(
         report, DiagnosticCode::AxisSingularity, item_name,
         "'" + item_name +
