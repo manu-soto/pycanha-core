@@ -41,9 +41,9 @@ struct FacePairLink {
  * material with non-zero conductivity and a non-zero thickness; with
  * options.bulk_tables = FORMULAS, a material that names a conductivity table
  * gives its links per unit conductivity, whatever its number. A Triangle and
- * a Quadrilateral go through the discrete shared-edge path -- the fan
- * parametrisation is not orthogonal and the bilinear patch's face pairs vary
- * in width, so no closed form applies to either -- while a Cube and a
+ * a Quadrilateral take the far field of each face pair (cell_far_field) -- the
+ * fan parametrisation is not orthogonal and the bilinear patch's face pairs
+ * vary in width, so no closed form applies to either -- while a Cube and a
  * TriangularPrism are cutter-only and produce nothing at all.
  *
  * The link between two face pairs is two Fourier half-resistances in series,
