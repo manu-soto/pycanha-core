@@ -14,7 +14,7 @@
 #include "pycanha-core/solvers/settings.hpp"
 #include "solvers/linearized_network.hpp"
 
-// When FGMRES iterates on PARDISO's two-level factors, the sparse network
+// When FGMRES iterates on PARDISO's factors, the sparse network
 // writes its matrix only to factorize it or to hand it out: linearize()
 // defers it, and the radiation term and the products are computed from the
 // couplings. These tests pin that the deferred results are those of the
