@@ -293,7 +293,10 @@ bool PardisoSolver::iterate_on_factors(const SparseMatrix& matrix,
 // The solves on the old factors must not refine: a refinement reads the
 // matrix passed to the solve phase, which the network writes only to
 // factorize it, so refining would steer the preconditioner towards the
-// factorized matrix instead of the current one.
+// factorized matrix instead of the current one. After perturbed pivots
+// run_phase() refines all the same: towards the factorized matrix is then
+// what makes the factors a preconditioner at all, and FGMRES still stops on
+// the residual of the current one.
 bool PardisoSolver::iterates_with_products() const noexcept {
     return fgmres_reuse() && _iparm[iparm_refinement] == 0;
 }
