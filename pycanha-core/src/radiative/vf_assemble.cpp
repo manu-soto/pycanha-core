@@ -356,7 +356,10 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
 
     if (config.triangulation.mode ==
         TriangulationMode::ConstrainedLeastSquares) {
-        project_onto_closure(rows, closure_targets(areas, rays_per_row), faces);
+        const ClosureOutcome closure = project_onto_closure(
+            rows, closure_targets(areas, rays_per_row), faces);
+        result.stats.closure_held = closure.held;
+        result.stats.closure_regularized = closure.regularized;
         prune_rows(rows, areas, config.sparse_threshold, faces, scan_threads);
     }
 
