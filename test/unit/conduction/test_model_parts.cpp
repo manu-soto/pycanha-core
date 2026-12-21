@@ -4,6 +4,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <numbers>
 #include <stdexcept>
@@ -569,14 +570,15 @@ TEST_CASE("edge interface: the cells along a rectangle's edge",
     const ThermalMesh mesh = strip({0.0, 0.25, 1.0}, {0.0, 1.0}, 1, 1.0);
     const Rectangle shape({0.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
     // Direction 2 at its start: the edge y = 0, two cells along x.
-    const auto cells =
-        pycanha::conduction::boundary_edge_cells(shape, mesh, 2U, false);
+    const auto cells = pycanha::conduction::boundary_edge_cells(
+        shape, mesh, 2U, /*at_end=*/false);
     REQUIRE(cells.size() == 2U);
     REQUIRE(cells[0].ends[1].x() == Catch::Approx(0.5));
     // Width over half the depth: 0.5 / 0.5 and 1.5 / 0.5.
     REQUIRE(cells[0].factor == Catch::Approx(1.0));
     REQUIRE(cells[1].factor == Catch::Approx(3.0));
-    REQUIRE(pycanha::conduction::boundary_edge_cells(shape, mesh, 1U, true)
+    REQUIRE(pycanha::conduction::boundary_edge_cells(shape, mesh, 1U,
+                                                     /*at_end=*/true)
                 .size() == 1U);
 }
 

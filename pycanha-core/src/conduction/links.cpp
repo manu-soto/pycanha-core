@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -830,8 +831,10 @@ struct GridEdge {
     const auto point_at = [&primitive](double dir1, double dir2) {
         return gmm::cutting::point_at_fractions(primitive, {dir1, dir2});
     };
-    const std::size_t side = edge.direction == 1U ? (edge.at_end ? 1U : 3U)
-                                                  : (edge.at_end ? 2U : 0U);
+    std::size_t side = edge.at_end ? 2U : 0U;
+    if (edge.direction == 1U) {
+        side = edge.at_end ? 1U : 3U;
+    }
     return facing(cell_corners(point_at, edge.dir1_cuts, edge.dir2_cuts,
                                dir1_idx, dir2_idx),
                   side);

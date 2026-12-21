@@ -17,7 +17,6 @@
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/cylinder.hpp"
 #include "pycanha-core/gmm/primitives/disc.hpp"
-#include "pycanha-core/gmm/primitives/primitive.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
@@ -225,11 +224,11 @@ void cylinder_surfaces(const LumpedSolid& solid,
     const CylinderFrame frame = cylinder_frame(solid);
     NodeNum number = solid.first_surface_node();
     curved_surfaces(solid, frame, number, out);
-    end_surfaces(solid, frame, false, number, out);
-    end_surfaces(solid, frame, true, number, out);
+    end_surfaces(solid, frame, /*top=*/false, number, out);
+    end_surfaces(solid, frame, /*top=*/true, number, out);
     if (solid.is_sector()) {
-        flat_surfaces(solid, frame, false, number, out);
-        flat_surfaces(solid, frame, true, number, out);
+        flat_surfaces(solid, frame, /*at_end=*/false, number, out);
+        flat_surfaces(solid, frame, /*at_end=*/true, number, out);
     }
 }
 

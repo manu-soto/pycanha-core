@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "pycanha-core/conduction/surface_far_field.hpp"
+#include "pycanha-core/globals.hpp"
 
 namespace pycanha::conduction {
 
@@ -197,6 +198,7 @@ void number_nodes(Grid& grid) {
     return triangles;
 }
 
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 // A symmetric positive matrix by rows of its lower triangle, each from its
 // first column with an entry to the diagonal. With the nodes numbered ring by
 // ring a row is about a ring long, and its Cholesky factor fills nothing
@@ -293,6 +295,7 @@ class Envelope {
     std::vector<std::size_t> _start;
     std::vector<double> _value;
 };
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 
 // Each node's place in the system: its free index, HELD on the segment or
 // OUTSIDE what is kept, and its share of the area.
@@ -356,13 +359,13 @@ struct Places {
     const auto each_pair = [&](const Triangle& triangle, const auto& act) {
         std::size_t entry = 0;
         for (std::size_t a = 0; a < 3U; ++a) {
-            const std::int32_t row_a = places.row[triangle.node[a]];
+            const std::int32_t row_a = places.row[triangle.node.at(a)];
             for (std::size_t b = 0; b <= a; ++b, ++entry) {
-                const std::int32_t row_b = places.row[triangle.node[b]];
+                const std::int32_t row_b = places.row[triangle.node.at(b)];
                 if (row_a >= 0 && row_b >= 0) {
                     act(static_cast<std::size_t>(std::max(row_a, row_b)),
                         static_cast<std::size_t>(std::min(row_a, row_b)),
-                        triangle.stiffness[entry]);
+                        triangle.stiffness.at(entry));
                 }
             }
         }
@@ -426,7 +429,8 @@ struct Places {
 [[nodiscard]] double solve_far_field(const CellSurface& surface, double from,
                                      double to, const PointFilter& kept,
                                      std::size_t divisions) {
-    if (!(from >= 0.0 && from < to && to <= 1.0) || divisions == 0U) {
+    const bool on_edge = from >= 0.0 && from < to && to <= 1.0;
+    if (!on_edge || divisions == 0U) {
         throw std::invalid_argument(
             "cell_far_field: needs 0 <= from < to <= 1 and divisions > 0");
     }

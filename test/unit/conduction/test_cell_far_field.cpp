@@ -201,14 +201,17 @@ TEST_CASE("cell far field: what a cut keeps of a cell",
     // The unit square with a hole in its middle: the quadrilaterals of the
     // grid whose centre the hole takes are out.
     const pycanha::conduction::PointFilter kept = [](const Point3D& point) {
-        return !(point.x() > 0.3 && point.x() < 0.7 && point.y() > 0.25 &&
-                 point.y() < 0.75);
+        const bool hole = point.x() > 0.3 && point.x() < 0.7 &&
+                          point.y() > 0.25 && point.y() < 0.75;
+        return !hole;
     };
     const double holed = cell_far_field(unit_square(), 0.0, 1.0, kept);
     CHECK(holed == Catch::Approx(1.2903804582111025).epsilon(1e-10));
     // A slot down to the edge lets go of the part of it that it crosses.
     const pycanha::conduction::PointFilter slotted = [](const Point3D& point) {
-        return !(point.x() > 0.4 && point.x() < 0.7 && point.y() < 0.55);
+        const bool slot =
+            point.x() > 0.4 && point.x() < 0.7 && point.y() < 0.55;
+        return !slot;
     };
     CHECK(cell_far_field(unit_square(), 0.0, 1.0, slotted) ==
           Catch::Approx(1.3446915993181587).epsilon(1e-10));

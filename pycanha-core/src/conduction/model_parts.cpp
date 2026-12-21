@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -176,6 +177,25 @@ class PartAssembler {
             part.node_numbers.begin());
     }
 
+    // What each law adds to conductor `entry`: the couplings [first, last),
+    // sorted by law, one share for each law.
+    void write_shares(NetworkPart& part, std::int32_t entry, std::size_t first,
+                      std::size_t last) const {
+        auto& shares = part.conductance_shares;
+        for (std::size_t share = first; share < last; ++share) {
+            const Coupling& coupling = _couplings[share];
+            if (coupling.law < 0) {
+                continue;
+            }
+            if (!shares.empty() && shares.target.back() == entry &&
+                shares.law.back() == coupling.law) {
+                shares.weight.back() += coupling.value;
+            } else {
+                shares.push_back(entry, coupling.law, coupling.value);
+            }
+        }
+    }
+
     void write_couplings(NetworkPart& part, bool laws) {
         std::ranges::stable_sort(_couplings, {}, [](const Coupling& coupling) {
             return std::tuple(coupling.low, coupling.high, coupling.law);
@@ -205,20 +225,7 @@ class PartAssembler {
                 if (constant > 0.0) {
                     part.conductance_shares.push_back(entry, 0, constant);
                 }
-                for (std::size_t share = first; share < last; ++share) {
-                    const Coupling& coupling = _couplings[share];
-                    if (coupling.law < 0) {
-                        continue;
-                    }
-                    if (!part.conductance_shares.empty() &&
-                        part.conductance_shares.target.back() == entry &&
-                        part.conductance_shares.law.back() == coupling.law) {
-                        part.conductance_shares.weight.back() += coupling.value;
-                        continue;
-                    }
-                    part.conductance_shares.push_back(entry, coupling.law,
-                                                      coupling.value);
-                }
+                write_shares(part, entry, first, last);
             }
             first = last;
         }
@@ -357,8 +364,9 @@ void cylinder_cell_links(const CylinderFactors& factors,
                        .around = length * 0.5 *
                                  factors.edge(k, factors.cells.span * share)};
         if (k + 1U < n3) {
-            cell.across = length * series(factors.arc(k, false),
-                                          factors.arc(k + 1U, true));
+            cell.across =
+                length * series(factors.arc(k, /*to_outer=*/false),
+                                factors.arc(k + 1U, /*to_outer=*/true));
         }
         for (std::size_t j = 0; j < n2; ++j) {
             for (std::size_t i = 0; i < n1; ++i) {
@@ -381,7 +389,7 @@ void cylinder_face_links(const CylinderFactors& factors,
     const double length = factors.cells.slice;
     const NodeNum step = solid.node_step();
     NodeNum face = solid.first_surface_node();
-    const double curved = length * factors.arc(0U, true);
+    const double curved = length * factors.arc(0U, /*to_outer=*/true);
     for (std::size_t j = 0; j < n2; ++j) {
         for (std::size_t i = 0; i < n1; ++i, face += step) {
             add_link(links, solid.volume_node(i, j, 0U), face, curved);
@@ -477,23 +485,22 @@ void box_face_links(const gmm::LumpedSolid& solid,
 [[nodiscard]] gmm::CoordinateTransformation frame_of(
     const gmm::GeometryGroup& root, const std::string& name) {
     struct Visit {
-        const gmm::Geometry* node;
+        std::reference_wrapper<const gmm::Geometry> node;
         gmm::CoordinateTransformation to_root;
     };
-    std::vector<Visit> stack{{&root, root.transform()}};
+    std::vector<Visit> stack{{root, root.transform()}};
     while (!stack.empty()) {
         const Visit visit = stack.back();
         stack.pop_back();
-        if (!name.empty() && visit.node->name() == name) {
+        const gmm::Geometry& node = visit.node;
+        if (!name.empty() && node.name() == name) {
             return visit.to_root;
         }
-        const auto* cut =
-            dynamic_cast<const gmm::GeometryGroupCutted*>(visit.node);
-        const auto children =
-            cut != nullptr ? cut->targets() : visit.node->children();
+        const auto* cut = dynamic_cast<const gmm::GeometryGroupCutted*>(&node);
+        const auto children = cut != nullptr ? cut->targets() : node.children();
         for (const auto& child : children) {
             stack.push_back(
-                {child.get(), child->transform().compose(visit.to_root)});
+                {*child, child->transform().compose(visit.to_root)});
         }
     }
     return root.transform();
@@ -674,10 +681,10 @@ void add_sheet(Layer& layer, const Sheet& sheet) {
     cell.split = sheets[0].has_value() && sheets[1].has_value() &&
                  sheets[0]->node != sheets[1]->node;
     for (std::size_t side = 0; side < 2U; ++side) {
-        if (sheets.at(side).has_value()) {
+        if (const auto& sheet = sheets.at(side); sheet.has_value()) {
             Layer& layer = cell.layers.at(cell.split ? side : 0U);
             layer.middle = edge.middle;
-            add_sheet(layer, *sheets.at(side));
+            add_sheet(layer, *sheet);
         }
     }
     if (cell.split) {
