@@ -4,7 +4,6 @@
 #include <Eigen/Sparse>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,8 +18,6 @@ class ThermalMathematicalModel;
 }  // namespace pycanha
 
 namespace pycanha::solvers::detail {
-
-class LinearizedNetwork;
 
 using SparseRows = Eigen::SparseMatrix<double, Eigen::RowMajor>;
 
@@ -171,34 +168,5 @@ class FormulaTangent {
     SparseRows _heat_temperatures;
     SparseRows _capacity_temperatures;
 };
-
-/// Adds E u to w for a block of columns u: the part of a matrix that the
-/// factors held do not include.
-using Correction =
-    std::function<void(const Eigen::MatrixXd& block, Eigen::MatrixXd& sum)>;
-
-/// How solve_corrected() went.
-struct CorrectedSolve {
-    /// Iterations of the column that needed most.
-    int iterations{0};
-    /// The largest relative residual left.
-    double residual{0.0};
-};
-
-/// Solves (M + E) x = rhs for every column of rhs, with `network` holding the
-/// factors of M (those of its last solve) and `correction` adding E u.
-/**
- * GMRES on each column, preconditioned on the right with the factors of M
- * and started from M^-1 rhs: E = 0 converges at once, and a small E in a few
- * iterations. The columns iterate together, so each iteration solves on the
- * factors once for all of them. Zero columns give zero columns. Throws
- * std::runtime_error, naming `what`, when a solve on the factors fails or a
- * column keeps a relative residual above 1e-8.
- */
-CorrectedSolve solve_corrected(LinearizedNetwork& network,
-                               const Correction& correction,
-                               const Eigen::MatrixXd& rhs,
-                               Eigen::MatrixXd& solution,
-                               std::string_view what);
 
 }  // namespace pycanha::solvers::detail

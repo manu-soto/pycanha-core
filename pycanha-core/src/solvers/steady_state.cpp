@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <Eigen/Core>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -10,11 +11,11 @@
 #include <utility>
 #include <vector>
 
+#include "corrected_solver.hpp"
 #include "factorizer.hpp"
 #include "formula_tangent.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
-#include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
@@ -344,21 +345,35 @@ Eigen::MatrixXd SteadyState::solve_tangent(
     const Eigen::MatrixXd& rhs, const detail::FormulaTangent& tangent,
     std::string_view what) {
     // The network holds the factors of A; the formulas that follow the
-    // temperatures make the tangent A - df/dT. Zero columns are left out of
-    // the solves (with reuse_factors, PARDISO's iteration on the factors
-    // fails on a zero right-hand side, error -4).
+    // temperatures make the tangent K = A - df/dT, and A u is what the
+    // factors were solved for. Zero columns are left out of the solves (with
+    // reuse_factors, PARDISO's iteration on the factors fails on a zero
+    // right-hand side, error -4).
     const detail::SparseRows& follow = tangent.heat_temperatures();
     const bool follows = tangent.follows_temperatures();
-    const detail::Correction correction =
-        [&follow, follows](const Eigen::MatrixXd& block, Eigen::MatrixXd& sum) {
-            if (follows) {
-                sum.noalias() -= follow * block;
-            }
-        };
+    const detail::MatrixProduct multiply = [&follow, follows](
+                                               const Eigen::MatrixXd& preimage,
+                                               const Eigen::MatrixXd& block,
+                                               Eigen::MatrixXd& product) {
+        product = preimage;
+        if (follows) {
+            product.noalias() -= follow * block;
+        }
+    };
+    // The factors are those of the converged temperatures.
+    constexpr detail::CorrectedLimits limits{.aim = 1e-10, .most_solves = 300};
+    const std::string solve_name =
+        std::string(name()) + ": the " + std::string(what) + " solve";
+    detail::CorrectedSolver solver;
     Eigen::MatrixXd solution;
-    static_cast<void>(detail::solve_corrected(
-        *_network, correction, rhs, solution,
-        std::string(name()) + ": the " + std::string(what) + " solve"));
+    const detail::CorrectedSolve outcome =
+        solver.solve(*_network, multiply, rhs, Eigen::MatrixXd{}, limits,
+                     solution, solve_name);
+    if (!outcome.converged) {
+        throw std::runtime_error(
+            std::format("{} did not converge (relative residual {:.1e})",
+                        solve_name, outcome.residual));
+    }
     return solution;
 }
 

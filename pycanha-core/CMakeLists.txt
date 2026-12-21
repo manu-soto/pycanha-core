@@ -171,6 +171,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/sparse_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_assembly.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_network.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/corrected_solver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/formula_tangent.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/steady_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp

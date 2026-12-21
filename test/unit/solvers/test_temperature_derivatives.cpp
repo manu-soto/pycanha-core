@@ -11,6 +11,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -248,12 +249,10 @@ Model make_chain_model() {
     add_parameters(model, chain_parameters());
     for (int number = 1; number < 5; ++number) {
         model->add_conductive_coupling(number, number + 1, 0.5);
-        const std::string left = "T" + std::to_string(number);
-        const std::string right = "T" + std::to_string(number + 1);
         model->formulas().add_formula(
-            "GL(" + std::to_string(number) + "," + std::to_string(number + 1) +
-                ")",
-            "g * (1 + 0.004 * (" + left + " + " + right + " - 600))");
+            std::format("GL({},{})", number, number + 1),
+            std::format("g * (1 + 0.004 * (T{} + T{} - 600))", number,
+                        number + 1));
     }
     model->formulas().add_formula("QI3", "q * (1 + 0.002 * T3)");
     model->formulas().apply_formulas();
@@ -348,9 +347,9 @@ void configure_propagation(JacobianPropagation& solver, CapacityScheme scheme) {
 
 // The worst relative difference of the propagated derivatives from central
 // differences of the same transient.
-double worst_transient_difference(CapacityScheme scheme) {
-    const auto model = make_transient_model();
-    const auto parameters = transient_parameters();
+double worst_transient_difference(const Model& model,
+                                  const std::vector<Parameter>& parameters,
+                                  CapacityScheme scheme) {
     JacobianPropagation solver(model);
     configure_propagation(solver, scheme);
     solver.initialize();
@@ -469,6 +468,29 @@ TEST_CASE("JacobianPropagation follows formulas of the temperatures",
     const auto scheme = GENERATE(CapacityScheme::AVERAGE_RATE,
                                  CapacityScheme::AVERAGE_CAPACITY);
     CAPTURE(static_cast<int>(scheme));
-    REQUIRE(worst_transient_difference(scheme) < 1e-5);
+    REQUIRE(worst_transient_difference(make_transient_model(),
+                                       transient_parameters(), scheme) < 1e-5);
+}
+
+TEST_CASE("JacobianPropagation follows a conductance that jumps",
+          "[solver][transient][jacobian][derivatives]") {
+    // The factors kept from the steps before are useless at the jump, up and
+    // down by a factor of 2000.
+    const auto model = make_transient_model();
+    REQUIRE(model->formulas().remove_formula("GL(1,2)"));
+    Eigen::VectorXd seconds(3);
+    seconds << 0.0, 100.0, 200.0;
+    Eigen::VectorXd factor(3);
+    factor << 1.0, 2000.0, 1.0;
+    model->parameters().add_table(
+        "contact",
+        pycanha::LookupTable1D(seconds, factor,
+                               pycanha::InterpolationMethod::NearestLower),
+        "time");
+    model->formulas().add_formula(
+        "GL(1,2)", "g * contact * (1 + 0.003 * (T1 + T2 - 600))");
+    REQUIRE(worst_transient_difference(model, transient_parameters(),
+                                       CapacityScheme::AVERAGE_CAPACITY) <
+            1e-5);
 }
 // NOLINTEND(readability-function-cognitive-complexity)

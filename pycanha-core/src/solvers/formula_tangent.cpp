@@ -1,9 +1,6 @@
 #include "formula_tangent.hpp"
 
 #include <Eigen/Core>
-#include <Eigen/Sparse>
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -12,7 +9,6 @@
 #include <unordered_set>
 #include <vector>
 
-#include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
@@ -112,12 +108,16 @@ FormulaTangent::Target FormulaTangent::resolve_target(
                     .second = -1};
     switch (type) {
         case EntityType::gl:
+            resolved.second = node_index(*_nodes, target.key_2());
+            resolved.role = Role::CONDUCTIVE;
+            break;
         case EntityType::gr:
+            resolved.second = node_index(*_nodes, target.key_2());
+            resolved.role = Role::RADIATIVE;
+            break;
         case EntityType::gf:
             resolved.second = node_index(*_nodes, target.key_2());
-            resolved.role = (type == EntityType::gl)   ? Role::CONDUCTIVE
-                            : (type == EntityType::gr) ? Role::RADIATIVE
-                                                       : Role::ONE_WAY;
+            resolved.role = Role::ONE_WAY;
             break;
         case EntityType::c:
             resolved.role = Role::CAPACITY;
@@ -339,294 +339,6 @@ void FormulaTangent::evaluate(const State& state) {
     if (_sets_boundary_temperatures) {
         add_boundary_temperatures(state);
     }
-}
-
-namespace {
-
-// Restart length of the GMRES iterations, the most restarts, and the
-// relative residual they aim at and the one they accept. Each iteration is a
-// solve on the factors for every column, so the aim stays where the
-// derivatives no longer change at the accuracy of a converged step: two
-// orders below what is accepted.
-constexpr Index restart_length = 20;
-constexpr int most_cycles = 15;
-constexpr double aimed_residual = 1e-10;
-constexpr double accepted_residual = 1e-8;
-// A new Krylov direction this much smaller than the vector it came from
-// means the solution lies in the basis already.
-constexpr double exhausted_ratio = 1e-14;
-// The most memory the Krylov vectors of one block of columns take [bytes].
-constexpr double block_bytes = 256.0 * 1024.0 * 1024.0;
-
-// Solves the factors held by `network` for the columns of `rhs`.
-void solve_factors(LinearizedNetwork& network, const Eigen::MatrixXd& rhs,
-                   Eigen::MatrixXd& solution, std::string_view what) {
-    Eigen::MatrixXd copy = rhs;
-    solution.setZero(rhs.rows(), rhs.cols());
-    if (!network.solve(copy, solution)) {
-        throw std::runtime_error(std::string(what) + ": solve failed (" +
-                                 network.error_message() + ")");
-    }
-}
-
-// One column's Arnoldi process within a restart cycle: the Hessenberg
-// matrix reduced by Givens rotations as it grows.
-struct Arnoldi {
-    Eigen::MatrixXd hessenberg;
-    Eigen::VectorXd cosines;
-    Eigen::VectorXd sines;
-    Eigen::VectorXd reduced;
-    double target{0.0};
-    // Steps done in this cycle; the column stops once it converged.
-    Index steps{0};
-    bool done{false};
-
-    void start(double residual, double scale) {
-        hessenberg.setZero(restart_length + 1, restart_length);
-        cosines.setZero(restart_length);
-        sines.setZero(restart_length);
-        reduced.setZero(restart_length + 1);
-        reduced(0) = residual;
-        target = aimed_residual * scale;
-        steps = 0;
-        done = false;
-    }
-
-    // Rotates column `step` of the Hessenberg matrix and returns the
-    // residual estimate after it.
-    double rotate(Index step) {
-        auto column = hessenberg.col(step);
-        for (Index i = 0; i < step; ++i) {
-            const double upper =
-                (cosines(i) * column(i)) + (sines(i) * column(i + 1));
-            column(i + 1) =
-                (-sines(i) * column(i)) + (cosines(i) * column(i + 1));
-            column(i) = upper;
-        }
-        const double norm = std::hypot(column(step), column(step + 1));
-        cosines(step) = (norm == 0.0) ? 1.0 : column(step) / norm;
-        sines(step) = (norm == 0.0) ? 0.0 : column(step + 1) / norm;
-        column(step) = norm;
-        column(step + 1) = 0.0;
-        reduced(step + 1) = -sines(step) * reduced(step);
-        reduced(step) *= cosines(step);
-        steps = step + 1;
-        return std::abs(reduced(step + 1));
-    }
-
-    // The weights of the Krylov vectors after `steps` steps.
-    [[nodiscard]] Eigen::VectorXd weights() const {
-        return hessenberg.topLeftCorner(steps, steps)
-            .triangularView<Eigen::Upper>()
-            .solve(reduced.head(steps));
-    }
-};
-
-// The Krylov vectors of the active columns in one restart cycle: basis[i]
-// holds vector i of every active column, solved[i] its solve on the
-// factors.
-struct Krylov {
-    std::vector<Eigen::MatrixXd> basis;
-    std::vector<Eigen::MatrixXd> solved;
-    std::vector<Arnoldi> processes;
-};
-
-struct Gmres {
-    LinearizedNetwork* network{nullptr};
-    const Correction* correction{nullptr};
-    std::string_view what;
-    Eigen::VectorXd scale;
-    // y with solution = M^-1 y.
-    Eigen::MatrixXd preconditioned;
-};
-
-// residual = rhs - (y + E solution).
-void update_residual(Gmres& gmres, const Eigen::MatrixXd& rhs,
-                     const Eigen::MatrixXd& solution,
-                     Eigen::MatrixXd& residual) {
-    Eigen::MatrixXd applied = gmres.preconditioned;
-    (*gmres.correction)(solution, applied);
-    residual = rhs - applied;
-}
-
-void arnoldi_step(Gmres& gmres, Index step, const std::vector<Index>& running,
-                  Krylov& krylov) {
-    const auto count = to_idx(running.size());
-    const auto current = to_sizet(step);
-    Eigen::MatrixXd vectors(krylov.basis[0].rows(), count);
-    for (Index k = 0; k < count; ++k) {
-        vectors.col(k) = krylov.basis[current].col(running[to_sizet(k)]);
-    }
-    Eigen::MatrixXd inverse;
-    solve_factors(*gmres.network, vectors, inverse, gmres.what);
-    // (M + E) M^-1 v = v + E M^-1 v.
-    Eigen::MatrixXd next = vectors;
-    (*gmres.correction)(inverse, next);
-    for (Index k = 0; k < count; ++k) {
-        const Index column = running[to_sizet(k)];
-        auto& process = krylov.processes[to_sizet(column)];
-        krylov.solved[current].col(column) = inverse.col(k);
-        auto direction = next.col(k);
-        const double before = direction.norm();
-        for (Index i = 0; i <= step; ++i) {
-            const auto& earlier = krylov.basis[to_sizet(i)];
-            const double projection = earlier.col(column).dot(direction);
-            process.hessenberg(i, step) = projection;
-            direction -= projection * earlier.col(column);
-        }
-        const double norm = direction.norm();
-        process.hessenberg(step + 1, step) = norm;
-        const bool exhausted = norm <= exhausted_ratio * before;
-        if (!exhausted) {
-            krylov.basis[current + 1U].col(column) = direction / norm;
-        }
-        const double estimate = process.rotate(step);
-        process.done = exhausted || (estimate <= process.target);
-    }
-}
-
-// One restart cycle on the active columns; returns its iterations.
-Index restart_cycle(Gmres& gmres, const std::vector<Index>& active,
-                    const Eigen::MatrixXd& residual,
-                    Eigen::MatrixXd& solution) {
-    const auto count = to_idx(active.size());
-    const Index rows = residual.rows();
-    Krylov krylov{
-        .basis = std::vector<Eigen::MatrixXd>(
-            to_sizet(restart_length + 1), Eigen::MatrixXd::Zero(rows, count)),
-        .solved = std::vector<Eigen::MatrixXd>(
-            to_sizet(restart_length), Eigen::MatrixXd::Zero(rows, count)),
-        .processes = std::vector<Arnoldi>(active.size())};
-    for (Index k = 0; k < count; ++k) {
-        const Index column = active[to_sizet(k)];
-        const double norm = residual.col(column).norm();
-        krylov.basis[0].col(k) = residual.col(column) / norm;
-        krylov.processes[to_sizet(k)].start(norm, gmres.scale(column));
-    }
-    Index iterations = 0;
-    for (Index step = 0; step < restart_length; ++step) {
-        std::vector<Index> running;
-        for (Index k = 0; k < count; ++k) {
-            if (!krylov.processes[to_sizet(k)].done) {
-                running.push_back(k);
-            }
-        }
-        if (running.empty()) {
-            break;
-        }
-        iterations = step + 1;
-        arnoldi_step(gmres, step, running, krylov);
-    }
-    for (Index k = 0; k < count; ++k) {
-        const auto& process = krylov.processes[to_sizet(k)];
-        if (process.steps == 0) {
-            continue;
-        }
-        const Eigen::VectorXd weights = process.weights();
-        const Index column = active[to_sizet(k)];
-        for (Index i = 0; i < process.steps; ++i) {
-            solution.col(column) +=
-                weights(i) * krylov.solved[to_sizet(i)].col(k);
-            gmres.preconditioned.col(column) +=
-                weights(i) * krylov.basis[to_sizet(i)].col(k);
-        }
-    }
-    return iterations;
-}
-
-// The columns whose relative residual is above the aim, and the largest
-// relative residual.
-std::vector<Index> unconverged(const Gmres& gmres,
-                               const Eigen::MatrixXd& residual, double& worst) {
-    std::vector<Index> active;
-    worst = 0.0;
-    for (Index column = 0; column < residual.cols(); ++column) {
-        const double relative =
-            residual.col(column).norm() / gmres.scale(column);
-        worst = std::max(worst, relative);
-        if (relative > aimed_residual) {
-            active.push_back(column);
-        }
-    }
-    return active;
-}
-
-// Solves the columns of rhs, none of them zero.
-CorrectedSolve solve_block(Gmres& gmres, const Eigen::MatrixXd& rhs,
-                           Eigen::MatrixXd& solution) {
-    gmres.scale = rhs.colwise().norm().transpose();
-    // y = rhs and solution = M^-1 y: the residual is -E solution.
-    gmres.preconditioned = rhs;
-    solve_factors(*gmres.network, rhs, solution, gmres.what);
-    Eigen::MatrixXd residual;
-    update_residual(gmres, rhs, solution, residual);
-    CorrectedSolve outcome;
-    for (int cycle = 0; cycle < most_cycles; ++cycle) {
-        const std::vector<Index> active =
-            unconverged(gmres, residual, outcome.residual);
-        if (active.empty()) {
-            return outcome;
-        }
-        outcome.iterations +=
-            static_cast<int>(restart_cycle(gmres, active, residual, solution));
-        update_residual(gmres, rhs, solution, residual);
-    }
-    static_cast<void>(unconverged(gmres, residual, outcome.residual));
-    return outcome;
-}
-
-}  // namespace
-
-CorrectedSolve solve_corrected(LinearizedNetwork& network,
-                               const Correction& correction,
-                               const Eigen::MatrixXd& rhs,
-                               Eigen::MatrixXd& solution,
-                               std::string_view what) {
-    solution = Eigen::MatrixXd::Zero(rhs.rows(), rhs.cols());
-    std::vector<Index> nonzero;
-    for (Index column = 0; column < rhs.cols(); ++column) {
-        if (!rhs.col(column).isZero(0.0)) {
-            nonzero.push_back(column);
-        }
-    }
-    CorrectedSolve outcome;
-    if (nonzero.empty()) {
-        return outcome;
-    }
-    // Blocks of columns whose Krylov vectors fit the memory budget.
-    const double per_column = 2.0 * static_cast<double>(restart_length + 1) *
-                              static_cast<double>(rhs.rows()) *
-                              static_cast<double>(sizeof(double));
-    const auto block = std::clamp<std::size_t>(
-        static_cast<std::size_t>(block_bytes / std::max(per_column, 1.0)), 1U,
-        nonzero.size());
-    Gmres gmres{.network = &network,
-                .correction = &correction,
-                .what = what,
-                .scale = {},
-                .preconditioned = {}};
-    for (std::size_t begin = 0U; begin < nonzero.size(); begin += block) {
-        const std::size_t end = std::min(nonzero.size(), begin + block);
-        Eigen::MatrixXd part(rhs.rows(), to_idx(end - begin));
-        for (std::size_t k = begin; k < end; ++k) {
-            part.col(to_idx(k - begin)) = rhs.col(nonzero[k]);
-        }
-        Eigen::MatrixXd part_solution;
-        const CorrectedSolve done = solve_block(gmres, part, part_solution);
-        outcome.iterations = std::max(outcome.iterations, done.iterations);
-        outcome.residual = std::max(outcome.residual, done.residual);
-        for (std::size_t k = begin; k < end; ++k) {
-            solution.col(nonzero[k]) = part_solution.col(to_idx(k - begin));
-        }
-    }
-    if (outcome.residual > accepted_residual) {
-        throw std::runtime_error(
-            std::string(what) +
-            ": the solve with the temperature derivatives of the formulas "
-            "did not converge (relative residual " +
-            std::to_string(outcome.residual) + ")");
-    }
-    return outcome;
 }
 
 }  // namespace pycanha::solvers::detail

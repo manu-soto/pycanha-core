@@ -10,6 +10,7 @@
 #include "pycanha-core/solvers/solver.hpp"
 
 namespace pycanha::solvers::detail {
+class CorrectedSolver;
 class FormulaTangent;
 }  // namespace pycanha::solvers::detail
 
@@ -27,10 +28,15 @@ namespace pycanha::solvers::sensitivity {
  * that reads the temperatures, whose targets (couplings, loads, capacities,
  * boundary temperatures) then follow them. The derivatives of the formulas
  * are evaluated again at both ends of every step, so formulas of the time
- * are followed too. The sensitivity solve uses the factors of the step's
- * last matrix: without formulas of the temperatures it is one solve per
- * step; with them, GMRES iterations on those factors add how the formulas
- * move with the temperatures. reuse_factors does not apply.
+ * are followed too.
+ *
+ * The solver keeps the factors of an earlier step's matrix while they serve:
+ * the temperatures iterate on them, and the derivatives are solved, all
+ * parameters together, by GMRES on them with the current matrix and with
+ * what the formulas of the temperatures add to it. It factorizes again when
+ * they are far from the matrix, when the length of the step changes, or
+ * once the solves the old factors cost extra add up to a factorization. The
+ * setting reuse_factors does not apply.
  *
  * initialize() throws std::invalid_argument when no derivative parameter is
  * selected, a selected parameter is read by no formula, or formulas read
@@ -91,7 +97,16 @@ class JacobianPropagation : public transient::CrankNicolson {
     void begin_jacobian_step();
     // At the end of a step: the derivatives of its temperatures.
     void finish_jacobian_step();
-    void solve_jacobian_step();
+    // The step's temperatures on the factors of the current matrix, or on
+    // the ones held from an earlier one; whether they converged.
+    void solve_temperatures();
+    // False, with the temperatures as they were, when the factors are too
+    // far from the matrix.
+    [[nodiscard]] bool solve_on_held_factors();
+    void factorize_matrix();
+    void factors_renewed() noexcept;
+    // Counts the solves of a step beyond the one its own factors need.
+    void judge_factors(int solves);
     void save_jacobian_data();
 
     std::vector<std::string> _parameter_names;
@@ -102,6 +117,23 @@ class JacobianPropagation : public transient::CrankNicolson {
     // side of their step.
     DenseJacobian _mt;
     DenseJacobian _mb;
+    // The solver of the full tangent on the factors held; what the formulas
+    // of the temperatures add to the network's matrix; M at the start of the
+    // last step with that step's length, which M is extrapolated from.
+    std::unique_ptr<detail::CorrectedSolver> _corrected;
+    SpMatRow _uncovered;
+    DenseJacobian _mt_before;
+    DenseJacobian _guess;
+    double _step_before = 0.0;
+    // The factors are kept along the steps while the solves they cost extra
+    // are cheaper than new ones: the length of the step they were computed
+    // in, and the extra columns solved since.
+    bool _renew_factors = true;
+    double _factors_step = 0.0;
+    double _extra_columns = 0.0;
+    DenseJacobian _change_rhs;
+    DenseJacobian _change;
+    DenseJacobian _change_product;
     // capacity_scheme = AVERAGE_RATE: the start rate T'^n = f^n / C^n of
     // each node with capacity (0 elsewhere) and its derivatives.
     VectorXd _start_rate;

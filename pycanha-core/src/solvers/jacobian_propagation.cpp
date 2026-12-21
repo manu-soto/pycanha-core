@@ -3,20 +3,24 @@
 #include <spdlog/spdlog.h>
 
 #include <Eigen/Core>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
 
+#include "corrected_solver.hpp"
 #include "formula_tangent.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formula.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
@@ -43,10 +47,11 @@ SolverMemory JacobianPropagation::memory_now() const {
     SolverMemory memory = CrankNicolson::memory_now();
     const auto parameters =
         static_cast<std::int64_t>(_derivative_parameter_names.size());
-    // _mt, _mb, the start of the step (one or two), and the formulas' df/dp
-    // and dC/dp with a scratch block are nd x parameters, also before
-    // initialize() sizes them.
-    constexpr std::int64_t dense_matrices = 6;
+    // nd x parameters, also before initialize() sizes them: M with its last
+    // value and its guess, the right-hand side, the start of the step (one or
+    // two), the formulas' df/dp and dC/dp, and the solver's residual,
+    // products and Krylov vectors (two iterations).
+    constexpr std::int64_t dense_matrices = 17;
     const std::int64_t dense_bytes = static_cast<std::int64_t>(nd) *
                                      parameters *
                                      static_cast<std::int64_t>(sizeof(double));
@@ -79,6 +84,7 @@ void JacobianPropagation::initialize() {
 
     _mt = DenseJacobian::Zero(nd, count);
     _mb = DenseJacobian::Zero(nd, count);
+    _corrected = std::make_unique<detail::CorrectedSolver>();
 }
 
 void JacobianPropagation::collect_parameter_names() {
@@ -109,6 +115,7 @@ void JacobianPropagation::begin_jacobian_step() {
     // The start of the step: the formulas applied at T^n, the network
     // linearized there (it holds A^n + 2C^n/dt), f^n and C^n stored.
     evaluate_tangent();
+    PYCANHA_PROFILE_SCOPE("Jacobian start of step");
     const auto& tangent = *_tangent;
     // df^n/dp = J^n M^n + (df/dp)^n, with J^n = -A^n + df/dT of the
     // formulas.
@@ -170,36 +177,165 @@ void JacobianPropagation::finish_jacobian_step() {
         _mb -= capacity_factor.asDiagonal() * tangent.capacity_parameters();
     }
 
-    if (!tangent.follows_temperatures()) {
-        solve_jacobian_step();
-        return;
-    }
-    // The tangent A + D + diag(factor) dC/dT - df/dT, on the factors of
-    // A + D.
-    const detail::SparseRows& heat = tangent.heat_temperatures();
-    const detail::SparseRows& capacity = tangent.capacity_temperatures();
-    const detail::Correction correction = [&heat, &capacity, &capacity_factor](
-                                              const Eigen::MatrixXd& block,
-                                              Eigen::MatrixXd& sum) {
-        sum.noalias() -= heat * block;
-        if (capacity.nonZeros() > 0) {
-            sum.noalias() += capacity_factor.asDiagonal() * (capacity * block);
+    PYCANHA_PROFILE_SCOPE("Jacobian solve");
+    // The tangent A + D + diag(factor) dC/dT - df/dT: the network's matrix
+    // and what the formulas of the temperatures add to it.
+    const bool follows = tangent.follows_temperatures();
+    if (follows) {
+        _uncovered = -tangent.heat_temperatures();
+        if (tangent.capacity_temperatures().nonZeros() > 0) {
+            _uncovered += SpMatRow(capacity_factor.asDiagonal() *
+                                   tangent.capacity_temperatures());
         }
-    };
-    Eigen::MatrixXd solution;
-    static_cast<void>(
-        detail::solve_corrected(*_network, correction, _mb, solution,
-                                std::string(name()) + ": jacobian solve"));
-    _mt = std::move(solution);
+    }
+    const detail::MatrixProduct multiply =
+        [this, follows](const Eigen::MatrixXd& /*preimage*/,
+                        const Eigen::MatrixXd& block,
+                        Eigen::MatrixXd& product) {
+            PYCANHA_PROFILE_SCOPE("Jacobian solve: product");
+            _network->multiply(block, product);
+            if (follows) {
+                product.noalias() += _uncovered * block;
+            }
+        };
+    // The derivatives change smoothly along the run: extrapolated, they
+    // leave a residual of their second difference alone.
+    _guess = _mt;
+    if (_step_before > 0.0) {
+        _guess += (_step / _step_before) * (_mt - _mt_before);
+    }
+    _mt_before = _mt;
+    _step_before = _step;
+    // The matrix belongs to temperatures up to `tolerance` [K] from the
+    // converged ones, which already moves it by about a hundredth of that
+    // (4 sigma T^3 by 3/T per kelvin): solving closer gains nothing.
+    detail::CorrectedLimits limits{
+        .aim = std::clamp(0.01 * _resolved.tolerance, 1e-12, 1e-6),
+        .most_solves = 20};
+    const std::string solve_name = std::string(name()) + ": jacobian solve";
+    detail::CorrectedSolve outcome = _corrected->solve(
+        *_network, multiply, _mb, _guess, limits, _mt, solve_name);
+    if (!outcome.converged) {
+        // Not on these factors: on those of the matrix itself, where only
+        // the formulas are left to iterate on.
+        factorize_matrix();
+        limits.most_solves = 300;
+        outcome = _corrected->solve(*_network, multiply, _mb, _guess, limits,
+                                    _mt, solve_name);
+    }
+    if (!outcome.converged) {
+        throw std::runtime_error(
+            std::format("{} did not converge (relative residual {:.1e})",
+                        solve_name, outcome.residual));
+    }
+    judge_factors(outcome.solves);
 }
 
-void JacobianPropagation::solve_jacobian_step() {
-    // With the factors of the last solve_step(), several right-hand sides.
-    if (!_network->solve(_mb, _mt)) {
+void JacobianPropagation::factors_renewed() noexcept {
+    _renew_factors = false;
+    _factors_step = _step;
+    _extra_columns = 0.0;
+}
+
+void JacobianPropagation::factorize_matrix() {
+    _network->discard_factors();
+    VectorXd rhs = VectorXd::Ones(nd);
+    VectorXd solution = VectorXd::Zero(nd);
+    const auto start = Clock::now();
+    if (!_network->solve(rhs, solution).succeeded) {
         throw std::runtime_error(std::string(name()) +
-                                 ": jacobian solve failed (" +
+                                 ": factorization failed (" +
                                  _network->error_message() + ")");
     }
+    record_linear_solve(start, /*factorized=*/true);
+    factors_renewed();
+}
+
+void JacobianPropagation::judge_factors(int solves) {
+    _extra_columns += static_cast<double>(solves - 1) *
+                      static_cast<double>(_derivative_parameter_names.size());
+    // What a factorization costs in solved columns: about a quarter of the
+    // entries per row of the factors, from a sparse plate (15 columns at 54
+    // entries) to a full matrix (n / 3 at n).
+    constexpr double bytes_per_column = 4.0 * sizeof(double);
+    const double factorization =
+        static_cast<double>(_network->factor_bytes()) /
+        (bytes_per_column * static_cast<double>(std::max<Index>(nd, 1)));
+    if (_extra_columns > factorization) {
+        _renew_factors = true;
+    }
+}
+
+bool JacobianPropagation::solve_on_held_factors() {
+    PYCANHA_PROFILE_SCOPE("Solve on held factors");
+    // K dT = b - K T on the factors of an earlier K. What the change leaves
+    // of the residual says how far the two matrices are apart, before the
+    // temperatures take it.
+    constexpr double far = 0.1;
+    build_rhs();
+    _network->multiply(Td, _a_times_t);
+    _change_rhs = _rhs - _a_times_t;
+    const double residual = _change_rhs.cwiseAbs().maxCoeff();
+    if (residual == 0.0) {
+        Td_solver = Td;
+        return true;
+    }
+    const auto start = Clock::now();
+    _change.setZero(nd, 1);
+    if (!_network->solve(_change_rhs, _change)) {
+        return false;
+    }
+    record_linear_solve(start, /*factorized=*/false);
+    _network->multiply(_change, _change_product);
+    _change_product = _rhs - _a_times_t - _change_product.col(0);
+    if (!(_change_product.cwiseAbs().maxCoeff() <= far * residual)) {
+        return false;
+    }
+    Td_solver = Td + _change.col(0);
+    return true;
+}
+
+void JacobianPropagation::solve_temperatures() {
+    // A longer or shorter step moves the whole diagonal of the matrix.
+    constexpr double step_change = 0.1;
+    if (std::abs(_step - _factors_step) > step_change * _factors_step) {
+        _renew_factors = true;
+    }
+    // Changes that shrink by less than this factor per iteration are worth
+    // new factors, which may help a node its residual does not show.
+    constexpr double slow = 0.1;
+    int iterations = 0;
+    bool converged = false;
+    double last_change = 0.0;
+    for (solver_iter = 0; solver_iter < _resolved.max_iterations;
+         ++solver_iter) {
+        iterations = solver_iter + 1;
+        _iteration = iterations;
+        callback_solver_loop();
+        build_conductance_matrix();
+        build_heat_flux();
+        if (_renew_factors || !solve_on_held_factors()) {
+            solve_step();
+            factors_renewed();
+        }
+
+        converged = temperature_convergence_check();
+
+        {
+            PYCANHA_PROFILE_SCOPE("Write Td in TMM");
+            Td = Td_solver;
+        }
+
+        if (converged) {
+            break;
+        }
+        if ((solver_iter > 0) && !(max_dT <= slow * last_change)) {
+            _renew_factors = true;
+        }
+        last_change = max_dT;
+    }
+    record_step_iterations(time_iter, time, iterations, converged);
+    _inside_step = false;
 }
 
 void JacobianPropagation::solve() {
@@ -220,6 +356,8 @@ void JacobianPropagation::solve() {
     jacobian = DenseMatrixTimeSeries(nd, count);
     jacobian.reserve(to_sizet(num_outputs));
     _mt.setZero();
+    _step_before = 0.0;
+    _renew_factors = true;
     // The capacity scheme may change between solves.
     if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
         _start_heat_change.setZero(nd, count);
@@ -250,31 +388,7 @@ void JacobianPropagation::solve() {
         advance_time();
         callback_transient_time_change();
 
-        int iterations = 0;
-        bool converged = false;
-        for (solver_iter = 0; solver_iter < _resolved.max_iterations;
-             ++solver_iter) {
-            iterations = solver_iter + 1;
-            _iteration = iterations;
-            callback_solver_loop();
-            build_conductance_matrix();
-            build_heat_flux();
-            solve_step();
-
-            converged = temperature_convergence_check();
-
-            {
-                PYCANHA_PROFILE_SCOPE("Write Td in TMM");
-                Td = Td_solver;
-            }
-
-            if (converged) {
-                break;
-            }
-        }
-        record_step_iterations(time_iter, time, iterations, converged);
-        _inside_step = false;
-
+        solve_temperatures();
         finish_jacobian_step();
 
         callback_transient_after_timestep();
