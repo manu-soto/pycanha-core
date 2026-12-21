@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 
 namespace pycanha::radiative {
@@ -52,6 +54,13 @@ struct TraceStats {
     // Exchange only: energy killed below the threshold.
     double lost_energy_fraction = 0.0;
     std::chrono::nanoseconds gpu_time{0};
+    // Matrix results: what the coupling cut-off (AccumConfig::cutoff) took
+    // out. BeforeCombining: the face estimates given up and the sum of
+    // their values, each in its own face's terms (a pair both faces gave up
+    // counts twice). AfterCombining: the stored couplings removed and the
+    // sum of their values. Both stay 0 while the cut-off is off.
+    std::uint64_t cutoff_removed = 0;
+    double cutoff_removed_total = 0.0;
 };
 
 // Matrix rows are faces (global, both sides); columns are the same
@@ -118,7 +127,104 @@ struct ExchangeResult {
     // exchange it is not, so the debugging matrix carries the form that
     // cannot be reconstructed.
     std::optional<SparseMatrix> full_factors;
+    // The escape-direction tally, present only when the accumulator traced
+    // one (EscapeTallyConfig). Rows are the faces, columns the cells of the
+    // DirectionGrid of its resolution (resolution^2 columns), and entry (i, b)
+    // is A_i eps_i times the share of face i's emission that left the scene
+    // through cell b, eps the traced band's absorptivity (alpha_sol in the
+    // solar band): the space column's scaling, so a row sums to the space
+    // column. Under ConstrainedLeastSquares, whose projection moves the
+    // stored space column, each row is scaled to sum to the stored one.
+    //
+    // Directions are the ones the paths leave in, in the scene frame (the
+    // frame the parts are placed in): omega points from the spacecraft toward
+    // what lies that way. By reciprocity, a distant radiance L(omega) in the
+    // traced band (W m^-2 sr^-1: a planet's emission, its albedo) reaching
+    // the spacecraft from direction omega is absorbed by face i at
+    //
+    //     Q_i = pi * sum_b escape(i, b) * Lbar_b,
+    //
+    // Lbar_b the mean of L over the whole of cell b: where a planet's limb
+    // crosses the cell, the fraction of the cell the disc covers times the
+    // radiance there, not a test of the cell's centre (which measured 5 to 20
+    // times the error); across a terminator, the cell mean of the radiance.
+    //
+    // The fold takes a cell's escapes as spread evenly over it. The error
+    // that leaves comes from the cells a limb or a terminator crosses, with a
+    // sign set by how the escape density changes across them. It is second
+    // order in the cell size while the disc spans many cells (resolution 64,
+    // 3.2 degree cells: about 0.1 % or less on a face that sees an Earth-size
+    // disc from low orbit, a few tenths of a percent on one that sees only a
+    // sliver over its horizon), and first order once the disc is a few cells
+    // wide: a small disc seen at a grazing angle may need resolution 256 to
+    // 512.
+    //
+    // Monte-Carlo noise does not shrink with the resolution: only the rays
+    // that leave toward the source count, so a black face with view factor F
+    // to it has a relative error of about sqrt((1 - F) / (F rays)). One tally
+    // serves every position of an orbit, so that error is common to all of
+    // them and does not average out over the orbit: choose the rays for the
+    // accuracy wanted of the orbit mean.
+    //
+    // A planet part in the scene would absorb the escapes toward it, so a
+    // tally is refused on such a scene; the planet is folded in instead.
+    std::optional<SparseMatrix> escape;
     TraceStats stats;
+};
+
+// NodeExchangeResult carries one more virtual column than the face results:
+// after space, inactive and lost (at the offsets above) comes the energy the
+// node's faces sent to faces that belong to no node.
+inline constexpr std::int64_t num_node_virtual_columns = 4;
+inline constexpr std::int64_t unassigned_column_offset = 3;
+
+// The exchange result summed to nodes while it is traced
+// (NodeExchangeAccumulator). Rows are nodes, indexed by their position in
+// `nodes` (aggregate_nodes of the node numbers the accumulator was given);
+// columns are the same nodes plus the num_node_virtual_columns buckets.
+//
+// The stored value is ExchangeResult's H summed over the face pairs of each
+// node pair, H_mn = sum over faces i of m and j of n of H_ij, with the same
+// combination of each face pair's two directions: the matrix aggregate_matrix
+// makes of the face result, up to float rounding. Only the UPPER TRIANGLE of
+// the node columns is kept and the node diagonal is left out (radiation a
+// node exchanges with itself moves no heat), its total reported in
+// intra_node_total as aggregate_matrix reports it.
+//
+// The buckets are each node's own, as traced, with no transpose partner: the
+// summed space / inactive / lost columns of its faces' rows, and in the
+// unassigned column what landed on faces in no node (the forward estimate
+// alone, since those faces are not traced).
+//
+// absorptance_derivatives (when the accumulator was given absorptance
+// groups): one matrix per group, laid out as `factors`, holding the
+// derivative of every entry with respect to the band absorptance a (the IR
+// emissivity in the IR band) of all the faces of that group, the
+// reflectance taking a change of a with its specular share kept and the
+// transmittance fixed. Traced with the same rays as `factors` (the score of
+// each path, see exchange.slang): no second trace, no step. The score only
+// sees paths the trace can take: a face whose a is 0 absorbs and emits
+// nothing, and one that reflects nothing (a + t = 1, a black body) sends no
+// reflected path, so what raising a would add there (its first deposits and
+// emission) or lowering it would add (the reflections it would start to make)
+// is not traced. Give a group faces with 0 < a < 1 - t.
+inline constexpr std::int32_t max_absorptance_groups = 4;
+
+struct NodeExchangeResult {
+    Band band = Band::IR;
+    std::vector<NodeNum> nodes;
+    SparseMatrix factors;
+    double intra_node_total = 0.0;
+    TraceStats stats;
+    std::vector<SparseMatrix> absorptance_derivatives;
+    // The escape-direction tally in node rows, present only when the
+    // accumulator traced one (EscapeTallyConfig): rows are `nodes`, columns
+    // the cells of the DirectionGrid, entry (n, b) the sum over the faces i
+    // of node n of ExchangeResult::escape's (i, b), up to float rounding as
+    // `factors`. A row sums to the node's space bucket, and
+    // Q_n = pi * sum_b escape(n, b) * Lbar_b as there. No derivative of it
+    // is traced.
+    std::optional<SparseMatrix> escape;
 };
 
 // Per-face absorbed power; the solar kernel is O(Nf) and needs no
@@ -127,6 +233,11 @@ struct ExchangeResult {
 struct SolarResult {
     Eigen::VectorXd direct;  // W absorbed, direct illumination
     Eigen::VectorXd total;   // W absorbed incl. reflections
+    // SolarDiffuse::Tally only (empty otherwise): W each face reflects
+    // diffusely, which the trace did not follow. `total` then leaves it out;
+    // the faces' share of it is absorb_diffuse_sources (gebhart.hpp) of this
+    // vector with a solar-band exchange result of the same scene.
+    Eigen::VectorXd diffuse;
     TraceStats stats;
 };
 

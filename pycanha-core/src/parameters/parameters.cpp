@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <Eigen/Core>
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -733,6 +734,14 @@ bool Parameters::is_structure_locked() const noexcept {
     return _structure_locked;
 }
 
+Parameters::Parameters(CopyKey /*key*/, const Parameters& other)
+    : _name_to_slot(other._name_to_slot),
+      _tables(other._tables),
+      _slots(other._slots),
+      _active_size(other._active_size),
+      _structure_version(other._structure_version),
+      _changes(other._changes) {}
+
 std::uint64_t Parameters::get_structure_version() const noexcept {
     return _structure_version;
 }
@@ -925,9 +934,25 @@ std::vector<std::string> Parameters::table_names() const {
     return names;
 }
 
+namespace {
+
+// Whether `values` are exactly the stored ones: writing them again is no
+// change, as for a parameter.
+[[nodiscard]] bool same_values(const Eigen::VectorXd& stored,
+                               std::span<const double> values) {
+    return std::cmp_equal(stored.size(), values.size()) &&
+           std::ranges::equal(
+               std::span<const double>(stored.data(), values.size()), values);
+}
+
+}  // namespace
+
 void Parameters::set_table_values(const std::string& name,
                                   std::span<const double> values) {
     auto& written = existing_table(name);
+    if (same_values(written._lookup_table.y(), values)) {
+        return;
+    }
     written._lookup_table.assign_y(values);
     written.update_slopes();
     written._changed = ++_changes;
@@ -936,6 +961,9 @@ void Parameters::set_table_values(const std::string& name,
 void Parameters::set_table_x(const std::string& name,
                              std::span<const double> x) {
     auto& written = existing_table(name);
+    if (same_values(written._lookup_table.x(), x)) {
+        return;
+    }
     written._lookup_table.assign_x(x);
     written.update_slopes();
     written._changed = ++_changes;

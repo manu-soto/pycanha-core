@@ -9,6 +9,8 @@
 #include <variant>
 #include <vector>
 
+#include "pycanha-core/tmm/submodels.hpp"
+
 namespace pycanha::solvers {
 
 /// Memory of a solver [bytes]: its factors, its own matrices and vectors, and
@@ -60,6 +62,9 @@ struct NonConvergedStep {
     int iterations = 0;  ///< Iterations done.
     double max_dT = 0.0;    ///< Largest change of the last iteration [K].
     std::int64_t node = 0;  ///< Node number with that change.
+    /// Submodel of that node, and its name at the time of the solve.
+    SubmodelId submodel = ROOT_SUBMODEL;
+    std::string submodel_name = "root";
 };
 
 /// A report value, as SolverReport::to_dict() gives it.
@@ -84,6 +89,17 @@ struct SolverReport {
 
     /// Time steps done; 0 for the steady state.
     int steps = 0;
+    /// With time_step_mode = ADAPTIVE (all 0 otherwise): the shortest and
+    /// the longest step done [s] (an output time or end_time may shorten a
+    /// step below min_time_step), the attempts rejected and taken again
+    /// shorter, the steps accepted at min_time_step with an error estimate
+    /// above step_tolerance, and the largest error estimate of a step done
+    /// [K].
+    double min_step = 0.0;
+    double max_step = 0.0;
+    int rejected_steps = 0;
+    int steps_at_min = 0;
+    double max_step_error = 0.0;
     /// Iterations of every loop, added up.
     int iterations = 0;
     /// The longest iteration loop.
@@ -94,6 +110,19 @@ struct SolverReport {
     std::vector<NonConvergedStep> nonconverged;
     /// Largest change of the last iteration [K].
     double max_dT = 0.0;
+    /// Steady state: the energy balance of the diffusive nodes at the
+    /// temperatures reached, read from the couplings themselves. The largest
+    /// net heat flow into one node [W] and that node ("12", "panel:12"); the
+    /// largest net heat flow of a node over the heat through it (see the
+    /// setting residual_tolerance); the sum of the net heat flows [W], which
+    /// a steady state brings to zero, and that sum over the heat entering or
+    /// leaving the diffusive nodes (loads, boundary nodes, flows). All 0, and
+    /// the node empty, for a transient and for a failed solve.
+    double max_residual = 0.0;
+    std::string max_residual_node;
+    double max_relative_residual = 0.0;
+    double energy_imbalance = 0.0;
+    double relative_imbalance = 0.0;
     /// Estimated error the iteration on old factors leaves in the
     /// temperatures [K]: reuse_tolerance times the largest change of the last
     /// iteration of the steady state, or of any time step; 0 without
@@ -142,7 +171,8 @@ struct SolverReport {
 
     [[nodiscard]] std::string to_string() const;
     /// Flat: the non-converged list as parallel lists ("nonconverged.step",
-    /// "nonconverged.time", ...), memory as "memory.factors", ...
+    /// "nonconverged.time", ..., "nonconverged.submodel" with the submodel
+    /// names), memory as "memory.factors", ...
     [[nodiscard]] ReportDict to_dict() const;
 };
 

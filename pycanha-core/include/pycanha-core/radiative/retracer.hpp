@@ -51,6 +51,11 @@ struct RetracerStatistics {
     int traces = 0;
     /// Radiative couplings in the model after initialize().
     std::int64_t pattern_couplings = 0;
+    /// Nodes whose temperature can trigger a retrace: those owning an active
+    /// face whose IR emissivity is a table, or every node owning an active
+    /// face without the emissivity threshold (of the listed nodes, with a
+    /// threshold per node).
+    std::int64_t checked_nodes = 0;
     /// Active faces without a node, whose optical properties are taken at
     /// 273.15 K and whose couplings are dropped.
     std::int64_t faces_without_node = 0;
@@ -96,11 +101,21 @@ struct RetracerStatistics {
  * run after the retracer. Call it before the solver's initialize(), and
  * again after a solve that wrote couplings back.
  *
- * During a solve (Solver::set_retracer) it traces again before a callback
- * when a checked node's temperature moved more than its threshold since the
- * last trace, and accepts the solver's convergence only when every checked
- * node is within max(threshold, tolerance) of the temperatures of the trace
- * the last linear solve used. A traced coupling without a slot in the
+ * The couplings depend on the temperatures only through the tabled
+ * emissivities, so by default only the nodes owning an active face whose
+ * emissivity is a table are checked: without a table nothing is traced
+ * during a solve. During a solve (Solver::set_retracer) it traces again
+ * before a callback when an emissivity table was edited, or when a checked
+ * node's temperature moved more than its threshold since the last trace and
+ * the emissivity of one of its tabled faces changed, relative to its value
+ * at that trace, by more than the emissivity threshold. With both
+ * thresholds at 0 (the default) that is any change of an emissivity, so a
+ * flat stretch of a table never traces. Without the emissivity threshold
+ * (std::nullopt) every node owning an active face is checked on its
+ * temperature alone. It accepts the solver's convergence only when no
+ * checked node is due by the same test, with the temperature threshold
+ * raised to the solver's tolerance, against the trace the last linear solve
+ * used. A traced coupling without a slot in the
  * model's radiative matrices (the overflow) is carried as an internal load,
  * exact at convergence; with write-back, end_solve() inserts the overflow
  * of the last trace into the model, which then needs initialize() again.
@@ -108,15 +123,31 @@ struct RetracerStatistics {
  * Only the IR band is traced: solar loads and solar optical properties are
  * not touched. Inactive faces and the Monte-Carlo residue are dropped from
  * the couplings and totalled in statistics().
+ *
+ * The coupling cut-off of AccumConfig::cutoff, when set, is applied to the
+ * node couplings of every trace, at the AfterCombining stage whatever its
+ * `stage` says (with the space node in the role of the space column), not
+ * to the face rows the accumulator holds (so not the per-face form
+ * ESATAN-TMS uses); what it removed from the last trace is in
+ * statistics().last_trace. A pair it removes from
+ * one trace and not from another simply gets 0 in that trace, as any pair
+ * of the pattern without a coupling does.
  */
 class RadiativeRetracer final : public solvers::Retracer {
   public:
-    /// One threshold [K] for every node owning an active face, or a
-    /// threshold per node number, checked on the listed nodes only.
+    /// One threshold [K] for every checked node, or a threshold per node
+    /// number, checked on the listed nodes only. With the emissivity
+    /// threshold, the checked nodes own an active face whose emissivity is a
+    /// table, and a listed node without such a face is dropped with a
+    /// warning (its temperature changes no coupling).
     using RetraceThreshold = std::variant<double, std::map<NodeNum, double>>;
 
     /// `device` must outlive the retracer. The geometry model is read here
-    /// only: later changes to it are not seen. Throws std::invalid_argument
+    /// only: later changes to it are not seen. `retrace_d_emissivity` is the
+    /// change of a face's IR emissivity since the last trace, relative to
+    /// its value then, above which a node that moved more than its
+    /// `retrace_dT` traces again; std::nullopt checks every node owning an
+    /// active face on its temperature alone. Throws std::invalid_argument
     /// for a negative threshold, an empty geometry or a geometry the scene
     /// refuses.
     RadiativeRetracer(
@@ -126,7 +157,8 @@ class RadiativeRetracer final : public solvers::Retracer {
         std::set<PatternState> pattern_states = {PatternState::LOW,
                                                  PatternState::MID,
                                                  PatternState::HIGH},
-        RetraceThreshold retrace_dT = 0.0, bool write_back = true);
+        RetraceThreshold retrace_dT = 0.0, bool write_back = true,
+        std::optional<double> retrace_d_emissivity = 0.0);
     ~RadiativeRetracer() override;
 
     RadiativeRetracer(const RadiativeRetracer&) = delete;
@@ -159,6 +191,10 @@ class RadiativeRetracer final : public solvers::Retracer {
         return _retrace_dT;
     }
     [[nodiscard]] bool write_back() const noexcept { return _write_back; }
+    [[nodiscard]] const std::optional<double>& retrace_d_emissivity()
+        const noexcept {
+        return _retrace_d_emissivity;
+    }
     [[nodiscard]] const RetracerStatistics& statistics() const noexcept {
         return _statistics;
     }
@@ -192,6 +228,10 @@ class RadiativeRetracer final : public solvers::Retracer {
 
     void check_model();
     void resolve_tables();
+    // The nodes a check may look at, by internal index, with the tables of
+    // their tabled faces (none without the emissivity threshold).
+    [[nodiscard]] std::map<Index, std::vector<pycanha::detail::TableView>>
+    checkable_nodes() const;
     void build_checks();
     void fill_rows(RowState state);
     // Traces with the current rows and reduces the result to nodes.
@@ -200,6 +240,12 @@ class RadiativeRetracer final : public solvers::Retracer {
     void retrace();
     void write_couplings(const SparseMatrix& couplings);
     [[nodiscard]] bool retrace_due() const;
+    // Whether checked node `check` moved more than `limit` [K] since the
+    // last trace and, with the emissivity threshold, changed the emissivity
+    // of one of its tabled faces by more than it.
+    [[nodiscard]] bool check_due(std::size_t check, double limit) const;
+    // Whether an emissivity table's values were edited since the last trace.
+    [[nodiscard]] bool tables_edited() const;
     void store_trace_temperatures();
     void refresh_load();
     [[nodiscard]] double face_temperature(std::size_t face) const;
@@ -211,6 +257,7 @@ class RadiativeRetracer final : public solvers::Retracer {
     std::set<PatternState> _pattern_states;
     RetraceThreshold _retrace_dT;
     bool _write_back;
+    std::optional<double> _retrace_d_emissivity;
 
     // What the retracer keeps of the geometry model, per face.
     struct Geometry {
@@ -236,7 +283,18 @@ class RadiativeRetracer final : public solvers::Retracer {
     Index _space_index = -1;
     std::vector<Index> _checked;
     std::vector<double> _thresholds;
+    // With the emissivity threshold, the tables of the tabled materials of
+    // the active faces of checked node c are _check_tables[_check_starts[c]
+    // .. _check_starts[c + 1]), with their emissivities at the last trace in
+    // _trace_emissivities.
+    std::vector<std::size_t> _check_starts;
+    std::vector<pycanha::detail::TableView> _check_tables;
     std::vector<double> _trace_temperatures;
+    std::vector<double> _trace_emissivities;
+    // The change counter of every emissivity table, and its value at the
+    // last trace.
+    std::vector<const std::uint64_t*> _table_changes;
+    std::vector<std::uint64_t> _traced_changes;
     SparseMatrix _last_couplings;
     SparseMatrix _overflow;
     std::vector<double> _load;

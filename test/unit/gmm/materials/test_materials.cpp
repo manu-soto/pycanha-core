@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 #include "pycanha-core/gmm/materials/bulk_material.hpp"
 #include "pycanha-core/gmm/materials/color.hpp"
@@ -27,6 +28,28 @@ TEST_CASE("BulkMaterial validates and exposes properties", "[gmm][materials]") {
     BulkMaterial mat;  // default zeros are valid
     REQUIRE_THROWS_AS(mat.set_conductivity(-5.0), std::invalid_argument);
     REQUIRE(mat.get_conductivity() == 0.0);
+}
+
+TEST_CASE("BulkMaterial names its temperature tables", "[gmm][materials]") {
+    BulkMaterial invar("invar", 8100.0, 10.0, 515.0);
+    REQUIRE(invar.conductivity_table().empty());
+    REQUIRE(invar.specific_heat_table().empty());
+
+    invar.set_conductivity_table("k_invar");
+    invar.set_specific_heat_table("cp_invar");
+    REQUIRE(invar.conductivity_table() == "k_invar");
+    REQUIRE(invar.specific_heat_table() == "cp_invar");
+    // The numbers stay: a reader that does not follow the temperature
+    // takes them.
+    REQUIRE(invar.get_conductivity() == 10.0);
+    REQUIRE(invar.get_specific_heat() == 515.0);
+
+    const BulkMaterial copy = invar;
+    REQUIRE(copy.conductivity_table() == "k_invar");
+
+    invar.set_conductivity_table("");
+    REQUIRE(invar.conductivity_table().empty());
+    REQUIRE(invar.specific_heat_table() == "cp_invar");
 }
 
 TEST_CASE("OpticalMaterial keeps full 6-DOF with named accessors",

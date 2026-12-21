@@ -18,6 +18,8 @@
 #include <system_error>
 #include <vector>
 
+#include "pycanha-core/tmm/submodels.hpp"
+
 namespace pycanha::solvers {
 
 namespace {
@@ -158,6 +160,13 @@ std::string SolverReport::to_string() const {
     }
     if (steps > 0) {
         line("time steps", std::format("{}", steps));
+        if (max_step > 0.0) {
+            line("step lengths",
+                 std::format("{:.4g} s to {:.4g} s, {} rejected, {} at the "
+                             "minimum; largest error estimate {:.3g} K",
+                             min_step, max_step, rejected_steps, steps_at_min,
+                             max_step_error));
+        }
         line("iterations", std::format("{} (up to {} per step, mean {:.3g})",
                                        iterations, max_step_iterations,
                                        static_cast<double>(iterations) /
@@ -166,6 +175,14 @@ std::string SolverReport::to_string() const {
         line("iterations", std::format("{}", iterations));
     }
     line("max. dT", std::format("{:.3g} K (last iteration)", max_dT));
+    if (!max_residual_node.empty()) {
+        line("energy balance",
+             std::format("largest residual {:.3g} W at node {} ({:.3g} of "
+                         "the heat through a node); imbalance {:.3g} W "
+                         "({:.3g} of the heat in and out)",
+                         max_residual, max_residual_node, max_relative_residual,
+                         energy_imbalance, relative_imbalance));
+    }
     if (reuse_error > 0.0) {
         line("reuse error",
              std::format("{:.3g} K (estimated: reuse_tolerance x max. dT)",
@@ -204,7 +221,10 @@ std::string SolverReport::to_string() const {
             text += std::format(
                 "\n  step {}  t = {} s  {} iterations  max. dT {:.3g} K at "
                 "node {}",
-                step.step, step.time, step.iterations, step.max_dT, step.node);
+                step.step, step.time, step.iterations, step.max_dT,
+                step.submodel == ROOT_SUBMODEL
+                    ? std::to_string(step.node)
+                    : std::format("{}:{}", step.submodel_name, step.node));
         }
     }
     if (!warnings.empty()) {
@@ -222,18 +242,25 @@ ReportDict SolverReport::to_dict() const {
     std::vector<std::int64_t> step_iterations;
     std::vector<double> changes;
     std::vector<std::int64_t> nodes;
+    std::vector<std::string> submodels;
     for (const NonConvergedStep& step : nonconverged) {
         step_numbers.push_back(step.step);
         times.push_back(step.time);
         step_iterations.push_back(step.iterations);
         changes.push_back(step.max_dT);
         nodes.push_back(step.node);
+        submodels.push_back(step.submodel_name);
     }
     return {
         {"solver", solver},
         {"status", std::string(solvers::to_string(status))},
         {"converged", converged()},
         {"steps", std::int64_t{steps}},
+        {"min_step", min_step},
+        {"max_step", max_step},
+        {"rejected_steps", std::int64_t{rejected_steps}},
+        {"steps_at_min", std::int64_t{steps_at_min}},
+        {"max_step_error", max_step_error},
         {"iterations", std::int64_t{iterations}},
         {"max_step_iterations", std::int64_t{max_step_iterations}},
         {"nonconverged_steps", std::int64_t{nonconverged_steps}},
@@ -242,7 +269,13 @@ ReportDict SolverReport::to_dict() const {
         {"nonconverged.iterations", step_iterations},
         {"nonconverged.max_dT", changes},
         {"nonconverged.node", nodes},
+        {"nonconverged.submodel", submodels},
         {"max_dT", max_dT},
+        {"max_residual", max_residual},
+        {"max_residual_node", max_residual_node},
+        {"max_relative_residual", max_relative_residual},
+        {"energy_imbalance", energy_imbalance},
+        {"relative_imbalance", relative_imbalance},
         {"reuse_error", reuse_error},
         {"min_relaxation", min_relaxation},
         {"last_relaxation", last_relaxation},

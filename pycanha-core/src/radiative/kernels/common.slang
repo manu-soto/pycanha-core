@@ -14,7 +14,7 @@ module common;
 // ray-index chunks (GPU watchdog limits + progress reporting), which is why
 // the chunk fields exist; chunking never changes results because the RNG is
 // keyed on the global ray index. The C++ mirror struct on the host must
-// match this byte-for-byte (scalar layout, 64 B).
+// match this byte-for-byte (scalar layout, 96 B).
 // ---------------------------------------------------------------------------
 public struct Push {
     public uint row_offset;        // first emitter row of this block
@@ -24,7 +24,9 @@ public struct Push {
     public uint batch_seed;        // settings.seed + batch_index
     public uint max_bounces;
     public uint flags;             // bit0: normal-emission mode
-    public uint num_faces;    // total faces (accumulator row stride)
+    // Real columns of an accumulator row (its stride is this + 3): the
+    // faces, or for the exchange kernel's node rows the nodes + 1.
+    public uint num_faces;
     public float energy_threshold;
     public float fp_scale;         // fixed-point scale S of the deposits
     public float inv_fp_scale;     // 1/S
@@ -37,7 +39,27 @@ public struct Push {
     public float sun_dir_x;
     public float sun_dir_y;
     public float sun_dir_z;
-    public float _pad;
+    // Exchange kernel, node rows only: TriangulationConfig::exponent.
+    public float blend_exponent;
+    // Solar kernel, SolarSource::SunPlane only: the corner of the source
+    // rectangle (world, upstream of every non-celestial part), its two side
+    // lengths along onb(sun direction), and the area each ray stands for
+    // times its share of the batch (plane area; see solar.slang). Scalars for
+    // the same layout reason as the sun direction.
+    public float plane_ox;
+    public float plane_oy;
+    public float plane_oz;
+    public float plane_len1;
+    public float plane_len2;
+    public float plane_area;
+    // Exchange kernel built with the escape tally only: cells per side of
+    // the tally's direction grid (exchange.slang). The Metal host mirror
+    // still calls this word padding and writes zero, the same bytes.
+    public uint escape_resolution;
+    // Solar kernel, SolarSource::SunGrid only: cells along the source
+    // rectangle's first side (solar.slang). Padding on Metal, which refuses
+    // the grid: zero there.
+    public uint sun_grid_cols;
 };
 
 [[vk::push_constant]]
@@ -52,6 +74,22 @@ public static const uint FLAG_NORMAL_EMISSION = 1u;
 // the IR one. A push-constant flag keeps one exchange pipeline for both
 // bands; the branch is dispatch-uniform, so it costs nothing on the GPU.
 public static const uint FLAG_SOLAR_BAND = 2u;
+// Emission from the scrambled Sobol' sequence instead of the PCG stream
+// (TraceSettings::sampler == Sampler::Sobol). Dispatch-uniform.
+public static const uint FLAG_QMC = 4u;
+// Solar kernel: rays start on the sun plane (SolarSource::SunPlane) instead
+// of on the faces. Dispatch-uniform.
+public static const uint FLAG_SUN_PLANE = 8u;
+// Solar kernel, sun plane: the scene holds a planet part, so each ray first
+// checks that the sun is not eclipsed upstream of the plane.
+public static const uint FLAG_SCENE_HAS_PLANET = 16u;
+// Every kernel: rays leave surfaces by offset_robust (TraceSettings::
+// robust_offset) instead of the scene-scaled epsilon. Dispatch-uniform.
+public static const uint FLAG_ROBUST_OFFSET = 32u;
+// Solar kernel, sun plane: rays on the regular grid of SolarSource::SunGrid
+// (pc.sun_grid_cols) instead of sampled points. Dispatch-uniform. Bit 13,
+// clear of the bits the other kernels give their own flags.
+public static const uint FLAG_SUN_GRID = 8192u;
 
 // ---------------------------------------------------------------------------
 // Shared scene bindings (set 0, bindings 0-9). Kernel-specific accumulator
@@ -142,6 +180,98 @@ public float rng_next(inout Rng r) {
 }
 
 // ---------------------------------------------------------------------------
+// Randomised quasi-Monte Carlo emission (FLAG_QMC). A ray's emission uses four
+// numbers: the face point (2) and the direction (2). They come from a 4-D
+// Sobol' sequence indexed by the ray index, each dimension Owen-scrambled with
+// a seed derived from (face, dimension, batch_seed), so the sequence is
+// unbiased, independent between faces and between batches, and — being keyed
+// on the global ray index like the PCG stream — invariant under chunking.
+// Direction numbers: Joe & Kuo (2008), new-joe-kuo-6.21201, dimensions 1-4
+// (checked point by point against scipy.stats.qmc.Sobol). Scrambling: nested
+// uniform (Owen) scrambling by the hash-based method of Burley (2020,
+// "Practical Hash-based Owen Scrambling", JCGT 9(4)) with the improved hash of
+// Vegdahl (2021, "Building a Better LK Hash").
+// ---------------------------------------------------------------------------
+#if defined(PYCANHA_METAL_BACKEND) || defined(PYCANHA_QMC)
+static const uint SOBOL_DIRECTIONS[128] = {
+    // dimension 0 (van der Corput)
+    0x80000000u, 0x40000000u, 0x20000000u, 0x10000000u, 0x08000000u, 0x04000000u, 0x02000000u, 0x01000000u,
+    0x00800000u, 0x00400000u, 0x00200000u, 0x00100000u, 0x00080000u, 0x00040000u, 0x00020000u, 0x00010000u,
+    0x00008000u, 0x00004000u, 0x00002000u, 0x00001000u, 0x00000800u, 0x00000400u, 0x00000200u, 0x00000100u,
+    0x00000080u, 0x00000040u, 0x00000020u, 0x00000010u, 0x00000008u, 0x00000004u, 0x00000002u, 0x00000001u,
+    // dimension 1
+    0x80000000u, 0xc0000000u, 0xa0000000u, 0xf0000000u, 0x88000000u, 0xcc000000u, 0xaa000000u, 0xff000000u,
+    0x80800000u, 0xc0c00000u, 0xa0a00000u, 0xf0f00000u, 0x88880000u, 0xcccc0000u, 0xaaaa0000u, 0xffff0000u,
+    0x80008000u, 0xc000c000u, 0xa000a000u, 0xf000f000u, 0x88008800u, 0xcc00cc00u, 0xaa00aa00u, 0xff00ff00u,
+    0x80808080u, 0xc0c0c0c0u, 0xa0a0a0a0u, 0xf0f0f0f0u, 0x88888888u, 0xccccccccu, 0xaaaaaaaau, 0xffffffffu,
+    // dimension 2
+    0x80000000u, 0xc0000000u, 0x60000000u, 0x90000000u, 0xe8000000u, 0x5c000000u, 0x8e000000u, 0xc5000000u,
+    0x68800000u, 0x9cc00000u, 0xee600000u, 0x55900000u, 0x80680000u, 0xc09c0000u, 0x60ee0000u, 0x90550000u,
+    0xe8808000u, 0x5cc0c000u, 0x8e606000u, 0xc5909000u, 0x6868e800u, 0x9c9c5c00u, 0xeeee8e00u, 0x5555c500u,
+    0x8000e880u, 0xc0005cc0u, 0x60008e60u, 0x9000c590u, 0xe8006868u, 0x5c009c9cu, 0x8e00eeeeu, 0xc5005555u,
+    // dimension 3
+    0x80000000u, 0xc0000000u, 0x20000000u, 0x50000000u, 0xf8000000u, 0x74000000u, 0xa2000000u, 0x93000000u,
+    0xd8800000u, 0x25400000u, 0x59e00000u, 0xe6d00000u, 0x78080000u, 0xb40c0000u, 0x82020000u, 0xc3050000u,
+    0x208f8000u, 0x51474000u, 0xfbea2000u, 0x75d93000u, 0xa0858800u, 0x914e5400u, 0xdbe79e00u, 0x25db6d00u,
+    0x58800080u, 0xe54000c0u, 0x79e00020u, 0xb6d00050u, 0x800800f8u, 0xc00c0074u, 0x200200a2u, 0x50050093u
+};
+
+uint sobol_u32(uint index, uint dim) {
+    uint x = 0u;
+    uint base = dim * 32u;
+    for (uint bit = 0u; index != 0u; index >>= 1u, ++bit) {
+        if ((index & 1u) != 0u) {
+            x ^= SOBOL_DIRECTIONS[base + bit];
+        }
+    }
+    return x;
+}
+
+uint lk_hash(uint x, uint seed) {
+    x ^= x * 0x3d20adeau;
+    x += seed;
+    x *= (seed >> 16u) | 1u;
+    x ^= x * 0x05526c56u;
+    x ^= x * 0x53a22864u;
+    return x;
+}
+
+uint owen_scramble(uint x, uint seed) {
+    return reversebits(lk_hash(reversebits(x), seed));
+}
+
+// Scrambled Sobol' coordinate `dim` (0-3) of ray `ray_index` of `face`, in
+// [0, 1) with a 24-bit mantissa like rng_next.
+public float qmc_sample(uint face, uint ray_index, uint dim) {
+    uint seed = pcg_hash(face ^ pcg_hash(dim + 0x9e3779b9u ^ pcg_hash(pc.batch_seed)));
+    uint x = owen_scramble(sobol_u32(ray_index, dim), seed);
+    return float(x >> 8) * (1.0 / 16777216.0);
+}
+#else
+// The default Vulkan kernels never call it (qmc_mode() is false there); the
+// stub keeps the table and the scrambling out of them whatever the optimizer.
+public float qmc_sample(uint face, uint ray_index, uint dim) {
+    return 0.0;
+}
+#endif
+
+// On Vulkan the sampler is chosen at compile time: every kernel is built twice,
+// the second time with PYCANHA_QMC defined (<kernel>_qmc_spv), and the host
+// picks the build. The default kernels then hold none of the QMC code or its
+// table: as a dispatch-uniform push-constant flag they traced ~5 % slower than
+// main on an RTX 4070, and so did a specialization constant. Metal keeps the
+// flag.
+public bool qmc_mode() {
+#if defined(PYCANHA_METAL_BACKEND)
+    return (pc.flags & FLAG_QMC) != 0u;
+#elif defined(PYCANHA_QMC)
+    return true;
+#else
+    return false;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Fixed-point deposit: float energy is converted to an integer once and
 // accumulated atomically. Integer adds are associative (float atomics are
 // not), which is what makes results independent of thread scheduling and
@@ -188,6 +318,42 @@ public void fp_add_raw(FpBuffer buf, uint idx, uint64_t value) {
     InterlockedAdd(buf[2u * idx + 1u], hi + carry);
 #else
     InterlockedAdd(buf[idx], value);
+#endif
+}
+
+// Adds every lane's value to ONE cell that the whole subgroup shares — the
+// space, inactive and lost columns of the emitter row: all lanes of a
+// workgroup trace from the same emitter (gid.y), so they share the row.
+// Without this, every path of the row ending there hit the same u64 cell with
+// its own atomic. The lanes' values are summed in the subgroup first and one
+// lane adds the total. The sum is split into 16-bit limbs so that only 32-bit
+// subgroup arithmetic is needed (no shaderSubgroupExtendedTypes): a subgroup
+// of at most 128 lanes sums each limb below 2^23, and recombining the limbs
+// wraps exactly like the u64 additions it replaces, so the cell receives the
+// same integer as before — bit-identical results.
+//
+// Call it in UNIFORM control flow only (every lane of the subgroup reaching
+// the call; lanes with nothing to add pass zero). In divergent code the set of
+// lanes a subgroup operation combines is not pinned down, the five operations
+// below need not see the same set, and a compiler may move them out of the
+// branch: called from inside the bounce loop this lost or doubled deposits.
+public void fp_add_raw_subgroup(FpBuffer buf, uint idx, uint64_t value) {
+#if defined(PYCANHA_METAL_BACKEND)
+    if (value != uint64_t(0)) {
+        fp_add_raw(buf, idx, value);
+    }
+#else
+    uint lo = uint(value & 0xFFFFFFFFull);
+    uint hi = uint(value >> 32);
+    uint64_t l0 = uint64_t(WaveActiveSum(lo & 0xFFFFu));
+    uint64_t l1 = uint64_t(WaveActiveSum(lo >> 16));
+    uint64_t l2 = uint64_t(WaveActiveSum(hi & 0xFFFFu));
+    uint64_t l3 = uint64_t(WaveActiveSum(hi >> 16));
+    uint64_t total = l0 + (l1 << 16) + (l2 << 32) + (l3 << 48);
+    // Adding zero changes nothing, so the empty case skips the atomic.
+    if (WaveIsFirstLane() && total != uint64_t(0)) {
+        InterlockedAdd(buf[idx], total);
+    }
 #endif
 }
 
@@ -242,6 +408,11 @@ public void onb(float3 n, out float3 t, out float3 b) {
 public float3 cosine_hemisphere(float3 n, inout Rng rng) {
     float u1 = rng_next(rng);
     float u2 = rng_next(rng);
+    return cosine_hemisphere_from(n, u1, u2);
+}
+
+// The same map from two given numbers in [0, 1) (the QMC emission's).
+public float3 cosine_hemisphere_from(float3 n, float u1, float u2) {
     float phi = 6.28318530718 * u1;
     float r = sqrt(u2);
     float3 t;
@@ -255,6 +426,27 @@ public float3 cosine_hemisphere(float3 n, inout Rng rng) {
 public float max_abs(float3 v) {
     float3 a = abs(v);
     return max(a.x, max(a.y, a.z));
+}
+
+// TraceSettings::robust_offset: Waechter & Binder, "A Fast and Robust Method
+// for Avoiding Self-Intersection" (Ray Tracing Gems, 2019, ch. 6). Each
+// coordinate moves along the normal by up to 256 of its own float ULPs (an
+// integer add to its bits), near the origin by a fixed distance. Like the
+// default push below it follows the precision of the point and not the size
+// of the scene; it works per coordinate, without the triangle's magnitude,
+// and is the larger of the two (15 to 30 um near 1 m, against about 2 um).
+public float3 offset_robust(float3 p, float3 n) {
+    const float origin = 1.0 / 32.0;
+    const float float_scale = 1.0 / 65536.0;
+    const float int_scale = 256.0;
+    int3 of_i = int3(int(int_scale * n.x), int(int_scale * n.y),
+                     int(int_scale * n.z));
+    float3 p_i = float3(asfloat(asint(p.x) + ((p.x < 0.0) ? -of_i.x : of_i.x)),
+                        asfloat(asint(p.y) + ((p.y < 0.0) ? -of_i.y : of_i.y)),
+                        asfloat(asint(p.z) + ((p.z < 0.0) ? -of_i.z : of_i.z)));
+    return float3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x,
+                  abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
+                  abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
 }
 
 // Self-intersection avoidance: a ray leaves its surface from the point pushed
@@ -271,8 +463,12 @@ public float max_abs(float3 v) {
 // The step count: on an AMD RDNA3 GPU, tilted plates emitting 1e6 rays hit
 // themselves with 1 step and never from 4 steps on, up to 1e4 m from the
 // origin; 16 keeps a 4x margin for other ray-tracing hardware.
+// TraceSettings::robust_offset selects offset_robust instead.
 public static const float RAY_OFFSET_STEPS = 16.0;
 public float3 offset_origin(float3 p, float3 n_geom, float magnitude) {
+    if ((pc.flags & FLAG_ROBUST_OFFSET) != 0u) {
+        return offset_robust(p, n_geom);
+    }
     float eps = RAY_OFFSET_STEPS * 1.1920929e-7 * magnitude;
     return p + n_geom * eps;
 }
@@ -300,14 +496,24 @@ public struct SurfaceSample {
 };
 
 // Draws u0 (triangle pick) + u1/u2 (barycentric point) — the first three
-// draws of the frozen emission order.
-public SurfaceSample sample_face_point(uint face, inout Rng rng) {
+// draws of the frozen emission order. In QMC mode (FLAG_QMC) no draw is taken:
+// Sobol' dimension 0 picks the triangle and, rescaled to its slice of the
+// cumulative area, gives the first barycentric number; dimension 1 the second.
+// That keeps the face point a 2-D low-discrepancy sample over the whole face.
+public SurfaceSample sample_face_point(uint face, uint ray_index, inout Rng rng) {
     uint pair_base = face & ~1u;  // even side-1 face of the pair
+    bool qmc = qmc_mode();
 
     // 1. Area-weighted triangle pick: binary search u0 in the face's
     //    cumulative-area table (normalized to 1.0 at the last triangle).
-    float u0 = rng_next(rng);
-    uint lo = emit_tri_offset[pair_base];
+    float u0;
+    if (qmc) {
+        u0 = qmc_sample(face, ray_index, 0u);
+    } else {
+        u0 = rng_next(rng);
+    }
+    uint first = emit_tri_offset[pair_base];
+    uint lo = first;
     uint hi = emit_tri_offset[pair_base + 1u];  // one past the last triangle
     while (lo + 1u < hi) {
         uint mid = (lo + hi) / 2u;
@@ -329,8 +535,17 @@ public SurfaceSample sample_face_point(uint face, inout Rng rng) {
     float3 v2 = vertices[tri.z];
 
     // 2. Uniform barycentric point (sqrt trick, 2 draws).
-    float u1 = rng_next(rng);
-    float u2 = rng_next(rng);
+    float u1;
+    float u2;
+    if (qmc) {
+        float c_lo = lo == first ? 0.0 : emit_cum_area[lo - 1u];
+        float c_hi = min(emit_cum_area[lo], 1.0);
+        u1 = clamp((u0 - c_lo) / max(c_hi - c_lo, 1e-30), 0.0, 0.99999994);
+        u2 = qmc_sample(face, ray_index, 1u);
+    } else {
+        u1 = rng_next(rng);
+        u2 = rng_next(rng);
+    }
     float s = sqrt(u1);
     float b0 = 1.0 - s;
     float b1 = s * (1.0 - u2);
@@ -354,13 +569,17 @@ public SurfaceSample sample_face_point(uint face, inout Rng rng) {
     return sample;
 }
 
-public EmittedRay emit_from_face(uint face, inout Rng rng) {
-    SurfaceSample sample = sample_face_point(face, rng);
+public EmittedRay emit_from_face(uint face, uint ray_index, inout Rng rng) {
+    SurfaceSample sample = sample_face_point(face, ray_index, rng);
 
-    // 4. Direction: cosine hemisphere (2 draws) or the normal itself.
+    // 4. Direction: cosine hemisphere (2 draws, or Sobol' dimensions 2-3 in
+    //    QMC mode) or the normal itself.
     float3 dir;
     if ((pc.flags & FLAG_NORMAL_EMISSION) != 0u) {
         dir = sample.normal;
+    } else if (qmc_mode()) {
+        dir = cosine_hemisphere_from(sample.normal, qmc_sample(face, ray_index, 2u),
+                                     qmc_sample(face, ray_index, 3u));
     } else {
         dir = cosine_hemisphere(sample.normal, rng);
     }
@@ -452,4 +671,29 @@ public Hit trace_ray(float3 origin, float3 direction) {
     // front face <=> side 1 <=> winding normal against the ray).
     hit.normal = dot(n, direction) < 0.0 ? n : -n;
     return hit;
+}
+
+// Shadow test: whether the ray meets any surface. Only hit or miss is needed,
+// so the first intersection found ends the traversal instead of the search
+// for the closest one; a ray that meets nothing costs the same. The answer is
+// trace_ray's (!miss) exactly: both commit a hit when any opaque triangle lies
+// in [TMin, TMax].
+public bool occluded(float3 origin, float3 direction) {
+#if defined(PYCANHA_METAL_BACKEND)
+    return !trace_ray(origin, direction).miss;
+#else
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0.0;
+    ray.TMax = 3.4e38;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH>
+        q;
+    q.TraceRayInline(
+        tlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        0xFF, ray);
+    q.Proceed();
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#endif
 }
