@@ -2033,12 +2033,12 @@ Formulas::DerivativeGraph Formulas::derivative_graph(
                                             return selected.contains(name);
                                         });
         for (const auto& pattern : shape.entities) {
-            Entity read = pattern.resolve(*_network, nodes);
+            const Entity read = pattern.resolve(*_network, nodes);
             const auto found = by_value.find(read.get_value_ref());
             graph.read_formula.push_back(
                 found == by_value.end() ? no_formula : found->second);
             seed = seed || (read.type() == EntityType::t);
-            graph.reads.push_back(std::move(read));
+            graph.reads.push_back(read);
         }
         graph.seeds[formula] = seed ? 1U : 0U;
     }
