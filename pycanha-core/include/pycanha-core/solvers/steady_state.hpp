@@ -133,6 +133,18 @@ class SteadyState : public Solver {
     [[nodiscard]] bool factorize_and_solve_step();
     // The cause of a failed factorization the audit finds, or a hint.
     [[nodiscard]] std::string singular_cause_or_hint() const;
+    // With radiation, a diffusive node at or below 0 K has no radiative
+    // coupling in the linearisation: such nodes start from the hottest
+    // temperature of the model, 273.15 K or more, with a warning (the steady
+    // state does not depend on where its iteration starts).
+    void start_positive();
+    // The relative residual of the energy balance at the current
+    // temperatures and loads (see the setting residual_tolerance).
+    [[nodiscard]] double relative_residual_now();
+    // residual_tolerance is met (always, when it is 0).
+    [[nodiscard]] bool residual_accepts();
+    // The report's energy balance at the temperatures reached.
+    void record_balance();
     // Linearizes the network at the converged temperatures and factorizes
     // it, once per solve(). Throws as jacobian().
     void factorize_tangent();
