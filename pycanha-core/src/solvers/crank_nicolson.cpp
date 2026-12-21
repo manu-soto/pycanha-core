@@ -1202,11 +1202,36 @@ void CrankNicolson::solve_step() {
         }
         throw std::runtime_error(message);
     }
+    if (outcome.factorized && _network->perturbed_pivots() > 0) {
+        refuse_perturbed_pivots();
+    }
     record_reuse_solve(outcome.factorized, outcome.iterated);
     if (_resolved.reuse_factors) {
         Td_solver += Td;
     }
     record_linear_solve(start, outcome.factorized);
+}
+
+// PARDISO replaces a pivot below 1e-13 of the matrix and reports no error. A
+// matrix diagonally dominant by columns never needs it unless it is singular
+// to working precision: nodes nothing holds, or couplings of a group so much
+// larger than what holds it that rounding swallows the rest. The solution
+// may still satisfy the system to rounding, so its residual tells nothing:
+// the temperatures are wrong by hundreds of kelvin all the same. Refused, as
+// the steady state does.
+void CrankNicolson::refuse_perturbed_pivots() {
+    const Index perturbed = _network->perturbed_pivots();
+    _network->discard_factors();
+    const std::string cause = singular_network_cause();
+    throw std::runtime_error(std::format(
+        "{}: the matrix of the step ending at t = {} s is singular to working "
+        "precision ({} perturbed in the LU factorization): {}",
+        name(), time,
+        perturbed == 1 ? std::string("1 pivot")
+                       : std::format("{} pivots", perturbed),
+        cause.empty() ? "a group of nodes is held far more weakly than its "
+                        "nodes are coupled to each other"
+                      : cause));
 }
 
 }  // namespace pycanha::solvers::transient

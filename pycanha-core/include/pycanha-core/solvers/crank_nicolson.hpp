@@ -178,6 +178,9 @@ class CrankNicolson : public Solver {
     // The right-hand side of the step for capacity_scheme.
     void build_rhs();
     void solve_step();
+    // Throws std::runtime_error: PARDISO perturbed pivots in the
+    // factorization of this step's matrix.
+    [[noreturn]] void refuse_perturbed_pivots();
     void release() noexcept;
 
     // The iterations of a step's end, and whether the last one met the

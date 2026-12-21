@@ -234,7 +234,9 @@ class SparseSharedFactors final : public SharedFactors {
             }
         }
         _factorizer->factorize(_matrix);
-        return _factorizer->succeeded();
+        // PARDISO reports a singular matrix by the pivots it perturbed: the
+        // cases' own residuals would accept temperatures nothing determines.
+        return _factorizer->succeeded() && _factorizer->perturbed_pivots() == 0;
     }
 
     void solve(const Eigen::MatrixXd& b, Eigen::MatrixXd& x) override {
@@ -252,6 +254,10 @@ class SparseSharedFactors final : public SharedFactors {
     }
 
     [[nodiscard]] std::string error_message() const override {
+        if (_factorizer->succeeded() && _factorizer->perturbed_pivots() > 0) {
+            return "singular to working precision: pivots perturbed in the "
+                   "LU factorization";
+        }
         return _factorizer->error_message();
     }
 
