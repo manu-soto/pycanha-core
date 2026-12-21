@@ -89,13 +89,12 @@ struct TmmBuildOptions {
 enum class DiagnosticCode : std::uint8_t {
     /// Face pairs of an item that other geometry cuts: their capacity and
     /// through-thickness conductance are scaled by the area that survives.
-    /// The in-plane conductors touching them are removed, since a cut face
-    /// pair has no parametric neighbour to integrate to, unless
-    /// TmmBuildOptions::cut_face_pair_links keeps them over what survives.
-    /// Face pairs cut away completely contribute nothing.
+    /// The in-plane conductors touching them are taken over what survives,
+    /// in the form TmmBuildOptions::cut_face_pair_links chooses. Face pairs
+    /// cut away completely contribute nothing.
     CutFacePairs,
-    /// Diffusive nodes left with no conductive coupling once the in-plane
-    /// conductors of cut face pairs were removed: a steady-state solve is
+    /// Diffusive nodes left with no conductive coupling where a cut takes the
+    /// whole shared edge of in-plane conductors: a steady-state solve is
     /// singular unless something else attaches them.
     UncoupledNodes,
     /// The primitive produces no faces at all (Cube is cutter-only).
@@ -117,8 +116,8 @@ enum class DiagnosticCode : std::uint8_t {
     MixedBulkOnNode,
     /// The primitive has no closed-form conduction profile -- a triangle's fan
     /// parametrisation is not orthogonal, a quadrilateral's bilinear faces
-    /// vary in width -- so its conductors come from the discrete shared-edge
-    /// path instead.
+    /// vary in width -- so its conductors come from the far field of each
+    /// face pair instead.
     DiscreteLinkFallback,
     /// The item has no node numbers assigned on any active side.
     NoNodeNumbers,
@@ -133,14 +132,14 @@ enum class DiagnosticCode : std::uint8_t {
     /// formula: a user formula on the target, which stays, or a formula the
     /// collection refused. They keep their value at initial_temperature.
     TableFormulaSkipped,
-    /// Pairs of cells an edge interface joins that share part of an edge
-    /// only: they are not joined, the conductance over part of a cell's
-    /// edge having no form here.
+    /// Pairs of cells of an edge interface that share part of an edge only,
+    /// one of them curved: they are not joined, since a curved cell has no
+    /// far field to part of its edge here. Two flat cells are joined.
     PartialEdgeInterface,
     /// An edge interface, or some of its cells, joined nothing: it names an
     /// item the model does not hold, no straight edge of an item lies along
-    /// its stretch, the cells do not overlap, or a cell's two conducting
-    /// sides carry different nodes.
+    /// its stretch, or the cells do not overlap. Also for cells with a node on
+    /// each side whose faces could not be told apart: side 1 joins side 1.
     UnjoinedInterface,
 };
 
@@ -164,17 +163,15 @@ struct TmmBuildReport {
     std::size_t face_pairs_cut = 0;
     /// Face pairs cut away completely.
     std::size_t face_pairs_removed = 0;
-    /// In-plane links dropped because they touch a cut face pair: all of
-    /// them, or with TmmBuildOptions::cut_face_pair_links those whose shared
-    /// edge the cut takes away.
+    /// In-plane links touching a face pair cut in part that were dropped,
+    /// since the cut leaves nothing of their shared edge.
     std::size_t links_removed = 0;
     /// Formulas written for the conductances and the capacities that follow
     /// a bulk table (BulkTables::FORMULAS).
     std::size_t conductance_formulas = 0;
     std::size_t capacity_formulas = 0;
-    /// In-plane links touching a cut face pair that were kept over the part
-    /// of their shared edge that survives (TmmBuildOptions::
-    /// cut_face_pair_links).
+    /// In-plane links touching a cut face pair that were kept over what
+    /// survives (TmmBuildOptions::cut_face_pair_links chooses the form).
     std::size_t links_trimmed = 0;
     /// Radiative conductors written (gmm::ThroughThickness::Effective), at
     /// node-pair level.

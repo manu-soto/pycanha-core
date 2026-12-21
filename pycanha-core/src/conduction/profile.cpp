@@ -365,8 +365,8 @@ std::optional<MeridianProfile> profile_of(const gmm::Primitive& primitive) {
                                           concrete.end_angle()),
                     concrete.radius(), (concrete.p2() - concrete.p1()).norm());
             } else {
-                // Triangle and Quadrilateral (handled by the discrete
-                // shared-edge path) and Cube and TriangularPrism (cutter-only,
+                // Triangle and Quadrilateral (handled by the far field of
+                // each face pair) and Cube and TriangularPrism (cutter-only,
                 // never meshed).
                 return std::nullopt;
             }
