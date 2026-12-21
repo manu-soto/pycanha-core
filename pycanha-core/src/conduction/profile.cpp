@@ -249,6 +249,36 @@ double MeridianProfile::meridian_length(double low,
     return 0.0;
 }
 
+double MeridianProfile::arc_fraction(double low, double high,
+                                     double share) const noexcept {
+    if (_kind != Kind::Paraboloid || share <= 0.0 || share >= 1.0) {
+        return share >= 1.0 ? high : lerp(low, high, std::max(share, 0.0));
+    }
+    // With param = sqrt(fraction) the radius is R * param and the height
+    // H * param^2: the arc grows by hypot(R, 2 H param) per unit of param,
+    // smooth down to the apex, so Newton's steps close in at once.
+    const double target = share * meridian_length(low, high);
+    const double param_low = std::sqrt(std::max(low, 0.0));
+    const double param_high = std::sqrt(std::max(high, 0.0));
+    double param = lerp(param_low, param_high, share);
+    constexpr int most_steps = 30;
+    for (int step = 0; step < most_steps; ++step) {
+        const double slope = std::hypot(_radius, 2.0 * _height * param);
+        if (!(slope > 0.0)) {
+            break;
+        }
+        const double error = meridian_length(low, param * param) - target;
+        const double next =
+            std::clamp(param - (error / slope), param_low, param_high);
+        const bool settled = std::abs(next - param) <= 1e-15;
+        param = next;
+        if (settled) {
+            break;
+        }
+    }
+    return param * param;
+}
+
 std::optional<double> MeridianProfile::sector_angle_ratio() const noexcept {
     switch (_kind) {
         case Kind::Disc:

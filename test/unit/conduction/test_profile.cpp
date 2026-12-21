@@ -390,3 +390,27 @@ TEST_CASE("profile: other bands keep the potential of their middle cut",
     check_middle(require_profile(sphere));
     check_middle(require_profile(paraboloid));
 }
+
+TEST_CASE("profile: a paraboloid's cuts are divided evenly along its arc",
+          "[conduction][profile]") {
+    const Paraboloid paraboloid({0.0, 0.0, 0.0}, {0.0, 0.0, 0.8},
+                                {1.0, 0.0, 0.0}, 1.0, 0.0, pi);
+    const MeridianProfile profile = require_profile(paraboloid);
+    const auto check_even = [&profile](double low, double high) {
+        const double whole = profile.meridian_length(low, high);
+        for (const double share : {0.0, 0.1, 0.5, 0.75, 1.0}) {
+            const double fraction = profile.arc_fraction(low, high, share);
+            REQUIRE(profile.meridian_length(low, fraction) ==
+                    Catch::Approx(share * whole).epsilon(1e-13).margin(1e-14));
+        }
+    };
+    check_even(0.0, 1.0);  // down to the apex
+    check_even(0.0, 1e-4);
+    check_even(0.3, 1.0);
+
+    // The cuts of the other kinds run even along the arc already.
+    const Sphere sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                        -0.6, 0.7, 0.0, pi);
+    REQUIRE(require_profile(sphere).arc_fraction(0.2, 0.6, 0.25) ==
+            Catch::Approx(0.3).epsilon(1e-14));
+}

@@ -157,19 +157,50 @@ void add_trimmed_plates(ThermalModel& model) {
 
 }  // namespace
 
-TEST_CASE("cut links: off by default, the links of cut face pairs go",
+TEST_CASE("cut links: by default a flat item's cut face pairs take far fields",
           "[conduction][cut_links]") {
     ThermalModel model("trimmed_default");
     add_trimmed_plates(model);
     const TmmBuildReport report = model.build_tmm_from_gmm();
 
-    REQUIRE(report.links_trimmed == 0U);
-    REQUIRE(report.links_removed == 14U);
-    REQUIRE(has_code(report, DiagnosticCode::UncoupledNodes));
-    // Only the rows the cuts leave whole keep their links.
-    const std::set<Pair> whole_rows{{101, 102}, {102, 103}, {103, 104},
-                                    {213, 214}, {214, 215}, {215, 216}};
-    REQUIRE(pairs_of(couplings(model)) == whole_rows);
+    // The seven links of each plate that touch its cut row are kept, from
+    // ESATAN's far fields of what the cut keeps (far_field_cut_shape).
+    REQUIRE(report.links_trimmed == 14U);
+    REQUIRE(report.links_removed == 0U);
+    REQUIRE_FALSE(has_code(report, DiagnosticCode::UncoupledNodes));
+    // The low plate keeps z < 0.35 of its second row: a face pair 0.25 wide
+    // and 0.15 deep against a whole one 0.2 deep, so the link across is
+    // 1 / (0.1 / 0.25 + 0.075 / 0.25) of k t, 25/14 of a whole row's link
+    // along it, 1 / (0.125 / 0.2 + 0.125 / 0.2).
+    const auto links = couplings(model);
+    REQUIRE(links.at({101, 105}) / links.at({101, 102}) ==
+            Catch::Approx(25.0 / 14.0).epsilon(2e-3));
+}
+
+TEST_CASE("cut links: one far field serves both sides of a shell",
+          "[conduction][cut_links]") {
+    // The low plate with a second side three times as thick, on its own nodes.
+    ThermalModel model("two_sides");
+    ThermalMesh mesh = grid(4, 4, 101);
+    mesh.set_side2_material(
+        std::make_shared<BulkMaterial>("unit", 1.0, 1.0, 1.0));
+    mesh.set_side2_thick(3.0 * thickness);
+    mesh.set_node2_start(201);
+    mesh.set_node2_step(1);
+    mesh.set_conductive_active_side(ActiveSide::Both);
+    model.gmm().add(cut_item(
+        "plate", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 0.8}),
+        std::move(mesh), Cube({0.5, 0.0, 1.35}, {3.0, 3.0, 2.0}),
+        CutSense::KeepOutside));
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.links_trimmed == 14U);
+
+    const auto links = couplings(model);
+    for (const auto& [node_a, node_b] :
+         {Pair{101, 105}, Pair{104, 108}, Pair{105, 106}}) {
+        REQUIRE(links.at({node_a + 100, node_b + 100}) ==
+                Catch::Approx(3.0 * links.at({node_a, node_b})).epsilon(1e-12));
+    }
 }
 
 TEST_CASE("cut links: a cut along the face pairs gives the finer grid's links",
@@ -387,6 +418,36 @@ TEST_CASE("cut links: a cylinder cut across its axis",
     // Along it: the quarter-turn arc over 0.25 + 0.125 m.
     REQUIRE(links.at({1, 5}) ==
             Catch::Approx(thickness * (pi / 2.0) / 0.375).epsilon(1e-9));
+}
+
+TEST_CASE(
+    "cut links: by default a curved item's cut face pairs take far fields",
+    "[conduction][cut_links]") {
+    // The tube above without cut_face_pair_links. What the cut keeps unrolls
+    // to rectangles, whose far fields are the plain forms up to the grid.
+    ThermalModel model("tube_default");
+    model.gmm().add(cut_item("tube",
+                             Cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
+                                      {1.0, 0.0, 0.0}, 1.0, 0.0, 2.0 * pi),
+                             grid(4, 2, 1),
+                             Cube({0.0, 0.0, 1.25}, {3.0, 3.0, 1.0}),
+                             CutSense::KeepOutside));
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.face_pairs_cut == 4U);
+    REQUIRE(report.links_trimmed == 8U);
+    REQUIRE(report.links_removed == 0U);
+
+    const PairValues links = couplings(model);
+    REQUIRE(links.size() == 12U);
+    REQUIRE(links.at({1, 2}) ==
+            Catch::Approx(thickness * 0.5 / (pi / 2.0)).epsilon(1e-9));
+    // The seam between the last face pair and the first as any other.
+    for (const Pair& pair : {Pair{5, 6}, Pair{6, 7}, Pair{5, 8}}) {
+        REQUIRE(links.at(pair) ==
+                Catch::Approx(thickness * 0.25 / (pi / 2.0)).epsilon(2e-3));
+    }
+    REQUIRE(links.at({1, 5}) ==
+            Catch::Approx(thickness * (pi / 2.0) / 0.375).epsilon(2e-3));
 }
 
 TEST_CASE("cut links: the discrete shared-edge path",

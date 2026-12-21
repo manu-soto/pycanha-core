@@ -82,6 +82,23 @@ bool ThermalMesh::is_side_active(unsigned side) const {
            active_side_includes(_conductive_active_side, side);
 }
 
+void ThermalMesh::set_through_conductance(double conductance) {
+    if (!(conductance >= 0.0) || !std::isfinite(conductance)) {
+        throw std::invalid_argument(
+            "ThermalMesh: through-thickness conductance must be finite and "
+            ">= 0");
+    }
+    _through_conductance = conductance;
+}
+
+void ThermalMesh::set_through_emittance(double emittance) {
+    if (!(emittance >= 0.0) || !std::isfinite(emittance)) {
+        throw std::invalid_argument(
+            "ThermalMesh: through-thickness emittance must be finite and >= 0");
+    }
+    _through_emittance = emittance;
+}
+
 void ThermalMesh::set_side1_thick(double thick) {
     if (thick < 0.0) {
         throw std::invalid_argument(

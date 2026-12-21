@@ -66,11 +66,13 @@ struct TmmBuildOptions {
     BulkTables bulk_tables = BulkTables::FORMULAS;
     /// Where an in-plane conductance formula reads the conductivity.
     ConductivityMean conductivity_mean = ConductivityMean::ARITHMETIC;
-    /// Keep the in-plane conductors of face pairs that a cut leaves in part:
-    /// each one is taken over the part of the shared edge that both face
-    /// pairs still border, between references moved as far as the cut moves
-    /// each face pair's centroid (see cut_link_conductance). Off, they are
-    /// removed. Either way a face pair cut away completely has none.
+    /// How the in-plane conductors of face pairs that a cut leaves in part
+    /// are taken. Off, the default: as ESATAN does, from the far fields of what
+    /// the cut keeps of the two face pairs (far_field_cut_shape). On: over the
+    /// part of the shared edge that both face pairs still border, between
+    /// references moved as far as the cut moves each face pair's centroid (see
+    /// cut_link_conductance), exact for a cut along the grid of a rectangle.
+    /// Either way a face pair cut away completely has none.
     bool cut_face_pair_links = false;
     /// How the area of a face pair that a cut leaves in part is measured.
     /// 0, the default: from the cut triangulation, exact for straight cuts.
@@ -122,18 +124,24 @@ enum class DiagnosticCode : std::uint8_t {
     NoNodeNumbers,
     /// A face pair with zero parametric extent, which carries no conductance.
     DegenerateFacePair,
-    /// A face-pair band reaching the axis of revolution (a paraboloid apex, a
-    /// sphere pole). The around-the-axis conductance of that band uses the
-    /// near-axis form -- meridian length over the reference radius -- because
-    /// the temperature difference between neighbouring angular face pairs
-    /// vanishes at the axis instead of staying constant across the band. A
-    /// disc down to r = 0 or a cone apex takes the far-field form instead,
-    /// which needs no such approximation.
+    /// Not reported any more: it marked a band reaching the axis of
+    /// revolution whose around-the-axis conductance was an approximation. Every
+    /// kind now takes the far field there, which is regular at the axis. Kept
+    /// so that the codes keep their numbers.
     AxisSingularity,
     /// Conductances or capacities that follow a bulk table but got no
     /// formula: a user formula on the target, which stays, or a formula the
     /// collection refused. They keep their value at initial_temperature.
     TableFormulaSkipped,
+    /// Pairs of cells an edge interface joins that share part of an edge
+    /// only: they are not joined, the conductance over part of a cell's
+    /// edge having no form here.
+    PartialEdgeInterface,
+    /// An edge interface, or some of its cells, joined nothing: it names an
+    /// item the model does not hold, no straight edge of an item lies along
+    /// its stretch, the cells do not overlap, or a cell's two conducting
+    /// sides carry different nodes.
+    UnjoinedInterface,
 };
 
 [[nodiscard]] std::string_view to_string(DiagnosticCode code) noexcept;
@@ -168,6 +176,14 @@ struct TmmBuildReport {
     /// of their shared edge that survives (TmmBuildOptions::
     /// cut_face_pair_links).
     std::size_t links_trimmed = 0;
+    /// Radiative conductors written (gmm::ThroughThickness::Effective), at
+    /// node-pair level.
+    std::size_t radiative_conductors_created = 0;
+    /// Nodes without geometry and volume nodes of lumped solids added.
+    std::size_t non_geometric_nodes = 0;
+    std::size_t volume_nodes = 0;
+    /// Conductors the edge interfaces added, before aggregation.
+    std::size_t interface_conductors = 0;
     std::vector<BuildDiagnostic> diagnostics;
 };
 
