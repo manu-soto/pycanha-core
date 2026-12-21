@@ -35,7 +35,7 @@ The compiled program runs some formulas earlier than their position, with exactl
 | Kind | Reads | Notes |
 |---|---|---|
 | `Constant` | nothing | evaluated once, when the formula is created |
-| `Parameters` | parameters only, including `time`, the values of tables evaluated at a parameter, and table calls | the only kind with derivatives |
+| `Parameters` | parameters only, including `time`, the values of tables evaluated at a parameter, and table calls | evaluated again only when what it reads changed |
 | `Entities` | at least one entity | |
 | `Callable` | anything | a C++ callable, see below |
 
@@ -134,17 +134,26 @@ Recording costs nothing in range: only the out-of-range branch of a lookup write
 
 ## Derivatives
 
-Sensitivity solves (`JacobianPropagation`) use the derivatives of the `Parameters` formulas with respect to the parameters they read. They are built once per shape, on the first `calculate_derivatives()` call of one of its formulas, by parsing and differentiating the shape. The values are kept on the `Formula` object the call was made on. `Formulas::calculate_derivatives()` builds the derivatives of every `Parameters` shape, so a shape without derivatives is reported at once; `calculate_derivatives()` on an `Entities` formula throws.
+Every expression formula has derivatives with respect to what it reads: its parameters (tables evaluated at a parameter included) and its entities. They are built once per shape, on first use, by parsing and differentiating the shape, and lowered to evaluator operations like the formula itself. `calculate_derivatives()` evaluates them at the current values and keeps them on the `Formula` object the call was made on: `get_derivative_values()` then holds one value per parameter of `parameter_dependencies()`, then one per entity of `entity_dependencies()`, in those orders. An input without a closed-form derivative (a function the evaluator cannot differentiate, such as `max` or `abs`) makes `calculate_derivatives()` throw `std::runtime_error`, naming the shape and the input. `Formulas::calculate_derivatives()` builds the derivatives of every `Parameters` shape, so such a shape is reported at once.
 
-`JacobianPropagation::initialize()` refuses a parameter in `parameters_with_derivatives()` that is read by no `Parameters` formula, or that is also read by an `Entities` formula (e.g. `QI1 = k*T1` with `k` selected): an `Entities` formula has no derivatives, so its share of the sensitivity would be missing. The message names the parameter and the target of the formula. Callable formulas list no dependencies and are not checked.
+The sensitivity solvers (`SteadyState::jacobian()` and `linear_response()`, `JacobianPropagation`) take the parameters selected in `parameters_with_derivatives()` and compile what they need with `Formulas::compile_derivatives(parameters)`:
+
+- A formula is kept when it reads a selected parameter, a node temperature, or the target of another kept formula. Its partial derivatives are formed with respect to each selected parameter, each node temperature and each target of a kept formula it reads. Anything else it reads is a constant to the sensitivities: a parameter not selected, a coupling, load or capacity no kept formula sets, and the target of a callable formula (a callable has no derivatives).
+- The kept formulas are ordered so that each comes after the kept formulas whose targets it reads, so the chain rule runs in one pass: `QI2 = 2 * QI1` with `QI1 = k * T1` gives `QI2` the derivatives `2 k` with respect to `T1` and `2 T1` with respect to `k`. Formulas that read each other's targets in a loop, or a formula its own target, have no order and are refused with `std::invalid_argument`, naming one of them.
+- A selected parameter without a closed-form derivative in a formula that reads it is refused (`std::runtime_error`). A temperature or formula target without one is left out of the sensitivities (as zero), and the solver warns, with the count and the first case.
+- The partial derivatives of formulas of one shape share one run of operations and are evaluated 256 formulas at a time, as the formulas are (see Evaluation). A solver evaluates them again at every state it needs, so the derivatives of formulas of `time` follow the time.
+
+A selected parameter read by no formula is refused (`std::invalid_argument`), and so is a selection that is empty. Callable formulas list no dependencies, so a parameter only a callable reads counts as read by no formula.
 
 ## Formulas of the temperatures and the solvers
 
-A formula that reads node temperatures and sets a coupling or a capacity makes it follow the temperatures during a solve (one that reads only parameters, constants or other couplings does not). While the formulas are `active`:
+A formula that reads node temperatures makes its target follow the temperatures during a solve: a coupling, a capacity, a load or the temperature of a boundary node (one that reads only parameters, constants or other couplings does not). While the formulas are `active`:
 
-- `fixed_couplings = true`, the promise that couplings and capacities stay as they are during the solve, is refused at `initialize()` and at the start of `solve()`, naming one such formula;
-- `JacobianPropagation` warns at `initialize()`, naming one: the model solves as before, but the sensitivities do not include how those couplings and capacities change with the temperatures (a retracer, which changes couplings the same way, is refused);
+- `fixed_couplings = true`, the promise that couplings and capacities stay as they are during the solve, is refused at `initialize()` and at the start of `solve()`, naming such a formula of a coupling or a capacity;
+- the sensitivities include how those targets change with the temperatures. The energy balance f_i = Σ GL_ij (T_j − T_i) + σ Σ GR_ij (T_j⁴ − T_i⁴) + Σ GF(u → i) (T_u − T_i) + Q_i gains df/dT from every formula of a coupling, load or boundary temperature, and a transient step its capacity term dC/dT, so the derivatives are those of the solved model with temperature-dependent properties. The network's factors hold the tangent without these terms; GMRES on those factors adds them (no second factorization), and needs a few iterations per step when the properties change slowly with the temperatures. A retracer, which changes radiative couplings with the temperatures outside the formulas, is refused by `JacobianPropagation`;
 - a transient with such a capacity and `capacity_scheme = AVERAGE_RATE` (the default) warns at `initialize()`, naming one: averaging the rates dT/dt = Q / C over a step does not keep the energy when C changes, and stores Q·dt·(1 + (C1 − C0)² / (4 C0 C1)) in a step of a lumped node. `AVERAGE_CAPACITY` keeps it exactly while C is linear in T over the step. With `iteration_method = ESATAN` there is no such warning: the capacity scheme does not apply to that iteration.
+
+`JacobianPropagation` differentiates the steps of the capacity scheme the solve uses, so its derivatives match central differences of solves of the same steps to the solver's tolerance.
 
 A table call is differentiated through the table's slope. For `Linear` interpolation that is the slope of the segment that holds the argument, and of the segment above it at a breakpoint, so a derivative jumps where the argument crosses a breakpoint. The stepped interpolations and `Constant` extrapolation have a slope of zero. A `Periodic` table takes the slope at the wrapped argument, so its last point has the slope of the first segment.
 

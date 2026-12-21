@@ -2,96 +2,55 @@
 
 #include <spdlog/spdlog.h>
 
-#include <algorithm>
+#include <Eigen/Core>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
+#include "formula_tangent.hpp"
 #include "linearized_network.hpp"
-#include "memory.hpp"
 #include "pycanha-core/globals.hpp"
-#include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
-#include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/thermaldata/dense_matrix_time_series.hpp"
-#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 
 namespace pycanha::solvers::sensitivity {
 
-namespace {
-
-[[nodiscard]] bool is_heat_flux_entity(EntityType type) {
-    return type == EntityType::qs || type == EntityType::qa ||
-           type == EntityType::qe || type == EntityType::qi ||
-           type == EntityType::qr;
-}
-
-// The index of the node with key `key` (see node_key).
-[[nodiscard]] Index require_node_index(const Nodes& nodes, NodeKey key) {
-    const auto resolved = nodes.get_idx_from_node_num(node_key::number(key),
-                                                      node_key::submodel(key));
-    if (!resolved.has_value()) {
-        throw std::invalid_argument("Jacobian references a missing node");
-    }
-    return *resolved;
-}
-
-}  // namespace
-
 JacobianPropagation::JacobianPropagation(
     std::shared_ptr<ThermalMathematicalModel> tmm_shptr)
     : CrankNicolson(std::move(tmm_shptr), SolverType::JACOBIAN_PROPAGATION) {}
+
+JacobianPropagation::~JacobianPropagation() = default;
 
 void JacobianPropagation::prepare(bool log_warnings) {
     collect_parameter_names();
     CrankNicolson::prepare(log_warnings);
 }
 
-void JacobianPropagation::warn_about_formulas() {
-    CrankNicolson::warn_about_formulas();
-    // The model solves as before, but its sensitivities miss how those
-    // couplings and capacities change with the temperatures (a retracer,
-    // which changes couplings the same way, is refused).
-    if (const std::string found = following_formulas(); !found.empty()) {
-        warn(found +
-             ": the sensitivities do not include how they change with the "
-             "temperatures");
-    }
-}
-
 SolverMemory JacobianPropagation::memory_now() const {
-    using detail::bytes_of;
     SolverMemory memory = CrankNicolson::memory_now();
     const auto parameters =
         static_cast<std::int64_t>(_derivative_parameter_names.size());
-    // _d_capacity_matrix, _d_heat_flux_matrix, _m_k, _m_q, _m_c, _mt and _mb
-    // are nd x parameters, also before initialize() sizes them.
-    constexpr std::int64_t dense_matrices = 7;
+    // _mt, _mb, the start of the step (one or two), and the formulas' df/dp
+    // and dC/dp with a scratch block are nd x parameters, also before
+    // initialize() sizes them.
+    constexpr std::int64_t dense_matrices = 6;
     const std::int64_t dense_bytes = static_cast<std::int64_t>(nd) *
                                      parameters *
                                      static_cast<std::int64_t>(sizeof(double));
     memory.matrix += dense_matrices * dense_bytes;
-    for (const auto* matrices : {&_d_kl_dd_matrices, &_d_kl_db_matrices,
-                                 &_d_kr_dd_matrices, &_d_kr_db_matrices}) {
-        for (const SpMatRow& matrix : *matrices) {
-            memory.matrix += bytes_of(matrix);
-        }
-    }
     // The JAC attribute holds one nd x parameters sample per output.
     memory.output += static_cast<std::int64_t>(num_outputs) *
                      (dense_bytes + static_cast<std::int64_t>(sizeof(double)));
@@ -103,253 +62,135 @@ void JacobianPropagation::initialize() {
     collect_parameter_names();
     CrankNicolson::initialize();
 
+    const auto count = to_idx(_derivative_parameter_names.size());
     auto& jacobian =
         output_model().get_matrix_attribute(DataModelAttribute::JAC);
-    jacobian =
-        DenseMatrixTimeSeries(nd, to_idx(_derivative_parameter_names.size()));
+    jacobian = DenseMatrixTimeSeries(nd, count);
     jacobian.reserve(to_sizet(num_outputs));
 
-    _d_kl_dd_matrices.clear();
-    _d_kl_db_matrices.clear();
-    _d_kr_dd_matrices.clear();
-    _d_kr_db_matrices.clear();
-
-    _d_kl_dd_matrices.reserve(_derivative_parameter_names.size());
-    _d_kl_db_matrices.reserve(_derivative_parameter_names.size());
-    _d_kr_dd_matrices.reserve(_derivative_parameter_names.size());
-    _d_kr_db_matrices.reserve(_derivative_parameter_names.size());
-
-    for (std::size_t parameter_index = 0;
-         parameter_index < _derivative_parameter_names.size();
-         ++parameter_index) {
-        _d_kl_dd_matrices.emplace_back(nd, nd);
-        _d_kl_db_matrices.emplace_back(nd, nb);
-        _d_kr_dd_matrices.emplace_back(nd, nd);
-        _d_kr_db_matrices.emplace_back(nd, nb);
+    _tangent = std::make_unique<detail::FormulaTangent>(
+        tmm, _derivative_parameter_names, nd, nb);
+    if (const auto& left_out = _tangent->left_out(); left_out.count > 0U) {
+        warn(std::to_string(left_out.count) +
+             " derivatives of formulas with respect to temperatures are left "
+             "out of the sensitivities (" +
+             left_out.example + ")");
     }
 
-    _d_capacity_matrix =
-        DenseJacobian::Zero(nd, to_idx(_derivative_parameter_names.size()));
-    _d_heat_flux_matrix =
-        DenseJacobian::Zero(nd, to_idx(_derivative_parameter_names.size()));
-
-    _m_k = DenseJacobian::Zero(nd, to_idx(_derivative_parameter_names.size()));
-    _m_q = DenseJacobian::Zero(nd, to_idx(_derivative_parameter_names.size()));
-    _m_c = DenseJacobian::Zero(nd, to_idx(_derivative_parameter_names.size()));
-    _mt = DenseJacobian::Zero(nd, to_idx(_derivative_parameter_names.size()));
-    _mb = DenseJacobian::Zero(nd, to_idx(_derivative_parameter_names.size()));
-
-    std::unordered_map<std::string, Index> parameter_lookup;
-    parameter_lookup.reserve(_derivative_parameter_names.size());
-    for (std::size_t parameter_index = 0;
-         parameter_index < _derivative_parameter_names.size();
-         ++parameter_index) {
-        parameter_lookup.emplace(_derivative_parameter_names[parameter_index],
-                                 to_idx(parameter_index));
-    }
-
-    for (const auto& formula : tmm.formulas().formulas()) {
-        if (formula->kind() != FormulaKind::Parameters) {
-            continue;
-        }
-
-        formula->calculate_derivatives();
-        const auto* derivatives = formula->get_derivative_values();
-        if ((derivatives == nullptr) || derivatives->empty()) {
-            continue;
-        }
-
-        const auto& dependencies = formula->parameter_dependencies();
-        if (dependencies.size() != derivatives->size()) {
-            throw std::invalid_argument(
-                "Formula derivative metadata size mismatch for " +
-                formula->entity().string_representation());
-        }
-
-        for (std::size_t dependency_index = 0;
-             dependency_index < dependencies.size(); ++dependency_index) {
-            const auto search =
-                parameter_lookup.find(dependencies[dependency_index]);
-            if (search == parameter_lookup.end()) {
-                continue;
-            }
-
-            fill_matrices(formula->entity(), search->second,
-                          derivatives->at(dependency_index));
-        }
-    }
+    _mt = DenseJacobian::Zero(nd, count);
+    _mb = DenseJacobian::Zero(nd, count);
 }
 
 void JacobianPropagation::collect_parameter_names() {
+    _derivative_parameter_names = detail::selected_parameters(tmm, name());
     _parameter_names.clear();
-    _derivative_parameter_names.clear();
-
-    std::unordered_set<std::string> seen_parameters;
-    // Parameter -> target of the first formula that reads it together with
-    // entities. Such a formula has no derivatives, so its share of the
-    // sensitivity would be missing without an error.
-    std::unordered_map<std::string, std::string> read_with_entities;
+    std::unordered_set<std::string> seen;
     for (const auto& formula : tmm.formulas().formulas()) {
-        const auto& dependencies = formula->parameter_dependencies();
-        if (formula->kind() != FormulaKind::Parameters) {
-            for (const auto& dependency : dependencies) {
-                if (!read_with_entities.contains(dependency)) {
-                    read_with_entities.emplace(
-                        dependency, formula->entity().string_representation());
-                }
+        for (const auto& dependency : formula->parameter_dependencies()) {
+            if (seen.insert(dependency).second) {
+                _parameter_names.push_back(dependency);
             }
+        }
+    }
+}
+
+void JacobianPropagation::evaluate_tangent() {
+    PYCANHA_PROFILE_SCOPE("Formula derivatives");
+    _tangent->evaluate(
+        {.domain = Td,
+         .boundary = Tb,
+         .sigma = tnw.stefan_boltzmann(),
+         .conductive_boundary = &KLdb,
+         .radiative_boundary = &KRdb,
+         .one_way_boundary = has_one_way() ? &_one_way.boundary : nullptr});
+}
+
+void JacobianPropagation::begin_jacobian_step() {
+    // The start of the step: the formulas applied at T^n, the network
+    // linearized there (it holds A^n + 2C^n/dt), f^n and C^n stored.
+    evaluate_tangent();
+    const auto& tangent = *_tangent;
+    // df^n/dp = J^n M^n + (df/dp)^n, with J^n = -A^n + df/dT of the
+    // formulas.
+    _network->multiply(_mt, _mb);
+    _mb = (_capacity_diagonal.asDiagonal() * _mt) - _mb;
+    if (tangent.follows_temperatures()) {
+        _mb.noalias() += tangent.heat_temperatures() * _mt;
+    }
+    _mb += tangent.heat_parameters();
+    // dC^n/dp = dC/dT M^n + (dC/dp)^n.
+    DenseJacobian capacity_change = tangent.capacity_parameters();
+    if (tangent.follows_temperatures()) {
+        capacity_change.noalias() += tangent.capacity_temperatures() * _mt;
+    }
+
+    if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
+        // An arithmetic node leaves out its heat flow at the start.
+        _start_heat_change = _start_rate_weight.asDiagonal() * _mb;
+        _start_capacity_change = std::move(capacity_change);
+        return;
+    }
+    // The start rate f^n / C^n and its derivatives (df^n/dp - T'^n dC^n/dp)
+    // / C^n, where the step uses it: a node with capacity at the start.
+    for (Index row = 0; row < nd; ++row) {
+        if ((_start_rate_weight(row) == 0.0) || (_capacities_n0(row) <= 0.0)) {
+            _start_rate(row) = 0.0;
+            _start_rate_change.row(row).setZero();
             continue;
         }
-
-        std::ranges::copy_if(
-            dependencies, std::back_inserter(_parameter_names),
-            [&seen_parameters](const std::string& dependency) {
-                return seen_parameters.insert(dependency).second;
-            });
-    }
-
-    for (const auto& parameter_name :
-         tmm.formulas().parameters_with_derivatives().parameter_names()) {
-        const auto found = std::ranges::find(_parameter_names, parameter_name);
-        if (found == _parameter_names.end()) {
-            throw std::invalid_argument(
-                "Derivative parameter '" + parameter_name +
-                "' is not read by any formula that reads only parameters");
-        }
-        const auto mixed = read_with_entities.find(parameter_name);
-        if (mixed != read_with_entities.end()) {
-            throw std::invalid_argument(
-                "Derivative parameter '" + parameter_name +
-                "' is also read by the formula of " + mixed->second +
-                ", which reads entities and has no derivatives");
-        }
-        _derivative_parameter_names.push_back(parameter_name);
-    }
-    if (_derivative_parameter_names.empty()) {
-        throw std::invalid_argument(
-            "JacobianPropagation requires at least one selected derivative "
-            "parameter");
-    }
-    // The network carries the one-way couplings, so the sensitivities follow
-    // them, but the derivative of their value is not formed.
-    for (const auto& formula : tmm.formulas().formulas()) {
-        if (formula->entity().type() != EntityType::gf) {
-            continue;
-        }
-        const auto& dependencies = formula->parameter_dependencies();
-        const auto selected =
-            std::ranges::find_if(dependencies, [this](const auto& dependency) {
-                return std::ranges::find(_derivative_parameter_names,
-                                         dependency) !=
-                       _derivative_parameter_names.end();
-            });
-        if (selected != dependencies.end()) {
-            throw std::invalid_argument(
-                "Derivative parameter '" + *selected +
-                "' is read by the formula of the one-way coupling " +
-                formula->entity().string_representation() +
-                ", whose derivatives are not supported");
-        }
+        const double rate = _kt_q_n0(row) / _capacities_n0(row);
+        _start_rate(row) = rate;
+        _start_rate_change.row(row) =
+            (_mb.row(row) - (rate * capacity_change.row(row))) /
+            _capacities_n0(row);
     }
 }
 
-void JacobianPropagation::fill_matrices(const Entity& entity,
-                                        Index parameter_index,
-                                        double derivative_value) {
-    const auto type = entity.type();
+void JacobianPropagation::finish_jacobian_step() {
+    // The end of the step: the temperatures converged, the formulas and the
+    // network (A + D, its factors) as the last iteration left them.
+    evaluate_tangent();
+    const auto& tangent = *_tangent;
+    const VectorXd change_rate = (Td - _t_n0) / _step;
+    // The factor of dC in the step's residual.
+    VectorXd capacity_factor;
+    if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
+        // (C^n + C)/dt (T - T^n) = w f^n + f: D holds (C^n + C)/dt.
+        capacity_factor = change_rate;
+        _mb = _capacity_diagonal.asDiagonal() * _mt;
+        _mb -= change_rate.asDiagonal() *
+               (_start_capacity_change + tangent.capacity_parameters());
+        _mb += _start_heat_change + tangent.heat_parameters();
+    } else {
+        // 2C/dt (T - T^n) = C T'^n + f: D holds 2C/dt.
+        capacity_factor = (2.0 * change_rate) - _start_rate;
+        _mb = _capacities.asDiagonal() *
+              (((2.0 / _step) * _mt) + _start_rate_change);
+        _mb += tangent.heat_parameters();
+        _mb -= capacity_factor.asDiagonal() * tangent.capacity_parameters();
+    }
 
-    if (type == EntityType::gl || type == EntityType::gr) {
-        const Index index_1 = require_node_index(tmm.nodes(), entity.key_1());
-        const Index index_2 = require_node_index(tmm.nodes(), entity.key_2());
-
-        const bool first_is_domain = index_1 < nd;
-        const bool second_is_domain = index_2 < nd;
-
-        if (first_is_domain && second_is_domain) {
-            const auto row = std::min(index_1, index_2);
-            const auto col = std::max(index_1, index_2);
-            auto& matrix = (type == EntityType::gl)
-                               ? _d_kl_dd_matrices[to_sizet(parameter_index)]
-                               : _d_kr_dd_matrices[to_sizet(parameter_index)];
-            matrix.coeffRef(row, col) += derivative_value;
-            return;
-        }
-
-        if (first_is_domain != second_is_domain) {
-            const auto diff_index = first_is_domain ? index_1 : index_2;
-            const auto bound_index = first_is_domain ? index_2 : index_1;
-            auto& matrix = (type == EntityType::gl)
-                               ? _d_kl_db_matrices[to_sizet(parameter_index)]
-                               : _d_kr_db_matrices[to_sizet(parameter_index)];
-            matrix.coeffRef(diff_index, bound_index - nd) += derivative_value;
-        }
-
+    if (!tangent.follows_temperatures()) {
+        solve_jacobian_step();
         return;
     }
-
-    if (type == EntityType::c) {
-        const Index index = require_node_index(tmm.nodes(), entity.key_1());
-        if (index < nd) {
-            _d_capacity_matrix(index, parameter_index) += derivative_value;
+    // The tangent A + D + diag(factor) dC/dT - df/dT, on the factors of
+    // A + D.
+    const detail::SparseRows& heat = tangent.heat_temperatures();
+    const detail::SparseRows& capacity = tangent.capacity_temperatures();
+    const detail::Correction correction = [&heat, &capacity, &capacity_factor](
+                                              const Eigen::MatrixXd& block,
+                                              Eigen::MatrixXd& sum) {
+        sum.noalias() -= heat * block;
+        if (capacity.nonZeros() > 0) {
+            sum.noalias() += capacity_factor.asDiagonal() * (capacity * block);
         }
-        return;
-    }
-
-    if (is_heat_flux_entity(type)) {
-        const Index index = require_node_index(tmm.nodes(), entity.key_1());
-        if (index < nd) {
-            _d_heat_flux_matrix(index, parameter_index) += derivative_value;
-        }
-        return;
-    }
-
-    SPDLOG_LOGGER_WARN(get_logger(), "Unsupported jacobian entity type '{}'",
-                       entity.string_representation());
-}
-
-void JacobianPropagation::build_mk() {
-    for (std::size_t parameter_index = 0;
-         parameter_index < _derivative_parameter_names.size();
-         ++parameter_index) {
-        const auto& d_kl_dd = _d_kl_dd_matrices[parameter_index];
-        const auto& d_kl_db = _d_kl_db_matrices[parameter_index];
-        const auto& d_kr_dd = _d_kr_dd_matrices[parameter_index];
-        const auto& d_kr_db = _d_kr_db_matrices[parameter_index];
-
-        VectorXd conductive_diagonal =
-            d_kl_dd.selfadjointView<Eigen::Upper>() * (-_ones_domain);
-        conductive_diagonal.noalias() -= d_kl_db * _ones_boundary;
-
-        VectorXd radiative_diagonal =
-            d_kr_dd.selfadjointView<Eigen::Upper>() * (-_ones_domain);
-        radiative_diagonal.noalias() -= d_kr_db * _ones_boundary;
-
-        _m_k.col(to_idx(parameter_index)) =
-            d_kl_dd.selfadjointView<Eigen::Upper>() * Td +
-            d_kr_dd.selfadjointView<Eigen::Upper>() * _t4_domain +
-            conductive_diagonal.cwiseProduct(Td) +
-            radiative_diagonal.cwiseProduct(_t4_domain);
-    }
-}
-
-void JacobianPropagation::build_mq() {
-    for (std::size_t parameter_index = 0;
-         parameter_index < _derivative_parameter_names.size();
-         ++parameter_index) {
-        const auto& d_kl_db = _d_kl_db_matrices[parameter_index];
-        const auto& d_kr_db = _d_kr_db_matrices[parameter_index];
-
-        _m_q.col(to_idx(parameter_index)) =
-            _d_heat_flux_matrix.col(to_idx(parameter_index));
-        _m_q.col(to_idx(parameter_index)).noalias() += d_kl_db * Tb;
-        _m_q.col(to_idx(parameter_index)).noalias() += d_kr_db * _t4_boundary;
-    }
-}
-
-void JacobianPropagation::build_mc() {
-    const VectorXd initial_temperature_derivative =
-        _capacities_inverse.asDiagonal() * (-_kt_q_n0);
-    _m_c = initial_temperature_derivative.asDiagonal() * _d_capacity_matrix;
+    };
+    Eigen::MatrixXd solution;
+    static_cast<void>(
+        detail::solve_corrected(*_network, correction, _mb, solution,
+                                std::string(name()) + ": jacobian solve"));
+    _mt = std::move(solution);
 }
 
 void JacobianPropagation::solve_jacobian_step() {
@@ -373,25 +214,28 @@ void JacobianPropagation::solve() {
 
     const FormulaExecutionGuard formula_execution(*this);
 
+    const auto count = to_idx(_derivative_parameter_names.size());
     auto& jacobian =
         output_model().get_matrix_attribute(DataModelAttribute::JAC);
-    jacobian =
-        DenseMatrixTimeSeries(nd, to_idx(_derivative_parameter_names.size()));
+    jacobian = DenseMatrixTimeSeries(nd, count);
     jacobian.reserve(to_sizet(num_outputs));
     _mt.setZero();
-    _mb.setZero();
+    // The capacity scheme may change between solves.
+    if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
+        _start_heat_change.setZero(nd, count);
+        _start_capacity_change.setZero(nd, count);
+        _start_rate.resize(0);
+        _start_rate_change.resize(0, 0);
+    } else {
+        _start_rate.setZero(nd);
+        _start_rate_change.setZero(nd, count);
+        _start_heat_change.resize(0, 0);
+        _start_capacity_change.resize(0, 0);
+    }
 
     callback_transient_time_change();
     callback_solver_loop();
     outputs_first_last();
-
-    build_conductance_matrix();
-    build_heat_flux();
-    store_heat_flux_at_n0();
-
-    build_mc();
-    build_mk();
-    build_mq();
     save_jacobian_data();
 
     for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
@@ -401,18 +245,7 @@ void JacobianPropagation::solve() {
         build_conductance_matrix();
         build_heat_flux();
         store_heat_flux_at_n0();
-
-        // (K + 2C/dt) Mt, with K = -A: the network holds A + 2C/dt.
-        _network->multiply(_mt, _mb);
-        _mb = (2.0 * (_capacity_diagonal.asDiagonal() * _mt)) - _mb;
-        _mb += _m_c + _m_k + _m_q;
-        // An arithmetic node's row leaves out the start of the step (K Mt and
-        // the parameter terms), as its temperature row does.
-        for (Index row = 0; row < nd; ++row) {
-            if (_start_rate_weight(row) == 0.0) {
-                _mb.row(row) = _capacity_diagonal(row) * _mt.row(row);
-            }
-        }
+        begin_jacobian_step();
 
         advance_time();
         callback_transient_time_change();
@@ -442,16 +275,7 @@ void JacobianPropagation::solve() {
         record_step_iterations(time_iter, time, iterations, converged);
         _inside_step = false;
 
-        // K Td + Qd: the network holds -K + 2C/dt after solve_step().
-        _network->multiply(Td, _kt_q_n0);
-        _kt_q_n0 = _capacity_diagonal.cwiseProduct(Td) - _kt_q_n0 + Qd;
-
-        build_mc();
-        build_mk();
-        build_mq();
-
-        _mb += _m_c + _m_k + _m_q;
-        solve_jacobian_step();
+        finish_jacobian_step();
 
         callback_transient_after_timestep();
         outputs();

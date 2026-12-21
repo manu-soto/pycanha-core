@@ -15,6 +15,7 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
+#include "pycanha-core/parameters/formula_derivatives.hpp"  // IWYU pragma: export
 #include "pycanha-core/parameters/formula_program.hpp"
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
@@ -309,6 +310,15 @@ class Formulas {
     // Builds the derivatives of every shape that reads only parameters, so
     // that a shape without derivatives is reported now.
     void calculate_derivatives();
+    // Compiles the partial derivatives a sensitivity to `parameters` needs
+    // (see FormulaDerivatives): those of every formula that reads one of
+    // them, a node temperature, or the target of such a formula. Validates
+    // first. Throws std::invalid_argument when kept formulas read each
+    // other's targets in a loop (a formula its own included), and
+    // std::runtime_error when a kept formula has no closed-form derivative
+    // with respect to a selected parameter it reads.
+    [[nodiscard]] FormulaDerivatives compile_derivatives(
+        std::span<const std::string> parameters);
     void lock_parameters_for_execution();
     void unlock_parameters() noexcept;
     // Current while nothing the formulas point into changed since the last
@@ -488,6 +498,29 @@ class Formulas {
     [[nodiscard]] std::vector<std::optional<double>> shared_numbers(
         std::span<const std::size_t> run) const;
     void build_program();
+    // What compile_derivatives() works on: the expression formulas, what
+    // each reads and which formula set it (defined in formulas.cpp).
+    struct DerivativeGraph;
+    [[nodiscard]] DerivativeGraph derivative_graph(
+        const std::unordered_map<std::string, std::uint32_t>& selected) const;
+    // The input `input` (LOAD order) of formula `formula` as a derivative
+    // input, or none when it is a constant to the sensitivities. `position`
+    // gives each kept formula's position in the result.
+    [[nodiscard]] static std::optional<FormulaDerivatives::Input>
+    derivative_input(
+        const DerivativeGraph& graph, std::uint32_t formula,
+        const detail::FormulaShape& shape, std::size_t input,
+        const std::unordered_map<std::string, std::uint32_t>& selected,
+        std::span<const std::uint32_t> position);
+    void add_derivative_items(
+        DerivativeGraph& graph, std::span<const std::uint32_t> order,
+        const std::unordered_map<std::string, std::uint32_t>& selected,
+        FormulaDerivatives& result) const;
+    void derivative_pointers(const DerivativeGraph& graph,
+                             std::uint32_t formula,
+                             std::vector<const double*>& pointers) const;
+    void build_derivative_program(const DerivativeGraph& graph,
+                                  FormulaDerivatives& result) const;
     void run_program();
     // Calls every callable formula of a callable run.
     static void call_run(const detail::ProgramView& program,

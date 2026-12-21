@@ -932,8 +932,7 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
     return shape;
 }
 
-const std::vector<LoweredExpression>& shape_derivatives(
-    const FormulaShape& shape) {
+const ShapeDerivatives& shape_derivatives(const FormulaShape& shape) {
     if (shape.derivatives != nullptr) {
         return *shape.derivatives;
     }
@@ -941,22 +940,33 @@ const std::vector<LoweredExpression>& shape_derivatives(
     // them until they are.
     const auto parsed = parse_expression(shape.text.expression);
     const auto inputs = input_symbols(shape.text, parsed);
-    auto derivatives = std::make_shared<std::vector<LoweredExpression>>();
-    derivatives->reserve(inputs.size());
-    for (const auto& symbol : inputs) {
+    auto derivatives = std::make_shared<ShapeDerivatives>();
+    derivatives->lowered.resize(inputs.size());
+    derivatives->missing.resize(inputs.size());
+    for (std::size_t input = 0U; input < inputs.size(); ++input) {
+        const auto& symbol = inputs[input];
         const auto derivative = SymEngine::diff(parsed.tree, symbol);
         try {
-            derivatives->push_back(lower_expression(
-                *derivative, inputs, shape.text.numbers, shape.parameters));
+            derivatives->lowered[input] = lower_expression(
+                *derivative, inputs, shape.text.numbers, shape.parameters);
         } catch (const std::invalid_argument& exception) {
-            throw std::runtime_error("Formula '" + shape.key +
-                                     "' has no derivative with respect to '" +
-                                     symbol->get_name() +
-                                     "': " + exception.what());
+            derivatives->missing[input] =
+                "Formula '" + shape.key +
+                "' has no derivative with respect to '" + symbol->get_name() +
+                "': " + exception.what();
         }
     }
     shape.derivatives = std::move(derivatives);
     return *shape.derivatives;
+}
+
+const LoweredExpression& require_derivative(const FormulaShape& shape,
+                                            std::size_t input) {
+    const auto& derivatives = shape_derivatives(shape);
+    if (!derivatives.has(input)) {
+        throw std::runtime_error(derivatives.missing[input]);
+    }
+    return derivatives.lowered[input];
 }
 
 std::string print_expression(const FormulaShape& shape,

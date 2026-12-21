@@ -133,6 +133,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/thermaldata/sparse_time_series.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formula.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formula_derivatives.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formula_program.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/formula_shape.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/parameters/parameters.cpp
@@ -170,6 +171,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/sparse_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_assembly.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_network.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/formula_tangent.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/steady_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson_set.cpp
