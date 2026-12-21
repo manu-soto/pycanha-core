@@ -38,6 +38,7 @@ constexpr MKL_INT phase_release_all = -1;
 constexpr std::size_t iparm_non_default = 0;
 constexpr std::size_t iparm_ordering = 1;
 constexpr std::size_t iparm_iterative = 3;
+constexpr std::size_t iparm_refinement = 7;
 constexpr std::size_t iparm_perturbed_pivots = 13;
 constexpr std::size_t iparm_factor_nnz = 17;
 constexpr std::size_t iparm_mflops = 18;
@@ -48,6 +49,8 @@ constexpr std::size_t iparm_zero_based = 34;
 constexpr MKL_INT ordering_parallel_metis = 3;
 constexpr MKL_INT report_on = -1;
 constexpr MKL_INT zero_pivot_error = -4;
+// The steps of iterative refinement pardisoinit() asks for.
+constexpr MKL_INT refinement_steps = 2;
 
 constexpr MKL_INT one = 1;
 
@@ -120,10 +123,20 @@ void PardisoSolver::run_phase(MKL_INT phase, const SparseMatrix& matrix,
     if (direct_phase && _iparm[iparm_two_level] == 0) {
         _iparm[iparm_iterative] = 0;
     }
+    // Perturbed pivots leave the factors of another matrix: a solve without
+    // refinement is then off by the perturbation (a relative residual of
+    // 3e-3 on a matrix with zeros on its diagonal, 7e-16 with two steps),
+    // and MKL 2026.2 does not refine by itself with iparm[7] = 0.
+    const MKL_INT refinement = _iparm[iparm_refinement];
+    if (phase == phase_solve && refinement == 0 &&
+        _iparm[iparm_perturbed_pivots] > 0) {
+        _iparm[iparm_refinement] = refinement_steps;
+    }
     pardiso(static_cast<void*>(_pt.data()), &one, &one, &mtype, &phase, &_size,
             matrix.valuePtr(), matrix.outerIndexPtr(), matrix.innerIndexPtr(),
             _perm.data(), &nrhs, _iparm.data(), &_message_level, b, x, &_error);
     _iparm[iparm_iterative] = iterative;
+    _iparm[iparm_refinement] = refinement;
 }
 
 void PardisoSolver::analyze_pattern(const SparseMatrix& matrix) {
