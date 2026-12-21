@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -92,11 +93,11 @@ void JacobianPropagation::collect_parameter_names() {
     _parameter_names.clear();
     std::unordered_set<std::string> seen;
     for (const auto& formula : tmm.formulas().formulas()) {
-        for (const auto& dependency : formula->parameter_dependencies()) {
-            if (seen.insert(dependency).second) {
-                _parameter_names.push_back(dependency);
-            }
-        }
+        std::ranges::copy_if(formula->parameter_dependencies(),
+                             std::back_inserter(_parameter_names),
+                             [&seen](const std::string& dependency) {
+                                 return seen.insert(dependency).second;
+                             });
     }
 }
 
