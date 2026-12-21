@@ -69,11 +69,13 @@ PardisoSolver::PardisoSolver(MatrixType type, MKL_INT iparm_3) : _type(type) {
         iparm_3, _type == MatrixType::SYMMETRIC_POSITIVE_DEFINITE);
     _iparm.at(iparm_factor_nnz) = report_on;
     _iparm.at(iparm_mflops) = 0;
-    // Two-level factorisation. The classic one-level parallel factorisation
-    // (iparm[23] = 0) of MKL 2025.3 livelocks with 4 or more threads on some
-    // matrices of radiative models, on Windows and Linux alike: half of the
-    // threads spin and the factorisation never ends. On the same matrices
-    // the two-level factorisation of matrix types 1 and 2 completes.
+    // Two-level factorisation unless the settings say otherwise
+    // (make_factorizer() passes iparm[23]). The classic one-level parallel
+    // factorisation (iparm[23] = 0) of MKL 2025.3 livelocked with 4 or more
+    // threads on some matrices of radiative models, on Windows and Linux
+    // alike: half of the threads spun and the factorisation never ended.
+    // With MKL 2026.2.1 it ended on every radiative network measured, at 1
+    // to 16 threads, and faster than the two-level one.
     _iparm.at(iparm_two_level) = 1;
     _iparm.at(iparm_zero_based) = 1;
 }

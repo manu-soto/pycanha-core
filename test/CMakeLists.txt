@@ -111,6 +111,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_dense_storage.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_fixed_couplings.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_reuse_default.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_pardiso_refinement.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_varying_assembly.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_parallel_linearization.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_deferred_assembly.cpp"
