@@ -542,13 +542,16 @@ bool PeriodicState::newton_picard_correction(const VectorXd& change,
         _operator->linearize(t3, temperatures, VectorXd(), radiation);
         VectorXd rhs = capacities.cwiseProduct(change) / period;
         VectorXd scaled = VectorXd::Zero(nd);
-        if (_operator->solve(rhs, scaled).succeeded) {
+        // PARDISO reports a singular matrix by the pivots it perturbed.
+        if (_operator->solve(rhs, scaled).succeeded &&
+            _operator->perturbed_pivots() == 0) {
             const VectorXd shift = (2.0 / period) * capacities;
             _operator_shifted->begin_solve();
             _operator_shifted->linearize(t3, temperatures, shift, radiation);
             rhs = shift.cwiseProduct(scaled);
             correction = VectorXd::Zero(nd);
             succeeded = _operator_shifted->solve(rhs, correction).succeeded &&
+                        _operator_shifted->perturbed_pivots() == 0 &&
                         correction.allFinite();
         }
     } catch (const std::exception& error) {
