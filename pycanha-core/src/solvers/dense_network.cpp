@@ -2,18 +2,22 @@
 #include <Eigen/Core>
 #include <Eigen/LU>
 #include <Eigen/Sparse>
+#include <algorithm>
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "dense_assembly.hpp"
 #include "factorizer.hpp"
 #include "linearized_network.hpp"
+#include "memory.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "row_blocks.hpp"
+#include "sparse_assembly.hpp"
 
 #if PYCANHA_USE_MKL
 #include <mkl_lapack.h>
@@ -29,6 +33,7 @@ namespace pycanha::solvers::detail {
 
 namespace {
 
+using DenseMatrix = Eigen::MatrixXd;
 using VectorRef = Eigen::Ref<Eigen::VectorXd>;
 using ConstVectorRef = Eigen::Ref<const Eigen::VectorXd>;
 
@@ -37,6 +42,12 @@ using ConstVectorRef = Eigen::Ref<const Eigen::VectorXd>;
 // leaves a pivot of about 1e-16 of the others rather than an exact zero.
 // PARDISO perturbs pivots below the same fraction.
 constexpr double singular_pivot = 1e-13;
+
+// n x n doubles [bytes].
+[[nodiscard]] std::int64_t square_bytes(Index size) noexcept {
+    return static_cast<std::int64_t>(size) * size *
+           static_cast<std::int64_t>(sizeof(double));
+}
 
 [[nodiscard]] double largest_diagonal(const DenseMatrix& matrix) {
     return matrix.diagonal().cwiseAbs().maxCoeff();
@@ -273,9 +284,26 @@ std::unique_ptr<DenseFactors> make_factors(const ResolvedSettings& settings,
     return std::make_unique<EigenLu>();
 }
 
-// The matrix as a dense n x n array, written by the assembly, and its
-// factors in a second one. Fast for small models whose nodes are coupled to
-// most of the others; the memory grows with n^2.
+// Writes the sparse matrix (the upper triangle in the Cholesky form, then
+// mirrored) into a dense array, every other entry zero.
+void scatter(const SparseMatrix& matrix, bool symmetric, DenseMatrix& dense) {
+    dense.setZero();
+    for (Index row = 0; row < matrix.outerSize(); ++row) {
+        for (SparseMatrix::InnerIterator entry(matrix, row); entry; ++entry) {
+            dense(row, entry.col()) = entry.value();
+            if (symmetric) {
+                dense(entry.col(), row) = entry.value();
+            }
+        }
+    }
+}
+
+// The matrix in compressed row-major storage, as the sparse network keeps
+// it, and its factors as a dense n x n array. The assembly, the products and
+// the comparisons cost as many operations as the matrix has entries; only a
+// factorization writes the n^2 array (then factorized in place). Fast for
+// models whose factors fill most of the n^2 entries anyway (nodes coupled to
+// most of the others); the memory grows with n^2.
 class DenseNetwork final : public LinearizedNetwork {
   public:
     DenseNetwork(const ResolvedSettings& settings,
@@ -286,7 +314,9 @@ class DenseNetwork final : public LinearizedNetwork {
           _size(couplings.conductive->rows()),
           _reuse(settings.reuse_factors),
           _factors(make_factors(settings, options.symmetric)),
-          _assembly(make_dense_assembly(couplings, options)) {
+          _matrix(sparse_pattern(couplings, options)),
+          _assembly(make_sparse_assembly(_matrix, couplings, options)),
+          _blocks(_matrix) {
 #if PYCANHA_USE_MKL
         _factor_reuse.set_tolerance(settings.reuse_tolerance);
 #endif
@@ -296,12 +326,7 @@ class DenseNetwork final : public LinearizedNetwork {
     bool analyze() override { return true; }
 
     void allocate() override {
-        _matrix = DenseMatrix::Zero(_size, _size);
-        if (_compare) {
-            _factorized.resize(_size, _size);
-        }
-        _rewrite = false;
-        _assembly->allocate();
+        _dense.resize(_size, _size);
         _factors->allocate(_size);
 #if PYCANHA_USE_MKL
         if (_reuse) {
@@ -316,30 +341,23 @@ class DenseNetwork final : public LinearizedNetwork {
     void linearize(const Eigen::VectorXd& t3, const Eigen::VectorXd& t,
                    const Eigen::VectorXd& diagonal,
                    Eigen::VectorXd& radiation) override {
-        if (_assembly->assemble(_matrix, _rewrite, t3, t, diagonal,
-                                radiation)) {
+        if (_assembly->assemble(_matrix, t3, t, diagonal, radiation)) {
             _factors_current = false;
         }
-        _rewrite = false;
     }
 
     void multiply(const Eigen::VectorXd& x, Eigen::VectorXd& y) const override {
-#if PYCANHA_USE_MKL
-        const ThreadScope thread_scope(_threads);
-#endif
-        y.noalias() = _matrix * x;
+        y.resize(_size);
+        product(x, y);
     }
 
     void multiply(const Eigen::MatrixXd& x, Eigen::MatrixXd& y) const override {
-#if PYCANHA_USE_MKL
-        const ThreadScope thread_scope(_threads);
-#endif
-        y.noalias() = _matrix * x;
+        y.resize(_size, x.cols());
+        product(x, y);
     }
 
     SolveOutcome solve(Eigen::VectorXd& b, Eigen::VectorXd& x) override {
-        if (_has_factors &&
-            (_factors_current || (_compare && _matrix == _factorized))) {
+        if (_has_factors && (_factors_current || equals_factorized())) {
             _factors->solve(b, x);
             return {.succeeded = true, .factorized = false};
         }
@@ -347,12 +365,14 @@ class DenseNetwork final : public LinearizedNetwork {
             return {.succeeded = true, .factorized = false, .iterated = true};
         }
         if (_compare) {
-            _factorized = _matrix;
+            const std::span<const double> values(_matrix.valuePtr(),
+                                                 to_sizet(_matrix.nonZeros()));
+            _factorized_values.assign(values.begin(), values.end());
         }
-        // The next linearize() writes the matrix again; only keep_matrix
-        // needs it until then.
-        _has_factors = _factors->factorize(_matrix, _options.keep_matrix);
-        _rewrite = !_options.keep_matrix;
+        // The products read the sparse matrix: the dense array is only the
+        // factorization's input, which it may take over.
+        scatter(_matrix, _options.symmetric, _dense);
+        _has_factors = _factors->factorize(_dense, /*keep_matrix=*/false);
         if (!_has_factors) {
             return {.succeeded = false, .factorized = true};
         }
@@ -376,6 +396,8 @@ class DenseNetwork final : public LinearizedNetwork {
         const auto size = static_cast<double>(_size);
         _threads = factor_threads(settings.threads, size * size);
         _factors->set_threads(_threads);
+        _assembly_threads = settings.threads;
+        _assembly->set_threads(_assembly_threads);
     }
 
     [[nodiscard]] int threads() const noexcept override {
@@ -397,9 +419,13 @@ class DenseNetwork final : public LinearizedNetwork {
         return true;
     }
     [[nodiscard]] std::int64_t matrix_bytes() const noexcept override {
-        std::int64_t bytes = square_bytes(_size) + _assembly->bytes();
+        std::int64_t bytes =
+            square_bytes(_size) + bytes_of(_matrix) + _assembly->bytes();
         if (_compare) {
-            bytes += square_bytes(_size);
+            // The values last factorized, as the first factorization leaves
+            // them: an estimate before it holds.
+            bytes += static_cast<std::int64_t>(_matrix.nonZeros()) *
+                     static_cast<std::int64_t>(sizeof(double));
         }
 #if PYCANHA_USE_MKL
         if (_reuse) {
@@ -409,7 +435,35 @@ class DenseNetwork final : public LinearizedNetwork {
         return bytes;
     }
 
+    [[nodiscard]] const SparseMatrix* sparse_matrix() const noexcept override {
+        return &_matrix;
+    }
+
   private:
+    // skip_unchanged: the matrix is the one last factorized.
+    [[nodiscard]] bool equals_factorized() const {
+        const std::span<const double> values(_matrix.valuePtr(),
+                                             to_sizet(_matrix.nonZeros()));
+        return _compare && std::ranges::equal(values, _factorized_values);
+    }
+
+    // y = matrix x, y already sized. Each block of rows is multiplied as the
+    // whole matrix multiplies it, so the product does not depend on the
+    // thread count; the upper triangle of the Cholesky form adds each entry
+    // to two rows and stays on the calling thread.
+    template <typename In, typename Out>
+    void product(const In& x, Out& y) const {
+        if (_options.symmetric) {
+            y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
+            return;
+        }
+        _blocks.run(resolved_threads(_assembly_threads),
+                    [&](Index first, Index last) {
+                        y.middleRows(first, last - first).noalias() =
+                            _matrix.middleRows(first, last - first) * x;
+                    });
+    }
+
     // Iterates on the current factors; false when it does not converge.
     bool iterate(Eigen::VectorXd& b, Eigen::VectorXd& x) {
 #if PYCANHA_USE_MKL
@@ -417,9 +471,7 @@ class DenseNetwork final : public LinearizedNetwork {
         return _factor_reuse.solve(
             b, x, _threads,
             [this](const Eigen::Map<Eigen::VectorXd>& in,
-                   Eigen::Map<Eigen::VectorXd>& out) {
-                out.noalias() = _matrix * in;
-            },
+                   Eigen::Map<Eigen::VectorXd>& out) { product(in, out); },
             [&factors](const Eigen::Map<Eigen::VectorXd>& in,
                        // The factors write the solve into it.
                        // cppcheck-suppress constParameterReference
@@ -441,20 +493,24 @@ class DenseNetwork final : public LinearizedNetwork {
     Index _size;
     bool _reuse;
     std::unique_ptr<DenseFactors> _factors;
-    std::unique_ptr<DenseAssembly> _assembly;
-    DenseMatrix _matrix;
-    // The matrix last factorized, with _compare.
-    DenseMatrix _factorized;
+    SparseMatrix _matrix;
+    std::unique_ptr<SparseAssembly> _assembly;
+    RowBlocks _blocks;
+    // The factorization's input, written from _matrix before each
+    // factorization; LAPACK swaps it with its factor storage.
+    DenseMatrix _dense;
+    // The values last factorized, with _compare.
+    std::vector<double> _factorized_values;
 #if PYCANHA_USE_MKL
     FactorReuse _factor_reuse;
 #endif
+    // Of the factors.
     int _threads = 0;
+    // The solver's `threads` setting (0: pycanha::solver_threads()).
+    int _assembly_threads = 0;
     bool _has_factors = false;
     // The factors belong to the matrix as it is now (not to an earlier one).
     bool _factors_current = false;
-    // A factorization took the matrix storage: the next assemble() writes it
-    // in full.
-    bool _rewrite = false;
 };
 
 // The sparse matrix of a network written into a dense array (both triangles
@@ -472,16 +528,8 @@ class DenseSharedFactors final : public SharedFactors {
     }
 
     bool factorize(const SparseMatrix& matrix) override {
-        _dense.setZero(_size, _size);
-        for (Index row = 0; row < matrix.outerSize(); ++row) {
-            for (SparseMatrix::InnerIterator entry(matrix, row); entry;
-                 ++entry) {
-                _dense(row, entry.col()) = entry.value();
-                if (_symmetric) {
-                    _dense(entry.col(), row) = entry.value();
-                }
-            }
-        }
+        _dense.resize(_size, _size);
+        scatter(matrix, _symmetric, _dense);
         return _factors->factorize(_dense, /*keep_matrix=*/false);
     }
 
