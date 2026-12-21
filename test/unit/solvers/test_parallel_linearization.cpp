@@ -251,7 +251,7 @@ TEST_CASE("A small sparse network is linearized on the calling thread",
           "[solvers][threads]") {
     auto& pool = pycanha::detail::ThreadPool::shared();
     const auto model = enclosure(serial_nodes);
-    auto net = network(model, 4, false);
+    auto net = network(model, 4, /*fixed=*/false);
     const auto before = pool.jobs();
     static_cast<void>(linearize(*net, temperatures(serial_nodes, 200.0)));
     REQUIRE(pool.jobs() == before);
