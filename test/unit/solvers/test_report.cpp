@@ -307,7 +307,7 @@ TEST_CASE("explain() shows FGMRES without PARDISO's refinement",
     const std::string text = solver->explain();
 
     REQUIRE(has_text(text, "iparm[7]"));
-    REQUIRE(has_text(text, "refinement only after perturbed pivots"));
+    REQUIRE(has_text(text, "no iterative refinement"));
     REQUIRE(has_text(text, "two-level factorization"));
     REQUIRE(has_text(text, "reuse_factors iterates with FGMRES"));
 }
