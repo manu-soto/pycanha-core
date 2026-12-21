@@ -45,6 +45,7 @@ if(PYCANHA_OPTION_RAYTRACING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_accum.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_device.mm
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/mtl_scene.mm
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors_stub.cpp
         )
     else()
         find_package(volk REQUIRED CONFIG)
@@ -57,11 +58,13 @@ if(PYCANHA_OPTION_RAYTRACING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vk_device.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vk_scene.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vma_impl.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors.cpp
         )
     endif()
 else()
     set(PYCANHA_RADIATIVE_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/radiative_stub.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/gpu_factors_stub.cpp
     )
 endif()
 
@@ -115,6 +118,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gmm/materials/color.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/builder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/cut_samples.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/links.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/network_part.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/conduction/profile.cpp
@@ -140,9 +144,12 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/couplingmatrices.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/conductivecouplings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/radiativecouplings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/onewaycouplings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/thermalnetwork.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/heaters.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/node.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/nodes.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/submodels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/thermalmathematicalmodel.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/thermalmodel.cpp
 
@@ -165,16 +172,24 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/dense_network.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/steady_state.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/crank_nicolson_set.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/shared_radiation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/esatan_iteration.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/jacobian_propagation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/periodic_state.cpp
 
     # Pure-CPU radiative services, built regardless of the raytracing option.
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/aggregate.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/closure_projection.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/cutoff.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/exchange_assemble.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/gebhart.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/gebhart_condensed.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/optical_tables.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/pair_walk.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/retracer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/retracer_network.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/sphere_fold.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/vf_assemble.cpp
     ${PYCANHA_RADIATIVE_SOURCES}
 )
@@ -183,9 +198,12 @@ add_library(${LIB_NAME} STATIC
 # an FMA, which rounds once instead of twice — a different result from a
 # compiler that does not contract, which would silently cost the reproducibility
 # these files are otherwise written to guarantee. MSVC does not contract under
-# its default /fp:precise, so no equivalent flag is needed there.
+# its default /fp:precise, so no equivalent flag is needed there. The ESATAN
+# iteration is there to reproduce another program's iterates and its
+# convergence test to the last bits, so it does not contract either.
 if(NOT MSVC)
     set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/esatan_iteration.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/closure_projection.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/exchange_assemble.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/pair_walk.cpp
@@ -281,6 +299,77 @@ if(PYCANHA_OPTION_RAYTRACING)
     )
     add_dependencies(${LIB_NAME} pycanha_kernel_vf pycanha_kernel_exchange
         pycanha_kernel_solar)
+    if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
+        # TraceSettings::sampler == Sobol: each kernel compiled again with the
+        # QMC emission in (common.slang, PYCANHA_QMC), so that the default
+        # kernels carry none of it. Metal selects it with a push-constant flag.
+        foreach(_kernel IN ITEMS vf exchange solar)
+            pycanha_add_slang_kernel(${_kernel}_qmc
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/${_kernel}.slang
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+                DEFINES PYCANHA_QMC
+                TARGET spirv
+            )
+            add_dependencies(${LIB_NAME} pycanha_kernel_${_kernel}_qmc)
+        endforeach()
+        # The exchange kernel once more with the escape-direction tally, for
+        # each sampler: a trace without the tally keeps running the kernels
+        # above, unchanged. The Metal backend refuses a tally.
+        pycanha_add_slang_kernel(exchange_escape
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/exchange.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_ESCAPE_TALLY
+            TARGET spirv
+        )
+        pycanha_add_slang_kernel(exchange_escape_qmc
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/exchange.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_QMC PYCANHA_ESCAPE_TALLY
+            TARGET spirv
+        )
+        add_dependencies(${LIB_NAME} pycanha_kernel_exchange_escape
+            pycanha_kernel_exchange_escape_qmc)
+        # The solar kernel once more with the diffuse tally
+        # (SolarDiffuse::Tally), for each sampler; the Metal backend refuses
+        # the tally.
+        pycanha_add_slang_kernel(solar_tally
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/solar.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_SOLAR_TALLY
+            TARGET spirv
+        )
+        pycanha_add_slang_kernel(solar_tally_qmc
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/solar.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            DEFINES PYCANHA_QMC PYCANHA_SOLAR_TALLY
+            TARGET spirv
+        )
+        add_dependencies(${LIB_NAME} pycanha_kernel_solar_tally
+            pycanha_kernel_solar_tally_qmc)
+    endif()
+    if(PYCANHA_KERNEL_TARGET STREQUAL "spirv")
+        # Tiled exchange blocks compacted on the device before the readback
+        # (vk_scene.cpp, SceneImpl::compact_block); Metal reads blocks whole.
+        pycanha_add_slang_kernel(compact
+            SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/compact.slang
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/kernels/common.slang
+            TARGET spirv
+        )
+        add_dependencies(${LIB_NAME} pycanha_kernel_compact)
+    endif()
+    # The solvers' dense linear algebra on the GPU (CrankNicolsonSet's shared
+    # factors): Vulkan only, Apple builds keep those factors on the CPU.
+    set(PYCANHA_SOLVER_KERNELS gj_pivot gj_row gj_col gj_update dense_apply
+        dense_reduce csr_scaled_f32 csr_scaled_f64)
+    if(NOT APPLE)
+        foreach(_kernel IN LISTS PYCANHA_SOLVER_KERNELS)
+            pycanha_add_compute_kernel(${_kernel}
+                SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/kernels/${_kernel}.slang
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/solvers/kernels/dense_common.slang
+            )
+            add_dependencies(${LIB_NAME} pycanha_kernel_${_kernel})
+        endforeach()
+    endif()
     target_include_directories(${LIB_NAME} PRIVATE ${PYCANHA_KERNEL_EMBED_DIR})
 endif()
 
@@ -415,6 +504,28 @@ if (PYCANHA_OPTION_CLANG_TIDY)
   if (PYCANHA_OPTION_RAYTRACING AND TARGET ${LIB_NAME}_clangtidy)
     add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_vf
         pycanha_kernel_exchange pycanha_kernel_solar)
+    if (TARGET pycanha_kernel_compact)
+      add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_compact)
+    endif()
+    # The QMC builds of the kernels (SPIR-V only) have headers of their own,
+    # and so have the escape-tally builds of the exchange kernel and the
+    # diffuse-tally builds of the solar kernel.
+    foreach(_kernel IN ITEMS vf exchange solar)
+      if (TARGET pycanha_kernel_${_kernel}_qmc)
+        add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel}_qmc)
+      endif()
+    endforeach()
+    foreach(_kernel IN ITEMS exchange_escape exchange_escape_qmc solar_tally
+            solar_tally_qmc)
+      if (TARGET pycanha_kernel_${_kernel})
+        add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel})
+      endif()
+    endforeach()
+    if (NOT APPLE)
+      foreach(_kernel IN LISTS PYCANHA_SOLVER_KERNELS)
+        add_dependencies(${LIB_NAME}_clangtidy pycanha_kernel_${_kernel})
+      endforeach()
+    endif()
   endif()
 endif()
 

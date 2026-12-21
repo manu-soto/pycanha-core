@@ -20,6 +20,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/utils/threads.hpp"
 
 #if PYCANHA_USE_MKL
 #include "pardiso.hpp"
@@ -252,6 +253,11 @@ std::unique_ptr<Factorizer> make_pardiso(const ResolvedSettings& settings,
         }
         pardiso->set_iparm(to_sizet(entry.index), entry.value);
     }
+    // iparm[3] cannot iterate on the two-level factors: FGMRES does.
+    if (settings.reuse_factors &&
+        settings.pardiso.level == PardisoLevel::TWO_LEVEL) {
+        pardiso->set_factor_reuse(settings.reuse_tolerance);
+    }
     pardiso->apply_live_settings(settings);
     return pardiso;
 }
@@ -321,6 +327,16 @@ std::string describe(const ResolvedSettings& settings, bool symmetric) {
            (settings.fixed_couplings ? ", fixed couplings" : "");
 }
 
+int factor_threads(int requested, double entries) noexcept {
+    if (requested > 0) {
+        return requested;
+    }
+    if (entries >= 0.0 && entries < one_thread_factor_entries) {
+        return 1;
+    }
+    return pycanha::solver_threads();
+}
+
 int pardiso_matrix_type(bool symmetric) noexcept { return symmetric ? 2 : 1; }
 
 int reuse_digits(double reuse_tolerance) noexcept {
@@ -361,21 +377,29 @@ std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
         .value = min_degree ? minimum_degree : parallel_nested_dissection,
         .meaning = min_degree ? "minimum degree ordering"
                               : "parallel nested dissection ordering"};
-    // iparm[3] = 10 L + 1: iterate on the previous factors (CGS, or CG for
-    // Cholesky) down to a relative residual of 1e-L before refactorizing.
+    // iparm[3] = 10 L + 1: iterate on the previous one-level factors (CGS,
+    // or CG for Cholesky) down to a relative residual of 1e-L before
+    // refactorizing. On the two-level factors FGMRES iterates instead.
     const int digits = reuse_digits(settings.reuse_tolerance);
     constexpr int decimal = 10;
+    const bool pardiso_iterates = settings.reuse_factors && !two_level;
+    std::string iterative_meaning = "no iteration on the previous factors";
+    if (pardiso_iterates) {
+        iterative_meaning = std::format(
+            "iterate on the previous factors down to a relative residual of "
+            "1e-{} (reuse_tolerance)",
+            digits);
+    } else if (settings.reuse_factors) {
+        iterative_meaning =
+            "no iteration in PARDISO: reuse_factors iterates with FGMRES on "
+            "the two-level factors";
+    }
     entries[iparm_iterative] = {
         .index = iparm_iterative,
-        .value = settings.reuse_factors ? pardiso_iterative_control(
-                                              (decimal * digits) + 1, symmetric)
-                                        : 0,
-        .meaning = settings.reuse_factors
-                       ? std::format("iterate on the previous factors down "
-                                     "to a relative residual of 1e-{} "
-                                     "(reuse_tolerance)",
-                                     digits)
-                       : "no iteration on the previous factors"};
+        .value = pardiso_iterates ? pardiso_iterative_control(
+                                        (decimal * digits) + 1, symmetric)
+                                  : 0,
+        .meaning = std::move(iterative_meaning)};
     entries[iparm_two_level] = {.index = iparm_two_level,
                                 .value = two_level ? 1 : 0,
                                 .meaning = two_level
