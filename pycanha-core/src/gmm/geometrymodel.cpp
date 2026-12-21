@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <ranges>
 #include <span>
@@ -28,6 +29,7 @@
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
 namespace pycanha::gmm {

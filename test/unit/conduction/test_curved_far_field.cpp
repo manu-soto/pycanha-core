@@ -24,6 +24,10 @@
 // with all their digits come from a separate solve of the same grid (sparse
 // matrices, SciPy).
 
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against every test case.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
 namespace {
 
 using pycanha::Point3D;
@@ -199,3 +203,5 @@ TEST_CASE("curved links: a turn of two face pairs meets as one interface",
                     .epsilon(1e-12));
     }
 }
+
+// NOLINTEND(readability-function-cognitive-complexity)

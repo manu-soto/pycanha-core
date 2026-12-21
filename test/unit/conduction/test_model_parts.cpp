@@ -39,6 +39,10 @@
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
 
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against every test case.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
 namespace {
 
 using pycanha::NodeNum;
@@ -753,3 +757,5 @@ TEST_CASE("lumped solid: the build adds its volume nodes in the group's frame",
     REQUIRE(model.tmm().nodes().get_C(102) == 0.0);
     REQUIRE(conductance(model, 100, 101) == Catch::Approx(0.5));
 }
+
+// NOLINTEND(readability-function-cognitive-complexity)

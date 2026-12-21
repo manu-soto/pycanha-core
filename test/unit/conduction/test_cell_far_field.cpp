@@ -25,6 +25,10 @@
 // The expected values come from an independent solve of the same grids with
 // scipy: 12 x 12 cells, linear triangles, alternating diagonals.
 
+// Catch2's assertion macros expand to branches, which the complexity check
+// counts against every test case.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
 namespace {
 
 using pycanha::Point3D;
@@ -219,3 +223,5 @@ TEST_CASE("cell far field: what a cut keeps of a cell",
               return false;
           }) == 0.0);
 }
+
+// NOLINTEND(readability-function-cognitive-complexity)
