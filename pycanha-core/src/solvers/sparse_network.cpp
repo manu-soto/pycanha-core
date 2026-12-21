@@ -28,6 +28,13 @@ namespace {
 // assembly writes the values in place and says when they changed; the
 // factorizer reads them without a copy. With matrix_only there is no
 // factorizer: the network builds and multiplies its matrix only.
+//
+// When the factorizer iterates on its previous factors through products
+// (FGMRES on PARDISO's two-level factors) and the assembly can defer, the
+// matrix is written only when it is factorized or read: linearize() defers
+// it, and the products of multiply() and of the iteration are computed from
+// the couplings, equal to those of the written matrix to rounding. Most
+// iterations of a radiative transient then write no matrix.
 class SparseNetwork final : public LinearizedNetwork {
   public:
     SparseNetwork(const ResolvedSettings& settings,
@@ -42,7 +49,9 @@ class SparseNetwork final : public LinearizedNetwork {
           _matrix(sparse_pattern(couplings, options)),
           _assembly(make_sparse_assembly(_matrix, couplings, options)),
           _blocks(_matrix),
-          _threads(settings.threads) {
+          _threads(settings.threads),
+          _defer(_factorizer && _factorizer->iterates_with_products() &&
+                 _assembly->can_defer()) {
         _assembly->set_threads(_threads);
     }
 
@@ -62,8 +71,21 @@ class SparseNetwork final : public LinearizedNetwork {
     void linearize(const Eigen::VectorXd& t3, const Eigen::VectorXd& t,
                    const Eigen::VectorXd& diagonal,
                    Eigen::VectorXd& radiation) override {
+        if (_defer) {
+            if (_assembly->defer(_matrix, t3, t, diagonal, radiation)) {
+                _factors_current = false;
+                _written_current = false;
+            } else {
+                // The matrix last written: its factors, if they are its own,
+                // still hold.
+                _written_current = true;
+                _factors_current = _factors_of_written;
+            }
+            return;
+        }
         if (_assembly->assemble(_matrix, t3, t, diagonal, radiation)) {
             _factors_current = false;
+            ++_matrix_writes;
         }
     }
 
@@ -72,6 +94,11 @@ class SparseNetwork final : public LinearizedNetwork {
     // triangle of the Cholesky form adds each entry to two rows: it stays
     // on the calling thread.
     void multiply(const Eigen::VectorXd& x, Eigen::VectorXd& y) const override {
+        if (_defer && !_written_current) {
+            y.resize(_matrix.rows());
+            _assembly->multiply_deferred(_matrix, x.data(), y.data());
+            return;
+        }
         if (_options.symmetric) {
             y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
             return;
@@ -84,6 +111,7 @@ class SparseNetwork final : public LinearizedNetwork {
     }
 
     void multiply(const Eigen::MatrixXd& x, Eigen::MatrixXd& y) const override {
+        write_deferred();
         if (_options.symmetric) {
             y.noalias() = _matrix.selfadjointView<Eigen::Upper>() * x;
             return;
@@ -98,6 +126,9 @@ class SparseNetwork final : public LinearizedNetwork {
     SolveOutcome solve(Eigen::VectorXd& b, Eigen::VectorXd& x) override {
         if (!_factorizer) {
             return {.succeeded = false, .factorized = false};
+        }
+        if (_defer) {
+            return solve_deferred(b, x);
         }
         auto& factorizer = *_factorizer;
         SolveOutcome outcome{.succeeded = false, .factorized = true};
@@ -133,6 +164,7 @@ class SparseNetwork final : public LinearizedNetwork {
         if (!_factorizer) {
             return false;
         }
+        write_deferred();
         _factorizer->solve(_matrix, b, x);
         return _factorizer->succeeded();
     }
@@ -184,10 +216,65 @@ class SparseNetwork final : public LinearizedNetwork {
     }
 
     [[nodiscard]] const SparseMatrix* sparse_matrix() const noexcept override {
+        write_deferred();
         return &_matrix;
     }
 
+    [[nodiscard]] std::int64_t matrix_writes() const noexcept override {
+        return _matrix_writes;
+    }
+
   private:
+    // The deferred route of solve(): the factors of the matrix as it is, an
+    // iteration on older ones with the deferred products, or the matrix
+    // written and factorized.
+    SolveOutcome solve_deferred(Eigen::VectorXd& b, Eigen::VectorXd& x) {
+        auto& factorizer = *_factorizer;
+        SolveOutcome outcome{.succeeded = false, .factorized = true};
+        if (_has_factors && _factors_current) {
+            factorizer.solve(_matrix, b, x);
+            outcome.factorized = false;
+        } else if (_has_factors &&
+                   factorizer.iterate(
+                       _matrix,
+                       [this](const Eigen::Map<Eigen::VectorXd>& in,
+                              Eigen::Map<Eigen::VectorXd>& out) {
+                           _assembly->multiply_deferred(_matrix, in.data(),
+                                                        out.data());
+                       },
+                       b, x)) {
+            outcome.factorized = false;
+            outcome.iterated = true;
+        } else {
+            write_deferred();
+            factorizer.factorize(_matrix);
+            if (factorizer.succeeded()) {
+                factorizer.solve(_matrix, b, x);
+            }
+        }
+        outcome.succeeded = factorizer.succeeded();
+        if (!outcome.succeeded) {
+            _has_factors = false;
+        } else if (outcome.factorized) {
+            _has_factors = true;
+            _factors_current = true;
+            _factors_of_written = true;
+        }
+        return outcome;
+    }
+
+    // Writes the deferred matrix, if linearize() left one. Called by the
+    // const readers of the matrix too: the values are a cache of the
+    // couplings and arguments of the last linearize().
+    void write_deferred() const {
+        if (_defer && !_written_current) {
+            _assembly->write_deferred(_matrix);
+            _written_current = true;
+            _factors_of_written = false;
+            ++_matrix_writes;
+        }
+    }
+
     // skip_unchanged: the matrix is the one last factorized.
     [[nodiscard]] bool equals_factorized() const {
         const std::span<const double> values(_matrix.valuePtr(),
@@ -200,7 +287,8 @@ class SparseNetwork final : public LinearizedNetwork {
     // when the matrix changes).
     bool _compare;
     std::unique_ptr<Factorizer> _factorizer;
-    SparseMatrix _matrix;
+    // Written by write_deferred(), also from const readers.
+    mutable SparseMatrix _matrix;
     std::unique_ptr<SparseAssembly> _assembly;
     RowBlocks _blocks;
     // The solver's `threads` setting (0: pycanha::solver_threads()).
@@ -210,6 +298,13 @@ class SparseNetwork final : public LinearizedNetwork {
     bool _has_factors = false;
     // The factors belong to the matrix as it is now (not to an earlier one).
     bool _factors_current = false;
+    // Deferred route: linearize() defers the matrix.
+    bool _defer = false;
+    // The values in _matrix are those of the last linearize().
+    mutable bool _written_current = true;
+    // The factors were computed from the values in _matrix.
+    mutable bool _factors_of_written = false;
+    mutable std::int64_t _matrix_writes = 0;
 };
 
 // A copy of the matrix last factorized, which the factorizer reads at each
