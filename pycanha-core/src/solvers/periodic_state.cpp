@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #include "pycanha-core/thermaldata/data_model_store.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
@@ -278,6 +280,16 @@ void validate(const PeriodicSettings& settings) {
     }
 }
 
+// The node with the largest change as text: "12", or "panel:12" for a node of
+// submodel "panel".
+[[nodiscard]] std::string change_node_text(const PeriodicReport& report) {
+    if (report.change_submodel == ROOT_SUBMODEL) {
+        return std::to_string(report.change_node);
+    }
+    return std::format("{}:{}", report.change_submodel_name,
+                       report.change_node);
+}
+
 }  // namespace
 
 bool PeriodicState::accepted(const PeriodFigures& figures,
@@ -320,8 +332,8 @@ std::string PeriodicReport::to_string() const {
     text += std::format(
         "  last period: change {} K (node {}), predicted error {} K, load "
         "change {} K\n",
-        format_value(change()), change_node, format_value(predicted_error()),
-        format_value(load_change()));
+        format_value(change()), change_node_text(*this),
+        format_value(predicted_error()), format_value(load_change()));
     text += std::format(
         "  time: solve {:.3f} s, settling {:.3f} s, operator {:.3f} s\n",
         solve_time, settling_time, operator_time);
@@ -359,6 +371,7 @@ ReportDict PeriodicReport::to_dict() const {
     dict.emplace("predicted_error", predicted_error());
     dict.emplace("load_change", load_change());
     dict.emplace("change_node", change_node);
+    dict.emplace("change_submodel", change_submodel_name);
     dict.emplace("operator_time", operator_time);
     dict.emplace("solve_time", solve_time);
     return dict;
@@ -644,12 +657,9 @@ PeriodicState::PeriodFigures PeriodicState::measure_period(
     const VectorXd& start_state, VectorXd& loads_before, VectorXd& correction) {
     PeriodFigures figures;
     const VectorXd change = Td - start_state;
-    Index worst = 0;
     if (nd > 0) {
-        figures.change = change.cwiseAbs().maxCoeff(&worst);
+        figures.change = change.cwiseAbs().maxCoeff(&figures.change_index);
     }
-    const auto worst_node = tmm.nodes().get_node_num_from_idx(worst);
-    figures.change_node = worst_node.has_value() ? *worst_node : -1;
 
     const VectorXd loads_after = diffusive_loads();
     figures.load_change =
@@ -665,7 +675,14 @@ PeriodicState::PeriodFigures PeriodicState::measure_period(
 void PeriodicState::record_period(const PeriodFigures& figures) {
     auto& report = _periodic_report;
     ++report.periods;
-    report.change_node = figures.change_node;
+    if (figures.change_index >= 0) {
+        const auto node =
+            tmm.nodes().get_node_num_sm_from_idx(figures.change_index);
+        std::tie(report.change_node, report.change_submodel) =
+            node.value_or(std::pair{NodeNum{-1}, ROOT_SUBMODEL});
+        report.change_submodel_name =
+            tmm.nodes().submodel_name(report.change_submodel);
+    }
     report.changes.push_back(figures.change);
     report.predicted_errors.push_back(figures.predicted);
     report.load_changes.push_back(figures.load_change);
@@ -673,7 +690,8 @@ void PeriodicState::record_period(const PeriodFigures& figures) {
                        "{} period {}: change {} K (node {}), predicted error "
                        "{} K, load change {} K",
                        name(), report.periods, format_value(figures.change),
-                       figures.change_node, format_value(figures.predicted),
+                       change_node_text(report),
+                       format_value(figures.predicted),
                        format_value(figures.load_change));
 }
 
@@ -1003,8 +1021,8 @@ void PeriodicState::solve() {
             "no periodic state after {} periods: the last one changed by {} K "
             "(node {}), predicted error {} K, load change {} K; see "
             "periodic_report()",
-            report.periods, format_value(report.change()), report.change_node,
-            format_value(report.predicted_error()),
+            report.periods, format_value(report.change()),
+            change_node_text(report), format_value(report.predicted_error()),
             format_value(report.load_change())));
     }
 }
