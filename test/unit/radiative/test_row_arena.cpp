@@ -278,7 +278,7 @@ struct GrowthCheck {
 [[nodiscard]] GrowthCheck grow_arena() {
     detail::RowArena arena;
     GrowthCheck check;
-    void* first = arena.allocate(3, 1);
+    const void* first = arena.allocate(3, 1);
     void* second = arena.allocate(40, 16);
     check.chunks_small = arena.chunk_count();
     void* big = arena.allocate(detail::RowArena::default_first_chunk, 8);
