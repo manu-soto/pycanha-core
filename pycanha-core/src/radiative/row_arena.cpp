@@ -157,7 +157,7 @@ void* RowArena::allocate(std::size_t bytes, std::size_t alignment) {
     return pointer;
 }
 
-void RowArena::deallocate(void* pointer, std::size_t bytes) noexcept {
+void RowArena::deallocate(const void* pointer, std::size_t bytes) noexcept {
     if (pointer == nullptr) {
         return;
     }

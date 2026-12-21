@@ -569,10 +569,11 @@ TEST_CASE(
         REQUIRE(same_entries(rows.heap, rows.arena));
         // Each batch after the first moved the row and left the old block.
         CHECK(arena.abandoned_bytes() > 0);
-        const std::size_t held = arena.live_bytes();
         rows.arena.clear();
         CHECK(rows.arena.empty());
-        CHECK(arena.live_bytes() < held);
+        // Less than the entries took, which the heap row still holds.
+        CHECK(arena.live_bytes() <
+              rows.heap.size() * sizeof(detail::HostCountRow::value_type));
     }
     CHECK(arena.live_bytes() == 0);
 }

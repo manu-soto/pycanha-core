@@ -98,7 +98,7 @@ class RowArena {
     // `bytes` aligned to `alignment` (a power of two). Throws std::bad_alloc
     // when a new chunk cannot be had.
     [[nodiscard]] void* allocate(std::size_t bytes, std::size_t alignment);
-    void deallocate(void* pointer, std::size_t bytes) noexcept;
+    void deallocate(const void* pointer, std::size_t bytes) noexcept;
 
     // Makes room for `bytes` more in one piece: a new chunk of that size is
     // made now if the current one cannot take them. A caller that knows its
@@ -160,6 +160,8 @@ class ArenaAllocator {
     ArenaAllocator() noexcept = default;
     explicit ArenaAllocator(RowArena* arena) noexcept : _arena(arena) {}
     template <typename U>
+    // Implicit, as std::allocator's: a container rebinds its allocator.
+    // cppcheck-suppress noExplicitConstructor
     // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions)
     ArenaAllocator(const ArenaAllocator<U>& other) noexcept
         : _arena(other.arena()) {}
