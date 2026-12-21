@@ -484,4 +484,23 @@ TEST_CASE("JacobianPropagation follows a conductance that jumps",
                                        CapacityScheme::AVERAGE_CAPACITY) <
             1e-5);
 }
+
+TEST_CASE("JacobianPropagation keeps its factors from step to step",
+          "[solver][transient][jacobian][derivatives]") {
+    // A plate under a load that swings slowly: the matrix moves a little at
+    // every iteration, and the factors of one matrix serve several steps.
+    const auto model = models::make_plate(20, /*radiation=*/true);
+    model->parameters().add_parameter("q", 2.0);
+    model->formulas().add_formula(
+        "QI210", "q * (1 + 0.5 * sin(time / 20) + 0.001 * (T210 - 250))");
+    model->formulas().apply_formulas();
+    JacobianPropagation solver(model);
+    solver.set_simulation_time(0.0, 40.0, 1.0, 10.0);
+    solver.initialize();
+    solver.solve();
+    const auto& report = solver.report();
+    CAPTURE(report.factorizations, report.solves);
+    REQUIRE(report.solves >= 40);
+    REQUIRE(report.factorizations < 40);
+}
 // NOLINTEND(readability-function-cognitive-complexity)
