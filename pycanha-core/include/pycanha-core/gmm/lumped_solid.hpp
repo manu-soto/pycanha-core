@@ -53,8 +53,8 @@ class LumpedSolid {
     [[nodiscard]] static LumpedSolid box(
         std::string name, const Point3D& corner, const Point3D& end_1,
         const Point3D& end_2, const Point3D& end_3,
-        std::array<std::size_t, 3> cells, NodeNum first_node, NodeNum node_step,
-        std::shared_ptr<BulkMaterial> bulk);
+        const std::array<std::size_t, 3>& cells, NodeNum first_node,
+        NodeNum node_step, std::shared_ptr<BulkMaterial> bulk);
 
     /**
      * @brief A solid cylinder: the centre of its base, the centre of its top
@@ -70,7 +70,7 @@ class LumpedSolid {
      */
     [[nodiscard]] static LumpedSolid cylinder(
         std::string name, const Point3D& base_centre, const Point3D& top_centre,
-        const Point3D& radius_point, std::array<std::size_t, 3> cells,
+        const Point3D& radius_point, const std::array<std::size_t, 3>& cells,
         NodeNum first_node, NodeNum node_step,
         std::shared_ptr<BulkMaterial> bulk,
         const std::optional<Point3D>& end_point = std::nullopt);

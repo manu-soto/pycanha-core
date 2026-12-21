@@ -1,5 +1,6 @@
 #include "pycanha-core/gmm/lumped_solid.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -237,17 +238,17 @@ void cylinder_surfaces(const LumpedSolid& solid,
 LumpedSolid LumpedSolid::box(std::string name, const Point3D& corner,
                              const Point3D& end_1, const Point3D& end_2,
                              const Point3D& end_3,
-                             std::array<std::size_t, 3> cells,
+                             const std::array<std::size_t, 3>& cells,
                              NodeNum first_node, NodeNum node_step,
                              std::shared_ptr<BulkMaterial> bulk) {
     check_common(name, cells, bulk);
     const std::array<Vector3D, 3> edges{end_1 - corner, end_2 - corner,
                                         end_3 - corner};
-    for (const Vector3D& edge : edges) {
-        if (edge.norm() <= LENGTH_TOL) {
-            throw std::invalid_argument("LumpedSolid '" + name +
-                                        "': a box edge has no length");
-        }
+    if (std::ranges::any_of(edges, [](const Vector3D& edge) {
+            return edge.norm() <= LENGTH_TOL;
+        })) {
+        throw std::invalid_argument("LumpedSolid '" + name +
+                                    "': a box edge has no length");
     }
     for (std::size_t a = 0; a < 3U; ++a) {
         for (std::size_t b = a + 1U; b < 3U; ++b) {
@@ -273,7 +274,7 @@ LumpedSolid LumpedSolid::box(std::string name, const Point3D& corner,
 LumpedSolid LumpedSolid::cylinder(std::string name, const Point3D& base_centre,
                                   const Point3D& top_centre,
                                   const Point3D& radius_point,
-                                  std::array<std::size_t, 3> cells,
+                                  const std::array<std::size_t, 3>& cells,
                                   NodeNum first_node, NodeNum node_step,
                                   std::shared_ptr<BulkMaterial> bulk,
                                   const std::optional<Point3D>& end_point) {
@@ -293,7 +294,7 @@ LumpedSolid LumpedSolid::cylinder(std::string name, const Point3D& base_centre,
         throw std::invalid_argument("LumpedSolid '" + name +
                                     "': the radius point is on the axis");
     }
-    double sweep = full_turn;
+    double turned = full_turn;
     if (end_point.has_value()) {
         const Vector3D end = across(*end_point);
         if (end.norm() <= LENGTH_TOL) {
@@ -302,9 +303,9 @@ LumpedSolid LumpedSolid::cylinder(std::string name, const Point3D& base_centre,
         }
         // Counter-clockwise about the axis, in (0, 2 pi]: an end point on
         // the start direction closes the revolution.
-        sweep = std::atan2(start.cross(end).dot(unit), start.dot(end));
-        if (sweep <= 1e-12) {
-            sweep += full_turn;
+        turned = std::atan2(start.cross(end).dot(unit), start.dot(end));
+        if (turned <= 1e-12) {
+            turned += full_turn;
         }
     }
     LumpedSolid solid;
@@ -316,7 +317,7 @@ LumpedSolid LumpedSolid::cylinder(std::string name, const Point3D& base_centre,
     solid._first_node = first_node;
     solid._node_step = node_step;
     solid._bulk = std::move(bulk);
-    solid._sweep = sweep;
+    solid._sweep = turned;
     return solid;
 }
 
@@ -344,8 +345,8 @@ NodeNum LumpedSolid::first_surface_node() const noexcept {
 }
 
 std::vector<LumpedSolid::Cell> LumpedSolid::volume_cells() const {
-    std::vector<Cell> cells;
-    cells.reserve(volume_count());
+    std::vector<Cell> volumes;
+    volumes.reserve(volume_count());
     const auto [n1, n2, n3] = _cells;
     if (_shape == Shape::Box) {
         const std::array<Vector3D, 3> steps = box_steps(*this);
@@ -359,35 +360,35 @@ std::vector<LumpedSolid::Cell> LumpedSolid::volume_cells() const {
                         ((static_cast<double>(i) + 0.5) * steps[0]) +
                         ((static_cast<double>(j) + 0.5) * steps[1]) +
                         ((static_cast<double>(k) + 0.5) * steps[2]);
-                    cells.push_back({.node = volume_node(i, j, k),
-                                     .volume = volume,
-                                     .centre = centre});
+                    volumes.push_back({.node = volume_node(i, j, k),
+                                       .volume = volume,
+                                       .centre = centre});
                 }
             }
         }
-        return cells;
+        return volumes;
     }
-    const CylinderFrame frame = cylinder_frame(*this);
+    const CylinderFrame polar = cylinder_frame(*this);
     for (std::size_t k = 0; k < n3; ++k) {
-        const auto [inner, outer] = frame.ring(k);
+        const auto [inner, outer] = polar.ring(k);
         const double volume = 0.5 * ((outer * outer) - (inner * inner)) *
-                              frame.span * frame.slice;
+                              polar.span * polar.slice;
         for (std::size_t j = 0; j < n2; ++j) {
             for (std::size_t i = 0; i < n1; ++i) {
                 const Point3D centre =
-                    frame.base +
+                    polar.base +
                     ((static_cast<double>(j) + 0.5) / static_cast<double>(n2) *
-                     frame.axis) +
+                     polar.axis) +
                     (0.5 * (inner + outer) *
-                     frame.direction((static_cast<double>(i) + 0.5) *
-                                     frame.span));
-                cells.push_back({.node = volume_node(i, j, k),
-                                 .volume = volume,
-                                 .centre = centre});
+                     polar.direction((static_cast<double>(i) + 0.5) *
+                                     polar.span));
+                volumes.push_back({.node = volume_node(i, j, k),
+                                   .volume = volume,
+                                   .centre = centre});
             }
         }
     }
-    return cells;
+    return volumes;
 }
 
 std::vector<LumpedSolid::Surface> LumpedSolid::surfaces() const {

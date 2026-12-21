@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -131,12 +132,12 @@ class PartAssembler {
             for (; last < _nodes.size() &&
                    _nodes[last].number == _nodes[first].number;
                  ++last) {
-                const Node& node = _nodes[last];
-                capacity += node.capacity;
-                weight += node.weight;
-                weighted += node.weight * node.position;
-                if (node.law >= 0 && node.mass > 0.0) {
-                    masses.emplace_back(node.law, node.mass);
+                const Node& piece = _nodes[last];
+                capacity += piece.capacity;
+                weight += piece.weight;
+                weighted += piece.weight * piece.position;
+                if (piece.law >= 0 && piece.mass > 0.0) {
+                    masses.emplace_back(piece.law, piece.mass);
                 }
             }
             const auto local =
@@ -183,15 +184,15 @@ class PartAssembler {
                       std::size_t last) const {
         auto& shares = part.conductance_shares;
         for (std::size_t share = first; share < last; ++share) {
-            const Coupling& coupling = _couplings[share];
-            if (coupling.law < 0) {
+            const Coupling& piece = _couplings[share];
+            if (piece.law < 0) {
                 continue;
             }
             if (!shares.empty() && shares.target.back() == entry &&
-                shares.law.back() == coupling.law) {
-                shares.weight.back() += coupling.value;
+                shares.law.back() == piece.law) {
+                shares.weight.back() += piece.value;
             } else {
-                shares.push_back(entry, coupling.law, coupling.value);
+                shares.push_back(entry, piece.law, piece.value);
             }
         }
     }
@@ -499,11 +500,12 @@ void box_face_links(const gmm::LumpedSolid& solid,
         }
         const auto* cut = dynamic_cast<const gmm::GeometryGroupCutted*>(&node);
         const auto children = cut != nullptr ? cut->targets() : node.children();
-        for (const auto& child : children) {
-            stack.push_back(
-                {.node = *child,
-                 .to_root = child->transform().compose(visit.to_root)});
-        }
+        std::ranges::transform(
+            children, std::back_inserter(stack), [&visit](const auto& child) {
+                return Visit{
+                    .node = *child,
+                    .to_root = child->transform().compose(visit.to_root)};
+            });
     }
     return root.transform();
 }
@@ -704,14 +706,13 @@ void add_sheet(Layer& layer, const Sheet& sheet) {
     unsigned direction, bool at_end, const Stretch& stretch) {
     std::vector<EdgeCell> cells = boundary_edge_cells(
         item.primitive(), item.thermal_mesh(), direction, at_end);
+    const auto placed = [&to_root](const Point3D& point) {
+        return to_root.apply(point);
+    };
     for (EdgeCell& cell : cells) {
-        for (Point3D& end : cell.ends) {
-            end = to_root.apply(end);
-        }
-        cell.middle = to_root.apply(cell.middle);
-        for (Point3D& corner : cell.corners) {
-            corner = to_root.apply(corner);
-        }
+        std::ranges::transform(cell.ends, cell.ends.begin(), placed);
+        cell.middle = placed(cell.middle);
+        std::ranges::transform(cell.corners, cell.corners.begin(), placed);
         if (!stretch.holds(cell.ends[0]) || !stretch.holds(cell.ends[1]) ||
             !stretch.holds(cell.middle)) {
             return {};
@@ -1136,14 +1137,17 @@ std::vector<NetworkPart> model_parts(const gmm::GeometryModel& gmm,
     std::vector<NetworkPart> parts;
     parts.reserve(gmm.non_geometric_nodes().size() +
                   gmm.lumped_solids().size() + gmm.edge_interfaces().size());
-    for (const gmm::NonGeometricNode& node : gmm.non_geometric_nodes()) {
-        parts.push_back(non_geometric_part(node, options));
-    }
+    std::ranges::transform(gmm.non_geometric_nodes(), std::back_inserter(parts),
+                           [&options](const gmm::NonGeometricNode& node) {
+                               return non_geometric_part(node, options);
+                           });
     const gmm::GeometryGroup& root = *gmm.root_group();
-    for (const gmm::LumpedSolid& solid : gmm.lumped_solids()) {
-        parts.push_back(
-            lumped_solid_part(solid, frame_of(root, solid.frame()), options));
-    }
+    std::ranges::transform(gmm.lumped_solids(), std::back_inserter(parts),
+                           [&root, &options](const gmm::LumpedSolid& solid) {
+                               return lumped_solid_part(
+                                   solid, frame_of(root, solid.frame()),
+                                   options);
+                           });
     if (!gmm.edge_interfaces().empty()) {
         const auto resolved =
             gmm::detail::collect_targets(root, root.transform());
@@ -1152,9 +1156,11 @@ std::vector<NetworkPart> model_parts(const gmm::GeometryModel& gmm,
         for (const auto& target : resolved) {
             by_name.emplace(target.item.get().name(), &target);
         }
-        for (const gmm::EdgeInterface& joint : gmm.edge_interfaces()) {
-            parts.push_back(interface_part(joint, by_name, options));
-        }
+        std::ranges::transform(
+            gmm.edge_interfaces(), std::back_inserter(parts),
+            [&by_name, &options](const gmm::EdgeInterface& joint) {
+                return interface_part(joint, by_name, options);
+            });
     }
     return parts;
 }

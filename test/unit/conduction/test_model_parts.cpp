@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -588,24 +589,23 @@ namespace {
 
 [[nodiscard]] double link_between(const std::vector<SolidLink>& links,
                                   NodeNum first, NodeNum second) {
-    double sum = 0.0;
-    for (const SolidLink& link : links) {
-        if ((link.node_a == first && link.node_b == second) ||
-            (link.node_a == second && link.node_b == first)) {
-            sum += link.factor;
-        }
-    }
-    return sum;
+    return std::accumulate(
+        links.begin(), links.end(), 0.0,
+        [first, second](double sum, const SolidLink& link) {
+            const bool joins =
+                (link.node_a == first && link.node_b == second) ||
+                (link.node_a == second && link.node_b == first);
+            return joins ? sum + link.factor : sum;
+        });
 }
 
 // Heat entering through the inner arc of a ring of radii beta and 1, the
 // outer arc held: span over the arc's drop below the mean of ln r.
 [[nodiscard]] double to_outer(double span, double beta) {
-    if (beta == 0.0) {
-        return 2.0 * span;
-    }
-    return span /
-           (0.5 + (beta * beta * std::log(beta) / (1.0 - (beta * beta))));
+    // The logarithm's term goes to zero with beta.
+    const double drop =
+        beta > 0.0 ? beta * beta * std::log(beta) / (1.0 - (beta * beta)) : 0.0;
+    return span / (0.5 + drop);
 }
 
 [[nodiscard]] double to_inner(double span, double beta) {

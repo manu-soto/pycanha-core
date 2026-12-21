@@ -208,9 +208,8 @@ bool remove_named(std::vector<Entry>& entries, const std::string& name) {
 }  // namespace
 
 void GeometryModel::add_non_geometric_node(NonGeometricNode node) {
-    const std::string name = node.name;
-    add_named(_non_geometric_nodes, std::move(node), name,
-              "non-geometric node");
+    const std::string key = node.name;
+    add_named(_non_geometric_nodes, std::move(node), key, "non-geometric node");
 }
 
 std::span<const NonGeometricNode> GeometryModel::non_geometric_nodes()
@@ -223,8 +222,8 @@ bool GeometryModel::remove_non_geometric_node(const std::string& name) {
 }
 
 void GeometryModel::add_edge_interface(EdgeInterface joint) {
-    const std::string name = joint.name;
-    add_named(_edge_interfaces, std::move(joint), name, "edge interface");
+    const std::string key = joint.name;
+    add_named(_edge_interfaces, std::move(joint), key, "edge interface");
 }
 
 std::span<const EdgeInterface> GeometryModel::edge_interfaces() const noexcept {
@@ -236,8 +235,8 @@ bool GeometryModel::remove_edge_interface(const std::string& name) {
 }
 
 void GeometryModel::add_lumped_solid(LumpedSolid solid) {
-    const std::string name = solid.name();
-    add_named(_lumped_solids, std::move(solid), name, "lumped solid");
+    const std::string key = solid.name();
+    add_named(_lumped_solids, std::move(solid), key, "lumped solid");
 }
 
 std::span<const LumpedSolid> GeometryModel::lumped_solids() const noexcept {

@@ -183,15 +183,20 @@ namespace {
 void check_own_numbers(const gmm::GeometryModel& gmm,
                        std::span<const NetworkPart> item_parts) {
     std::vector<std::pair<NodeNum, std::string>> own;
-    for (const gmm::NonGeometricNode& node : gmm.non_geometric_nodes()) {
-        own.emplace_back(node.node_number,
-                         "the node without geometry '" + node.name + "'");
-    }
+    std::ranges::transform(
+        gmm.non_geometric_nodes(), std::back_inserter(own),
+        [](const gmm::NonGeometricNode& node) {
+            return std::pair{node.node_number,
+                             "the node without geometry '" + node.name + "'"};
+        });
     for (const gmm::LumpedSolid& solid : gmm.lumped_solids()) {
-        for (const gmm::LumpedSolid::Cell& cell : solid.volume_cells()) {
-            own.emplace_back(cell.node, "a volume node of the lumped solid '" +
-                                            solid.name() + "'");
-        }
+        const std::string owner =
+            "a volume node of the lumped solid '" + solid.name() + "'";
+        const auto cells = solid.volume_cells();
+        std::ranges::transform(cells, std::back_inserter(own),
+                               [&owner](const gmm::LumpedSolid::Cell& cell) {
+                                   return std::pair{cell.node, owner};
+                               });
     }
     if (own.empty()) {
         return;
