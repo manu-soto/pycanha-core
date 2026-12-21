@@ -510,10 +510,9 @@ TEST_CASE("cut items: a hole through face pairs scales and isolates them",
         const TmmBuildReport report = model->build_tmm_from_gmm();
         REQUIRE(has_code(report, DiagnosticCode::CutFacePairs));
         REQUIRE(report.face_pairs_cut > 0U);
-        REQUIRE(report.links_removed > 0U);
-        // Every face pair of a single-sided numbering keeps its node, so the
-        // cut ones are isolated in-plane until their correction exists.
-        REQUIRE(has_code(report, DiagnosticCode::UncoupledNodes));
+        // The cut face pairs keep their links, from the far fields of what
+        // the cut keeps of them (ESATAN's cut cells).
+        REQUIRE(report.links_trimmed > 0U);
 
         const double face_capacity = 2700.0 * 900.0 * 0.002 * 0.04;
         double total = 0.0;

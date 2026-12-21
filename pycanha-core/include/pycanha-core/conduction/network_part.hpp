@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -191,6 +192,11 @@ struct CutFacePairs {
     /// Every surviving piece of a shared edge, sorted by (face_pair_a,
     /// face_pair_b).
     std::vector<SharedEdgePiece> shared_edges{};
+    /// Which points of the root frame the cuts keep, when known: an in-plane
+    /// link of a flat primitive touching a face pair cut in part then takes
+    /// the far fields of what is kept (far_field_cut_link), unless
+    /// TmmBuildOptions::cut_face_pair_links asks for the trimmed estimate.
+    std::function<bool(const Point3D&)> kept{};
 };
 
 /**

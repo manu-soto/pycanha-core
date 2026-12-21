@@ -19,6 +19,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cut_samples.hpp"
@@ -33,6 +34,10 @@
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/primitives/face_pair_geometry.hpp"
+#include "pycanha-core/gmm/primitives/primitive.hpp"
+#include "pycanha-core/gmm/primitives/quadrilateral.hpp"
+#include "pycanha-core/gmm/primitives/rectangle.hpp"
+#include "pycanha-core/gmm/primitives/triangle.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
@@ -1183,6 +1188,18 @@ void PartBuilder::collect_capacity_shares() {
 // A link touching a cut face pair: its conductance over what the cut leaves,
 // or zero when it is removed.
 double PartBuilder::trimmed_link(const FacePairLink& link) {
+    const gmm::Primitive& primitive = _item->primitive();
+    const bool flat = std::holds_alternative<gmm::Rectangle>(primitive) ||
+                      std::holds_alternative<gmm::Triangle>(primitive) ||
+                      std::holds_alternative<gmm::Quadrilateral>(primitive);
+    if (!keeps_cut_links() && flat && _cut != nullptr && _cut->kept) {
+        // ESATAN's far fields of what the cut keeps of the two face pairs;
+        // cut_face_pair_links asks for the trimmed estimate instead.
+        return far_field_cut_link(primitive, mesh(), link,
+                                  [this](const Point3D& point) {
+                                      return _cut->kept(_to_root->apply(point));
+                                  });
+    }
     if (!keeps_cut_links()) {
         return 0.0;
     }

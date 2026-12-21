@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 
 #include "pycanha-core/globals.hpp"
 
@@ -34,5 +35,18 @@ inline constexpr std::size_t CELL_FAR_FIELD_DIVISIONS = 12;
 [[nodiscard]] double cell_far_field(
     const std::array<Point3D, 4>& corners, double from = 0.0, double to = 1.0,
     std::size_t divisions = CELL_FAR_FIELD_DIVISIONS);
+
+/// Which points of space a cut keeps, in the frame of the corners given.
+using PointFilter = std::function<bool(const Point3D&)>;
+
+/**
+ * @brief The far field of what a cut keeps of a flat cell: as above, on the
+ * triangles of the same grid whose centroid `kept` keeps. The flow enters
+ * where the field peaks on the boundary of what is kept. Returns 0 when
+ * nothing of the cell or of the segment is kept.
+ */
+[[nodiscard]] double cell_far_field(
+    const std::array<Point3D, 4>& corners, double from, double to,
+    const PointFilter& kept, std::size_t divisions = CELL_FAR_FIELD_DIVISIONS);
 
 }  // namespace pycanha::conduction

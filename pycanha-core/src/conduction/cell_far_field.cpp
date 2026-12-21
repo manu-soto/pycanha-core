@@ -7,7 +7,10 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace pycanha::conduction {
@@ -17,6 +20,7 @@ namespace {
 using Point2 = Eigen::Vector2d;
 using SparseMatrix = Eigen::SparseMatrix<double>;
 using Triplet = Eigen::Triplet<double>;
+using Corners = std::array<std::size_t, 3>;
 
 // Two points closer than this, relative to the cell's size, are one.
 constexpr double SAME_POINT = 1e-12;
@@ -58,11 +62,13 @@ constexpr double SAME_POINT = 1e-12;
 
 // The grid of the cell's bilinear map: `along` fractions of the edge (and of
 // the opposite one), `rings` rows from the opposite edge (row 0) to the
-// segment's edge (row `rings`). A collapsed side of a triangle is one node.
+// segment's edge (row `rings`), each point in the plane and in space. A
+// collapsed side of a triangle is one node.
 struct Grid {
     std::vector<double> along;
     std::size_t rings = 0;
     std::vector<Point2> points;
+    std::vector<Point3D> places;
     std::vector<Eigen::Index> node;
     Eigen::Index nodes = 0;
 
@@ -102,9 +108,7 @@ void number_nodes(const std::array<Point2, 4>& corners, double size,
     for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
         for (std::size_t column = 0; column <= last; ++column) {
             std::size_t owner = grid.at(ring, column);
-            if (first_ring && ring == 0U) {
-                owner = grid.at(0, 0);
-            } else if (first_column && column == 0U) {
+            if ((first_ring && ring == 0U) || (first_column && column == 0U)) {
                 owner = grid.at(0, 0);
             } else if (last_column && column == last) {
                 owner = grid.at(0, last);
@@ -117,45 +121,152 @@ void number_nodes(const std::array<Point2, 4>& corners, double size,
     }
 }
 
-[[nodiscard]] Grid make_grid(const std::array<Point2, 4>& corners, double size,
+template <typename Point>
+[[nodiscard]] Point bilinear(const std::array<Point, 4>& corners, double u,
+                             double v) {
+    const Point far_side = corners[0] + (u * (corners[1] - corners[0]));
+    const Point near_side = corners[3] + (u * (corners[2] - corners[3]));
+    return far_side + (v * (near_side - far_side));
+}
+
+[[nodiscard]] Grid make_grid(const std::array<Point2, 4>& flat,
+                             const std::array<Point3D, 4>& corners, double size,
                              std::size_t divisions, double from, double to) {
     Grid grid{.along = along_fractions(divisions, from, to),
               .rings = divisions};
     grid.points.reserve((grid.rings + 1U) * grid.columns());
+    grid.places.reserve((grid.rings + 1U) * grid.columns());
     for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
         const double v =
             static_cast<double>(ring) / static_cast<double>(grid.rings);
         for (const double u : grid.along) {
-            const Point2 far_side =
-                corners[0] + (u * (corners[1] - corners[0]));
-            const Point2 near_side =
-                corners[3] + (u * (corners[2] - corners[3]));
-            grid.points.push_back(far_side + (v * (near_side - far_side)));
+            grid.points.push_back(bilinear(flat, u, v));
+            grid.places.push_back(bilinear(corners, u, v));
         }
     }
-    number_nodes(corners, size, grid);
+    number_nodes(flat, size, grid);
     return grid;
 }
 
-// The stiffness of the free nodes and every node's share of the area.
+[[nodiscard]] double triangle_area(const Grid& grid, const Corners& corner) {
+    const Point2 first = grid.points[corner[1]] - grid.points[corner[0]];
+    const Point2 second = grid.points[corner[2]] - grid.points[corner[0]];
+    return 0.5 * std::abs((first.x() * second.y()) - (first.y() * second.x()));
+}
+
+// The triangles of the grid, the diagonals alternating, with area and, for a
+// cut cell, kept by the cut at their centroid.
+[[nodiscard]] std::vector<Corners> kept_triangles(const Grid& grid,
+                                                  double least_area,
+                                                  const PointFilter* kept) {
+    std::vector<Corners> triangles;
+    triangles.reserve(2U * grid.rings * grid.columns());
+    const auto add = [&](const Corners& corner) {
+        if (triangle_area(grid, corner) <= least_area) {
+            return;  // a corner of a triangle: no area, no conduction
+        }
+        if (kept != nullptr) {
+            const Point3D centroid =
+                (grid.places[corner[0]] + grid.places[corner[1]] +
+                 grid.places[corner[2]]) /
+                3.0;
+            if (!(*kept)(centroid)) {
+                return;
+            }
+        }
+        triangles.push_back(corner);
+    };
+    for (std::size_t ring = 0; ring < grid.rings; ++ring) {
+        for (std::size_t column = 0; column + 1U < grid.columns(); ++column) {
+            const std::size_t a = grid.at(ring, column);
+            const std::size_t b = grid.at(ring + 1U, column);
+            const std::size_t c = grid.at(ring + 1U, column + 1U);
+            const std::size_t d = grid.at(ring, column + 1U);
+            if ((ring + column) % 2U == 1U) {
+                add({a, b, d});
+                add({b, c, d});
+            } else {
+                add({a, b, c});
+                add({a, c, d});
+            }
+        }
+    }
+    return triangles;
+}
+
+// The nodes on the boundary of the kept triangles: those of an edge that one
+// triangle only has.
+[[nodiscard]] std::vector<bool> boundary_nodes(
+    const Grid& grid, const std::vector<Corners>& triangles) {
+    std::unordered_map<std::uint64_t, int> edges;
+    const auto key = [&grid](std::size_t a, std::size_t b) {
+        const auto node_a = static_cast<std::uint64_t>(grid.node[a]);
+        const auto node_b = static_cast<std::uint64_t>(grid.node[b]);
+        return (std::min(node_a, node_b) << 32U) | std::max(node_a, node_b);
+    };
+    for (const Corners& corner : triangles) {
+        for (std::size_t k = 0; k < 3U; ++k) {
+            ++edges[key(corner.at(k), corner.at((k + 1U) % 3U))];
+        }
+    }
+    std::vector<bool> boundary(static_cast<std::size_t>(grid.nodes), false);
+    for (const auto& [edge, count] : edges) {
+        if (count == 1) {
+            boundary[static_cast<std::size_t>(edge >> 32U)] = true;
+            boundary[static_cast<std::size_t>(edge & 0xFFFFFFFFU)] = true;
+        }
+    }
+    return boundary;
+}
+
+// The stiffness of the free nodes, every node's share of the area, which
+// nodes are free (reduced index, -1 for a node held or out of the cell) and
+// the area the triangles cover.
 struct System {
     SparseMatrix stiffness;
     Eigen::VectorXd share;
-    std::vector<Eigen::Index> free;  // reduced index of each node, -1 held
+    std::vector<Eigen::Index> free;
+    double area = 0.0;
 };
 
-void add_triangle(const Grid& grid, const std::array<std::size_t, 3>& corner,
-                  double least_area, std::vector<Triplet>& triplets,
-                  System& system) {
+// The nodes of the triangles, and of them those of the segment, on the last
+// ring, held at zero.
+void number_free(const Grid& grid, const std::vector<Corners>& triangles,
+                 double from, double to, System& system) {
+    std::vector<bool> used(static_cast<std::size_t>(grid.nodes), false);
+    for (const Corners& corner : triangles) {
+        for (const std::size_t point : corner) {
+            used[static_cast<std::size_t>(grid.node[point])] = true;
+        }
+    }
+    for (std::size_t column = 0; column < grid.columns(); ++column) {
+        const double u = grid.along[column];
+        if (u >= from - 1e-12 && u <= to + 1e-12) {
+            const auto held = static_cast<std::size_t>(
+                grid.node[grid.at(grid.rings, column)]);
+            if (used[held]) {
+                system.free[held] = -2;  // held, and part of the cell
+            }
+        }
+    }
+    Eigen::Index count = 0;
+    for (std::size_t k = 0; k < used.size(); ++k) {
+        if (used[k] && system.free[k] == -1) {
+            system.free[k] = count++;
+        }
+    }
+    system.stiffness.resize(count, count);
+}
+
+void add_triangle(const Grid& grid, const Corners& corner,
+                  std::vector<Triplet>& triplets, System& system) {
     const Point2& p0 = grid.points[corner[0]];
     const Eigen::Matrix2d edges{{grid.points[corner[1]].x() - p0.x(),
                                  grid.points[corner[2]].x() - p0.x()},
                                 {grid.points[corner[1]].y() - p0.y(),
                                  grid.points[corner[2]].y() - p0.y()}};
     const double area = 0.5 * std::abs(edges.determinant());
-    if (area <= least_area) {
-        return;  // a corner of a triangle: no area, no conduction
-    }
+    system.area += area;
     const Eigen::Matrix<double, 2, 3> reference{{-1.0, 1.0, 0.0},
                                                 {-1.0, 0.0, 1.0}};
     const Eigen::Matrix<double, 2, 3> gradients =
@@ -172,7 +283,8 @@ void add_triangle(const Grid& grid, const std::array<std::size_t, 3>& corner,
             const Eigen::Index col =
                 system.free[static_cast<std::size_t>(grid.node[corner.at(b)])];
             if (col >= 0) {
-                triplets.emplace_back(row, col,
+                triplets.emplace_back(static_cast<int>(row),
+                                      static_cast<int>(col),
                                       local(static_cast<Eigen::Index>(a),
                                             static_cast<Eigen::Index>(b)));
             }
@@ -180,80 +292,41 @@ void add_triangle(const Grid& grid, const std::array<std::size_t, 3>& corner,
     }
 }
 
-// The nodes held at zero: those of the segment, on the last ring.
-[[nodiscard]] std::vector<bool> held_nodes(const Grid& grid, double from,
-                                           double to) {
-    std::vector<bool> held(static_cast<std::size_t>(grid.nodes), false);
-    for (std::size_t column = 0; column < grid.columns(); ++column) {
-        const double u = grid.along[column];
-        if (u >= from - 1e-12 && u <= to + 1e-12) {
-            held[static_cast<std::size_t>(
-                grid.node[grid.at(grid.rings, column)])] = true;
-        }
-    }
-    return held;
-}
-
-[[nodiscard]] System assemble(const Grid& grid, const std::vector<bool>& held,
-                              double size) {
+[[nodiscard]] System assemble(const Grid& grid,
+                              const std::vector<Corners>& triangles,
+                              double from, double to) {
     System system;
     system.share = Eigen::VectorXd::Zero(grid.nodes);
     system.free.assign(static_cast<std::size_t>(grid.nodes), -1);
-    Eigen::Index count = 0;
-    for (std::size_t k = 0; k < held.size(); ++k) {
-        if (!held[k]) {
-            system.free[k] = count++;
-        }
-    }
+    number_free(grid, triangles, from, to, system);
     std::vector<Triplet> triplets;
-    triplets.reserve(grid.points.size() * 12U);
-    const double least_area = SAME_POINT * size * size;
-    for (std::size_t ring = 0; ring < grid.rings; ++ring) {
-        for (std::size_t column = 0; column + 1U < grid.columns(); ++column) {
-            const std::size_t a = grid.at(ring, column);
-            const std::size_t b = grid.at(ring + 1U, column);
-            const std::size_t c = grid.at(ring + 1U, column + 1U);
-            const std::size_t d = grid.at(ring, column + 1U);
-            if ((ring + column) % 2U == 1U) {
-                add_triangle(grid, {a, b, d}, least_area, triplets, system);
-                add_triangle(grid, {b, c, d}, least_area, triplets, system);
-            } else {
-                add_triangle(grid, {a, b, c}, least_area, triplets, system);
-                add_triangle(grid, {a, c, d}, least_area, triplets, system);
-            }
-        }
+    triplets.reserve(triangles.size() * 9U);
+    for (const Corners& corner : triangles) {
+        add_triangle(grid, corner, triplets, system);
     }
-    system.stiffness.resize(count, count);
     system.stiffness.setFromTriplets(triplets.begin(), triplets.end());
     return system;
 }
 
 // The highest temperature on the cell's boundary: where the flow enters, the
 // boundary point the greatest thermal distance from the segment.
-[[nodiscard]] double boundary_peak(const Grid& grid, const System& system,
+[[nodiscard]] double boundary_peak(const std::vector<bool>& boundary,
+                                   const System& system,
                                    const Eigen::VectorXd& temperature) {
     double peak = 0.0;
-    const std::size_t last = grid.columns() - 1U;
-    for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
-        for (std::size_t column = 0; column <= last; ++column) {
-            if (ring != 0U && ring != grid.rings && column != 0U &&
-                column != last) {
-                continue;
-            }
-            const Eigen::Index row = system.free[static_cast<std::size_t>(
-                grid.node[grid.at(ring, column)])];
-            if (row >= 0) {
-                peak = std::max(peak, temperature[row]);
-            }
+    for (std::size_t k = 0; k < boundary.size(); ++k) {
+        const Eigen::Index row = system.free[k];
+        if (boundary[k] && row >= 0) {
+            peak = std::max(peak, temperature[row]);
         }
     }
     return peak;
 }
 
-}  // namespace
-
-double cell_far_field(const std::array<Point3D, 4>& corners, double from,
-                      double to, std::size_t divisions) {
+[[nodiscard]] double solve_far_field(const std::array<Point3D, 4>& corners,
+                                     double from, double to,
+                                     const PointFilter* kept,
+                                     std::size_t divisions) {
     if (!(from >= 0.0 && from < to && to <= 1.0) || divisions == 0U) {
         throw std::invalid_argument(
             "cell_far_field: needs 0 <= from < to <= 1 and divisions > 0");
@@ -267,11 +340,17 @@ double cell_far_field(const std::array<Point3D, 4>& corners, double from,
     if (!(area > SAME_POINT * size * size) || !std::isfinite(area)) {
         return 0.0;
     }
-    const Grid grid = make_grid(flat, size, divisions, from, to);
-    const std::vector<bool> held = held_nodes(grid, from, to);
-    const System system = assemble(grid, held, size);
+    const Grid grid = make_grid(flat, corners, size, divisions, from, to);
+    const std::vector<Corners> triangles =
+        kept_triangles(grid, SAME_POINT * size * size, kept);
+    const System system = assemble(grid, triangles, from, to);
+    if (system.stiffness.rows() == 0 ||
+        std::ranges::none_of(system.free,
+                             [](Eigen::Index row) { return row == -2; })) {
+        return 0.0;  // nothing of the cell, or of the segment, survives
+    }
     Eigen::VectorXd source(system.stiffness.rows());
-    for (std::size_t k = 0; k < held.size(); ++k) {
+    for (std::size_t k = 0; k < system.free.size(); ++k) {
         if (system.free[k] >= 0) {
             source[system.free[k]] = system.share[static_cast<Eigen::Index>(k)];
         }
@@ -281,9 +360,24 @@ double cell_far_field(const std::array<Point3D, 4>& corners, double from,
         return 0.0;
     }
     const Eigen::VectorXd temperature = solver.solve(source);
-    const double peak = boundary_peak(grid, system, temperature);
-    const double conductance = peak > 0.0 ? area / peak : 0.0;
+    const double peak =
+        boundary_peak(boundary_nodes(grid, triangles), system, temperature);
+    const double conductance = peak > 0.0 ? system.area / peak : 0.0;
     return std::isfinite(conductance) ? conductance : 0.0;
+}
+
+}  // namespace
+
+double cell_far_field(const std::array<Point3D, 4>& corners, double from,
+                      double to, std::size_t divisions) {
+    return solve_far_field(corners, from, to, nullptr, divisions);
+}
+
+double cell_far_field(const std::array<Point3D, 4>& corners, double from,
+                      double to, const PointFilter& kept,
+                      std::size_t divisions) {
+    return solve_far_field(corners, from, to, kept ? &kept : nullptr,
+                           divisions);
 }
 
 }  // namespace pycanha::conduction

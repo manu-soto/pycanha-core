@@ -855,6 +855,46 @@ double cut_link_conductance(const gmm::Primitive& primitive,
     return std::isfinite(conductance) ? conductance : 0.0;
 }
 
+double far_field_cut_link(const gmm::Primitive& primitive,
+                          const gmm::ThermalMesh& thermal_mesh,
+                          const FacePairLink& link,
+                          const std::function<bool(const Point3D&)>& kept) {
+    if (!flat_cells(primitive) || !thermal_mesh.is_valid()) {
+        return 0.0;
+    }
+    const std::span<const double> dir1_cuts = thermal_mesh.get_dir1_mesh();
+    const std::span<const double> dir2_cuts = thermal_mesh.get_dir2_mesh();
+    const LinkCells cells = link_cells(link, dir1_cuts.size() - 1U);
+    // The side of each face pair the link crosses: a's high side when it is
+    // the lower of the two along the link.
+    const bool a_low = cells.along_dir1 ? cells.dir1[0] < cells.dir1[1]
+                                        : cells.dir2[0] < cells.dir2[1];
+    const std::size_t high_side = cells.along_dir1 ? 1U : 2U;
+    const std::size_t low_side = cells.along_dir1 ? 3U : 0U;
+    const auto point_at = [&primitive](double dir1, double dir2) {
+        return gmm::cutting::point_at_fractions(primitive, {dir1, dir2});
+    };
+    std::array<double, 2> whole{};
+    std::array<double, 2> kept_part{};
+    for (std::size_t end = 0; end < 2U; ++end) {
+        const std::size_t side = (end == 0U) == a_low ? high_side : low_side;
+        const std::array<Point3D, 4> corners =
+            facing(cell_corners(point_at, dir1_cuts, dir2_cuts,
+                                cells.dir1.at(end), cells.dir2.at(end)),
+                   side);
+        whole.at(end) = cell_far_field(corners);
+        kept_part.at(end) = cell_far_field(corners, 0.0, 1.0, kept);
+    }
+    if (!(whole[0] > 0.0 && whole[1] > 0.0 && kept_part[0] > 0.0 &&
+          kept_part[1] > 0.0)) {
+        return 0.0;
+    }
+    const double ratio = ((1.0 / whole[0]) + (1.0 / whole[1])) /
+                         ((1.0 / kept_part[0]) + (1.0 / kept_part[1]));
+    const double conductance = link.conductance * ratio;
+    return std::isfinite(conductance) ? conductance : 0.0;
+}
+
 double through_thickness_conductance(const gmm::ThermalMesh& thermal_mesh,
                                      double pair_area) {
     if (!(pair_area > 0.0)) {

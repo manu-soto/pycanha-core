@@ -157,19 +157,24 @@ void add_trimmed_plates(ThermalModel& model) {
 
 }  // namespace
 
-TEST_CASE("cut links: off by default, the links of cut face pairs go",
+TEST_CASE("cut links: by default a flat item's cut face pairs take far fields",
           "[conduction][cut_links]") {
     ThermalModel model("trimmed_default");
     add_trimmed_plates(model);
     const TmmBuildReport report = model.build_tmm_from_gmm();
 
-    REQUIRE(report.links_trimmed == 0U);
-    REQUIRE(report.links_removed == 14U);
-    REQUIRE(has_code(report, DiagnosticCode::UncoupledNodes));
-    // Only the rows the cuts leave whole keep their links.
-    const std::set<Pair> whole_rows{{101, 102}, {102, 103}, {103, 104},
-                                    {213, 214}, {214, 215}, {215, 216}};
-    REQUIRE(pairs_of(couplings(model)) == whole_rows);
+    // The seven links of each plate that touch its cut row are kept, from
+    // ESATAN's far fields of what the cut keeps (far_field_cut_link).
+    REQUIRE(report.links_trimmed == 14U);
+    REQUIRE(report.links_removed == 0U);
+    REQUIRE_FALSE(has_code(report, DiagnosticCode::UncoupledNodes));
+    // The low plate keeps z < 0.35 of its second row: a face pair 0.25 wide
+    // and 0.15 deep against a whole one 0.2 deep, so the link across is
+    // 1 / (0.1 / 0.25 + 0.075 / 0.25) of k t, 25/14 of a whole row's link
+    // along it, 1 / (0.125 / 0.2 + 0.125 / 0.2).
+    const auto links = couplings(model);
+    REQUIRE(links.at({101, 105}) / links.at({101, 102}) ==
+            Catch::Approx(25.0 / 14.0).epsilon(2e-3));
 }
 
 TEST_CASE("cut links: a cut along the face pairs gives the finer grid's links",

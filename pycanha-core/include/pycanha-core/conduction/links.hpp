@@ -132,6 +132,20 @@ struct CutLinkGeometry {
                                           const CutLinkGeometry& cut);
 
 /**
+ * @brief An in-plane link of a flat primitive (a rectangle, a triangle or a
+ * quadrilateral) touching face pairs a cut leaves in part, as ESATAN takes
+ * it: @p link's conductance times the far fields of what the cut keeps of
+ * its two face pairs over those of the whole ones (cell_far_field, `kept`
+ * telling which points of the primitive's frame survive).
+ *
+ * Returns zero when nothing of one face pair or of the shared edge is kept,
+ * and for a primitive that is not flat.
+ */
+[[nodiscard]] double far_field_cut_link(
+    const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,
+    const FacePairLink& link, const std::function<bool(const Point3D&)>& kept);
+
+/**
  * @brief Conductance through the thickness of one face pair of @p pair_area,
  * as the mesh's gmm::ThroughThickness setting asks for it.
  *

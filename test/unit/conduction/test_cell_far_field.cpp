@@ -191,3 +191,24 @@ TEST_CASE("cell far field: an interface whose meshes do not match is joined",
     CHECK(couplings.get_coupling_value(2, 10) ==
           Catch::Approx(0.8462385845544261).epsilon(1e-10));
 }
+
+TEST_CASE("cell far field: what a cut keeps of a cell",
+          "[conduction][far_field][cut]") {
+    // The unit square with a hole in its middle: the triangles
+    // whose centroid the hole takes are out.
+    const pycanha::conduction::PointFilter kept = [](const Point3D& point) {
+        return !(point.x() > 0.3 && point.x() < 0.7 && point.y() > 0.25 &&
+                 point.y() < 0.75);
+    };
+    const double holed = cell_far_field(unit_square(), 0.0, 1.0, kept);
+    CHECK(holed == Catch::Approx(1.2687725641362562).epsilon(1e-10));
+    CHECK(holed < cell_far_field(unit_square()));
+    // A cut that keeps all of the cell changes nothing, one that keeps
+    // nothing leaves no conductance.
+    CHECK(cell_far_field(skewed_cell(), 0.0, 1.0, [](const Point3D& /*point*/) {
+              return true;
+          }) == Catch::Approx(cell_far_field(skewed_cell())).epsilon(1e-12));
+    CHECK(cell_far_field(unit_square(), 0.0, 1.0, [](const Point3D& /*point*/) {
+              return false;
+          }) == 0.0);
+}

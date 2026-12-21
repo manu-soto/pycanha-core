@@ -66,11 +66,15 @@ struct TmmBuildOptions {
     BulkTables bulk_tables = BulkTables::FORMULAS;
     /// Where an in-plane conductance formula reads the conductivity.
     ConductivityMean conductivity_mean = ConductivityMean::ARITHMETIC;
-    /// Keep the in-plane conductors of face pairs that a cut leaves in part:
-    /// each one is taken over the part of the shared edge that both face
+    /// How the in-plane conductors of face pairs that a cut leaves in part
+    /// are taken. Off, the default: on a flat primitive (a rectangle, a
+    /// triangle, a quadrilateral) as ESATAN does, from the far fields of what
+    /// the cut keeps of the two face pairs (far_field_cut_link); elsewhere
+    /// they are removed. On: over the part of the shared edge that both face
     /// pairs still border, between references moved as far as the cut moves
-    /// each face pair's centroid (see cut_link_conductance). Off, they are
-    /// removed. Either way a face pair cut away completely has none.
+    /// each face pair's centroid (see cut_link_conductance), exact for a cut
+    /// along the grid of a rectangle. Either way a face pair cut away
+    /// completely has none.
     bool cut_face_pair_links = false;
     /// How the area of a face pair that a cut leaves in part is measured.
     /// 0, the default: from the cut triangulation, exact for straight cuts.
