@@ -29,9 +29,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/radiative/results.hpp"
@@ -40,8 +42,136 @@
 
 namespace pycanha::radiative::detail {
 
-// Tiled-layout row storage: accumulated column -> cell for one matrix row.
-using HostCountRow = std::unordered_map<std::uint32_t, std::uint64_t>;
+// Tiled-layout row storage: the accumulated (column, cell) pairs of one
+// matrix row, kept sorted by column. A sorted array rather than a hash map:
+// a block's cells arrive in column order, so a new row is an append and a
+// row an earlier batch filled is a linear merge, and the row is freed as one
+// allocation. The hash map paid an allocation per entry on insert and a free
+// per entry on destruction, minutes once a scene of order 1e5 faces holds a
+// few 1e8 entries. operator[] and erase keep the map-like use of the tests
+// and of the Metal path; iteration yields (column, cell) pairs like the map's.
+class HostCountRow {
+  public:
+    using value_type = std::pair<std::uint32_t, std::uint64_t>;
+
+    [[nodiscard]] auto begin() const noexcept { return _entries.begin(); }
+    [[nodiscard]] auto end() const noexcept { return _entries.end(); }
+    [[nodiscard]] std::size_t size() const noexcept { return _entries.size(); }
+    [[nodiscard]] bool empty() const noexcept { return _entries.empty(); }
+    // Releases the storage, as clearing the map freed its nodes.
+    void clear() noexcept { std::vector<value_type>().swap(_entries); }
+    void reserve(std::size_t entries) { _entries.reserve(entries); }
+
+    // The cell of `column`, inserted as 0 when absent (the order is kept).
+    std::uint64_t& operator[](std::uint32_t column) {
+        auto it = lower(column);
+        if (it == _entries.end() || it->first != column) {
+            it = _entries.insert(it, value_type{column, 0});
+        }
+        return it->second;
+    }
+    void erase(std::uint32_t column) {
+        const auto it = lower(column);
+        if (it != _entries.end() && it->first == column) {
+            _entries.erase(it);
+        }
+    }
+
+    // Adds a dense row's non-zero cells (index = column) with wrap, as the
+    // map's += did: an entry an earlier batch made stays even if the sum
+    // wraps to 0, and a zero cell adds nothing.
+    template <typename Cell>
+    void add_dense(std::span<const Cell> cells) {
+        const auto nonzero = static_cast<std::size_t>(std::ranges::count_if(
+            cells, [](const Cell cell) { return cell != 0; }));
+        if (nonzero == 0) {
+            return;
+        }
+        if (_entries.empty()) {
+            _entries.reserve(nonzero);
+            for (std::size_t col = 0; col < cells.size(); ++col) {
+                if (cells[col] != 0) {
+                    _entries.emplace_back(
+                        static_cast<std::uint32_t>(col),
+                        static_cast<std::uint64_t>(cells[col]));
+                }
+            }
+            return;
+        }
+        std::vector<value_type> merged;
+        merged.reserve(_entries.size() + nonzero);
+        auto it = _entries.begin();
+        for (std::size_t col = 0; col < cells.size(); ++col) {
+            if (cells[col] == 0) {
+                continue;
+            }
+            const auto column = static_cast<std::uint32_t>(col);
+            while (it != _entries.end() && it->first < column) {
+                merged.push_back(*it++);
+            }
+            if (it != _entries.end() && it->first == column) {
+                merged.emplace_back(
+                    column,
+                    it->second + static_cast<std::uint64_t>(cells[col]));
+                ++it;
+            } else {
+                merged.emplace_back(column,
+                                    static_cast<std::uint64_t>(cells[col]));
+            }
+        }
+        merged.insert(merged.end(), it, _entries.end());
+        _entries.swap(merged);
+    }
+
+    // Adds a row the device already compacted: `entries` holds (column, cell)
+    // as interleaved u64 words, columns ascending, every cell non-zero. The
+    // same merge as add_dense over the dense row those entries came from, so
+    // the stored row is identical whichever way a block arrives.
+    void add_sparse(std::span<const std::uint64_t> entries) {
+        const std::size_t count = entries.size() / 2;
+        if (count == 0) {
+            return;
+        }
+        if (_entries.empty()) {
+            _entries.reserve(count);
+            for (std::size_t k = 0; k < count; ++k) {
+                _entries.emplace_back(
+                    static_cast<std::uint32_t>(entries[2 * k]),
+                    entries[(2 * k) + 1]);
+            }
+            return;
+        }
+        std::vector<value_type> merged;
+        merged.reserve(_entries.size() + count);
+        auto it = _entries.begin();
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto column = static_cast<std::uint32_t>(entries[2 * k]);
+            const std::uint64_t cell = entries[(2 * k) + 1];
+            while (it != _entries.end() && it->first < column) {
+                merged.push_back(*it++);
+            }
+            if (it != _entries.end() && it->first == column) {
+                merged.emplace_back(column, it->second + cell);
+                ++it;
+            } else {
+                merged.emplace_back(column, cell);
+            }
+        }
+        merged.insert(merged.end(), it, _entries.end());
+        _entries.swap(merged);
+    }
+
+  private:
+    [[nodiscard]] std::vector<value_type>::iterator lower(
+        std::uint32_t column) {
+        return std::lower_bound(_entries.begin(), _entries.end(), column,
+                                [](const value_type& entry, std::uint32_t c) {
+                                    return entry.first < c;
+                                });
+    }
+
+    std::vector<value_type> _entries;
+};
 
 // Matrix row stride: the real face columns plus the virtual
 // space/inactive/lost bucket columns.
@@ -140,6 +270,16 @@ class Weighting {
     WeightTable _table;
 };
 
+// The u = A_i/N_i each face's weight reads (TriangulationConfig::area_weights):
+// A_i over the rays face i emitted, or A_i over the mean of the emitting
+// faces' rays. Zero where the face emitted nothing, as the gate on the
+// actual ratio expects. Ratios only matter relative to each other, but the
+// mean is taken exactly so that a uniform trace gets the same doubles either
+// way, bit for bit.
+[[nodiscard]] std::vector<double> weight_ratios(
+    std::span<const double> areas, std::span<const std::uint64_t> rays_per_row,
+    bool area_weights);
+
 using pycanha::utils::parallel_for_index;
 
 // Threading a small matrix costs more than the pass itself, so the automatic
@@ -192,21 +332,53 @@ struct DenseCells {
     }
 };
 
+// A fixed-size array whose elements start uninitialized. The entry arrays
+// of SparseCells are written in full right after they are made, by the
+// workers that fill them; a std::vector would first zero them in one serial
+// pass on the calling thread (and fault every page in there), which on
+// scenes of 1e4 faces and more took about a tenth of the assembly.
+template <typename T>
+class UninitArray {
+  public:
+    UninitArray() = default;
+    explicit UninitArray(std::size_t size)
+        // NOLINTNEXTLINE(hicpp-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+        : _data(std::make_unique_for_overwrite<T[]>(size)), _size(size) {}
+
+    [[nodiscard]] T& operator[](std::size_t index) noexcept {
+        return _data[index];
+    }
+    [[nodiscard]] const T& operator[](std::size_t index) const noexcept {
+        return _data[index];
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return _size; }
+    [[nodiscard]] bool empty() const noexcept { return _size == 0; }
+    [[nodiscard]] std::span<T> span() noexcept { return {_data.get(), _size}; }
+    [[nodiscard]] std::span<const T> span() const noexcept {
+        return {_data.get(), _size};
+    }
+
+  private:
+    // NOLINTNEXTLINE(hicpp-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+    std::unique_ptr<T[]> _data;
+    std::size_t _size = 0;
+};
+
 // Row-major CSR of the tiled layout's per-row maps, plus the transpose of
 // its real-column block. Building the transpose once as a counting sort is
 // linear in the stored entries; the alternative those hash maps invite — one
 // lookup per column of every row — is quadratic in the face count.
 struct SparseCells {
     std::vector<std::size_t> row_start;  // faces + 1
-    std::vector<std::uint32_t> column;
-    std::vector<std::uint64_t> value;
+    UninitArray<std::uint32_t> column;
+    UninitArray<std::uint64_t> value;
     // Transpose of the real-column block only; bucket columns have no
     // transpose partner and are never combined. `transposed_row` holds the
     // SOURCE row of each entry, so transposed row i lists every j with a
     // nonzero cell from j to i.
     std::vector<std::size_t> transposed_start;
-    std::vector<std::uint32_t> transposed_row;
-    std::vector<std::uint64_t> transposed_value;
+    UninitArray<std::uint32_t> transposed_row;
+    UninitArray<std::uint64_t> transposed_value;
 };
 
 [[nodiscard]] SparseCells build_sparse(std::span<const HostCountRow> host_rows,

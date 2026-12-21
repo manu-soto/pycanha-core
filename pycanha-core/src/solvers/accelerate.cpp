@@ -170,13 +170,24 @@ class AccelerateFactorizer final : public Factorizer {
             return;
         }
         x = b;
-        const DenseMatrix_Double xb = {
-            .rowCount = _size,
-            .columnCount = static_cast<int>(x.cols()),
-            .columnStride = static_cast<int>(x.outerStride()),
-            .attributes = {},
-            .data = x.data()};
-        SparseSolve(_numeric, xb);
+        if (_symmetric) {
+            const DenseMatrix_Double xb = {
+                .rowCount = _size,
+                .columnCount = static_cast<int>(x.cols()),
+                .columnStride = static_cast<int>(x.outerStride()),
+                .attributes = {},
+                .data = x.data()};
+            SparseSolve(_numeric, xb);
+        } else {
+            // Given several right-hand sides at once, Accelerate's LU (macOS
+            // 26) solves the first and returns wrong values for the others;
+            // one by one each is right.
+            for (Eigen::Index col = 0; col < x.cols(); ++col) {
+                const DenseVector_Double column = {.count = _size,
+                                                   .data = x.col(col).data()};
+                SparseSolve(_numeric, column);
+            }
+        }
         check_backward_error(matrix, b, x);
     }
 

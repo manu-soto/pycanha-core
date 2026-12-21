@@ -63,6 +63,9 @@ class Factorizer {
     }
     /// Whether factorize_and_solve() may iterate on the previous factors.
     [[nodiscard]] virtual bool reuses_factors() const noexcept { return false; }
+    /// The threads its factorizations and solves use (1 for a library that
+    /// pycanha does not run on several threads).
+    [[nodiscard]] virtual int threads() const noexcept { return 1; }
 
     /// Memory of the factors [bytes] after analyze_pattern(): PARDISO's
     /// figure, or Eigen's factor non-zeros (counted after factorize(),
@@ -84,6 +87,18 @@ class Factorizer {
 /// std::invalid_argument for an iparm index out of range.
 [[nodiscard]] std::unique_ptr<Factorizer> make_factorizer(
     const ResolvedSettings& settings, bool symmetric);
+
+/// Factors with fewer entries than this are computed and used on one thread
+/// when the threads setting is 0: below it the threads cost more than they
+/// save (measured with PARDISO and LAPACK on conduction grids and radiative
+/// networks of 500 to 64 000 nodes).
+inline constexpr double one_thread_factor_entries = 1.0e6;
+
+/// The threads of the calls on factors of `entries` values (negative when
+/// not known yet) for a threads setting `requested`: that count when it is
+/// positive; for 0, one thread for factors below one_thread_factor_entries,
+/// pycanha::solver_threads() otherwise.
+[[nodiscard]] int factor_threads(int requested, double entries) noexcept;
 
 /// For the logs: "PARDISO TWO_LEVEL NESTED_DISSECTION, Cholesky",
 /// "LAPACK dense, LU, fixed couplings".
