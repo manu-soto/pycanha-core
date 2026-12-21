@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "linearized_network.hpp"
@@ -178,6 +179,82 @@ void add_one_way(std::span<double> values, const NetworkCouplings& couplings,
     return {vector.data(), to_sizet(vector.size())};
 }
 
+// The sum of one row of a product. The entries go in turn to two running
+// sums, as in Eigen's product of the written matrix, so that an addition does
+// not wait for the previous one. The two products agree to rounding, not
+// always to the last bit: that depends on how the compiler evaluates each.
+class RowSum {
+  public:
+    // One entry: its value times the vector's entry.
+    void add(double value, double factor) noexcept {
+        (_odd ? _second : _first) += value * factor;
+        _odd = !_odd;
+    }
+
+    [[nodiscard]] double value() const noexcept { return _first + _second; }
+
+  private:
+    double _first = 0.0;
+    double _second = 0.0;
+    bool _odd = false;
+};
+
+// A stored entry that takes a coupling value: its position in the value
+// array and the coupling's index in the couplings' own value array.
+struct CouplingPosition {
+    int position = 0;
+    int index = 0;
+};
+
+// The positions of `upper` and `lower` (one per coupling, as map_values()
+// gives them) by position.
+std::vector<CouplingPosition> sorted_positions(const std::vector<int>& upper,
+                                               const std::vector<int>& lower) {
+    std::vector<CouplingPosition> out;
+    out.reserve(upper.size() + lower.size());
+    for (std::size_t k = 0; k < upper.size(); ++k) {
+        out.push_back({.position = upper[k], .index = static_cast<int>(k)});
+    }
+    for (std::size_t k = 0; k < lower.size(); ++k) {
+        out.push_back({.position = lower[k], .index = static_cast<int>(k)});
+    }
+    std::ranges::stable_sort(out, {}, &CouplingPosition::position);
+    return out;
+}
+
+// The first entry at or after the stored entry `position`.
+std::vector<CouplingPosition>::const_iterator first_at(
+    const std::vector<CouplingPosition>& positions, int position) {
+    return std::ranges::lower_bound(positions, position, {},
+                                    &CouplingPosition::position);
+}
+
+// Walks, in storage order from the stored entry `start` on, the entries that
+// take a coupling value, and subtracts the couplings from their values.
+class CouplingCursor {
+  public:
+    CouplingCursor(const std::vector<CouplingPosition>& positions,
+                   std::span<const double> values, int start)
+        : _next(first_at(positions, start)),
+          _end(positions.end()),
+          _values(values) {}
+
+    // `value` minus the couplings at the stored entry k, one after the
+    // other; k never goes back.
+    [[nodiscard]] double subtract(double value, int k) {
+        while (_next != _end && _next->position == k) {
+            value -= _values[to_sizet(_next->index)];
+            ++_next;
+        }
+        return value;
+    }
+
+  private:
+    std::vector<CouplingPosition>::const_iterator _next;
+    std::vector<CouplingPosition>::const_iterator _end;
+    std::span<const double> _values;
+};
+
 // Newton linearisation of sigma T^4 on the rows [first, last), whose stored
 // entries hold the couplings before the 4 sigma T^3 factor in `kept` (which
 // may be the values themselves): column j is multiplied by 4 sigma Tj^3, and
@@ -228,6 +305,11 @@ class SeenValues {
 
     [[nodiscard]] std::int64_t bytes() const noexcept {
         return bytes_of(_values);
+    }
+
+    /// The values seen last.
+    [[nodiscard]] std::span<const double> values() const noexcept {
+        return _values;
     }
 
   private:
@@ -326,6 +408,138 @@ class VaryingSparseAssembly final : public SparseAssembly {
         return true;
     }
 
+    [[nodiscard]] bool can_defer() const noexcept override {
+        return _options.radiation && !_options.symmetric;
+    }
+
+    // The couplings are looked at as assemble() looks at them; the radiation
+    // term is summed as assemble() sums it from the values it writes.
+    bool defer(const SparseMatrix& matrix, const Eigen::VectorXd& t3,
+               const Eigen::VectorXd& t, const Eigen::VectorXd& diagonal,
+               Eigen::VectorXd& radiation) override {
+        PYCANHA_ASSERT(can_defer(),
+                       "defer() needs a radiative, unsymmetric network");
+        const int thread_count = resolved_threads(threads());
+        const bool conductive_changed =
+            conductive_couplings_changed(thread_count);
+        const bool radiative_changed =
+            radiative_couplings_changed(thread_count);
+        const bool one_way_changed =
+            _options.one_way && one_way_couplings_changed(thread_count);
+        if (conductive_changed || radiative_changed || one_way_changed) {
+            build_coupling_values();
+            _changed_since_written = true;
+        }
+        if (!_deferred_positions) {
+            _conductive_positions =
+                sorted_positions(_positions.upper_kl, _positions.lower_kl);
+            _one_way_positions = sorted_positions(_positions.one_way, {});
+            _deferred_positions = true;
+        }
+        _deferred_t3 = t3;
+        _deferred_t = t;
+        _deferred_diagonal = diagonal;
+        if (_options.one_way) {
+            // As add_one_way() sums them.
+            _deferred_one_way_sums.noalias() =
+                *_couplings.one_way * _ones_domain;
+            _deferred_one_way_sums.noalias() +=
+                *_couplings.one_way_boundary * _ones_boundary;
+        }
+        const std::span<const int> outer(matrix.outerIndexPtr(),
+                                         to_sizet(matrix.rows() + 1));
+        const std::span<const int> inner(matrix.innerIndexPtr(),
+                                         to_sizet(matrix.nonZeros()));
+        const std::span<const double> kept(_coupling_values);
+        radiation.resize(matrix.rows());
+        _blocks.run(thread_count, [&](Index first, Index last) {
+            for (Index row = first; row < last; ++row) {
+                RowSum sum;
+                const auto end = to_sizet(outer[to_sizet(row) + 1]);
+                for (auto k = to_sizet(outer[to_sizet(row)]); k < end; ++k) {
+                    const auto col = to_idx(inner[k]);
+                    const double value = kept[k] * t3[col];
+                    sum.add(value, t[col]);
+                }
+                radiation[row] = sum.value() * 0.75;
+            }
+        });
+        _deferred_radiation = radiation;
+        _deferred = true;
+        return _changed_since_written || !same_arguments(t3, t, diagonal);
+    }
+
+    // Each value is computed with the operations, in the order, that
+    // assemble() and write_deferred() write it with.
+    void multiply_deferred(const SparseMatrix& matrix, const double* x,
+                           double* y) const override {
+        PYCANHA_ASSERT(_deferred, "multiply_deferred() before defer()");
+        const std::span<const int> outer(matrix.outerIndexPtr(),
+                                         to_sizet(matrix.rows() + 1));
+        const std::span<const int> inner(matrix.innerIndexPtr(),
+                                         to_sizet(matrix.nonZeros()));
+        const std::span<const double> kept(_coupling_values);
+        const auto rows = to_sizet(matrix.rows());
+        const std::span<const double> in(x, rows);
+        const std::span<double> out(y, rows);
+        _blocks.run(resolved_threads(threads()), [&](Index first, Index last) {
+            const int start = outer[to_sizet(first)];
+            CouplingCursor conductive(_conductive_positions,
+                                      _seen_conductive.values(), start);
+            CouplingCursor one_way(_one_way_positions, _seen_one_way.values(),
+                                   start);
+            for (Index row = first; row < last; ++row) {
+                const int diagonal = _positions.diagonal[to_sizet(row)];
+                RowSum sum;
+                const int end = outer[to_sizet(row) + 1];
+                for (int k = outer[to_sizet(row)]; k < end; ++k) {
+                    const auto col = to_idx(inner[to_sizet(k)]);
+                    double value = conductive.subtract(
+                        kept[to_sizet(k)] * _deferred_t3[col], k);
+                    if (k == diagonal) {
+                        value += _conductive_sums[row];
+                    }
+                    value = one_way.subtract(value, k);
+                    if (k == diagonal) {
+                        value = add_deferred_diagonal(value, row);
+                    }
+                    sum.add(value, in[to_sizet(col)]);
+                }
+                out[to_sizet(row)] = sum.value();
+            }
+        });
+    }
+
+    // assemble()'s writes, with the couplings and arguments defer() kept.
+    void write_deferred(SparseMatrix& matrix) override {
+        PYCANHA_ASSERT(_deferred, "write_deferred() before defer()");
+        const std::span<double> values = mutable_values_of(matrix);
+        const std::span<const int> outer(matrix.outerIndexPtr(),
+                                         to_sizet(matrix.rows() + 1));
+        const std::span<const int> inner(matrix.innerIndexPtr(), values.size());
+        _blocks.run(resolved_threads(threads()), [&](Index first, Index last) {
+            const auto end = to_sizet(outer[to_sizet(last)]);
+            for (auto k = to_sizet(outer[to_sizet(first)]); k < end; ++k) {
+                values[k] =
+                    _coupling_values[k] * _deferred_t3[to_idx(inner[k])];
+            }
+        });
+        subtract_conductive(values, _seen_conductive.values());
+        add_at(values, _positions.diagonal, _conductive_sums);
+        if (_options.one_way) {
+            const auto one_way = _seen_one_way.values();
+            for (std::size_t k = 0; k < one_way.size(); ++k) {
+                values[to_sizet(_positions.one_way[k])] -= one_way[k];
+            }
+            add_at(values, _positions.diagonal, _deferred_one_way_sums);
+        }
+        if (_deferred_diagonal.size() != 0) {
+            add_at(values, _positions.diagonal, _deferred_diagonal);
+        }
+        remember_arguments(_deferred_t3, _deferred_t, _deferred_diagonal,
+                           _deferred_radiation);
+    }
+
     [[nodiscard]] std::int64_t bytes() const noexcept override {
         return _positions.bytes() + bytes_of(_row_sums) +
                bytes_of(_conductive_sums) + bytes_of(_ones_domain) +
@@ -334,10 +548,26 @@ class VaryingSparseAssembly final : public SparseAssembly {
                _seen_radiative_boundary.bytes() + _seen_one_way.bytes() +
                _seen_one_way_boundary.bytes() + bytes_of(_coupling_values) +
                bytes_of(_last_t3) + bytes_of(_last_t) +
-               bytes_of(_last_diagonal) + bytes_of(_last_radiation);
+               bytes_of(_last_diagonal) + bytes_of(_last_radiation) +
+               bytes_of(_conductive_positions) + bytes_of(_one_way_positions) +
+               bytes_of(_deferred_t3) + bytes_of(_deferred_t) +
+               bytes_of(_deferred_diagonal) + bytes_of(_deferred_one_way_sums) +
+               bytes_of(_deferred_radiation);
     }
 
   private:
+    // What assemble() adds to a diagonal value after the conductive row sum
+    // and the one-way couplings, for the arguments of the last defer().
+    [[nodiscard]] double add_deferred_diagonal(double value, Index row) const {
+        if (_options.one_way) {
+            value += _deferred_one_way_sums[row];
+        }
+        if (_deferred_diagonal.size() != 0) {
+            value += _deferred_diagonal[row];
+        }
+        return value;
+    }
+
     // Both checked every time, so that each keeps the values seen last.
     bool conductive_couplings_changed(int thread_count) {
         const bool domain =
@@ -404,7 +634,12 @@ class VaryingSparseAssembly final : public SparseAssembly {
     }
 
     void subtract_conductive(std::span<double> values) const {
-        const auto conductive = values_of(*_couplings.conductive);
+        subtract_conductive(values, values_of(*_couplings.conductive));
+    }
+
+    // `conductive`: the values of the conductive couplings (domain).
+    void subtract_conductive(std::span<double> values,
+                             std::span<const double> conductive) const {
         for (std::size_t k = 0; k < conductive.size(); ++k) {
             values[to_sizet(_positions.upper_kl[k])] -= conductive[k];
         }
@@ -437,6 +672,7 @@ class VaryingSparseAssembly final : public SparseAssembly {
         }
         _last_radiation = radiation;
         _written = true;
+        _changed_since_written = false;
     }
 
     NetworkCouplings _couplings;
@@ -461,6 +697,21 @@ class VaryingSparseAssembly final : public SparseAssembly {
     Eigen::VectorXd _last_diagonal;
     Eigen::VectorXd _last_radiation;
     bool _written = false;
+    // The couplings changed after the matrix was last written.
+    bool _changed_since_written = false;
+    // defer(): the stored entries that take a conductive or a one-way
+    // coupling, by position (made at the first defer()), and the arguments,
+    // the sums of the one-way couplings and the radiation term of the last
+    // call.
+    std::vector<CouplingPosition> _conductive_positions;
+    std::vector<CouplingPosition> _one_way_positions;
+    bool _deferred_positions = false;
+    Eigen::VectorXd _deferred_t3;
+    Eigen::VectorXd _deferred_t;
+    Eigen::VectorXd _deferred_diagonal;
+    Eigen::VectorXd _deferred_one_way_sums;
+    Eigen::VectorXd _deferred_radiation;
+    bool _deferred = false;
 };
 
 // fixed_couplings: the couplings and the diagonal are trusted to stay as they
@@ -536,9 +787,96 @@ class FixedSparseAssembly final : public SparseAssembly {
         return true;
     }
 
+    [[nodiscard]] bool can_defer() const noexcept override {
+        return _options.radiation;
+    }
+
+    // The radiation term summed as assemble() sums it.
+    bool defer(const SparseMatrix& matrix, const Eigen::VectorXd& t3,
+               const Eigen::VectorXd& t, const Eigen::VectorXd& diagonal,
+               Eigen::VectorXd& radiation) override {
+        PYCANHA_ASSERT(can_defer(), "defer() needs a radiative network");
+        if (!_built) {
+            build(diagonal);
+        }
+        _deferred = true;
+        _deferred_t3 = t3;
+        if (_written && t3 == _last_t3) {
+            radiation = _last_radiation;
+            _deferred_radiation = radiation;
+            return false;
+        }
+        _t3_t = t3.cwiseProduct(t);
+        const std::span<const int> outer(matrix.outerIndexPtr(),
+                                         to_sizet(matrix.rows() + 1));
+        const std::span<const int> inner(matrix.innerIndexPtr(),
+                                         to_sizet(matrix.nonZeros()));
+        radiation.resize(matrix.rows());
+        _blocks.run(resolved_threads(threads()), [&](Index first, Index last) {
+            for (Index row = first; row < last; ++row) {
+                double sum = 0.0;
+                for (int k = outer[to_sizet(row)]; k < outer[to_sizet(row) + 1];
+                     ++k) {
+                    const auto col = to_idx(inner[to_sizet(k)]);
+                    const double g = _g[to_sizet(k)];
+                    sum += g * _t3_t[col];
+                }
+                radiation[row] = 0.75 * sum;
+            }
+        });
+        _deferred_radiation = radiation;
+        return true;
+    }
+
+    // Each value base + g t3 written as assemble() writes it.
+    void multiply_deferred(const SparseMatrix& matrix, const double* x,
+                           double* y) const override {
+        PYCANHA_ASSERT(_deferred, "multiply_deferred() before defer()");
+        const std::span<const int> outer(matrix.outerIndexPtr(),
+                                         to_sizet(matrix.rows() + 1));
+        const std::span<const int> inner(matrix.innerIndexPtr(),
+                                         to_sizet(matrix.nonZeros()));
+        const auto rows = to_sizet(matrix.rows());
+        const std::span<const double> in(x, rows);
+        const std::span<double> out(y, rows);
+        _blocks.run(resolved_threads(threads()), [&](Index first, Index last) {
+            for (Index row = first; row < last; ++row) {
+                RowSum sum;
+                for (int k = outer[to_sizet(row)]; k < outer[to_sizet(row) + 1];
+                     ++k) {
+                    const auto col = to_idx(inner[to_sizet(k)]);
+                    const double value = _base[to_sizet(k)] +
+                                         (_g[to_sizet(k)] * _deferred_t3[col]);
+                    sum.add(value, in[to_sizet(col)]);
+                }
+                out[to_sizet(row)] = sum.value();
+            }
+        });
+    }
+
+    void write_deferred(SparseMatrix& matrix) override {
+        PYCANHA_ASSERT(_deferred, "write_deferred() before defer()");
+        const std::span<double> values = mutable_values_of(matrix);
+        const std::span<const int> outer(matrix.outerIndexPtr(),
+                                         to_sizet(matrix.rows() + 1));
+        const std::span<const int> inner(matrix.innerIndexPtr(), values.size());
+        _blocks.run(resolved_threads(threads()), [&](Index first, Index last) {
+            const auto end = to_sizet(outer[to_sizet(last)]);
+            for (auto k = to_sizet(outer[to_sizet(first)]); k < end; ++k) {
+                const auto col = to_idx(inner[k]);
+                values[k] = _base[k] + (_g[k] * _deferred_t3[col]);
+            }
+        });
+        _last_t3 = _deferred_t3;
+        _last_radiation = _deferred_radiation;
+        _written = true;
+    }
+
     [[nodiscard]] std::int64_t bytes() const noexcept override {
         return _positions.bytes() + bytes_of(_base) + bytes_of(_g) +
-               bytes_of(_t3_t) + bytes_of(_last_t3) + bytes_of(_last_radiation);
+               bytes_of(_t3_t) + bytes_of(_last_t3) +
+               bytes_of(_last_radiation) + bytes_of(_deferred_t3) +
+               bytes_of(_deferred_radiation);
     }
 
   private:
@@ -600,9 +938,31 @@ class FixedSparseAssembly final : public SparseAssembly {
     Eigen::VectorXd _last_radiation;
     bool _built = false;
     bool _written = false;
+    // defer(): the temperatures and radiation term of the last call.
+    Eigen::VectorXd _deferred_t3;
+    Eigen::VectorXd _deferred_radiation;
+    bool _deferred = false;
 };
 
 }  // namespace
+
+bool SparseAssembly::defer(const SparseMatrix& /*matrix*/,
+                           const Eigen::VectorXd& /*t3*/,
+                           const Eigen::VectorXd& /*t*/,
+                           const Eigen::VectorXd& /*diagonal*/,
+                           Eigen::VectorXd& /*radiation*/) {
+    throw std::logic_error("this assembly cannot defer its matrix");
+}
+
+void SparseAssembly::multiply_deferred(const SparseMatrix& /*matrix*/,
+                                       const double* /*x*/,
+                                       double* /*y*/) const {
+    throw std::logic_error("this assembly cannot defer its matrix");
+}
+
+void SparseAssembly::write_deferred(SparseMatrix& /*matrix*/) {
+    throw std::logic_error("this assembly cannot defer its matrix");
+}
 
 SparseMatrix sparse_pattern(const NetworkCouplings& couplings,
                             const NetworkOptions& options) {

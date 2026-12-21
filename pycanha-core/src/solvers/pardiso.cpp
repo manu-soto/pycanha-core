@@ -38,6 +38,7 @@ constexpr MKL_INT phase_release_all = -1;
 constexpr std::size_t iparm_non_default = 0;
 constexpr std::size_t iparm_ordering = 1;
 constexpr std::size_t iparm_iterative = 3;
+constexpr std::size_t iparm_refinement = 7;
 constexpr std::size_t iparm_perturbed_pivots = 13;
 constexpr std::size_t iparm_factor_nnz = 17;
 constexpr std::size_t iparm_mflops = 18;
@@ -272,6 +273,34 @@ bool PardisoSolver::iterate_on_factors(const SparseMatrix& matrix,
             return _error == 0;
         });
     _fgmres_iterations = converged ? _factor_reuse.iterations() : -1;
+    return converged;
+}
+
+// The solves on the old factors must not refine: a refinement reads the
+// matrix passed to the solve phase, which the network writes only to
+// factorize it, so refining would steer the preconditioner towards the
+// factorized matrix instead of the current one.
+bool PardisoSolver::iterates_with_products() const noexcept {
+    return fgmres_reuse() && _iparm[iparm_refinement] == 0;
+}
+
+bool PardisoSolver::iterate(const SparseMatrix& factorized,
+                            const Product& product, Eigen::VectorXd& b,
+                            Eigen::VectorXd& x) {
+    if (!fgmres_reuse() || !_has_factors) {
+        return false;
+    }
+    const bool converged = _factor_reuse.solve(
+        b, x, threads(), product,
+        [this, &factorized](Eigen::Map<Eigen::VectorXd>& in,
+                            Eigen::Map<Eigen::VectorXd>& out) {
+            run_phase(phase_solve, factorized, one, in.data(), out.data());
+            return _error == 0;
+        });
+    _fgmres_iterations = converged ? _factor_reuse.iterations() : -1;
+    _recomputed = false;
+    // factors_recomputed() reads _recomputed after a phase 23.
+    _last_phase = phase_factorization_solve;
     return converged;
 }
 
