@@ -490,7 +490,7 @@ TEST_CASE("JacobianPropagation keeps its factors from step to step",
     // A plate under a load that swings slowly: the matrix moves a little at
     // every iteration, and the factors of one matrix serve several steps.
     const auto model = models::make_plate(20, /*radiation=*/true);
-    model->parameters().add_parameter("q", 2.0);
+    add_parameters(model, {{.name = "q", .value = 2.0}});
     model->formulas().add_formula(
         "QI210", "q * (1 + 0.5 * sin(time / 20) + 0.001 * (T210 - 250))");
     model->formulas().apply_formulas();
