@@ -144,7 +144,7 @@ TEST_CASE("Table calls are checked when the formula is added",
                           std::invalid_argument);
     };
     refuses("unknown(T1)");
-    refuses("cp(T1, T2)");
+    refuses("cp(T1, T2, T3)");
     refuses("cp");
     refuses("gamma(cp(T1))");
     REQUIRE_FALSE(model.formulas.contains(target));
@@ -272,6 +272,66 @@ TEST_CASE("Derivatives go through table slopes", "[formulas][program]") {
     direct->calculate_derivatives();
     REQUIRE(direct->get_derivative_values()->at(0) == Catch::Approx(10.0));
     REQUIRE(direct->get_value() == Catch::Approx(130.0));
+}
+
+TEST_CASE("A table called with two arguments gives its mean between them",
+          "[formulas][program]") {
+    ProgramModel model;
+    // k(T): 100 at 0, 200 at 10, 250 at 20: slopes 10 and 5.
+    model.parameters->add_table(
+        "k", LookupTable1D(Eigen::Vector3d(0.0, 10.0, 20.0),
+                           Eigen::Vector3d(100.0, 200.0, 250.0)));
+    // Inside one segment the mean is the value at the midpoint.
+    model.check("k(T1, T3)", 120.0);
+    model.check("k(T3, T1)", 120.0);
+    model.check("k(T2, T2)", 120.0);
+    model.check("0.5 * k(T1 * 4, 2 * T2 + 10)", 0.5 * 186.0);
+    // [4, 14] spans the breakpoint: (6 * 170 + 4 * 210) / 10 = 186, where
+    // the value at the midpoint is 190.
+    model.parameters->add_parameter("p", 4.0);
+    model.parameters->add_parameter("q", 7.0);
+    model.check("k(p, 2 * q)", 186.0);
+
+    model.formulas.add_formula("QI2", "k(p, 2 * q)");
+    const auto formula = model.formulas.find("QI2");
+    REQUIRE(formula->kind() == FormulaKind::Parameters);
+    REQUIRE(formula->table_dependencies() == std::vector<std::string>{"k"});
+    model.formulas.calculate_derivatives();
+    formula->calculate_derivatives();
+    const auto* derivatives = formula->get_derivative_values();
+    REQUIRE(derivatives != nullptr);
+    // Inputs in name order: p, q. d/dp = (186 - k(4)) / 10 and
+    // d/d(2q) = (k(14) - 186) / 10, times 2 for q.
+    REQUIRE(derivatives->size() == 2U);
+    REQUIRE(derivatives->at(0) == Catch::Approx(4.6));
+    REQUIRE(derivatives->at(1) == Catch::Approx(2.0 * 3.4));
+
+    // Both arguments the same parameter: the mean is k(p), whose derivative
+    // is the slope, half through each argument.
+    model.formulas.add_formula("QI3", "k(p, p)");
+    const auto same = model.formulas.find("QI3");
+    same->calculate_derivatives();
+    REQUIRE(same->get_value() == Catch::Approx(140.0));
+    REQUIRE(same->get_derivative_values()->at(0) == Catch::Approx(10.0));
+}
+
+TEST_CASE("The mean of a linear segment has half its slope per argument",
+          "[formulas][program]") {
+    ProgramModel model;
+    model.parameters->add_table("cp", cp_table());
+    model.parameters->add_parameter("low", 2.0);
+    model.parameters->add_parameter("high", 6.0);
+    model.formulas.add_formula("QI1", "cp(low, high)");
+    const auto formula = model.formulas.find("QI1");
+    formula->calculate_derivatives();
+    // cp has a slope of 10 on [0, 10]: the mean of [2, 6] is cp(4), and
+    // each argument moves it by 5 per unit.
+    REQUIRE(formula->get_value() == Catch::Approx(140.0));
+    const auto* derivatives = formula->get_derivative_values();
+    REQUIRE(derivatives != nullptr);
+    // Inputs in name order: high, low.
+    REQUIRE(derivatives->at(0) == Catch::Approx(5.0));
+    REQUIRE(derivatives->at(1) == Catch::Approx(5.0));
 }
 
 TEST_CASE("Formulas and derivatives go through periodic tables",

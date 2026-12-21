@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -20,8 +23,16 @@
 #include "pycanha-core/gmm/mesh/ops/compute_areas.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
+#include "pycanha-core/radiative/kernels/compact_spv.h"
+#include "pycanha-core/radiative/kernels/exchange_escape_qmc_spv.h"
+#include "pycanha-core/radiative/kernels/exchange_escape_spv.h"
+#include "pycanha-core/radiative/kernels/exchange_qmc_spv.h"
 #include "pycanha-core/radiative/kernels/exchange_spv.h"
+#include "pycanha-core/radiative/kernels/solar_qmc_spv.h"
 #include "pycanha-core/radiative/kernels/solar_spv.h"
+#include "pycanha-core/radiative/kernels/solar_tally_qmc_spv.h"
+#include "pycanha-core/radiative/kernels/solar_tally_spv.h"
+#include "pycanha-core/radiative/kernels/vf_qmc_spv.h"
 #include "pycanha-core/radiative/kernels/vf_spv.h"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/scene.hpp"
@@ -39,15 +50,66 @@ namespace {
 // limit by bounding the rays per dispatch. TODO(radiative): replace the
 // fixed bound with timestamp-based calibration targeting ~0.25 s chunks.
 constexpr std::uint64_t max_rays_per_chunk_total = 1U << 22U;
+// Several chunks per submission (dispatch_batch): the target wall time of one
+// submission, and a bound on the chunks it may hold.
+constexpr double target_submit_seconds = 0.25;
+constexpr std::uint64_t max_chunks_per_submit = 256;
 
 constexpr std::uint32_t workgroup_size_x = 64;
-// Bindings 0-9 are the shared scene tables; 10-12 are the per-kernel
-// accumulator buffers (kernels that use fewer leave the rest on a dummy).
-constexpr std::uint32_t num_bindings = 12;
+
+// Whether an environment variable is set to "1" (std::getenv is deprecated
+// under MSVC, whose builds treat that warning as an error).
+[[nodiscard]] bool env_is_one(const char* name) {
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t length = 0;
+    const bool one = _dupenv_s(&value, &length, name) == 0 &&
+                     value != nullptr && std::string(value) == "1";
+    std::free(
+        value);  // NOLINT(cppcoreguidelines-no-malloc): _dupenv_s's buffer
+    return one;
+#else
+    const char* value = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
+    return value != nullptr && std::string(value) == "1";
+#endif
+}
+
+// Bindings 0-9 are the shared scene tables; 10-11 are the per-kernel
+// accumulator buffers (kernels that use fewer leave the rest on a dummy);
+// 12-13 the exchange kernel's absorptance groups and their derivative cells;
+// 14 the cells of its escape-direction tally.
+constexpr std::uint32_t num_bindings = 15;
 
 // Host mirrors of the kernel flag bits in common.slang.
 constexpr std::uint32_t flag_normal_emission = 1;
 constexpr std::uint32_t flag_solar_band = 2;
+constexpr std::uint32_t flag_qmc = 4;
+constexpr std::uint32_t flag_sun_plane = 8;
+constexpr std::uint32_t flag_scene_has_planet = 16;
+// exchange.slang's node rows (64 is compact.slang's write pass).
+constexpr std::uint32_t flag_node_rows = 128;
+constexpr std::uint32_t flag_node_forward_only = 256;
+// exchange.slang's absorptance derivatives; their count in bits 10-12.
+constexpr std::uint32_t flag_derivatives = 512;
+constexpr std::uint32_t derivative_count_shift = 10;
+// Solar kernel, sun plane: SolarSource::SunGrid (bit 13, clear of the bits
+// the other kernels use).
+constexpr std::uint32_t flag_sun_grid = 8192;
+
+// The escape tally reads as absorption from distant sources only through
+// reciprocity, which needs the Lambertian emission.
+void refuse_normal_emission_tally(std::uint32_t escape_resolution,
+                                  const TraceSettings& settings) {
+    if (escape_resolution != 0 && settings.normal_emission) {
+        throw std::invalid_argument(
+            "pycanha::radiative: an escape tally needs the cosine-weighted "
+            "emission; normal_emission traces are refused");
+    }
+}
+
+std::uint32_t sampler_flags(const TraceSettings& settings) {
+    return settings.sampler == Sampler::Sobol ? flag_qmc : 0U;
+}
 
 // Tolerated float slack when validating that absorptivity + specular +
 // transmission of a band does not exceed one.
@@ -147,10 +209,28 @@ void validate_material_properties(const MaterialTable& materials) {
     return rows;
 }
 
+// Corner `corner` of `box` (bit k set: the maximum along axis k), moved by
+// the transform rows of its part.
+[[nodiscard]] Vector3D world_corner(
+    const Eigen::AlignedBox3d& box,
+    const std::array<std::array<float, 4>, 3>& rows, unsigned corner) {
+    const Vector3D local((corner & 1U) != 0U ? box.max().x() : box.min().x(),
+                         (corner & 2U) != 0U ? box.max().y() : box.min().y(),
+                         (corner & 4U) != 0U ? box.max().z() : box.min().z());
+    Vector3D world;
+    for (std::size_t r = 0; r < 3; ++r) {
+        world(static_cast<Eigen::Index>(r)) =
+            (rows.at(r).at(0) * local.x()) + (rows.at(r).at(1) * local.y()) +
+            (rows.at(r).at(2) * local.z()) + rows.at(r).at(3);
+    }
+    return world;
+}
+
 }  // namespace
 
 GpuBuffer SceneImpl::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
-                                   BufferMemory memory) {
+                                   BufferMemory memory,
+                                   VkDeviceSize alignment) {
     GpuBuffer out;
     out.size = size;
     const VkBufferCreateInfo buffer_info{
@@ -182,9 +262,10 @@ GpuBuffer SceneImpl::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
     // neighbors (emitter lists, per-face tables) would otherwise leave
     // follow-up allocations on such offsets.
     constexpr VkDeviceSize min_alignment = 16;
-    check(vmaCreateBufferWithAlignment(_device.allocator, &buffer_info,
-                                       &alloc_info, min_alignment, &out.buffer,
-                                       &out.allocation, &result_info),
+    check(vmaCreateBufferWithAlignment(
+              _device.allocator, &buffer_info, &alloc_info,
+              std::max(min_alignment, alignment), &out.buffer, &out.allocation,
+              &result_info),
           "buffer allocation");
     out.mapped = result_info.pMappedData;
     _allocated_bytes += size;
@@ -417,6 +498,17 @@ SceneImpl::~SceneImpl() {
     if (_solar_pipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(_device.device, _solar_pipeline, nullptr);
     }
+    for (VkPipeline pipeline :
+         {_vf_pipeline_qmc, _exchange_pipeline_qmc, _solar_pipeline_qmc,
+          _exchange_escape_pipeline, _exchange_escape_pipeline_qmc,
+          _solar_tally_pipeline, _solar_tally_pipeline_qmc}) {
+        if (pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(_device.device, pipeline, nullptr);
+        }
+    }
+    if (_compact_pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(_device.device, _compact_pipeline, nullptr);
+    }
     if (_pipeline_layout != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(_device.device, _pipeline_layout, nullptr);
     }
@@ -452,6 +544,10 @@ SceneImpl::~SceneImpl() {
     destroy_buffer(_emit_cum_area_buf);
     destroy_buffer(_emitters_buf);
     destroy_buffer(_dummy_buf);
+    destroy_buffer(_compact_counts);
+    destroy_buffer(_compact_counts_io);
+    destroy_buffer(_compact_entries);
+    destroy_buffer(_compact_entries_rb);
     if (_fence != VK_NULL_HANDLE) {
         vkDestroyFence(_device.device, _fence, nullptr);
     }
@@ -464,6 +560,7 @@ void SceneImpl::upload_geometry(const std::vector<ScenePart>& parts) {
     _face_areas.assign(_num_faces, 0.0);
     _parts.resize(parts.size());
     _instances_host.resize(parts.size());
+    _part_local_boxes.assign(parts.size(), Eigen::AlignedBox3d());
 
     for (std::size_t p = 0; p < parts.size(); ++p) {
         upload_part(parts[p], p);
@@ -518,6 +615,12 @@ void SceneImpl::upload_part(const ScenePart& part, std::size_t index) {
     instance.part_id = part.part_id;
     instance.flags = part.kind == PartKind::CelestialBody ? 1U : 0U;
     write_transform_rows(part.transform, instance.tf_rows);
+
+    // The sun-plane source covers the parts' world boxes (a planet part is
+    // left out: its box stays empty).
+    if (part.kind != PartKind::CelestialBody) {
+        _part_local_boxes[index] = gmm::mesh::ops::bounding_box(mesh);
+    }
 }
 
 void SceneImpl::build_face_tables(const std::vector<ScenePart>& parts) {
@@ -656,8 +759,9 @@ void SceneImpl::build_blas(const std::vector<ScenePart>& parts) {
         gpu.blas_storage =
             create_buffer(sizes.accelerationStructureSize, accel_storage_usage,
                           BufferMemory::DeviceLocal);
-        GpuBuffer scratch = create_buffer(sizes.buildScratchSize, scratch_usage,
-                                          BufferMemory::DeviceLocal);
+        GpuBuffer scratch =
+            create_buffer(sizes.buildScratchSize, scratch_usage,
+                          BufferMemory::DeviceLocal, _device.scratch_alignment);
 
         VkAccelerationStructureCreateInfoKHR create{};
         create.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -764,7 +868,7 @@ void SceneImpl::build_tlas_first() {
         create_buffer(std::max(sizes.buildScratchSize, sizes.updateScratchSize),
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                           VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                      BufferMemory::DeviceLocal);
+                      BufferMemory::DeviceLocal, _device.scratch_alignment);
 
     VkAccelerationStructureCreateInfoKHR create{};
     create.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -861,6 +965,60 @@ VkPipeline SceneImpl::build_compute_pipeline(
     return pipeline;
 }
 
+VkPipeline SceneImpl::pipeline_for(VkPipeline random, VkPipeline& sobol,
+                                   std::span<const std::uint32_t> spirv,
+                                   const char* what,
+                                   const TraceSettings& settings) {
+    if (settings.sampler != Sampler::Sobol) {
+        return random;
+    }
+    if (sobol == VK_NULL_HANDLE) {
+        sobol = build_compute_pipeline(spirv, what);
+    }
+    return sobol;
+}
+
+VkPipeline SceneImpl::exchange_pipeline(const TraceSettings& settings,
+                                        bool escape) {
+    if (!escape) {
+        return pipeline_for(_exchange_pipeline, _exchange_pipeline_qmc,
+                            kernels::exchange_qmc_spv,
+                            "exchange QMC pipeline creation", settings);
+    }
+    const bool sobol = settings.sampler == Sampler::Sobol;
+    VkPipeline& pipeline =
+        sobol ? _exchange_escape_pipeline_qmc : _exchange_escape_pipeline;
+    if (pipeline == VK_NULL_HANDLE) {
+        pipeline = sobol ? build_compute_pipeline(
+                               kernels::exchange_escape_qmc_spv,
+                               "exchange escape-tally QMC pipeline creation")
+                         : build_compute_pipeline(
+                               kernels::exchange_escape_spv,
+                               "exchange escape-tally pipeline creation");
+    }
+    return pipeline;
+}
+
+VkPipeline SceneImpl::solar_pipeline(const TraceSettings& settings) {
+    if (settings.solar_diffuse != SolarDiffuse::Tally) {
+        return pipeline_for(_solar_pipeline, _solar_pipeline_qmc,
+                            kernels::solar_qmc_spv,
+                            "solar QMC pipeline creation", settings);
+    }
+    const bool sobol = settings.sampler == Sampler::Sobol;
+    VkPipeline& pipeline =
+        sobol ? _solar_tally_pipeline_qmc : _solar_tally_pipeline;
+    if (pipeline == VK_NULL_HANDLE) {
+        pipeline = sobol ? build_compute_pipeline(
+                               kernels::solar_tally_qmc_spv,
+                               "solar diffuse-tally QMC pipeline creation")
+                         : build_compute_pipeline(
+                               kernels::solar_tally_spv,
+                               "solar diffuse-tally pipeline creation");
+    }
+    return pipeline;
+}
+
 void SceneImpl::create_pipelines() {
     std::array<VkDescriptorSetLayoutBinding, num_bindings> bindings{};
     std::uint32_t binding_index = 0;
@@ -908,6 +1066,11 @@ void SceneImpl::create_pipelines() {
                                                 "exchange pipeline creation");
     _solar_pipeline =
         build_compute_pipeline(kernels::solar_spv, "solar pipeline creation");
+    _compact_pipeline = build_compute_pipeline(kernels::compact_spv,
+                                               "compact pipeline creation");
+    // An escape hatch for A/B timing and diagnosis: the Tiled exchange blocks
+    // read back whole, as before the compaction kernel.
+    _compact_disabled = env_is_one("PYCANHA_TILED_DENSE_READBACK");
 
     const std::array<VkDescriptorPoolSize, 2> pool_sizes{
         VkDescriptorPoolSize{
@@ -965,6 +1128,9 @@ void SceneImpl::create_pipelines() {
     write_storage_descriptor(9, _dummy_buf.buffer);
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
+    write_storage_descriptor(12, _dummy_buf.buffer);
+    write_storage_descriptor(13, _dummy_buf.buffer);
+    write_storage_descriptor(14, _dummy_buf.buffer);
 }
 
 void SceneImpl::write_storage_descriptor(std::uint32_t binding,
@@ -1021,8 +1187,11 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
     }
 
     KernelDispatch kernel;
-    kernel.pipeline = _vf_pipeline;
-    kernel.flags = settings.normal_emission ? flag_normal_emission : 0U;
+    kernel.pipeline =
+        pipeline_for(_vf_pipeline, _vf_pipeline_qmc, kernels::vf_qmc_spv,
+                     "VF QMC pipeline creation", settings);
+    kernel.flags = (settings.normal_emission ? flag_normal_emission : 0U) |
+                   sampler_flags(settings);
     write_storage_descriptor(9, acc.buffer());
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
@@ -1058,6 +1227,7 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
 void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
                                     const TraceSettings& settings,
                                     std::span<const std::uint32_t> emitters) {
+    refuse_normal_emission_tally(acc.escape_resolution(), settings);
     const std::vector<std::uint32_t> list =
         resolve_emitters(emitters, settings);
     if (list.empty()) {
@@ -1066,15 +1236,26 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
     const float fp_scale = acc.prepare_batch(settings.rays_per_face);
 
     KernelDispatch kernel;
-    kernel.pipeline = _exchange_pipeline;
-    kernel.flags = acc.band() == Band::Solar ? flag_solar_band : 0U;
+    // The escape tally is a separate build of the same kernel, so a trace
+    // without it runs exactly the kernel it always ran.
+    kernel.pipeline = exchange_pipeline(settings, acc.escape_resolution() != 0);
+    kernel.flags = (acc.band() == Band::Solar ? flag_solar_band : 0U) |
+                   sampler_flags(settings);
     if (settings.normal_emission) {
         kernel.flags |= flag_normal_emission;
     }
     kernel.fp_scale = fp_scale;
+    kernel.escape_resolution = acc.escape_resolution();
     write_storage_descriptor(9, acc.buffer());
     write_storage_descriptor(10, _dummy_buf.buffer);
     write_storage_descriptor(11, _dummy_buf.buffer);
+    // The exchange kernel reads 12-13 only with flag_derivatives; a node
+    // accumulator may have left them on its own (since freed) buffers.
+    write_storage_descriptor(12, _dummy_buf.buffer);
+    write_storage_descriptor(13, _dummy_buf.buffer);
+    write_storage_descriptor(14, acc.escape_resolution() != 0
+                                     ? acc.escape_buffer()
+                                     : _dummy_buf.buffer);
 
     if (acc.layout() == AccumLayout::Dense) {
         dispatch_rows(kernel, list, settings);
@@ -1094,7 +1275,118 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
             acc.clear_block_scratch();
             kernel.row_offset = row_offset;
             dispatch_rows(kernel, block, settings);
-            acc.absorb_block(block, row_offset);
+            // The block's non-zero cells only, compacted on the device; read
+            // back whole when that cannot be done (same result either way).
+            if (!compact_block(acc, block, row_offset, _num_faces)) {
+                acc.absorb_block(block, row_offset);
+            }
+            acc.absorb_escape(block, row_offset);
+        }
+    }
+
+    acc.record_batch(list, settings.rays_per_face);
+}
+
+namespace {
+
+// The end of the run of `list` (ordered by node row) from `first` whose rows
+// fall in the block of `tile_rows` rows from `row_offset`; the block's rows,
+// ascending and once each, are added to `rows`.
+std::size_t block_end(const NodeExchangeAccumImpl& acc,
+                      std::span<const std::uint32_t> list, std::size_t first,
+                      std::uint32_t row_offset, std::uint32_t tile_rows,
+                      std::vector<std::uint32_t>& rows) {
+    std::size_t last = first;
+    while (last < list.size() &&
+           acc.row_of(list[last]) - row_offset < tile_rows) {
+        const std::uint32_t row = acc.row_of(list[last]);
+        if (rows.empty() || rows.back() != row) {
+            rows.push_back(row);
+        }
+        ++last;
+    }
+    return last;
+}
+
+}  // namespace
+
+void SceneImpl::accumulate_exchange(NodeExchangeAccumImpl& acc,
+                                    const TraceSettings& settings,
+                                    std::span<const std::uint32_t> emitters) {
+    refuse_normal_emission_tally(acc.escape_resolution(), settings);
+    // The emitters that belong to a node, ordered by node so that a block of
+    // node rows is one run of the list. The accumulator checks that it is the
+    // set every earlier batch traced, and fixes the face weights on the first.
+    const std::vector<std::uint32_t> list =
+        acc.prepare_emitters(resolve_emitters(emitters, settings));
+    if (list.empty()) {
+        return;
+    }
+    if (acc.allocated()) {
+        // With rays_per_face, each batch is a part of the allocation traced
+        // with the rays allocated to its faces.
+        acc.check_allocation(list, settings.rays_per_face);
+    }
+    const float fp_scale = acc.prepare_batch(settings.rays_per_face);
+
+    KernelDispatch kernel;
+    kernel.pipeline = exchange_pipeline(settings, acc.escape_resolution() != 0);
+    kernel.flags = (acc.band() == Band::Solar ? flag_solar_band : 0U) |
+                   sampler_flags(settings) | flag_node_rows |
+                   (acc.forward_only() ? flag_node_forward_only : 0U);
+    if (settings.normal_emission) {
+        kernel.flags |= flag_normal_emission;
+    }
+    if (acc.derivative_count() > 0) {
+        kernel.flags |= flag_derivatives |
+                        (acc.derivative_count() << derivative_count_shift);
+    }
+    kernel.fp_scale = fp_scale;
+    kernel.columns = acc.columns();
+    kernel.blend_exponent = acc.blend_exponent();
+    kernel.escape_resolution = acc.escape_resolution();
+    // compact_block points 9-11 at its own buffers, so every block rebinds.
+    const auto bind = [this, &acc] {
+        write_storage_descriptor(9, acc.buffer());
+        write_storage_descriptor(10, acc.face_columns_buffer());
+        write_storage_descriptor(11, acc.face_weights_buffer());
+        const bool derivatives = acc.derivative_count() > 0;
+        write_storage_descriptor(
+            12, derivatives ? acc.groups_buffer() : _dummy_buf.buffer);
+        write_storage_descriptor(
+            13, derivatives ? acc.derivative_buffer() : _dummy_buf.buffer);
+        write_storage_descriptor(14, acc.escape_resolution() != 0
+                                         ? acc.escape_buffer()
+                                         : _dummy_buf.buffer);
+    };
+
+    if (acc.layout() == AccumLayout::Dense) {
+        bind();
+        dispatch_rows(kernel, list, settings);
+    } else {
+        const std::uint32_t tile_rows = acc.tile_rows();
+        std::size_t first = 0;
+        for (std::uint32_t row_offset = 0;
+             row_offset < acc.num_nodes() && first < list.size();
+             row_offset += tile_rows) {
+            std::vector<std::uint32_t> rows;  // the block's nodes, ascending
+            const std::size_t last =
+                block_end(acc, list, first, row_offset, tile_rows, rows);
+            if (last == first) {
+                continue;
+            }
+            const std::span<const std::uint32_t> block =
+                std::span<const std::uint32_t>(list).subspan(first,
+                                                             last - first);
+            first = last;
+            acc.clear_block_scratch();
+            kernel.row_offset = row_offset;
+            bind();
+            dispatch_rows(kernel, block, settings);
+            if (!compact_block(acc, rows, row_offset, kernel.columns)) {
+                acc.absorb_block(rows, row_offset);
+            }
+            acc.absorb_escape(rows, row_offset);
         }
     }
 
@@ -1103,6 +1395,10 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
 
 void SceneImpl::accumulate_solar(const SolarState& sun, SolarAccumImpl& acc,
                                  const TraceSettings& settings) {
+    if (settings.solar_source != SolarSource::FaceSamples) {
+        accumulate_solar_plane(sun, acc, settings);
+        return;
+    }
     // Every active non-planet face receives its rays_per_face sun samples;
     // there is no emitter-subset variant (the kernel is O(Nf) already).
     const std::vector<std::uint32_t> list = resolve_emitters({}, settings);
@@ -1110,19 +1406,141 @@ void SceneImpl::accumulate_solar(const SolarState& sun, SolarAccumImpl& acc,
         return;
     }
     const SolarAccumImpl::BatchSetup setup =
-        acc.prepare_batch(sun, settings.rays_per_face);
+        acc.prepare_batch(sun, settings.solar_diffuse, settings.rays_per_face);
 
     KernelDispatch kernel;
-    kernel.pipeline = _solar_pipeline;
-    kernel.flags = flag_solar_band;
+    kernel.pipeline = solar_pipeline(settings);
+    kernel.flags = flag_solar_band | sampler_flags(settings);
     kernel.fp_scale = setup.fp_scale;
     kernel.sun_dir = setup.sun_dir;
-    write_storage_descriptor(9, acc.direct_buffer());
-    write_storage_descriptor(10, acc.total_buffer());
-    write_storage_descriptor(11, _face_areas_buf.buffer);
+    write_solar_descriptors(acc, settings);
     dispatch_rows(kernel, list, settings);
 
     acc.record_batch(settings.rays_per_face, list.size());
+}
+
+void SceneImpl::write_solar_descriptors(const SolarAccumImpl& acc,
+                                        const TraceSettings& settings) const {
+    write_storage_descriptor(9, acc.direct_buffer());
+    write_storage_descriptor(10, acc.total_buffer());
+    write_storage_descriptor(11, _face_areas_buf.buffer);
+    write_storage_descriptor(12, settings.solar_diffuse == SolarDiffuse::Tally
+                                     ? acc.diffuse_buffer()
+                                     : _dummy_buf.buffer);
+}
+
+void SceneImpl::accumulate_solar_plane(const SolarState& sun,
+                                       SolarAccumImpl& acc,
+                                       const TraceSettings& settings) {
+    // SolarSource::SunPlane: settings.rays_per_face rays in total from a
+    // rectangle square to the sun covering every non-celestial part's
+    // current world box (see solar.slang).
+    if (settings.rays_per_face == 0 || _default_emitters.empty()) {
+        return;
+    }
+    const double norm = sun.direction.norm();
+    if (!(norm > 0.0)) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the sun direction must be a nonzero vector");
+    }
+    const Vector3D d = sun.direction / norm;
+    // The kernel's onb() (Duff et al. 2017) on the same direction, so the
+    // rectangle's sides here are the ones the GPU walks along (the kernel
+    // works in float: the margin below covers the rounding).
+    const double sign = d.z() >= 0.0 ? 1.0 : -1.0;
+    const double a = -1.0 / (sign + d.z());
+    const double b = d.x() * d.y() * a;
+    const Vector3D e1(1.0 + (sign * d.x() * d.x() * a), sign * b,
+                      -sign * d.x());
+    const Vector3D e2(b, sign + (d.y() * d.y() * a), -d.y());
+
+    double lo1 = std::numeric_limits<double>::infinity();
+    double hi1 = -lo1;
+    double lo2 = lo1;
+    double hi2 = -lo1;
+    double lo0 = lo1;
+    double hi0 = -lo1;
+    bool any_planet = false;
+    for (std::size_t p = 0; p < _part_local_boxes.size(); ++p) {
+        if ((_instances_host[p].flags & 1U) != 0U) {
+            any_planet = true;
+            continue;
+        }
+        const Eigen::AlignedBox3d& box = _part_local_boxes[p];
+        if (box.isEmpty()) {
+            continue;
+        }
+        const auto& rows = _instances_host[p].tf_rows;
+        for (unsigned corner = 0; corner < 8; ++corner) {
+            const Vector3D world = world_corner(box, rows, corner);
+            lo1 = std::min(lo1, world.dot(e1));
+            hi1 = std::max(hi1, world.dot(e1));
+            lo2 = std::min(lo2, world.dot(e2));
+            hi2 = std::max(hi2, world.dot(e2));
+            lo0 = std::min(lo0, world.dot(d));
+            hi0 = std::max(hi0, world.dot(d));
+        }
+    }
+    if (!(hi1 >= lo1) || !(hi2 >= lo2)) {
+        return;  // no non-celestial geometry
+    }
+    // 0.1 % of the extent on every side (and at least a micrometre): the
+    // float basis of the kernel and the float transforms stay inside.
+    const double extent = std::max({hi1 - lo1, hi2 - lo2, hi0 - lo0, 1e-6});
+    const double margin = 1e-3 * extent;
+    double len1 = (hi1 - lo1) + (2.0 * margin);
+    double len2 = (hi2 - lo2) + (2.0 * margin);
+    Vector3D origin =
+        (lo1 - margin) * e1 + (lo2 - margin) * e2 + (lo0 - margin) * d;
+
+    // SolarSource::SunGrid: square cells of the size that gives
+    // rays_per_face of them, the sides rounded up to whole cells about the
+    // same centre; one ray per cell, so the batch traces cols x rows rays.
+    TraceSettings batch = settings;
+    std::uint32_t grid_cols = 0;
+    if (settings.solar_source == SolarSource::SunGrid) {
+        const double cell = std::sqrt(
+            len1 * len2 / static_cast<double>(settings.rays_per_face));
+        const double cols = std::max(1.0, std::ceil(len1 / cell));
+        const double rows = std::max(1.0, std::ceil(len2 / cell));
+        if (cols * rows >
+            static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+            throw std::invalid_argument(
+                "pycanha::radiative: a SunGrid batch takes at most 2^32 - 1 "
+                "rays; split it into batches with different seeds");
+        }
+        origin -= (0.5 * ((cols * cell) - len1) * e1) +
+                  (0.5 * ((rows * cell) - len2) * e2);
+        len1 = cols * cell;
+        len2 = rows * cell;
+        grid_cols = static_cast<std::uint32_t>(cols);
+        batch.rays_per_face = static_cast<std::uint64_t>(cols * rows);
+    }
+    const double area = len1 * len2;
+
+    const SolarAccumImpl::BatchSetup setup = acc.prepare_batch(
+        sun, settings.solar_diffuse, batch.rays_per_face, area);
+
+    KernelDispatch kernel;
+    kernel.pipeline = solar_pipeline(settings);
+    kernel.flags = flag_solar_band | flag_sun_plane | sampler_flags(settings) |
+                   (any_planet ? flag_scene_has_planet : 0U) |
+                   (grid_cols != 0 ? flag_sun_grid : 0U);
+    kernel.fp_scale = setup.fp_scale;
+    kernel.sun_dir = setup.sun_dir;
+    kernel.plane_origin = {static_cast<float>(origin.x()),
+                           static_cast<float>(origin.y()),
+                           static_cast<float>(origin.z())};
+    kernel.plane_len1 = static_cast<float>(len1);
+    kernel.plane_len2 = static_cast<float>(len2);
+    kernel.plane_area = static_cast<float>(area);
+    kernel.sun_grid_cols = grid_cols;
+    write_solar_descriptors(acc, settings);
+    // One virtual emitter: the kernel places each ray by its index alone.
+    const std::array<std::uint32_t, 1> one_emitter = {0U};
+    dispatch_rows(kernel, one_emitter, batch);
+
+    acc.record_batch(batch.rays_per_face, 1);
 }
 
 void SceneImpl::update_materials(const MaterialTable& materials) {
@@ -1179,9 +1597,7 @@ void SceneImpl::dispatch_rows(const KernelDispatch& kernel,
     }
 }
 
-void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
-                               std::span<const std::uint32_t> emitters,
-                               const TraceSettings& settings) {
+void SceneImpl::upload_emitters(std::span<const std::uint32_t> emitters) {
     // (Re)upload the emitter list, growing the buffer when needed. Every
     // launch is waited for, so the previous batch is done with the buffer.
     const VkDeviceSize needed = emitters.size() * sizeof(std::uint32_t);
@@ -1196,6 +1612,175 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
                        VK_WHOLE_SIZE);
 
     write_storage_descriptor(4, _emitters_buf.buffer);
+}
+
+template <class Accumulator>
+bool SceneImpl::compact_block(Accumulator& acc,
+                              std::span<const std::uint32_t> block,
+                              std::uint32_t row_offset, std::uint32_t columns) {
+    if (_compact_disabled || _compact_pipeline == VK_NULL_HANDLE ||
+        block.empty() || block.size() > _device.max_dispatch_emitters) {
+        return false;
+    }
+    const auto rows = static_cast<std::uint32_t>(block.size());
+    const VkDeviceSize count_bytes = VkDeviceSize{rows} * sizeof(std::uint32_t);
+    constexpr auto transfer_both =
+        static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) |
+        static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    constexpr auto storage_and_transfer =
+        transfer_both |
+        static_cast<VkBufferUsageFlags>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    if (_compact_counts.buffer == VK_NULL_HANDLE ||
+        _compact_counts.size < count_bytes) {
+        destroy_buffer(_compact_counts);
+        destroy_buffer(_compact_counts_io);
+        _compact_counts = create_buffer(count_bytes, storage_and_transfer,
+                                        BufferMemory::DeviceLocal);
+        _compact_counts_io = create_buffer(count_bytes, transfer_both,
+                                           BufferMemory::HostReadback);
+    }
+    if (_compact_entries.buffer == VK_NULL_HANDLE) {
+        constexpr VkDeviceSize initial = VkDeviceSize{1} << 20U;
+        _compact_entries = create_buffer(initial, storage_and_transfer,
+                                         BufferMemory::DeviceLocal);
+        _compact_entries_rb =
+            create_buffer(initial, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          BufferMemory::HostReadback);
+    }
+    upload_emitters(block);
+    write_storage_descriptor(9, acc.buffer());
+    write_storage_descriptor(10, _compact_counts.buffer);
+    write_storage_descriptor(11, _compact_entries.buffer);
+
+    PushConstants push{};
+    push.row_offset = row_offset;
+    push.num_emitters = rows;
+    push.num_faces = columns;
+    push.fp_scale = 1.0F;
+    push.inv_fp_scale = 1.0F;
+    constexpr std::uint32_t flag_compact_write = 64U;  // compact.slang
+
+    const auto shader_to_transfer = [](VkCommandBuffer cmd) {
+        const VkMemoryBarrier barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0,
+                             nullptr, 0, nullptr);
+    };
+    const auto transfer_to_host = [](VkCommandBuffer cmd) {
+        const VkMemoryBarrier barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0,
+                             nullptr, 0, nullptr);
+    };
+    const auto launch = [this, &push, rows](VkCommandBuffer cmd) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          _compact_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                _pipeline_layout, 0, 1, &_descriptor_set, 0,
+                                nullptr);
+        vkCmdPushConstants(cmd, _pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(PushConstants), &push);
+        vkCmdDispatch(cmd, 1, rows, 1);
+    };
+
+    // Count pass: each row's non-zero cells, copied to the host.
+    submit_once([&](VkCommandBuffer cmd) {
+        // The trace's atomics before this kernel's reads.
+        const VkMemoryBarrier barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
+        launch(cmd);
+        shader_to_transfer(cmd);
+        const VkBufferCopy region{
+            .srcOffset = 0, .dstOffset = 0, .size = count_bytes};
+        vkCmdCopyBuffer(cmd, _compact_counts.buffer, _compact_counts_io.buffer,
+                        1, &region);
+        transfer_to_host(cmd);
+    });
+    vmaInvalidateAllocation(_device.allocator, _compact_counts_io.allocation, 0,
+                            VK_WHOLE_SIZE);
+    auto* io = static_cast<std::uint32_t*>(checked_mapped(_compact_counts_io));
+    const std::span<const std::uint32_t> counted(io, rows);
+    const std::vector<std::uint32_t> counts(counted.begin(), counted.end());
+    std::vector<std::uint32_t> first(rows);
+    std::uint64_t total = 0;
+    for (std::uint32_t row = 0; row < rows; ++row) {
+        first[row] = static_cast<std::uint32_t>(total);
+        total += counts[row];
+    }
+    if (total == 0) {
+        return true;
+    }
+    // The kernel addresses an entry word with a u32: past that, whole.
+    if (2 * total > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    const VkDeviceSize entry_bytes = total * 2 * sizeof(std::uint64_t);
+    if (_compact_entries.size < entry_bytes) {
+        const VkDeviceSize grown = std::max(
+            entry_bytes, _compact_entries.size + (_compact_entries.size / 2));
+        destroy_buffer(_compact_entries);
+        destroy_buffer(_compact_entries_rb);
+        _compact_entries = create_buffer(grown, storage_and_transfer,
+                                         BufferMemory::DeviceLocal);
+        _compact_entries_rb =
+            create_buffer(grown, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          BufferMemory::HostReadback);
+        write_storage_descriptor(11, _compact_entries.buffer);
+    }
+
+    // Write pass: each row's first output pair in, the pairs out.
+    std::memcpy(io, first.data(), count_bytes);
+    vmaFlushAllocation(_device.allocator, _compact_counts_io.allocation, 0,
+                       VK_WHOLE_SIZE);
+    push.flags = flag_compact_write;
+    submit_once([&](VkCommandBuffer cmd) {
+        const VkBufferCopy in{
+            .srcOffset = 0, .dstOffset = 0, .size = count_bytes};
+        vkCmdCopyBuffer(cmd, _compact_counts_io.buffer, _compact_counts.buffer,
+                        1, &in);
+        const VkMemoryBarrier barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
+        launch(cmd);
+        shader_to_transfer(cmd);
+        const VkBufferCopy out{
+            .srcOffset = 0, .dstOffset = 0, .size = entry_bytes};
+        vkCmdCopyBuffer(cmd, _compact_entries.buffer,
+                        _compact_entries_rb.buffer, 1, &out);
+        transfer_to_host(cmd);
+    });
+    vmaInvalidateAllocation(_device.allocator, _compact_entries_rb.allocation,
+                            0, VK_WHOLE_SIZE);
+    const std::span<const std::uint64_t> entries(
+        static_cast<const std::uint64_t*>(checked_mapped(_compact_entries_rb)),
+        static_cast<std::size_t>(total) * 2);
+    acc.absorb_compact(block, first, counts, entries);
+    return true;
+}
+
+void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
+                               std::span<const std::uint32_t> emitters,
+                               const TraceSettings& settings) {
+    upload_emitters(emitters);
 
     PushConstants push{
         .row_offset = kernel.row_offset,
@@ -1205,37 +1790,58 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .batch_seed = settings.seed,
         .max_bounces = settings.max_bounces,
         .flags = kernel.flags,
-        .num_faces = _num_faces,
+        .num_faces = kernel.columns != 0 ? kernel.columns : _num_faces,
         .energy_threshold = settings.energy_threshold,
         .fp_scale = kernel.fp_scale,
         .inv_fp_scale = 1.0F / kernel.fp_scale,
         .pad0 = 0.0F,
         .sun_dir = kernel.sun_dir,
-        .pad = 0.0F};
+        .blend_exponent = kernel.blend_exponent,
+        .plane_origin = kernel.plane_origin,
+        .plane_len1 = kernel.plane_len1,
+        .plane_len2 = kernel.plane_len2,
+        .plane_area = kernel.plane_area,
+        .escape_resolution = kernel.escape_resolution,
+        .sun_grid_cols = kernel.sun_grid_cols};
 
     const std::uint64_t rays_per_chunk =
         std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());
+    // Several chunks go in one submission. The chunks only add to the
+    // accumulator with integer atomics, which commute, so nothing between two
+    // chunks of a submission needs ordering, and the GPU no longer drains and
+    // waits for the host after every chunk (a few milliseconds of work on a
+    // current card). The count is calibrated on the first submission's wall
+    // time to keep each submission near target_submit_seconds, far below the
+    // ~2 s Windows watchdog whatever the device.
+    std::uint64_t chunks_per_submit = 1;
     std::uint64_t done = 0;
     while (done < settings.rays_per_face) {
-        const std::uint64_t chunk =
-            std::min(rays_per_chunk, settings.rays_per_face - done);
-        push.rays_this_chunk = static_cast<std::uint32_t>(chunk);
-        push.ray_index_offset = static_cast<std::uint32_t>(done);
-        const auto groups_x = static_cast<std::uint32_t>(
-            (chunk + workgroup_size_x - 1) / workgroup_size_x);
-
-        submit_once([this, &kernel, &push, groups_x](VkCommandBuffer cmd) {
+        const auto started = std::chrono::steady_clock::now();
+        std::uint64_t chunks_here = 0;
+        submit_once([this, &kernel, &push, &done, &chunks_here, &settings,
+                     rays_per_chunk, chunks_per_submit](VkCommandBuffer cmd) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                               kernel.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     _pipeline_layout, 0, 1, &_descriptor_set, 0,
                                     nullptr);
-            vkCmdPushConstants(cmd, _pipeline_layout,
-                               VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                               sizeof(PushConstants), &push);
-            vkCmdDispatch(cmd, groups_x, push.num_emitters, 1);
+            while (chunks_here < chunks_per_submit &&
+                   done < settings.rays_per_face) {
+                const std::uint64_t chunk =
+                    std::min(rays_per_chunk, settings.rays_per_face - done);
+                push.rays_this_chunk = static_cast<std::uint32_t>(chunk);
+                push.ray_index_offset = static_cast<std::uint32_t>(done);
+                const auto groups_x = static_cast<std::uint32_t>(
+                    (chunk + workgroup_size_x - 1) / workgroup_size_x);
+                vkCmdPushConstants(cmd, _pipeline_layout,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   sizeof(PushConstants), &push);
+                vkCmdDispatch(cmd, groups_x, push.num_emitters, 1);
+                done += chunk;
+                ++chunks_here;
+            }
             // The accumulator is device-local now, so the host never reads it
-            // here; what the next chunk needs is to see this chunk's atomics.
+            // here; what the next submission needs is to see these atomics.
             // Separate submissions on one queue do not carry that dependency
             // by themselves. The readback adds its own transfer barrier.
             const VkMemoryBarrier barrier{
@@ -1249,7 +1855,14 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                                  &barrier, 0, nullptr, 0, nullptr);
         });
-        done += chunk;
+        const double seconds = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+        const double per_chunk = seconds / static_cast<double>(chunks_here);
+        chunks_per_submit = std::clamp<std::uint64_t>(
+            static_cast<std::uint64_t>(target_submit_seconds /
+                                       std::max(per_chunk, 1e-6)),
+            1, max_chunks_per_submit);
     }
 }
 

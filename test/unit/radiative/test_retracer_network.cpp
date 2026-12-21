@@ -4,6 +4,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -153,7 +154,8 @@ TEST_CASE("The overflow load conserves energy", "[radiative][retracer]") {
         make_matrix(3, 3, {{0, 1, 0.5}, {0, 2, 0.25}});
     const std::vector<double> temperatures{300.0, 200.0, 400.0};
     std::vector<double> load;
-    rad::detail::overflow_load(overflow, temperatures, load);
+    rad::detail::overflow_load(overflow, temperatures, pycanha::STF_BOLTZ,
+                               load);
     const auto fourth = [](double t) { return t * t * t * t; };
     const double to_1 =
         pycanha::STF_BOLTZ * 0.5 * (fourth(200.0) - fourth(300.0));
@@ -164,6 +166,23 @@ TEST_CASE("The overflow load conserves energy", "[radiative][retracer]") {
     REQUIRE(load[1] == Catch::Approx(-to_1));
     REQUIRE(load[2] == Catch::Approx(-to_2));
     REQUIRE(std::abs(load[0] + load[1] + load[2]) < 1e-9);
+}
+
+TEST_CASE("The overflow load follows the Stefan-Boltzmann constant",
+          "[radiative][retracer][stefan_boltzmann]") {
+    const SparseMatrix overflow =
+        make_matrix(3, 3, {{0, 1, 0.5}, {0, 2, 0.25}});
+    const std::vector<double> temperatures{300.0, 200.0, 400.0};
+    std::vector<double> load;
+    rad::detail::overflow_load(overflow, temperatures, pycanha::STF_BOLTZ,
+                               load);
+    std::vector<double> doubled;
+    rad::detail::overflow_load(overflow, temperatures, 2.0 * pycanha::STF_BOLTZ,
+                               doubled);
+    REQUIRE(doubled.size() == 3);
+    for (std::size_t node = 0; node < load.size(); ++node) {
+        REQUIRE(doubled[node] == 2.0 * load[node]);
+    }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

@@ -1,8 +1,10 @@
 #include <Eigen/Sparse>
 #include <algorithm>
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "pycanha-core/globals.hpp"
@@ -199,6 +201,52 @@ TEST_CASE("DataModel radiative range flow returns time-flow rows",
     REQUIRE(flow(0, 1) == Catch::Approx(expected_first));
     REQUIRE(flow(1, 1) == Catch::Approx(expected_second));
     REQUIRE(flow(2, 1) == Catch::Approx(expected_third));
+}
+
+TEST_CASE("DataModel radiative flow uses its Stefan-Boltzmann constant",
+          "[thermaldata][stefan_boltzmann]") {
+    DataModel model = make_flow_model();
+    REQUIRE(model.stefan_boltzmann() == STF_BOLTZ);
+    const Eigen::MatrixXd single = model.flow_radiative(20, 30);
+    const Eigen::MatrixXd at_time = model.flow_radiative(20, 30, 6.1);
+    const Eigen::MatrixXd range =
+        model.flow_radiative({10, 20}, {30}, 5.4, 6.2);
+
+    // Twice the constant: every flow is twice the default one, the times
+    // are the same.
+    model.set_stefan_boltzmann(2.0 * STF_BOLTZ);
+    REQUIRE(model.stefan_boltzmann() == 2.0 * STF_BOLTZ);
+    const Eigen::MatrixXd single_doubled = model.flow_radiative(20, 30);
+    REQUIRE(single_doubled(0, 0) == single(0, 0));
+    REQUIRE(single_doubled(0, 1) == 2.0 * single(0, 1));
+    const Eigen::MatrixXd at_time_doubled = model.flow_radiative(20, 30, 6.1);
+    REQUIRE(at_time_doubled(0, 1) == 2.0 * at_time(0, 1));
+    const Eigen::MatrixXd range_doubled =
+        model.flow_radiative({10, 20}, {30}, 5.4, 6.2);
+    REQUIRE((range_doubled.col(0) == range.col(0)));
+    REQUIRE((range_doubled.col(1) == 2.0 * range.col(1)));
+
+    constexpr double sigma = 5.67e-8;
+    model.set_stefan_boltzmann(sigma);
+    REQUIRE(
+        model.flow_radiative(20, 30, 6.1)(0, 1) ==
+        Catch::Approx(2.5 * sigma * (std::pow(321.0, 4) - std::pow(311.0, 4))));
+}
+
+TEST_CASE("DataModel refuses an invalid Stefan-Boltzmann constant",
+          "[thermaldata][stefan_boltzmann]") {
+    DataModel model;
+    constexpr double sigma = 5.67e-8;
+    model.set_stefan_boltzmann(sigma);
+    const std::array<double, 5> invalid{
+        0.0, -sigma, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()};
+    for (const double value : invalid) {
+        REQUIRE_THROWS_AS(model.set_stefan_boltzmann(value),
+                          std::invalid_argument);
+        REQUIRE(model.stefan_boltzmann() == sigma);
+    }
 }
 
 TEST_CASE("DataModel flow rejects missing nodes and mismatched times",

@@ -124,12 +124,37 @@ struct TableView {
 // above it, which for the last point of a `Periodic` table is the first one.
 [[nodiscard]] double table_slope(const TableView& table, double argument);
 
+// The mean of the table over the interval between `from` and `to`, in
+// either order: the integral of table_value over it divided by its length,
+// and table_value(from) when both are equal. The integral is exact for every
+// interpolation and extrapolation, a sum over the segments it spans (one
+// segment when both arguments lie in it), so the cost grows with the
+// breakpoints between the arguments. Outside the range it integrates what
+// table_value gives there: `Constant` holds the end value and records the
+// outer argument, `Linear` extends the end segment, `Throw` throws, and a
+// `Periodic` table counts its whole periods. A NaN argument is recorded and
+// gives NaN; an infinite one gives table_value at it, the limit of the mean.
+//
+// With linear interpolation the mean over an interval inside one segment is
+// the value at its midpoint, so it differs from table_value at the midpoint
+// only when the interval spans a breakpoint: by at most |change of slope| *
+// (to - from) / 8 per breakpoint.
+[[nodiscard]] double table_mean(const TableView& table, double from, double to);
+
+// The derivative of table_mean(table, from, to) with respect to `from`:
+// (mean - table_value(from)) / (to - from), and half of table_slope(from)
+// when both are equal. The mean is symmetric, so its derivative with
+// respect to `to` is table_mean_slope(table, to, from).
+[[nodiscard]] double table_mean_slope(const TableView& table, double from,
+                                      double to);
+
 }  // namespace detail
 
-// A named 1D table that formulas call as `name(argument)`. A table may also
-// be evaluated at a parameter, usually "time": it is looked up once per
-// callback and its value is published as a parameter with the table's name,
-// so formulas can read `name` as a parameter too.
+// A named 1D table that formulas call as `name(argument)`, or as
+// `name(from, to)` for its mean between two arguments (detail::table_mean).
+// A table may also be evaluated at a parameter, usually "time": it is
+// looked up once per callback and its value is published as a parameter
+// with the table's name, so formulas can read `name` as a parameter too.
 class Table {
   public:
     Table(std::string name, LookupTable1D lookup_table, Origin origin,
@@ -150,6 +175,9 @@ class Table {
     // queries.
     [[nodiscard]] double evaluate(double argument) const;
     [[nodiscard]] double slope(double argument) const;
+    // The mean between two arguments (detail::table_mean), without
+    // recording out-of-range queries.
+    [[nodiscard]] double mean(double from, double to) const;
 
     // The view a compiled formula keeps; out-of-range queries through it are
     // recorded on this table.

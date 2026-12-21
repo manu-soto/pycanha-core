@@ -17,7 +17,7 @@ jobs:
         pip install cpplint
     - name: Check code style with cpplint
       run: |
-        cpplint --recursive ./pycanha-core ./test
+        cpplint --recursive ./pycanha-core ./test ./benchmark
  
   check-code-clang-format:
     name: Check format with clang-format
@@ -27,6 +27,7 @@ jobs:
         path:
           - 'pycanha-core'
           - 'test'
+          - 'benchmark'
     steps:
     - uses: actions/checkout@v7
     - name: Run clang-format style check.
@@ -65,7 +66,7 @@ jobs:
         # -k (keep-going): each source file is an independent make target, so this keeps
         # checking the rest after a file fails, surfacing every clang-tidy error in one run
         # instead of stopping at the first. make still exits non-zero, so the job fails.
-        cmake --build build/Debug --parallel 4 --target tests_clangtidy pycanha-core_clangtidy -- -k
+        cmake --build build/Debug --parallel 4 --target tests_clangtidy benchmarks_clangtidy pycanha-core_clangtidy -- -k
       
     - name: Run cppcheck
       run: cmake --build build/Debug  --target tests_lib_cppcheck
