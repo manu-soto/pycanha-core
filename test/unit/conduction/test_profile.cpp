@@ -95,7 +95,7 @@ TEST_CASE("profile: a quadrilateral has no closed-form profile",
     // constant-width planar profile describes it. Treating one as its
     // "equivalent rectangle" -- the shape spanned by p2 - p1 and the
     // orthogonal part of p4 - p1 -- silently discards p3 and with it up to
-    // half the area; the discrete shared-edge path handles it instead.
+    // half the area; the far field of each face pair serves instead.
     const Quadrilateral quadrilateral({0.0, 0.0, 0.0}, {3.0, 0.0, 0.0},
                                       {2.5, 2.0, 0.0}, {0.0, 2.0, 0.0});
     REQUIRE_FALSE(profile_of(quadrilateral).has_value());
