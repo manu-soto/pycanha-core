@@ -452,19 +452,3 @@ TEST_CASE(
     CAPTURE(jacobian, reference);
     REQUIRE(max_relative_difference(jacobian, reference) < 1e-6);
 }
-
-TEST_CASE(
-    "SteadyState jacobian refuses a one-way coupling of a derivative "
-    "parameter",
-    "[solver][steady][jacobian][one_way]") {
-    const auto model = models::make_small_radiative_model();
-    model->add_one_way_coupling(10, 15, 0.1);
-    model->parameters().add_parameter("flow", 0.1);
-    model->formulas().add_formula("GF(10,15)", "flow");
-    model->formulas().parameters_with_derivatives().add_parameter("flow");
-    SteadyState solver(model);
-    configure(solver, {});
-    solver.initialize();
-    solve(solver, model, 250.0);
-    REQUIRE_THROWS_AS(solver.jacobian(), std::invalid_argument);
-}

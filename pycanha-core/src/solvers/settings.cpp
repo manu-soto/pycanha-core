@@ -1008,7 +1008,10 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "thread they sleep as soon as a parallel region ends, so "
                 "that they do not take the CPUs of other processes, and "
                 "initialize() logs a warning when other processes leave "
-                "fewer CPUs free.",
+                "fewer CPUs free. The sparse matrix assembly runs on this "
+                "count when it is set, on pycanha::solver_threads() "
+                "otherwise (with the other backends too), and on one thread "
+                "below 128k stored entries.",
          .mutability = Mutability::LIVE,
          .solver_types = all_types},
         &uses_mkl, only_mkl, &threads_reason),

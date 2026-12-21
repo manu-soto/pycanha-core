@@ -104,7 +104,11 @@ TEST_CASE("ExpressionFormula resolves entity symbols on the right-hand side",
     network->nodes().set_T(2, 9.0);
     formulas.apply_formulas();
     REQUIRE(network->nodes().get_qi(1) == Catch::Approx(20.0));
-    REQUIRE_THROWS_AS(expression->calculate_derivatives(), std::runtime_error);
+    // One derivative per entity read, both 1.
+    expression->calculate_derivatives();
+    REQUIRE(expression->entity_dependencies().size() == 2);
+    REQUIRE(*expression->get_derivative_values() ==
+            std::vector<double>{1.0, 1.0});
 }
 
 TEST_CASE("Formulas call tables and refuse unknown functions",
