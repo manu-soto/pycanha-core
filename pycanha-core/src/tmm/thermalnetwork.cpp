@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -13,9 +14,11 @@
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/couplings.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
 namespace pycanha {
@@ -23,22 +26,22 @@ namespace pycanha {
 namespace {
 
 [[nodiscard]] NodeNum to_node_num(Index node_num) {
-    if (node_num > static_cast<Index>(std::numeric_limits<NodeNum>::max()) ||
-        node_num < static_cast<Index>(std::numeric_limits<NodeNum>::min())) {
+    if (!is_valid_node_num(static_cast<NodeNum>(node_num))) {
         throw std::out_of_range(
-            "ThermalNetwork node number exceeds NodeNum range");
+            "ThermalNetwork node number is outside the node number range "
+            "(-2^47, 2^47)");
     }
     return static_cast<NodeNum>(node_num);
 }
 
-template <typename FlowFunction>
+template <typename Number, typename FlowFunction>
 [[nodiscard]] double sum_flow_over_node_groups(
-    const std::vector<Index>& node_nums_1,
-    const std::vector<Index>& node_nums_2, const FlowFunction& flow_function) {
+    const std::vector<Number>& node_nums_1,
+    const std::vector<Number>& node_nums_2, const FlowFunction& flow_function) {
     double total_flow = 0.0;
 
-    for (const Index node_num_1 : node_nums_1) {
-        for (const Index node_num_2 : node_nums_2) {
+    for (const Number node_num_1 : node_nums_1) {
+        for (const Number node_num_2 : node_nums_2) {
             const double pair_flow = flow_function(node_num_1, node_num_2);
             if (std::isnan(pair_flow)) {
                 return std::numeric_limits<double>::quiet_NaN();
@@ -76,6 +79,20 @@ ThermalNetwork::ThermalNetwork(std::shared_ptr<Nodes> nodes,
                         "ThermalNetwork: constructor with shared resources");
 }
 
+std::shared_ptr<ThermalNetwork> ThermalNetwork::copy() const {
+    auto copied_nodes = std::make_shared<Nodes>(*_nodes);
+    auto conductive = std::make_shared<ConductiveCouplings>(copied_nodes);
+    auto radiative = std::make_shared<RadiativeCouplings>(copied_nodes);
+    const auto copy_matrices = [](const Couplings& from, Couplings& to) {
+        to._matrices = from._matrices;
+        to._synced_version = from._synced_version;
+    };
+    copy_matrices(_conductive_couplings->couplings(), conductive->couplings());
+    copy_matrices(_radiative_couplings->couplings(), radiative->couplings());
+    return std::make_shared<ThermalNetwork>(
+        std::move(copied_nodes), std::move(conductive), std::move(radiative));
+}
+
 void ThermalNetwork::add_node(Node& node) {
     if (_nodes == nullptr || _conductive_couplings == nullptr ||
         _radiative_couplings == nullptr) {
@@ -83,11 +100,11 @@ void ThermalNetwork::add_node(Node& node) {
     }
 
     const char type = node.get_type();
-    const int user_node_num = node.get_node_num();
+    const NodeNum user_node_num = node.get_node_num();
 
-    // Checked on the sorted number vectors, so adding a node never forces a
-    // rebuild of the node number map.
-    if (_nodes->has_node_number(user_node_num)) {
+    // Checked on the sorted key vectors, so adding a node never forces a
+    // rebuild of the node number map. A ROOT node's key is its number.
+    if (_nodes->has_node_key(user_node_num)) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "ThermalNetwork: node {} already exists.",
                            user_node_num);
@@ -104,8 +121,34 @@ void ThermalNetwork::add_node(Node& node) {
     _nodes->add_node(node);
 }
 
+void ThermalNetwork::add_node(Node& node, SubmodelId submodel) {
+    if (submodel == ROOT_SUBMODEL) {
+        add_node(node);
+        return;
+    }
+    const char type = node.get_type();
+    if (type != 'D' && type != 'B') {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "ThermalNetwork: wrong node type for {}",
+                           _nodes->node_label(node.get_node_num(), submodel));
+        return;
+    }
+    // Nodes checks the submodel and refuses a node that already exists.
+    _nodes->add_node(node, submodel);
+}
+
 BulkReport ThermalNetwork::add_nodes(const NodeBatch& batch) {
     return _nodes->add_nodes(batch);
+}
+
+BulkReport ThermalNetwork::add_nodes(const NodeBatch& batch,
+                                     SubmodelId submodel) {
+    return _nodes->add_nodes(batch, submodel);
+}
+
+BulkReport ThermalNetwork::add_nodes(const NodeBatch& batch,
+                                     std::span<const SubmodelId> submodels) {
+    return _nodes->add_nodes(batch, submodels);
 }
 
 void ThermalNetwork::synchronize_structure() {
@@ -128,6 +171,12 @@ void ThermalNetwork::remove_node(Index node_num) {
     // The coupling containers drop the node's couplings through Nodes'
     // notifications.
     _nodes->remove_node(to_node_num(node_num));
+}
+
+void ThermalNetwork::remove_node(NodeNum node_num, SubmodelId submodel) {
+    // The coupling containers drop the node's couplings through Nodes'
+    // notifications.
+    _nodes->remove_node(node_num, submodel);
 }
 
 Nodes& ThermalNetwork::nodes() noexcept { return *_nodes; }
@@ -229,6 +278,78 @@ double ThermalNetwork::flow_radiative(const std::vector<Index>& node_nums_1,
     return sum_flow_over_node_groups(
         node_nums_1, node_nums_2, [this](Index node_num_1, Index node_num_2) {
             return flow_radiative(node_num_1, node_num_2);
+        });
+}
+
+double ThermalNetwork::flow_conductive(NodeNum node_num_1, NodeNum node_num_2,
+                                       SubmodelId submodel_1,
+                                       SubmodelId submodel_2) {
+    if (node_num_1 == node_num_2 && submodel_1 == submodel_2) {
+        return 0.0;
+    }
+    if (!_nodes->is_node(node_num_1, submodel_1) ||
+        !_nodes->is_node(node_num_2, submodel_2)) {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "ThermalNetwork: invalid nodes {}, {}",
+                           _nodes->node_label(node_num_1, submodel_1),
+                           _nodes->node_label(node_num_2, submodel_2));
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    const double temperature_1 = _nodes->get_T(node_num_1, submodel_1);
+    const double temperature_2 = _nodes->get_T(node_num_2, submodel_2);
+    const double conductance = _conductive_couplings->get_coupling_value(
+        node_num_1, node_num_2, submodel_1, submodel_2);
+
+    return conductance * (temperature_2 - temperature_1);
+}
+
+double ThermalNetwork::flow_conductive(const std::vector<NodeNum>& node_nums_1,
+                                       const std::vector<NodeNum>& node_nums_2,
+                                       SubmodelId submodel_1,
+                                       SubmodelId submodel_2) {
+    return sum_flow_over_node_groups(
+        node_nums_1, node_nums_2,
+        [this, submodel_1, submodel_2](NodeNum node_num_1, NodeNum node_num_2) {
+            return flow_conductive(node_num_1, node_num_2, submodel_1,
+                                   submodel_2);
+        });
+}
+
+double ThermalNetwork::flow_radiative(NodeNum node_num_1, NodeNum node_num_2,
+                                      SubmodelId submodel_1,
+                                      SubmodelId submodel_2) {
+    if (node_num_1 == node_num_2 && submodel_1 == submodel_2) {
+        return 0.0;
+    }
+    if (!_nodes->is_node(node_num_1, submodel_1) ||
+        !_nodes->is_node(node_num_2, submodel_2)) {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "ThermalNetwork: invalid nodes {}, {}",
+                           _nodes->node_label(node_num_1, submodel_1),
+                           _nodes->node_label(node_num_2, submodel_2));
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    const double temperature_1 = _nodes->get_T(node_num_1, submodel_1);
+    const double temperature_2 = _nodes->get_T(node_num_2, submodel_2);
+    const double radiative_conductance =
+        _radiative_couplings->get_coupling_value(node_num_1, node_num_2,
+                                                 submodel_1, submodel_2);
+
+    return radiative_conductance * STF_BOLTZ *
+           (std::pow(temperature_2, 4) - std::pow(temperature_1, 4));
+}
+
+double ThermalNetwork::flow_radiative(const std::vector<NodeNum>& node_nums_1,
+                                      const std::vector<NodeNum>& node_nums_2,
+                                      SubmodelId submodel_1,
+                                      SubmodelId submodel_2) {
+    return sum_flow_over_node_groups(
+        node_nums_1, node_nums_2,
+        [this, submodel_1, submodel_2](NodeNum node_num_1, NodeNum node_num_2) {
+            return flow_radiative(node_num_1, node_num_2, submodel_1,
+                                  submodel_2);
         });
 }
 

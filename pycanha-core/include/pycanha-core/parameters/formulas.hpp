@@ -19,6 +19,7 @@
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
 namespace pycanha {
@@ -73,10 +74,14 @@ struct FormulaTemplate {
     std::string expression;
 };
 
-// The values of a template slot, one per formula.
+// The values of a template slot, one per formula. A node slot holds node
+// numbers and their submodels: ROOT by default, one submodel for every
+// value (`submodels.scalar`) or one per value (`submodels.array`, as long as
+// `values`).
 struct NodeSlot {
     std::string name;
     std::span<const NodeNum> values;
+    SubmodelColumn submodels{};
 };
 struct NumberSlot {
     std::string name;
@@ -166,6 +171,18 @@ class Formulas {
 
     Formulas(const Formulas&) = delete;
     Formulas& operator=(const Formulas&) = delete;
+    /// Lets only ThermalMathematicalModel::copy call the copying
+    /// constructor, so formulas are never copied by accident.
+    class CopyKey {
+        CopyKey() = default;
+        friend class ThermalMathematicalModel;
+    };
+    /// A copy of the formulas of `other` on `network` and `parameters`.
+    /// Callable formulas are left out (a function cannot be copied), with a
+    /// warning.
+    Formulas(CopyKey key, const Formulas& other,
+             std::shared_ptr<ThermalNetwork> network,
+             std::shared_ptr<Parameters> parameters);
     Formulas(Formulas&&) noexcept = default;
     Formulas& operator=(Formulas&&) noexcept = default;
     ~Formulas() = default;
@@ -335,6 +352,15 @@ class Formulas {
     generated_targets_changed(std::size_t limit) const;
 
   private:
+    // Renumbering nodes (flattening a model) rewrites the formulas' keys.
+    friend class ThermalMathematicalModel;
+
+    // Why the formulas cannot follow `renumbering`: a formula reads or writes
+    // a node that does not exist, whose key a renumbered node would take.
+    [[nodiscard]] std::optional<std::string> renumbering_conflict(
+        const detail::NodeRenumbering& renumbering) const;
+    // Gives every node key of the formulas its new key.
+    void renumber_nodes(const detail::NodeRenumbering& renumbering);
     // The counters a validation or compile was done against.
     struct Stamp {
         std::uint64_t formulas{0U};
@@ -344,7 +370,8 @@ class Formulas {
         [[nodiscard]] bool operator==(const Stamp&) const = default;
     };
 
-    // A target as the index stores it; the network is the collection's.
+    // A target as the index stores it (node keys); the network is the
+    // collection's.
     struct TargetKey {
         NodeNum node_1{0};
         NodeNum node_2{0};
@@ -362,7 +389,7 @@ class Formulas {
     struct Batch {
         std::shared_ptr<const detail::FormulaShape> shape;
         std::shared_ptr<CallableFormula> callable;
-        // Per formula, shape->text.node_slots node numbers and
+        // Per formula, shape->text.node_slots node keys and
         // shape->text.numbers.size() numbers.
         std::vector<NodeNum> nodes;
         std::vector<double> numbers;

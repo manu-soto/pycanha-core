@@ -30,6 +30,7 @@
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
@@ -46,21 +47,28 @@ constexpr std::array<DataModelAttribute, 13> dense_attributes = {
     DataModelAttribute::FZ,
 };
 
-std::vector<Index> build_node_numbers(const Nodes& nodes) {
-    std::vector<Index> node_numbers;
-    node_numbers.reserve(to_sizet(nodes.get_num_nodes()));
-
-    for (Index index = 0; index < nodes.get_num_nodes(); ++index) {
-        const auto node_num = nodes.get_node_num_from_idx(index);
-        if (!node_num.has_value()) {
-            throw std::runtime_error(
-                "Could not resolve node number for solver output mapping");
+// The output model, its columns labelled by node number and submodel in the
+// internal node order, with the submodel names of the model now. Without
+// submodel nodes the keys are the numbers, which skips decoding them. The
+// numbers are copied because NodeNum and Index are distinct types on macOS.
+DataModel build_output_labels(const Nodes& nodes) {
+    std::vector<std::string> names;
+    for (const SubmodelId submodel : nodes.submodel_ids()) {
+        const auto id = to_sizet(std::to_underlying(submodel));
+        if (names.size() <= id) {
+            names.resize(id + 1);
         }
-
-        node_numbers.push_back(to_idx(*node_num));
+        names[id] = nodes.submodel_name(submodel);
     }
-
-    return node_numbers;
+    if (!nodes.has_submodel_nodes()) {
+        const auto keys = nodes.node_keys();
+        std::vector<Index> numbers(keys.begin(), keys.end());
+        std::vector<SubmodelId> submodels(numbers.size(), ROOT_SUBMODEL);
+        return {std::move(numbers), std::move(submodels), std::move(names)};
+    }
+    auto [node_nums, submodels] = nodes.node_numbers_sm();
+    std::vector<Index> numbers(node_nums.begin(), node_nums.end());
+    return {std::move(numbers), std::move(submodels), std::move(names)};
 }
 
 void set_dense_output(DataModel& model, DataModelAttribute attribute,
@@ -395,7 +403,7 @@ void CrankNicolson::compute_output_schedule() {
 
 void CrankNicolson::create_output_model() {
     const auto& attributes = _resolved.output_attributes;
-    DataModel model(build_node_numbers(tmm.nodes()));
+    DataModel model = build_output_labels(tmm.nodes());
     for (const auto attribute : dense_attributes) {
         if (attributes.contains(attribute)) {
             model.get_dense_attribute(attribute).resize(num_outputs, N);

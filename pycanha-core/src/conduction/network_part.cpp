@@ -2063,9 +2063,9 @@ void collect_exact_face_areas(
         for (MeshIndex i = 0; i < dir1_face_pairs; ++i) {
             const double area = geometry(i, j).area;
             for (const unsigned side : {1U, 2U}) {
-                const std::int32_t start = side == 1U
-                                               ? thermal_mesh.get_node1_start()
-                                               : thermal_mesh.get_node2_start();
+                const NodeNum start = side == 1U
+                                          ? thermal_mesh.get_node1_start()
+                                          : thermal_mesh.get_node2_start();
                 if (area > 0.0 && start >= 0 &&
                     thermal_mesh.is_side_active(side)) {
                     contributions.emplace_back(thermal_mesh.node_of(i, j, side),

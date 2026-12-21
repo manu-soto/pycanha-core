@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <iterator>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -15,6 +17,7 @@
 #include "pycanha-core/thermaldata/dense_time_series.hpp"
 #include "pycanha-core/thermaldata/named_constants.hpp"
 #include "pycanha-core/thermaldata/sparse_time_series.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 namespace {
@@ -30,14 +33,38 @@ constexpr std::array<DataModelAttribute, 16> k_all_attributes = {
     DataModelAttribute::JAC,
 };
 
-Index find_node_column(const std::vector<Index>& node_numbers, Index node_num) {
-    const auto iterator = std::ranges::find(node_numbers, node_num);
-    if (iterator == node_numbers.end()) {
-        throw std::invalid_argument(
-            "Requested node is not present in DataModel");
+// A linear search, like the lookup before submodels: comparing the submodel
+// of the columns with the same number costs nothing more.
+Index find_node_column(const DataModel& model, Index node_num,
+                       SubmodelId submodel) {
+    const std::vector<Index>& numbers = model.node_numbers();
+    const std::vector<SubmodelId>& submodels = model.node_submodels();
+    for (std::size_t column = 0; column < numbers.size(); ++column) {
+        if ((numbers[column] == node_num) && (submodels[column] == submodel)) {
+            return to_idx(column);
+        }
     }
+    throw std::invalid_argument("Requested node is not present in DataModel");
+}
 
-    return static_cast<Index>(std::distance(node_numbers.begin(), iterator));
+std::vector<std::string> root_submodel_names() { return {"root"}; }
+
+void validate_node_labels(const std::vector<Index>& node_numbers,
+                          const std::vector<SubmodelId>& node_submodels,
+                          const std::vector<std::string>& submodel_names) {
+    if (node_submodels.size() != node_numbers.size()) {
+        throw std::invalid_argument(
+            "DataModel needs one submodel per node number");
+    }
+    const bool named = std::ranges::all_of(
+        node_submodels, [&submodel_names](SubmodelId submodel) {
+            const auto id = to_sizet(std::to_underlying(submodel));
+            return (id < submodel_names.size()) && !submodel_names[id].empty();
+        });
+    if (!named) {
+        throw std::invalid_argument(
+            "Every submodel of a DataModel column needs a name");
+    }
 }
 
 void validate_flow_inputs(const DataModel& model,
@@ -230,28 +257,32 @@ Eigen::MatrixXd compute_flow_matrix(const DenseTimeSeries& temperature,
     return output;
 }
 
-std::vector<Index> resolve_node_columns(
-    const DataModel& model, const std::vector<Index>& node_numbers) {
+std::vector<Index> resolve_node_columns(const DataModel& model,
+                                        std::span<const Index> node_numbers,
+                                        SubmodelId submodel) {
     std::vector<Index> node_columns;
     node_columns.reserve(node_numbers.size());
 
     std::ranges::transform(node_numbers, std::back_inserter(node_columns),
                            [&](const Index node_num) {
-                               return find_node_column(model.node_numbers(),
-                                                       node_num);
+                               return find_node_column(model, node_num,
+                                                       submodel);
                            });
 
     return node_columns;
 }
 
+// The nodes of one end of a flow: their numbers and their submodel.
+struct FlowEnd {
+    std::span<const Index> numbers;
+    SubmodelId submodel = ROOT_SUBMODEL;
+};
+
 template <typename FlowFunction>
-Eigen::MatrixXd compute_single_time_flow(const DataModel& model,
-                                         const SparseTimeSeries& coupling,
-                                         const std::vector<Index>& node_nums_1,
-                                         const std::vector<Index>& node_nums_2,
-                                         Index temperature_row,
-                                         const char* series_name,
-                                         const FlowFunction& flow_function) {
+Eigen::MatrixXd compute_single_time_flow(
+    const DataModel& model, const SparseTimeSeries& coupling,
+    const FlowEnd& end_1, const FlowEnd& end_2, Index temperature_row,
+    const char* series_name, const FlowFunction& flow_function) {
     validate_flow_inputs(model, coupling, series_name);
     const std::vector<Index> temperature_rows{temperature_row};
     const std::vector<Index> sparse_rows = build_sparse_row_selection(
@@ -259,15 +290,15 @@ Eigen::MatrixXd compute_single_time_flow(const DataModel& model,
 
     return compute_flow_matrix(
         model.T(), coupling, temperature_rows, sparse_rows,
-        resolve_node_columns(model, node_nums_1),
-        resolve_node_columns(model, node_nums_2), flow_function);
+        resolve_node_columns(model, end_1.numbers, end_1.submodel),
+        resolve_node_columns(model, end_2.numbers, end_2.submodel),
+        flow_function);
 }
 
 template <typename FlowFunction>
 Eigen::MatrixXd compute_range_flow(const DataModel& model,
                                    const SparseTimeSeries& coupling,
-                                   const std::vector<Index>& node_nums_1,
-                                   const std::vector<Index>& node_nums_2,
+                                   const FlowEnd& end_1, const FlowEnd& end_2,
                                    double start_time, double end_time,
                                    const char* series_name,
                                    const FlowFunction& flow_function) {
@@ -279,14 +310,26 @@ Eigen::MatrixXd compute_range_flow(const DataModel& model,
 
     return compute_flow_matrix(
         model.T(), coupling, temperature_rows, sparse_rows,
-        resolve_node_columns(model, node_nums_1),
-        resolve_node_columns(model, node_nums_2), flow_function);
+        resolve_node_columns(model, end_1.numbers, end_1.submodel),
+        resolve_node_columns(model, end_2.numbers, end_2.submodel),
+        flow_function);
 }
 
 }  // namespace
 
+DataModel::DataModel() : _submodel_names(root_submodel_names()) {}
+
 DataModel::DataModel(std::vector<Index> node_numbers)
-    : _node_numbers(std::move(node_numbers)) {}
+    : _node_numbers(std::move(node_numbers)),
+      _node_submodels(_node_numbers.size(), ROOT_SUBMODEL),
+      _submodel_names(root_submodel_names()) {}
+
+DataModel::DataModel(std::vector<Index> node_numbers,
+                     std::vector<SubmodelId> node_submodels,
+                     std::vector<std::string> submodel_names) {
+    set_node_numbers(std::move(node_numbers), std::move(node_submodels),
+                     std::move(submodel_names));
+}
 
 DenseTimeSeries& DataModel::T() noexcept { return _T; }
 
@@ -510,12 +553,30 @@ const DenseMatrixTimeSeries& DataModel::get_matrix_attribute(
 
 void DataModel::set_node_numbers(std::vector<Index> node_numbers) {
     _node_numbers = std::move(node_numbers);
+    _node_submodels.assign(_node_numbers.size(), ROOT_SUBMODEL);
+    _submodel_names = root_submodel_names();
 }
 
-std::vector<Index>& DataModel::node_numbers() noexcept { return _node_numbers; }
+void DataModel::set_node_numbers(std::vector<Index> node_numbers,
+                                 std::vector<SubmodelId> node_submodels,
+                                 std::vector<std::string> submodel_names) {
+    // Checked before anything changes, so a refused call keeps the labels.
+    validate_node_labels(node_numbers, node_submodels, submodel_names);
+    _node_numbers = std::move(node_numbers);
+    _node_submodels = std::move(node_submodels);
+    _submodel_names = std::move(submodel_names);
+}
 
 const std::vector<Index>& DataModel::node_numbers() const noexcept {
     return _node_numbers;
+}
+
+const std::vector<SubmodelId>& DataModel::node_submodels() const noexcept {
+    return _node_submodels;
+}
+
+const std::vector<std::string>& DataModel::submodel_names() const noexcept {
+    return _submodel_names;
 }
 
 NamedConstants& DataModel::constants() noexcept { return _constants; }
@@ -554,95 +615,204 @@ std::vector<DataModelAttribute> DataModel::populated_attributes() const {
 
 Eigen::MatrixXd DataModel::flow_conductive(Index node_num_1,
                                            Index node_num_2) const {
-    return flow_conductive(std::vector<Index>{node_num_1},
-                           std::vector<Index>{node_num_2});
+    return flow_conductive(node_num_1, node_num_2, ROOT_SUBMODEL,
+                           ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_conductive(
     const std::vector<Index>& node_nums_1,
     const std::vector<Index>& node_nums_2) const {
-    return compute_single_time_flow(*this, conductive_couplings(), node_nums_1,
-                                    node_nums_2, 0, "Conductive coupling",
-                                    conductive_pair_flow);
+    return flow_conductive(node_nums_1, node_nums_2, ROOT_SUBMODEL,
+                           ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_conductive(Index node_num_1, Index node_num_2,
                                            double time) const {
-    return flow_conductive(std::vector<Index>{node_num_1},
-                           std::vector<Index>{node_num_2}, time);
+    return flow_conductive(node_num_1, node_num_2, time, ROOT_SUBMODEL,
+                           ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_conductive(
     const std::vector<Index>& node_nums_1,
     const std::vector<Index>& node_nums_2, double time) const {
-    validate_flow_inputs(*this, conductive_couplings(), "Conductive coupling");
-    return compute_single_time_flow(
-        *this, conductive_couplings(), node_nums_1, node_nums_2,
-        find_floor_time_index(T().times(), time), "Conductive coupling",
-        conductive_pair_flow);
+    return flow_conductive(node_nums_1, node_nums_2, time, ROOT_SUBMODEL,
+                           ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_conductive(Index node_num_1, Index node_num_2,
                                            double start_time,
                                            double end_time) const {
-    return flow_conductive(std::vector<Index>{node_num_1},
-                           std::vector<Index>{node_num_2}, start_time,
-                           end_time);
+    return flow_conductive(node_num_1, node_num_2, start_time, end_time,
+                           ROOT_SUBMODEL, ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_conductive(
     const std::vector<Index>& node_nums_1,
     const std::vector<Index>& node_nums_2, double start_time,
     double end_time) const {
-    return compute_range_flow(*this, conductive_couplings(), node_nums_1,
-                              node_nums_2, start_time, end_time,
-                              "Conductive coupling", conductive_pair_flow);
+    return flow_conductive(node_nums_1, node_nums_2, start_time, end_time,
+                           ROOT_SUBMODEL, ROOT_SUBMODEL);
+}
+
+Eigen::MatrixXd DataModel::flow_conductive(Index node_num_1, Index node_num_2,
+                                           SubmodelId submodel_1,
+                                           SubmodelId submodel_2) const {
+    return flow_conductive(std::vector<Index>{node_num_1},
+                           std::vector<Index>{node_num_2}, submodel_1,
+                           submodel_2);
+}
+
+Eigen::MatrixXd DataModel::flow_conductive(
+    const std::vector<Index>& node_nums_1,
+    const std::vector<Index>& node_nums_2, SubmodelId submodel_1,
+    SubmodelId submodel_2) const {
+    return compute_single_time_flow(
+        *this, conductive_couplings(),
+        {.numbers = node_nums_1, .submodel = submodel_1},
+        {.numbers = node_nums_2, .submodel = submodel_2}, 0,
+        "Conductive coupling", conductive_pair_flow);
+}
+
+Eigen::MatrixXd DataModel::flow_conductive(Index node_num_1, Index node_num_2,
+                                           double time, SubmodelId submodel_1,
+                                           SubmodelId submodel_2) const {
+    return flow_conductive(std::vector<Index>{node_num_1},
+                           std::vector<Index>{node_num_2}, time, submodel_1,
+                           submodel_2);
+}
+
+Eigen::MatrixXd DataModel::flow_conductive(
+    const std::vector<Index>& node_nums_1,
+    const std::vector<Index>& node_nums_2, double time, SubmodelId submodel_1,
+    SubmodelId submodel_2) const {
+    validate_flow_inputs(*this, conductive_couplings(), "Conductive coupling");
+    return compute_single_time_flow(
+        *this, conductive_couplings(),
+        {.numbers = node_nums_1, .submodel = submodel_1},
+        {.numbers = node_nums_2, .submodel = submodel_2},
+        find_floor_time_index(T().times(), time), "Conductive coupling",
+        conductive_pair_flow);
+}
+
+Eigen::MatrixXd DataModel::flow_conductive(Index node_num_1, Index node_num_2,
+                                           double start_time, double end_time,
+                                           SubmodelId submodel_1,
+                                           SubmodelId submodel_2) const {
+    return flow_conductive(std::vector<Index>{node_num_1},
+                           std::vector<Index>{node_num_2}, start_time, end_time,
+                           submodel_1, submodel_2);
+}
+
+Eigen::MatrixXd DataModel::flow_conductive(
+    const std::vector<Index>& node_nums_1,
+    const std::vector<Index>& node_nums_2, double start_time, double end_time,
+    SubmodelId submodel_1, SubmodelId submodel_2) const {
+    return compute_range_flow(*this, conductive_couplings(),
+                              {.numbers = node_nums_1, .submodel = submodel_1},
+                              {.numbers = node_nums_2, .submodel = submodel_2},
+                              start_time, end_time, "Conductive coupling",
+                              conductive_pair_flow);
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1,
                                           Index node_num_2) const {
-    return flow_radiative(std::vector<Index>{node_num_1},
-                          std::vector<Index>{node_num_2});
+    return flow_radiative(node_num_1, node_num_2, ROOT_SUBMODEL, ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(
     const std::vector<Index>& node_nums_1,
     const std::vector<Index>& node_nums_2) const {
-    return compute_single_time_flow(*this, radiative_couplings(), node_nums_1,
-                                    node_nums_2, 0, "Radiative coupling",
-                                    radiative_pair_flow);
+    return flow_radiative(node_nums_1, node_nums_2, ROOT_SUBMODEL,
+                          ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
                                           double time) const {
-    return flow_radiative(std::vector<Index>{node_num_1},
-                          std::vector<Index>{node_num_2}, time);
+    return flow_radiative(node_num_1, node_num_2, time, ROOT_SUBMODEL,
+                          ROOT_SUBMODEL);
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
                                           const std::vector<Index>& node_nums_2,
                                           double time) const {
+    return flow_radiative(node_nums_1, node_nums_2, time, ROOT_SUBMODEL,
+                          ROOT_SUBMODEL);
+}
+
+Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
+                                          double start_time,
+                                          double end_time) const {
+    return flow_radiative(node_num_1, node_num_2, start_time, end_time,
+                          ROOT_SUBMODEL, ROOT_SUBMODEL);
+}
+
+Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
+                                          const std::vector<Index>& node_nums_2,
+                                          double start_time,
+                                          double end_time) const {
+    return flow_radiative(node_nums_1, node_nums_2, start_time, end_time,
+                          ROOT_SUBMODEL, ROOT_SUBMODEL);
+}
+
+Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
+                                          SubmodelId submodel_1,
+                                          SubmodelId submodel_2) const {
+    return flow_radiative(std::vector<Index>{node_num_1},
+                          std::vector<Index>{node_num_2}, submodel_1,
+                          submodel_2);
+}
+
+Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
+                                          const std::vector<Index>& node_nums_2,
+                                          SubmodelId submodel_1,
+                                          SubmodelId submodel_2) const {
+    return compute_single_time_flow(
+        *this, radiative_couplings(),
+        {.numbers = node_nums_1, .submodel = submodel_1},
+        {.numbers = node_nums_2, .submodel = submodel_2}, 0,
+        "Radiative coupling", radiative_pair_flow);
+}
+
+Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
+                                          double time, SubmodelId submodel_1,
+                                          SubmodelId submodel_2) const {
+    return flow_radiative(std::vector<Index>{node_num_1},
+                          std::vector<Index>{node_num_2}, time, submodel_1,
+                          submodel_2);
+}
+
+Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
+                                          const std::vector<Index>& node_nums_2,
+                                          double time, SubmodelId submodel_1,
+                                          SubmodelId submodel_2) const {
     validate_flow_inputs(*this, radiative_couplings(), "Radiative coupling");
-    return compute_single_time_flow(*this, radiative_couplings(), node_nums_1,
-                                    node_nums_2,
-                                    find_floor_time_index(T().times(), time),
-                                    "Radiative coupling", radiative_pair_flow);
+    return compute_single_time_flow(
+        *this, radiative_couplings(),
+        {.numbers = node_nums_1, .submodel = submodel_1},
+        {.numbers = node_nums_2, .submodel = submodel_2},
+        find_floor_time_index(T().times(), time), "Radiative coupling",
+        radiative_pair_flow);
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
-                                          double start_time,
-                                          double end_time) const {
+                                          double start_time, double end_time,
+                                          SubmodelId submodel_1,
+                                          SubmodelId submodel_2) const {
     return flow_radiative(std::vector<Index>{node_num_1},
-                          std::vector<Index>{node_num_2}, start_time, end_time);
+                          std::vector<Index>{node_num_2}, start_time, end_time,
+                          submodel_1, submodel_2);
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
                                           const std::vector<Index>& node_nums_2,
-                                          double start_time,
-                                          double end_time) const {
-    return compute_range_flow(*this, radiative_couplings(), node_nums_1,
-                              node_nums_2, start_time, end_time,
-                              "Radiative coupling", radiative_pair_flow);
+                                          double start_time, double end_time,
+                                          SubmodelId submodel_1,
+                                          SubmodelId submodel_2) const {
+    return compute_range_flow(*this, radiative_couplings(),
+                              {.numbers = node_nums_1, .submodel = submodel_1},
+                              {.numbers = node_nums_2, .submodel = submodel_2},
+                              start_time, end_time, "Radiative coupling",
+                              radiative_pair_flow);
 }
 
 }  // namespace pycanha

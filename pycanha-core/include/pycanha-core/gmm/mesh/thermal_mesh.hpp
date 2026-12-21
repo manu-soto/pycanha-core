@@ -51,9 +51,9 @@ enum class ActiveSide : std::uint8_t {
  *
  * Carries the UV cut vectors in the two parametric directions plus the two
  * per-physics active-side selectors and, per side (side 1 = front, side 2 =
- * back), thickness, color, bulk material and optical material. Adds four int32
- * fields, and an optional direction-2 step per side, driving the face ->
- * tmm-node assignment (see node_of()).
+ * back), thickness, color, bulk material and optical material. Adds four
+ * NodeNum fields, and an optional direction-2 step per side, driving the
+ * face -> tmm-node assignment (see node_of()).
  *
  * NOTE on the public surface: there is intentionally no `Side` enum and no
  * `face_id(i, j, side)` accessor. Internal face numbering (even = side 1,
@@ -198,37 +198,35 @@ class ThermalMesh {
     // direction-2 step is node1_step * (n1-1), which is the consecutive rule
     // above, and it follows the mesh when the dir1 cuts change. The same holds
     // for side 2.
-    [[nodiscard]] std::int32_t get_node1_start() const noexcept {
+    [[nodiscard]] NodeNum get_node1_start() const noexcept {
         return _node1_start;
     }
-    [[nodiscard]] std::int32_t get_node1_step() const noexcept {
+    [[nodiscard]] NodeNum get_node1_step() const noexcept {
         return _node1_step;
     }
-    [[nodiscard]] std::int32_t get_node2_start() const noexcept {
+    [[nodiscard]] NodeNum get_node2_start() const noexcept {
         return _node2_start;
     }
-    [[nodiscard]] std::int32_t get_node2_step() const noexcept {
+    [[nodiscard]] NodeNum get_node2_step() const noexcept {
         return _node2_step;
     }
-    void set_node1_start(std::int32_t value) noexcept { _node1_start = value; }
-    void set_node1_step(std::int32_t value) noexcept { _node1_step = value; }
-    void set_node2_start(std::int32_t value) noexcept { _node2_start = value; }
-    void set_node2_step(std::int32_t value) noexcept { _node2_step = value; }
+    void set_node1_start(NodeNum value) noexcept { _node1_start = value; }
+    void set_node1_step(NodeNum value) noexcept { _node1_step = value; }
+    void set_node2_start(NodeNum value) noexcept { _node2_start = value; }
+    void set_node2_step(NodeNum value) noexcept { _node2_step = value; }
 
     /// Step along direction 2, or std::nullopt when it follows node<side>_step
     /// (the consecutive rule).
-    [[nodiscard]] std::optional<std::int32_t> get_node1_dir2_step()
-        const noexcept {
+    [[nodiscard]] std::optional<NodeNum> get_node1_dir2_step() const noexcept {
         return _node1_dir2_step;
     }
-    [[nodiscard]] std::optional<std::int32_t> get_node2_dir2_step()
-        const noexcept {
+    [[nodiscard]] std::optional<NodeNum> get_node2_dir2_step() const noexcept {
         return _node2_dir2_step;
     }
-    void set_node1_dir2_step(std::optional<std::int32_t> value) noexcept {
+    void set_node1_dir2_step(std::optional<NodeNum> value) noexcept {
         _node1_dir2_step = value;
     }
-    void set_node2_dir2_step(std::optional<std::int32_t> value) noexcept {
+    void set_node2_dir2_step(std::optional<NodeNum> value) noexcept {
         _node2_dir2_step = value;
     }
 
@@ -273,12 +271,12 @@ class ThermalMesh {
     std::vector<double> _dir1_mesh{0.0, 1.0};
     std::vector<double> _dir2_mesh{0.0, 1.0};
 
-    std::int32_t _node1_start = NO_NODE;
-    std::int32_t _node1_step = 0;
-    std::int32_t _node2_start = NO_NODE;
-    std::int32_t _node2_step = 0;
-    std::optional<std::int32_t> _node1_dir2_step;
-    std::optional<std::int32_t> _node2_dir2_step;
+    NodeNum _node1_start = NO_NODE;
+    NodeNum _node1_step = 0;
+    NodeNum _node2_start = NO_NODE;
+    NodeNum _node2_step = 0;
+    std::optional<NodeNum> _node1_dir2_step;
+    std::optional<NodeNum> _node2_dir2_step;
 };
 
 }  // namespace pycanha::gmm
