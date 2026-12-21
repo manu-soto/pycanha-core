@@ -116,7 +116,7 @@ TEST_CASE("PARDISO's solves under FGMRES reuse refine nothing",
     auto factorizer = pycanha::solvers::detail::make_factorizer(
         radiative_transient(reuse_on(PardisoLevel::TWO_LEVEL)),
         /*symmetric=*/false);
-    auto* pardiso = dynamic_cast<PardisoSolver*>(factorizer.get());
+    const auto* pardiso = dynamic_cast<const PardisoSolver*>(factorizer.get());
     REQUIRE(pardiso != nullptr);
     REQUIRE(pardiso->iparm(refinement_index) == 0);
     factorizer->analyze_pattern(matrix);
