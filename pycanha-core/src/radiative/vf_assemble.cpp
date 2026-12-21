@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "closure_projection.hpp"
+#include "cutoff_impl.hpp"
 #include "pair_walk.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
@@ -154,25 +155,41 @@ void scan_rows(const Cells& cells, const ScanInputs& in, const ScanOutputs& out,
 class VfEmit {
   public:
     VfEmit(std::span<const double> areas, std::span<const double> ratio,
-           const Weighting& weighting, double threshold,
-           std::span<RowEntries> rows, std::span<double> residual)
+           std::span<const double> weight, const Weighting& weighting,
+           double threshold, std::span<RowEntries> rows,
+           std::span<double> residual, const DirectionalCut& cut)
         : _areas(areas),
           _ratio(ratio),
+          _weight(weight),
           _weighting(&weighting),
           _threshold(threshold),
           _project(weighting.mode() ==
                    TriangulationMode::ConstrainedLeastSquares),
           _rows(rows),
-          _residual(residual) {}
+          _residual(residual),
+          _cut(&cut) {}
 
     void pair(std::size_t row, std::size_t column, std::uint64_t forward,
               std::uint64_t backward) const {
-        const double forward_value = _ratio[row] * static_cast<double>(forward);
-        const double backward_value =
-            _ratio[column] * static_cast<double>(backward);
+        double forward_value = _ratio[row] * static_cast<double>(forward);
+        double backward_value = _ratio[column] * static_cast<double>(backward);
         _residual[row] =
             std::max(_residual[row],
                      raw_residual(row, column, forward_value, backward_value));
+        // The coupling cut-off (BeforeCombining): an estimate its face gave
+        // up is combined as 0, after the residual has seen the raw values.
+        const bool forward_cut = _cut->drops(row, column, forward);
+        const bool backward_cut = _cut->drops(column, row, backward);
+        if (forward_cut) {
+            forward_value = 0.0;
+        }
+        if (backward_cut) {
+            backward_value = 0.0;
+        }
+        if ((forward_cut || backward_cut) && forward_value == 0.0 &&
+            backward_value == 0.0) {
+            return;
+        }
         if (_project) {
             // Nothing is dropped before the projection: an entry the
             // projection cannot see is one the closure it imposes would be
@@ -182,9 +199,11 @@ class VfEmit {
             _rows[row].push(column, blue.value, blue.variance);
             return;
         }
+        // The weight reads `_weight`, which is zero exactly where `_ratio`
+        // is (weight_ratios), so the gates in combine_pair do not change.
         const double value =
-            combine_pair(forward_value, backward_value, _ratio[row],
-                         _ratio[column], *_weighting);
+            combine_pair(forward_value, backward_value, _weight[row],
+                         _weight[column], *_weighting);
         if (keep_pair(value, _areas[row], _areas[column], _threshold)) {
             _rows[row].push(column, value);
         }
@@ -220,11 +239,13 @@ class VfEmit {
 
     std::span<const double> _areas;
     std::span<const double> _ratio;
+    std::span<const double> _weight;
     const Weighting* _weighting;
     double _threshold;
     bool _project;
     std::span<RowEntries> _rows;
     std::span<double> _residual;
+    const DirectionalCut* _cut;
 };
 
 // Closure targets for the projection: a row that emitted rays must account
@@ -309,26 +330,36 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
         .row_sums = std::span<double>(result.row_sums.data(), faces),
         .stats = row_stats,
         .full_rows = full_rows};
-    const VfEmit emit(areas, ratio, weighting, config.sparse_threshold, rows,
-                      residual);
+    // Filled once the counts are in hand; the emitter reads it through a
+    // pointer, so it gives up nothing until then (or ever, when off).
+    DirectionalCut cut;
+    const std::vector<double> weight =
+        weight_ratios(areas, rays_per_row, config.triangulation.area_weights);
+    const VfEmit emit(areas, ratio, weight, weighting, config.sparse_threshold,
+                      rows, residual, cut);
     const unsigned scan_threads = worker_count(tuning, faces, faces * cols);
 
     if (const auto* mapped =
             std::get_if<std::span<const std::uint32_t>>(&counts)) {
         const DenseCells<std::uint32_t> dense = copy_dense(*mapped, faces);
         scan_rows(dense, scan_in, scan_out, scan_threads);
+        cut = DirectionalCut(dense, faces, config.cutoff, scan_threads);
         walk_dense_pairs(dense, faces, tuning, emit);
     } else {
         const SparseCells sparse =
             build_sparse(std::get<std::span<const HostCountRow>>(counts), faces,
                          scan_threads);
         scan_rows(sparse, scan_in, scan_out, scan_threads);
+        cut = DirectionalCut(sparse, faces, config.cutoff, scan_threads);
         walk_sparse_pairs(sparse, faces, tuning, emit);
     }
 
     if (config.triangulation.mode ==
         TriangulationMode::ConstrainedLeastSquares) {
-        project_onto_closure(rows, closure_targets(areas, rays_per_row), faces);
+        const ClosureOutcome closure = project_onto_closure(
+            rows, closure_targets(areas, rays_per_row), faces);
+        result.stats.closure_held = closure.held;
+        result.stats.closure_regularized = closure.regularized;
         prune_rows(rows, areas, config.sparse_threshold, faces, scan_threads);
     }
 
@@ -340,6 +371,8 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
     reduce_stats(row_stats, result.stats);
     result.stats.reciprocity_residual =
         residual.empty() ? 0.0 : *std::ranges::max_element(residual);
+    cut.record(ratio, 1.0, result.stats);
+    apply_cutoff(result.vf, config.cutoff, result.stats, scan_threads);
     return result;
 }
 

@@ -24,6 +24,7 @@
 #include "pycanha-core/solvers/solver_registry.hpp"       // IWYU pragma: export
 #include "pycanha-core/solvers/solvers.hpp"               // IWYU pragma: export
 #include "pycanha-core/thermaldata/thermaldata.hpp"       // IWYU pragma: export
+#include "pycanha-core/tmm/heaters.hpp"                   // IWYU pragma: export
 #include "pycanha-core/tmm/node.hpp"                      // IWYU pragma: export
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"  // IWYU pragma: export
 #include "pycanha-core/tmm/thermalmodel.hpp"              // IWYU pragma: export

@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "pycanha-core/radiative/cutoff.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #include "radiative/pair_walk.hpp"
@@ -290,6 +291,44 @@ TEST_CASE("radiative assemble: equal ray densities average the two estimates",
     // for every valid n, so both weights are one half.
     const rad::VfResult result = counts.dense(ray_density());
     REQUIRE(value_at(result.vf, 0, 1) == ((0.25 + 0.5) / 2.0));
+}
+
+TEST_CASE("radiative assemble: area weights do not follow the allocation",
+          "[radiative][vf][assemble]") {
+    // The same pair estimates with face 0 traced at four times the rays of
+    // face 1, then at the same rays; the two directions disagree.
+    //   forward  = A_0 F_01 = 1 * 0.25   = 0.25
+    //   backward = A_1 F_10 = 3 * 0.0625 = 0.1875
+    const auto pair = [](std::uint64_t rays_0) {
+        Counts counts(2);
+        counts.set_area(0, 1.0);
+        counts.set_area(1, 3.0);
+        counts.set_rays(0, rays_0);
+        counts.set_rays(1, 1024);
+        counts.set(0, 1, static_cast<std::uint32_t>(rays_0 / 4));
+        counts.set(1, 0, 64);
+        return counts;
+    };
+    // Exponent 1, so that the weight is exact (inverse-variance).
+    rad::AccumConfig by_area = ray_density(1.0);
+    by_area.triangulation.area_weights = true;
+    // Areas 1 and 3: Y = 1/2, the forward weight 3/4, whatever the rays; on
+    // the uniform trace the actual counts give the same. The allocated
+    // trace's mean of 2560 rays makes A/N non-dyadic: compared as a real.
+    const double expected = (0.75 * 0.25) + (0.25 * 0.1875);
+    REQUIRE(value_at(pair(4096).dense(by_area).vf, 0, 1) ==
+            Catch::Approx(expected).epsilon(1e-15));
+    REQUIRE(value_at(pair(1024).dense(by_area).vf, 0, 1) == expected);
+    REQUIRE(same_entries(pair(1024).dense(by_area).vf,
+                         pair(1024).dense(ray_density(1.0)).vf));
+    // A/N of 1/4096 against 3/1024: Y = 11/13, the forward weight 12/13.
+    REQUIRE(value_at(pair(4096).dense(ray_density(1.0)).vf, 0, 1) ==
+            Catch::Approx(((12.0 * 0.25) + 0.1875) / 13.0).epsilon(1e-15));
+    // The default exponent bit for bit on the uniform trace as well.
+    rad::AccumConfig by_area_default = ray_density();
+    by_area_default.triangulation.area_weights = true;
+    REQUIRE(same_entries(pair(1024).dense(by_area_default).vf,
+                         pair(1024).dense(ray_density()).vf));
 }
 
 TEST_CASE(
@@ -572,7 +611,47 @@ TEST_CASE("radiative assemble: the least-squares correction is exact",
             Catch::Approx(8.0 / 13.0).epsilon(1e-12));
     REQUIRE(value_at(projected.vf, 1, 2) ==
             Catch::Approx(8.0 / 13.0).epsilon(1e-12));
+    REQUIRE(projected.stats.closure_held == 0);
+    REQUIRE_FALSE(projected.stats.closure_regularized);
 }
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+TEST_CASE("radiative assemble: least squares keeps every coupling non-negative",
+          "[radiative][vf][assemble][closure]") {
+    // Few rays and estimates that disagree: forward says 29/32 of face 0
+    // (area 1) reaches face 1, backward says 26/32 of face 1 (area 2) reaches
+    // face 0, 1.625 against 0.906. The combination exceeds the whole of row
+    // 0, so the closest closed matrix has a negative space column there. It
+    // is held at zero instead: row 0 is then the coupling alone, which takes
+    // its target, and row 1's space column the rest.
+    Counts counts(2);
+    counts.set_area(0, 1.0);
+    counts.set_area(1, 2.0);
+    counts.set_rays(0, 32);
+    counts.set_rays(1, 32);
+    counts.set(0, 1, 29);
+    counts.set(0, counts.space_column(), 3);
+    counts.set(1, 0, 26);
+    counts.set(1, counts.space_column(), 6);
+
+    const rad::VfResult projected = counts.dense(least_squares());
+    for (Eigen::Index row = 0; row < projected.vf.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(projected.vf, row); entry;
+             ++entry) {
+            INFO("entry (" << row << ", " << entry.col() << ")");
+            REQUIRE(entry.value() >= 0.0);
+        }
+    }
+    REQUIRE(value_at(projected.vf, 0, 1) == Catch::Approx(1.0).epsilon(1e-12));
+    REQUIRE(value_at(projected.vf, 0, 2) == 0.0);
+    REQUIRE(value_at(projected.vf, 1, 2) == Catch::Approx(1.0).epsilon(1e-12));
+    REQUIRE(closure_of(projected.vf, 0, 2) ==
+            Catch::Approx(1.0).epsilon(1e-12));
+    REQUIRE(closure_of(projected.vf, 1, 2) ==
+            Catch::Approx(2.0).epsilon(1e-12));
+    REQUIRE(projected.stats.closure_held == 1);
+}
+// NOLINTEND(readability-function-cognitive-complexity)
 
 TEST_CASE("radiative assemble: a non-emitting row carries no constraint",
           "[radiative][vf][assemble][closure]") {
@@ -591,23 +670,36 @@ TEST_CASE("radiative assemble: a non-emitting row carries no constraint",
             Catch::Approx(counts.area(1)).epsilon(1e-12));
 }
 
-TEST_CASE("radiative assemble: a singular closure system is reported",
-          "[radiative][vf][assemble][closure]") {
-    // Two unequal faces in a closed enclosure: every ray of each lands on the
-    // other and nothing reaches space. The two closure equations then both
-    // constrain the single shared entry, to different values, so no matrix
-    // satisfies them and the dual system is rank deficient.
-    Counts counts(2);
-    counts.set_area(0, 1.0);
-    counts.set_area(1, 2.0);
-    counts.set_rays(0, 1024);
-    counts.set_rays(1, 1024);
-    counts.set(0, 1, 1024);
-    counts.set(1, 0, 1024);
-
-    REQUIRE_THROWS_AS(counts.dense(least_squares()), std::runtime_error);
+TEST_CASE(
+    "radiative assemble: a singular closure system closes in least squares",
+    "[radiative][vf][assemble][closure]") {
+    // Two faces in a closed enclosure: every ray of each lands on the other
+    // and nothing reaches space. The two closure equations both constrain
+    // the single shared entry, so the dual system is rank deficient. It is
+    // regularised instead of refused: the rows close where they agree, and
+    // in the least-squares sense where they do not.
+    const auto enclosure = [](double second_area) {
+        Counts counts(2);
+        counts.set_area(0, 1.0);
+        counts.set_area(1, second_area);
+        counts.set_rays(0, 1024);
+        counts.set_rays(1, 1024);
+        counts.set(0, 1, 1024);
+        counts.set(1, 0, 1024);
+        return counts;
+    };
+    // Equal faces: both closures ask for 1, which the entry takes.
+    const rad::VfResult agreeing = enclosure(1.0).dense(least_squares());
+    REQUIRE(agreeing.stats.closure_regularized);
+    REQUIRE(value_at(agreeing.vf, 0, 1) == Catch::Approx(1.0).epsilon(1e-9));
+    // Areas 1 and 2: the closures ask for 1 and 2; the entry takes the
+    // value closest to both, 3/2.
+    const Counts unequal = enclosure(2.0);
+    const rad::VfResult disagreeing = unequal.dense(least_squares());
+    REQUIRE(disagreeing.stats.closure_regularized);
+    REQUIRE(value_at(disagreeing.vf, 0, 1) == Catch::Approx(1.5).epsilon(1e-6));
     // The same model is perfectly fine for the independent-pair mode.
-    REQUIRE_NOTHROW(counts.dense(ray_density()));
+    REQUIRE_NOTHROW(unequal.dense(ray_density()));
 }
 
 TEST_CASE("radiative assemble: least squares is layout and thread invariant",
@@ -623,3 +715,68 @@ TEST_CASE("radiative assemble: least squares is layout and thread invariant",
         REQUIRE(same_entries(counts.tiled(config, tuning).vf, serial.vf));
     }
 }
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+TEST_CASE("radiative assemble: the coupling cut-off is off by default",
+          "[radiative][vf][assemble][cutoff]") {
+    const Counts counts = make_scene();
+    const rad::VfResult plain = counts.dense(ray_density());
+    // Every switch moved, the fraction left at 0: nothing may change.
+    rad::AccumConfig idle = ray_density();
+    idle.cutoff.limit = rad::CutoffLimit::AtLeast;
+    idle.cutoff.pair_rule = rad::CutoffPairRule::BothFaces;
+    idle.cutoff.remainder = rad::CutoffRemainder::Space;
+    const rad::VfResult result = counts.dense(idle);
+    REQUIRE(same_entries(result.vf, plain.vf));
+    REQUIRE(result.stats.cutoff_removed == 0);
+    REQUIRE(result.stats.cutoff_removed_total == 0.0);
+}
+
+TEST_CASE("radiative assemble: an after-combining cut-off is last",
+          "[radiative][vf][assemble][cutoff]") {
+    const Counts counts = make_scene();
+    for (const rad::AccumConfig& base : {ray_density(), least_squares()}) {
+        rad::AccumConfig config = base;
+        config.cutoff.fraction = 0.1;
+        config.cutoff.stage = rad::CutoffStage::AfterCombining;
+        rad::SparseMatrix expected = counts.dense(base).vf;
+        const rad::CutoffSummary summary =
+            rad::cut_couplings(expected, config.cutoff);
+        REQUIRE(summary.removed > 0);
+        for (const rad::VfResult& result :
+             {counts.dense(config), counts.tiled(config),
+              counts.dense(config, detail::AssemblyTuning{.threads = 3})}) {
+            REQUIRE(same_entries(result.vf, expected));
+            REQUIRE(result.stats.cutoff_removed == summary.removed);
+            REQUIRE(result.stats.cutoff_removed_total == summary.removed_total);
+        }
+    }
+}
+
+TEST_CASE("radiative assemble: before combining only lowers or removes",
+          "[radiative][vf][assemble][cutoff]") {
+    // Each face gives up its own smallest estimates; the combination then
+    // weighs what is left, so no stored value can grow, and the layouts and
+    // the worker count still cannot change a bit.
+    const Counts counts = make_scene();
+    const rad::VfResult plain = counts.dense(ray_density());
+    rad::AccumConfig config = ray_density();
+    config.cutoff.fraction = 0.2;
+    const rad::VfResult cut = counts.dense(config);
+    REQUIRE(cut.stats.cutoff_removed > 0);
+    REQUIRE(cut.stats.cutoff_removed_total > 0.0);
+    REQUIRE_FALSE(same_entries(cut.vf, plain.vf));
+    for (Eigen::Index row = 0; row < cut.vf.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(cut.vf, row); entry;
+             ++entry) {
+            REQUIRE(entry.value() <= value_at(plain.vf, row, entry.col()));
+        }
+    }
+    REQUIRE(same_entries(counts.tiled(config).vf, cut.vf));
+    for (const unsigned threads : {1U, 3U}) {
+        REQUIRE(same_entries(
+            counts.dense(config, detail::AssemblyTuning{.threads = threads}).vf,
+            cut.vf));
+    }
+}
+// NOLINTEND(readability-function-cognitive-complexity)

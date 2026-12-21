@@ -81,10 +81,31 @@ TEST_CASE("revolution links: disc azimuthal conductance",
 
     const auto links = intra_primitive_links(disc, mesh, TmmBuildOptions{});
     REQUIRE(links.size() == 1U);
-    // The strips at different radii are parallel resistors, so the band's
-    // log-radius span multiplies and the angular distance divides.
-    REQUIRE(link_value(links, 0U, 1U) ==
-            Catch::Approx(std::log(outer / inner) / (angle / 2.0)));
+    // ESATAN-TMS's far-field conductance: each face pair is fed at its outer
+    // corner, so the link is well below the parallel-strip value
+    // log(outer / inner) / (angle / 2) = 1.765. The reference solves the
+    // far-field problem on each quarter by finite volumes (100^2 to 400^2
+    // cells, second-order convergence, extrapolated).
+    REQUIRE(link_value(links, 0U, 1U) == Catch::Approx(1.185002).epsilon(1e-5));
+}
+
+TEST_CASE("revolution links: a thin disc band tends to parallel strips",
+          "[conduction][links]") {
+    // Where the band is thin against its arcs, the heat entering at the outer
+    // corner spreads across the band long before it crosses the face pair,
+    // and the far-field form meets the parallel-strip one.
+    const double inner = 0.99;
+    const double outer = 1.0;
+    const double angle = pi / 2.0;
+    const Primitive disc = Disc({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
+                                {outer, 0.0, 0.0}, inner, outer, 0.0, angle);
+    const ThermalMesh mesh = unit_shell({0.0, 0.5, 1.0}, {0.0, 1.0});
+
+    const auto links = intra_primitive_links(disc, mesh, TmmBuildOptions{});
+    REQUIRE(links.size() == 1U);
+    REQUIRE(
+        link_value(links, 0U, 1U) ==
+        Catch::Approx(std::log(outer / inner) / (angle / 2.0)).epsilon(1e-5));
 }
 
 TEST_CASE("revolution links: a full annulus radial conductor",
@@ -98,12 +119,28 @@ TEST_CASE("revolution links: a full annulus radial conductor",
 
     const auto links = intra_primitive_links(disc, mesh, TmmBuildOptions{});
     REQUIRE(links.size() == 1U);
-    // Between the two band reference radii, which sit at 1/4 and 3/4.
-    const double reference_inner = inner + (0.25 * (outer - inner));
-    const double reference_outer = inner + (0.75 * (outer - inner));
-    REQUIRE(
-        link_value(links, 0U, 1U) ==
-        Catch::Approx(2.0 * pi / std::log(reference_outer / reference_inner)));
+    // Between the two bands' mean log-radii over their areas: heat entering
+    // along a band's far circle gives a temperature linear in log(r), and the
+    // far-field method ends the conductor at the band's mean temperature.
+    const double middle = 0.5 * (inner + outer);
+    const auto mean_log_radius = [](double low, double high) {
+        constexpr int steps = 20000;
+        const double step = (high - low) / static_cast<double>(steps);
+        double weighted = 0.0;
+        double area = 0.0;
+        for (int index = 0; index < steps; ++index) {
+            const double radius =
+                low + ((static_cast<double>(index) + 0.5) * step);
+            weighted += std::log(radius) * radius;
+            area += radius;
+        }
+        return weighted / area;
+    };
+    REQUIRE(link_value(links, 0U, 1U) ==
+            Catch::Approx(2.0 * pi /
+                          (mean_log_radius(middle, outer) -
+                           mean_log_radius(inner, middle)))
+                .epsilon(1e-7));
 }
 
 TEST_CASE("revolution links: cylinder axial and circumferential",
@@ -190,13 +227,13 @@ TEST_CASE("revolution links: the paraboloid agrees with its own profile",
 }
 
 TEST_CASE(
-    "revolution links: a disc reaching the centre uses the near-axis form",
+    "revolution links: a disc reaching the centre takes the far-field form",
     "[conduction][links]") {
-    // A full disc down to r = 0. The plain integral assumes the angular
-    // temperature difference is the same at every radius of the band, which
-    // fails at the centre: the field is analytic there, so the difference
-    // vanishes linearly with r. Imposing that gives the band's radial extent
-    // over its own reference radius, dr / r_mid.
+    // A full disc down to r = 0, four quarter-turn wedges. Each wedge is fed
+    // at its outer corner; the field is regular at the centre, so nothing
+    // diverges there and no near-axis approximation is needed. The reference
+    // solves that problem on a wedge by finite volumes (100^2 to 400^2 cells,
+    // second-order convergence, extrapolated).
     const Primitive disc = Disc({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
                                 {1.0, 0.0, 0.0}, 0.0, 1.0, 0.0, 2.0 * pi);
     const ThermalMesh mesh =
@@ -207,23 +244,23 @@ TEST_CASE(
         REQUIRE(std::isfinite(link.conductance));
         REQUIRE(link.conductance > 0.0);
     }
-    // dr / r_mid = 1 / 0.5 = 2, over a quarter turn.
-    REQUIRE(link_value(links, 0U, 1U) == Catch::Approx(2.0 / (pi / 2.0)));
+    REQUIRE(link_value(links, 0U, 1U) == Catch::Approx(0.978246).epsilon(1e-5));
 }
 
-TEST_CASE("revolution links: the near-axis conductance is mesh independent",
+TEST_CASE("revolution links: the centre conductance is mesh independent",
           "[conduction][links]") {
-    // The node sits at the middle of the band, so dr / r_mid is 2 whatever the
-    // first radial cut is: refining towards the centre cannot inflate it.
+    // A wedge's far-field conductance depends on its angle alone, so it is the
+    // same whatever the first radial cut is: refining towards the centre
+    // cannot inflate it.
     const Primitive disc = Disc({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
                                 {1.0, 0.0, 0.0}, 0.0, 1.0, 0.0, 2.0 * pi);
     for (const double first_cut : {0.5, 0.1, 0.01}) {
-        // Four angular face pairs, so face pairs 0 and 1 meet at one seam only;
-        // with two the wrap would join the same pair a second time.
+        // Four angular face pairs, so face pairs 0 and 1 meet at one seam only.
         const ThermalMesh mesh =
             unit_shell({0.0, 0.25, 0.5, 0.75, 1.0}, {0.0, first_cut, 1.0});
         const auto links = intra_primitive_links(disc, mesh, TmmBuildOptions{});
-        REQUIRE(link_value(links, 0U, 1U) == Catch::Approx(2.0 / (pi / 2.0)));
+        REQUIRE(link_value(links, 0U, 1U) ==
+                Catch::Approx(0.978246).epsilon(1e-5));
     }
 }
 

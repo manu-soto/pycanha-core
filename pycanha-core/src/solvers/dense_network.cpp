@@ -2,27 +2,24 @@
 #include <Eigen/Core>
 #include <Eigen/LU>
 #include <Eigen/Sparse>
-#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "dense_assembly.hpp"
+#include "factorizer.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 
 #if PYCANHA_USE_MKL
 #include <mkl_lapack.h>
-#include <mkl_rci.h>
 #include <mkl_types.h>
 
-#include <array>
-
+#include "factor_reuse.hpp"
 #include "thread_scope.hpp"
 #else
 #include <stdexcept>
@@ -69,6 +66,8 @@ class DenseFactors {
     virtual void solve(ConstVectorRef b, VectorRef x) const = 0;
     virtual void solve(const DenseMatrix& b, DenseMatrix& x) const = 0;
     virtual void set_threads([[maybe_unused]] int threads) noexcept {}
+    // Whether its calls run on the threads of set_threads().
+    [[nodiscard]] virtual bool multithreaded() const noexcept { return false; }
     [[nodiscard]] virtual std::int64_t bytes(Index size) const noexcept = 0;
     // "LAPACK dgetrf"
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
@@ -153,6 +152,9 @@ class LapackFactors : public DenseFactors {
 
     DenseMatrix _factors;
     int _threads = 0;
+
+  public:
+    [[nodiscard]] bool multithreaded() const noexcept override { return true; }
 };
 
 class LapackLu final : public LapackFactors {
@@ -250,110 +252,6 @@ class LapackCholesky final : public LapackFactors {
     }
 };
 
-constexpr auto double_bytes = static_cast<std::int64_t>(sizeof(double));
-
-// FGMRES (MKL's reverse-communication solver) preconditioned with the factors
-// of an earlier matrix: the dense counterpart of PARDISO's iteration on
-// previous factors. It stops at a relative residual of `tolerance`
-// (reuse_tolerance) against the initial one, so it never accepts the initial
-// guess unchecked.
-class FactorReuse {
-  public:
-    static constexpr MKL_INT max_iterations = 20;
-
-    void allocate(Index size) { _work.resize(to_sizet(work_size(size))); }
-    void set_tolerance(double tolerance) noexcept { _tolerance = tolerance; }
-
-    [[nodiscard]] static std::int64_t bytes(Index size) noexcept {
-        return work_size(size) * double_bytes;
-    }
-
-    // Solves matrix x = b from the x given; false when it does not converge.
-    [[nodiscard]] bool solve(const DenseMatrix& matrix,
-                             const DenseFactors& factors, Eigen::VectorXd& b,
-                             Eigen::VectorXd& x, int threads) {
-        const auto size = static_cast<MKL_INT>(matrix.rows());
-        const std::span<double> work(_work);
-        MKL_INT request = 0;
-        const ThreadScope scope(threads);
-        dfgmres_init(&size, x.data(), b.data(), &request, _ipar.data(),
-                     _dpar.data(), work.data());
-        if (request != 0) {
-            return false;
-        }
-        _ipar[maximum_iterations] = max_iterations;
-        _ipar[stop_at_maximum] = 1;
-        _ipar[residual_test] = 1;
-        _ipar[user_test] = 0;
-        _ipar[preconditioned] = 1;
-        _ipar[zero_norm_test] = 1;
-        _ipar[restart] = max_iterations;
-        _dpar[relative_tolerance] = _tolerance;
-        dfgmres_check(&size, x.data(), b.data(), &request, _ipar.data(),
-                      _dpar.data(), work.data());
-        if (request == check_failed) {
-            return false;
-        }
-        while (true) {
-            dfgmres(&size, x.data(), b.data(), &request, _ipar.data(),
-                    _dpar.data(), work.data());
-            if (request != multiply_request &&
-                request != precondition_request) {
-                break;
-            }
-            const Eigen::Map<const Eigen::VectorXd> input(
-                work.subspan(to_sizet(_ipar[input_position] - 1)).data(), size);
-            Eigen::Map<Eigen::VectorXd> output(
-                work.subspan(to_sizet(_ipar[output_position] - 1)).data(),
-                size);
-            if (request == multiply_request) {
-                output.noalias() = matrix * input;
-            } else {
-                factors.solve(input, output);
-            }
-        }
-        if (request != 0) {
-            return false;
-        }
-        MKL_INT iterations = 0;
-        dfgmres_get(&size, x.data(), b.data(), &request, _ipar.data(),
-                    _dpar.data(), work.data(), &iterations);
-        return request == 0;
-    }
-
-  private:
-    // Indices into ipar and dpar (zero-based) and the request codes, from
-    // MKL's FGMRES interface.
-    static constexpr std::size_t maximum_iterations = 4;
-    static constexpr std::size_t stop_at_maximum = 7;
-    static constexpr std::size_t residual_test = 8;
-    static constexpr std::size_t user_test = 9;
-    static constexpr std::size_t preconditioned = 10;
-    // FGMRES checks the norm of each new basis vector itself instead of
-    // asking for it.
-    static constexpr std::size_t zero_norm_test = 11;
-    static constexpr std::size_t restart = 14;
-    static constexpr std::size_t input_position = 21;
-    static constexpr std::size_t output_position = 22;
-    static constexpr std::size_t relative_tolerance = 0;
-    static constexpr MKL_INT multiply_request = 1;
-    static constexpr MKL_INT precondition_request = 3;
-    static constexpr MKL_INT check_failed = -1100;
-
-    // The size of tmp that FGMRES needs for a restart length m:
-    // (2 m + 1) n + m (m + 9) / 2 + 1.
-    [[nodiscard]] static std::int64_t work_size(Index size) noexcept {
-        constexpr std::int64_t m = max_iterations;
-        return (((2 * m) + 1) * static_cast<std::int64_t>(size)) +
-               ((m * (m + 9)) / 2) + 1;
-    }
-
-    std::vector<double> _work;
-    double _tolerance = 0.0;
-    std::array<MKL_INT, 128> _ipar{};
-    std::array<double, 128> _dpar{};
-};
-
 #endif
 
 std::unique_ptr<DenseFactors> make_factors(const ResolvedSettings& settings,
@@ -446,7 +344,7 @@ class DenseNetwork final : public LinearizedNetwork {
             return {.succeeded = true, .factorized = false};
         }
         if (_has_factors && _reuse && iterate(b, x)) {
-            return {.succeeded = true, .factorized = false};
+            return {.succeeded = true, .factorized = false, .iterated = true};
         }
         if (_compare) {
             _factorized = _matrix;
@@ -474,8 +372,14 @@ class DenseNetwork final : public LinearizedNetwork {
     void discard_factors() noexcept override { _has_factors = false; }
 
     void apply_live_settings(const ResolvedSettings& settings) override {
-        _threads = settings.threads;
-        _factors->set_threads(settings.threads);
+        // A factor of n^2 entries.
+        const auto size = static_cast<double>(_size);
+        _threads = factor_threads(settings.threads, size * size);
+        _factors->set_threads(_threads);
+    }
+
+    [[nodiscard]] int threads() const noexcept override {
+        return _factors->multithreaded() ? _threads : 1;
     }
 
     // The only failure is a singular matrix.
@@ -509,7 +413,20 @@ class DenseNetwork final : public LinearizedNetwork {
     // Iterates on the current factors; false when it does not converge.
     bool iterate(Eigen::VectorXd& b, Eigen::VectorXd& x) {
 #if PYCANHA_USE_MKL
-        return _factor_reuse.solve(_matrix, *_factors, b, x, _threads);
+        const DenseFactors& factors = *_factors;
+        return _factor_reuse.solve(
+            b, x, _threads,
+            [this](const Eigen::Map<Eigen::VectorXd>& in,
+                   Eigen::Map<Eigen::VectorXd>& out) {
+                out.noalias() = _matrix * in;
+            },
+            [&factors](const Eigen::Map<Eigen::VectorXd>& in,
+                       // The factors write the solve into it.
+                       // cppcheck-suppress constParameterReference
+                       Eigen::Map<Eigen::VectorXd>& out) {
+                factors.solve(in, out);
+                return true;
+            });
 #else
         static_cast<void>(b);
         static_cast<void>(x);
@@ -540,12 +457,72 @@ class DenseNetwork final : public LinearizedNetwork {
     bool _rewrite = false;
 };
 
+// The sparse matrix of a network written into a dense array (both triangles
+// from the upper one in the Cholesky form), which the factorization then
+// takes over or copies.
+class DenseSharedFactors final : public SharedFactors {
+  public:
+    DenseSharedFactors(const ResolvedSettings& settings, bool symmetric,
+                       Index size)
+        : _symmetric(symmetric),
+          _size(size),
+          _factors(make_factors(settings, symmetric)) {
+        _factors->allocate(size);
+        apply_live_settings(settings);
+    }
+
+    bool factorize(const SparseMatrix& matrix) override {
+        _dense.setZero(_size, _size);
+        for (Index row = 0; row < matrix.outerSize(); ++row) {
+            for (SparseMatrix::InnerIterator entry(matrix, row); entry;
+                 ++entry) {
+                _dense(row, entry.col()) = entry.value();
+                if (_symmetric) {
+                    _dense(entry.col(), row) = entry.value();
+                }
+            }
+        }
+        return _factors->factorize(_dense, /*keep_matrix=*/false);
+    }
+
+    void solve(const Eigen::MatrixXd& b, Eigen::MatrixXd& x) override {
+        _factors->solve(b, x);
+    }
+
+    void apply_live_settings(const ResolvedSettings& settings) override {
+        // A factor of n^2 entries.
+        const auto size = static_cast<double>(_size);
+        _factors->set_threads(factor_threads(settings.threads, size * size));
+    }
+
+    [[nodiscard]] std::string error_message() const override {
+        return std::format(
+            "{} found a pivot below {} of the largest diagonal entry",
+            _factors->name(), singular_pivot);
+    }
+
+    [[nodiscard]] std::int64_t bytes() const noexcept override {
+        return _factors->bytes(_size) + square_bytes(_size);
+    }
+
+  private:
+    bool _symmetric;
+    Index _size;
+    std::unique_ptr<DenseFactors> _factors;
+    DenseMatrix _dense;
+};
+
 }  // namespace
 
 std::unique_ptr<LinearizedNetwork> make_dense_network(
     const ResolvedSettings& settings, const NetworkCouplings& couplings,
     const NetworkOptions& options) {
     return std::make_unique<DenseNetwork>(settings, couplings, options);
+}
+
+std::unique_ptr<SharedFactors> make_dense_shared_factors(
+    const ResolvedSettings& settings, bool symmetric, Index size) {
+    return std::make_unique<DenseSharedFactors>(settings, symmetric, size);
 }
 
 }  // namespace pycanha::solvers::detail

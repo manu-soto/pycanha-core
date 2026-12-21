@@ -672,11 +672,15 @@ TEST_CASE("SteadyState refuses LAPACK in a build without MKL",
     REQUIRE_FALSE(solver.initialized());
 }
 
-TEST_CASE("Factor reuse uses Cholesky and CG on a conduction model",
+TEST_CASE("Factor reuse uses Cholesky on a conduction model",
           "[solver][steady][reuse]") {
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
+    // PARDISO's CG on the one-level factors, FGMRES on the two-level ones,
+    // multiplying by the upper triangle the Cholesky form stores.
+    const auto level =
+        GENERATE(PardisoLevel::ONE_LEVEL, PardisoLevel::TWO_LEVEL);
     const auto model = models::make_plate(15, /*radiation=*/false);
     const auto reference = solve_reference(model, 1e-6);
     models::reset_temperatures(model, 293.15);
@@ -684,11 +688,10 @@ TEST_CASE("Factor reuse uses Cholesky and CG on a conduction model",
     SteadyState solver(model);
     Settings settings;
     settings.reuse_factors = true;
+    settings.pardiso.level = level;
     solver.set_settings(settings);
     solver.initialize();
     REQUIRE(solver.uses_cholesky());
-    REQUIRE(solver.resolved_settings().pardiso.level ==
-            PardisoLevel::ONE_LEVEL);
     solver.solve();
     REQUIRE(solver.converged());
     REQUIRE(models::max_difference(models::temperatures(model), reference) <

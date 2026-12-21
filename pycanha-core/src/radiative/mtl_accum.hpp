@@ -85,7 +85,10 @@ class VfAccumImpl {
 
 class ExchangeAccumImpl {
   public:
-    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config);
+    // A nonzero escape resolution is refused: the escape-direction tally is
+    // traced on Vulkan only so far.
+    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config,
+                      const EscapeTallyConfig& escape);
     ~ExchangeAccumImpl();
     ExchangeAccumImpl(const ExchangeAccumImpl&) = delete;
     ExchangeAccumImpl& operator=(const ExchangeAccumImpl&) = delete;

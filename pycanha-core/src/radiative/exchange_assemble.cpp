@@ -14,6 +14,7 @@
 #include "exchange_assemble.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,8 @@
 #include <vector>
 
 #include "closure_projection.hpp"
+#include "csr_assembly.hpp"
+#include "cutoff_impl.hpp"
 #include "pair_walk.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
@@ -46,6 +49,9 @@ struct SlotScales {
     // factor appears in BOTH directions and cancels out of the weight, so
     // the proxy is the same one the view-factor assembly uses.
     std::vector<double> ratio;
+    // What the weight reads: `ratio` itself, or A_i over the emitting faces'
+    // mean rays (TriangulationConfig::area_weights, weight_ratios).
+    std::vector<double> weight;
     // A_i eps_i: the emissive area a stored H is divided by to recover the
     // intensive B, and therefore what the threshold compares against.
     std::vector<double> emissive_area;
@@ -56,7 +62,7 @@ struct SlotScales {
 
 [[nodiscard]] SlotScales slot_scales(
     std::span<const double> areas, std::span<const double> emissivity,
-    std::span<const std::uint64_t> rays_per_row) {
+    std::span<const std::uint64_t> rays_per_row, bool area_weights) {
     const std::size_t faces = areas.size();
     SlotScales scales;
     scales.emission.assign(faces, 0.0);
@@ -71,6 +77,7 @@ struct SlotScales {
             scales.ratio[face] = areas[face] / rays;
         }
     }
+    scales.weight = weight_ratios(areas, rays_per_row, area_weights);
     return scales;
 }
 
@@ -151,7 +158,8 @@ class ExchangeEmit {
   public:
     ExchangeEmit(const SlotScales& scales, const Weighting& weighting,
                  double inv_scale, double threshold, std::size_t lost_column,
-                 std::span<RowEntries> rows, std::span<double> residual)
+                 std::span<RowEntries> rows, std::span<double> residual,
+                 const DirectionalCut& cut)
         : _scales(&scales),
           _weighting(&weighting),
           _inv_scale(inv_scale),
@@ -160,15 +168,15 @@ class ExchangeEmit {
                    TriangulationMode::ConstrainedLeastSquares),
           _lost_column(lost_column),
           _rows(rows),
-          _residual(residual) {}
+          _residual(residual),
+          _cut(&cut) {}
 
     void pair(std::size_t row, std::size_t column, std::uint64_t forward_cell,
               std::uint64_t backward_cell) const {
-        const double forward = _scales->emission[row] *
-                               (static_cast<double>(forward_cell) * _inv_scale);
-        const double backward =
-            _scales->emission[column] *
-            (static_cast<double>(backward_cell) * _inv_scale);
+        double forward = _scales->emission[row] *
+                         (static_cast<double>(forward_cell) * _inv_scale);
+        double backward = _scales->emission[column] *
+                          (static_cast<double>(backward_cell) * _inv_scale);
         // The gate is about SAMPLING, so it reads the ray-density proxy and
         // not the emission scale: a face with zero emissivity did emit rays
         // and its estimate is a perfectly good (identically zero) one.
@@ -181,6 +189,20 @@ class ExchangeEmit {
         if (has_forward && has_backward && larger > 0.0) {
             _residual[row] =
                 std::max(_residual[row], std::abs(forward - backward) / larger);
+        }
+        // The coupling cut-off (BeforeCombining): an estimate its face gave
+        // up is combined as 0, after the residual has seen the raw values.
+        const bool forward_cut = _cut->drops(row, column, forward_cell);
+        const bool backward_cut = _cut->drops(column, row, backward_cell);
+        if (forward_cut) {
+            forward = 0.0;
+        }
+        if (backward_cut) {
+            backward = 0.0;
+        }
+        if ((forward_cut || backward_cut) && forward == 0.0 &&
+            backward == 0.0) {
+            return;
         }
         if (_project) {
             // Nothing is dropped before the projection: an entry the
@@ -252,7 +274,7 @@ class ExchangeEmit {
             return forward;
         }
         const double weight = _weighting->forward_weight(
-            _scales->ratio[row], _scales->ratio[column]);
+            _scales->weight[row], _scales->weight[column]);
         return (weight * forward) + ((1.0 - weight) * backward);
     }
 
@@ -280,6 +302,7 @@ class ExchangeEmit {
     std::size_t _lost_column;
     std::span<RowEntries> _rows;
     std::span<double> _residual;
+    const DirectionalCut* _cut;
 };
 
 // Drops the negligible entries the projection was deliberately not allowed
@@ -362,7 +385,8 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
     }
     const std::size_t cols = matrix_columns(faces);
     const SlotScales scales =
-        slot_scales(in.areas, in.emissivity, in.rays_per_row);
+        slot_scales(in.areas, in.emissivity, in.rays_per_row,
+                    config.triangulation.area_weights);
     const Weighting weighting(config.triangulation, tuning);
     const bool keep_full = config.triangulation.keep_full_matrix;
 
@@ -379,9 +403,13 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
         .threshold = config.sparse_threshold,
         .keep_full_matrix = keep_full};
     const ScanOutputs scan_out{.stats = row_stats, .full_rows = full_rows};
+    // Filled once the cells are in hand; the emitter reads it through a
+    // pointer, so it gives up nothing until then (or ever, when off).
+    DirectionalCut cut;
+    ClosureOutcome closure;
     const ExchangeEmit emit(scales, weighting, scan_in.inv_scale,
                             config.sparse_threshold, scan_in.lost_column, rows,
-                            residual);
+                            residual, cut);
     const unsigned scan_threads = worker_count(tuning, faces, faces * cols);
 
     // Nothing was ever traced: no scale was chosen, so there is nothing to
@@ -391,12 +419,14 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
                 std::get_if<std::span<const std::uint64_t>>(&in.cells)) {
             const DenseCells<std::uint64_t> dense = copy_dense(*mapped, faces);
             scan_rows(dense, scan_in, scan_out, scan_threads);
+            cut = DirectionalCut(dense, faces, config.cutoff, scan_threads);
             walk_dense_pairs(dense, faces, tuning, emit);
         } else {
             const SparseCells sparse =
                 build_sparse(std::get<std::span<const HostCountRow>>(in.cells),
                              faces, scan_threads);
             scan_rows(sparse, scan_in, scan_out, scan_threads);
+            cut = DirectionalCut(sparse, faces, config.cutoff, scan_threads);
             walk_sparse_pairs(sparse, faces, tuning, emit);
         }
         if (config.triangulation.mode ==
@@ -411,7 +441,8 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
                     targets[face] = scales.emissive_area[face];
                 }
             }
-            project_onto_closure(rows, targets, faces);
+            closure =
+                project_onto_closure(rows, targets, faces, scan_in.lost_column);
             prune_rows(rows, scales.emissive_area, config.sparse_threshold,
                        faces, scan_threads);
         }
@@ -428,6 +459,10 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
     reduce_stats(row_stats, in.rays_per_row, result.stats);
     result.stats.reciprocity_residual =
         residual.empty() ? 0.0 : *std::ranges::max_element(residual);
+    result.stats.closure_held = closure.held;
+    result.stats.closure_regularized = closure.regularized;
+    cut.record(scales.emission, scan_in.inv_scale, result.stats);
+    apply_cutoff(result.factors, config.cutoff, result.stats, scan_threads);
     return result;
 }
 
@@ -483,6 +518,477 @@ std::uint64_t exchange_conservation_error(
         max_error = std::max(max_error, row_error(balance, row));
     }
     return max_error;
+}
+
+namespace {
+
+// The bucket columns of a result row: space, inactive, lost, unassigned.
+constexpr auto node_buckets =
+    static_cast<std::size_t>(num_node_virtual_columns);
+
+// The accumulated node rows in either layout: one of the two is set.
+struct NodeCells {
+    const std::span<const std::uint64_t>* dense = nullptr;
+    const std::span<const HostCountRow>* host = nullptr;
+    // A kernel row: the node columns, the faces in no node, the buckets.
+    std::size_t stride = 0;
+};
+
+// Visits row `row`'s nonzero cells in ascending column, either layout.
+template <typename Visit>
+void visit_node_row(const NodeCells& cells, std::size_t row,
+                    const Visit& visit) {
+    if (cells.dense != nullptr) {
+        const std::span<const std::uint64_t> line =
+            cells.dense->subspan(row * cells.stride, cells.stride);
+        for (std::size_t column = 0; column < cells.stride; ++column) {
+            if (line[column] != 0) {
+                visit(column, line[column]);
+            }
+        }
+        return;
+    }
+    for (const auto& [column, cell] : (*cells.host)[row]) {
+        if (cell != 0) {
+            visit(static_cast<std::size_t>(column), cell);
+        }
+    }
+}
+
+// What the merge of one output row reads, and the two vectors it writes
+// aside (one cell per row, so the rows merge in parallel).
+struct NodeMerge {
+    NodeCells cells;
+    std::size_t nodes = 0;
+    // What one fixed-point unit of a row is worth in H (m^2).
+    std::span<const double> unit;
+    std::span<const double> node_emissive_area;
+    double threshold = 0.0;
+    // Derivative cells: two's complement counts (cell_count).
+    bool signed_cells = false;
+    // The upper entries gathered from the rows below: those of target row n
+    // are [start[n], start[n + 1]) of lower_row and lower_value.
+    std::span<const std::size_t> start;
+    std::span<const std::uint32_t> lower_row;
+    std::span<const double> lower_value;
+    std::span<double> diagonal;
+    std::span<double> lost;
+};
+
+// A cell's count: unsigned, or for derivative cells two's complement.
+[[nodiscard]] double cell_count(std::uint64_t cell, bool signed_cells) {
+    return signed_cells ? static_cast<double>(static_cast<std::int64_t>(cell))
+                        : static_cast<double>(cell);
+}
+
+[[nodiscard]] bool keep_entry(const NodeMerge& merge, double value,
+                              std::size_t row, std::size_t column) {
+    if (value == 0.0) {
+        return false;
+    }
+    const double smaller = std::min(merge.node_emissive_area[row],
+                                    merge.node_emissive_area[column]);
+    return !(smaller > 0.0) || (std::abs(value) / smaller) > merge.threshold;
+}
+
+// Emits, from `at` on, the kept upper entries of other rows that precede
+// `column` in row `row`.
+template <typename Emit>
+void emit_lower_before(const NodeMerge& merge, std::size_t row,
+                       std::size_t column, std::size_t& at, const Emit& emit) {
+    const std::size_t end = merge.start[row + 1];
+    for (; at < end && merge.lower_row[at] < column; ++at) {
+        if (keep_entry(merge, merge.lower_value[at], row,
+                       merge.lower_row[at])) {
+            emit(merge.lower_row[at], merge.lower_value[at]);
+        }
+    }
+}
+
+// One output row in ascending column: this row's deposits on higher
+// nodes merged with the lower list gathered for it, then the buckets
+// (result columns space, inactive, lost, unassigned). `emit` receives
+// each stored (column, value); the diagonal and the lost bucket are
+// written aside.
+template <typename Emit>
+void merge_node_row(const NodeMerge& merge, std::size_t row, const Emit& emit) {
+    constexpr auto lost_bucket = static_cast<std::size_t>(lost_column_offset);
+    constexpr auto unassigned_bucket =
+        static_cast<std::size_t>(unassigned_column_offset);
+    const std::size_t nodes = merge.nodes;
+    const std::size_t unassigned = nodes;
+    const std::size_t lost_cell = unassigned + 1 + lost_bucket;
+    std::size_t at = merge.start[row];
+    const std::size_t end = merge.start[row + 1];
+    std::array<double, node_buckets> buckets{};
+    visit_node_row(
+        merge.cells, row, [&](std::size_t column, std::uint64_t cell) {
+            if (column < row) {
+                return;
+            }
+            if (column == row) {
+                merge.diagonal[row] =
+                    cell_count(cell, merge.signed_cells) * merge.unit[row];
+                return;
+            }
+            if (column < nodes) {
+                // Upper entries of other rows that precede this column.
+                emit_lower_before(merge, row, column, at, emit);
+                double value =
+                    cell_count(cell, merge.signed_cells) * merge.unit[row];
+                if (at < end && merge.lower_row[at] == column) {
+                    value += merge.lower_value[at++];
+                }
+                if (keep_entry(merge, value, row, column)) {
+                    emit(column, value);
+                }
+                return;
+            }
+            const double energy =
+                column == lost_cell
+                    ? static_cast<double>(static_cast<std::int64_t>(cell))
+                    : cell_count(cell, merge.signed_cells);
+            const std::size_t bucket = column == unassigned
+                                           ? unassigned_bucket
+                                           : column - unassigned - 1;
+            buckets.at(bucket) = energy * merge.unit[row];
+        });
+    for (; at < end; ++at) {
+        if (keep_entry(merge, merge.lower_value[at], row,
+                       merge.lower_row[at])) {
+            emit(merge.lower_row[at], merge.lower_value[at]);
+        }
+    }
+    merge.lost[row] = buckets[lost_bucket];
+    for (std::size_t bucket = 0; bucket < buckets.size(); ++bucket) {
+        if (buckets.at(bucket) != 0.0) {
+            emit(nodes + bucket, buckets.at(bucket));
+        }
+    }
+}
+
+}  // namespace
+
+NodeExchangeResult assemble_node_exchange(const NodeExchangeInputs& in,
+                                          const AccumConfig& config) {
+    const std::size_t nodes = in.num_nodes;
+    // A kernel row: the node columns, the faces in no node, the buckets.
+    constexpr auto buckets_after =
+        static_cast<std::size_t>(num_virtual_columns);
+    const std::size_t stride = nodes + 1 + buckets_after;
+    NodeExchangeResult result;
+    result.band = in.band;
+    const auto result_cols = static_cast<Eigen::Index>(nodes + node_buckets);
+    result.factors.resize(static_cast<Eigen::Index>(nodes), result_cols);
+    if (nodes == 0 || in.fp_scale <= 0.0 || in.rays_per_face == 0) {
+        return result;
+    }
+
+    const auto* dense = std::get_if<std::span<const std::uint64_t>>(&in.cells);
+    const auto* host = std::get_if<std::span<const HostCountRow>>(&in.cells);
+    if (dense != nullptr && dense->size() != nodes * stride) {
+        throw_dense_size_mismatch();
+    }
+    if (host != nullptr && host->size() != nodes) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the tiled cell rows do not match the node "
+            "count");
+    }
+    const NodeCells cells{.dense = dense, .host = host, .stride = stride};
+
+    // What one fixed-point unit of a row is worth in H (m^2).
+    std::vector<double> unit(nodes);
+    for (std::size_t row = 0; row < nodes; ++row) {
+        unit[row] = in.cell_multiplier * in.node_scale[row] /
+                    (static_cast<double>(in.rays_per_face) * in.fp_scale);
+    }
+    const unsigned threads = worker_count({}, nodes, nodes * stride);
+
+    // The deposits of row m on a lower node n < m belong to the upper entry
+    // (n, m): gathered per target node as a counting sort over the rows in
+    // ascending order, so each target's list comes out sorted by m.
+    std::vector<std::size_t> start(nodes + 1, 0);
+    for (std::size_t row = 0; row < nodes; ++row) {
+        visit_node_row(cells, row,
+                       [&](std::size_t column, std::uint64_t /*cell*/) {
+                           if (column < row) {
+                               ++start[column + 1];
+                           }
+                       });
+    }
+    std::partial_sum(start.begin(), start.end(), start.begin());
+    std::vector<std::uint32_t> lower_row(start[nodes]);
+    std::vector<double> lower_value(start[nodes]);
+    {
+        std::vector<std::size_t> next(start.begin(), start.end() - 1);
+        for (std::size_t row = 0; row < nodes; ++row) {
+            visit_node_row(
+                cells, row, [&](std::size_t column, std::uint64_t cell) {
+                    if (column < row) {
+                        const std::size_t at = next[column]++;
+                        lower_row[at] = static_cast<std::uint32_t>(row);
+                        lower_value[at] =
+                            cell_count(cell, in.signed_cells) * unit[row];
+                    }
+                });
+        }
+    }
+
+    std::vector<double> diagonal(nodes, 0.0);
+    std::vector<double> lost(nodes, 0.0);
+    const NodeMerge merge{.cells = cells,
+                          .nodes = nodes,
+                          .unit = unit,
+                          .node_emissive_area = in.node_emissive_area,
+                          .threshold = config.sparse_threshold,
+                          .signed_cells = in.signed_cells,
+                          .start = start,
+                          .lower_row = lower_row,
+                          .lower_value = lower_value,
+                          .diagonal = diagonal,
+                          .lost = lost};
+    // Written straight into the result's CSR arrays: the rows counted
+    // first, then filled in place, so no per-row copy is held beside them.
+    std::vector<std::size_t> counts(nodes, 0);
+    parallel_for_index(nodes, threads, [&](std::size_t row) {
+        std::size_t count = 0;
+        merge_node_row(
+            merge, row,
+            [&count](std::size_t /*column*/, double /*value*/) { ++count; });
+        counts[row] = count;
+    });
+    const std::size_t total =
+        std::accumulate(counts.begin(), counts.end(), std::size_t{0});
+    check_sparse_capacity(total);
+    SparseMatrix& factors = result.factors;
+    factors.resizeNonZeros(static_cast<Eigen::Index>(total));
+    const std::span<SparseIndex> outer(factors.outerIndexPtr(), nodes + 1);
+    const std::span<SparseIndex> inner(factors.innerIndexPtr(), total);
+    const std::span<double> values(factors.valuePtr(), total);
+    outer[0] = 0;
+    for (std::size_t row = 0; row < nodes; ++row) {
+        outer[row + 1] = outer[row] + static_cast<SparseIndex>(counts[row]);
+    }
+    parallel_for_index(nodes, threads, [&](std::size_t row) {
+        auto at = static_cast<std::size_t>(outer[row]);
+        merge_node_row(merge, row, [&](std::size_t column, double value) {
+            inner[at] = static_cast<SparseIndex>(column);
+            values[at] = value;
+            ++at;
+        });
+    });
+    // Summed in row order, so the totals do not depend on the threads.
+    result.intra_node_total =
+        std::accumulate(diagonal.begin(), diagonal.end(), 0.0);
+    const double lost_total = std::accumulate(lost.begin(), lost.end(), 0.0);
+    result.stats.lost_energy_fraction =
+        in.emitted_area > 0.0 ? lost_total / in.emitted_area : 0.0;
+    return result;
+}
+
+namespace {
+
+// A tally's rows of either layout, size-checked once: row(r) is its bins
+// cells, or empty for a Tiled row nothing escaped from.
+class EscapeRows {
+  public:
+    EscapeRows(EscapeCellSource cells, std::size_t rows, std::size_t bins)
+        : _cells(cells), _bins(bins) {
+        if (const auto* dense =
+                std::get_if<std::span<const std::uint64_t>>(&_cells)) {
+            if (dense->size() != rows * bins) {
+                throw_dense_size_mismatch();
+            }
+            return;
+        }
+        const auto host =
+            std::get<std::span<const std::vector<std::uint64_t>>>(_cells);
+        if (host.size() != rows ||
+            std::ranges::any_of(host, [bins](const auto& row) {
+                return !row.empty() && row.size() != bins;
+            })) {
+            throw std::invalid_argument(
+                "pycanha::radiative: the tiled tally rows do not match the "
+                "row count and the grid");
+        }
+    }
+
+    [[nodiscard]] std::span<const std::uint64_t> row(std::size_t index) const {
+        if (const auto* dense =
+                std::get_if<std::span<const std::uint64_t>>(&_cells)) {
+            return dense->subspan(index * _bins, _bins);
+        }
+        return std::get<std::span<const std::vector<std::uint64_t>>>(
+            _cells)[index];
+    }
+
+  private:
+    EscapeCellSource _cells;
+    std::size_t _bins;
+};
+
+// One cell of a matrix of `rows` rows of `stride` cells, either layout (zero
+// when absent).
+[[nodiscard]] std::uint64_t matrix_cell(const ExchangeCellSource& cells,
+                                        std::size_t rows, std::size_t stride,
+                                        std::size_t row, std::size_t column) {
+    if (const auto* dense =
+            std::get_if<std::span<const std::uint64_t>>(&cells)) {
+        if (dense->size() != rows * stride) {
+            throw_dense_size_mismatch();
+        }
+        return (*dense)[(row * stride) + column];
+    }
+    const auto host = std::get<std::span<const HostCountRow>>(cells);
+    if (host.size() != rows) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the tiled cell rows do not match the row "
+            "count");
+    }
+    const auto found =
+        std::ranges::lower_bound(host[row], static_cast<std::uint32_t>(column),
+                                 {}, &HostCountRow::value_type::first);
+    return found == host[row].end() || found->first != column ? std::uint64_t{0}
+                                                              : found->second;
+}
+
+// Largest |tally row sum - space cell| over the rows `include` accepts.
+template <typename Include>
+[[nodiscard]] std::uint64_t balance_error(const ExchangeCellSource& cells,
+                                          std::size_t stride,
+                                          std::size_t space_column,
+                                          const EscapeRows& tally,
+                                          std::size_t rows,
+                                          const Include& include) {
+    std::uint64_t max_error = 0;
+    for (std::size_t row = 0; row < rows; ++row) {
+        if (!include(row)) {
+            continue;
+        }
+        // Wrapping sums, as everywhere in the fixed-point accounting.
+        const std::span<const std::uint64_t> line = tally.row(row);
+        const std::uint64_t sum =
+            std::accumulate(line.begin(), line.end(), std::uint64_t{0});
+        const std::uint64_t difference =
+            sum - matrix_cell(cells, rows, stride, row, space_column);
+        max_error = std::max(
+            max_error, std::min(difference, std::uint64_t{0} - difference));
+    }
+    return max_error;
+}
+
+}  // namespace
+
+SparseMatrix assemble_escape(const EscapeInputs& in) {
+    const std::size_t faces = in.rays_per_row.size();
+    if (in.areas.size() != faces || in.emissivity.size() != faces) {
+        throw std::invalid_argument(
+            "pycanha::radiative: areas and emissivity must have one entry per "
+            "face");
+    }
+    const EscapeRows cells(in.cells, faces, in.bins);
+    // Only the emission scale is read: the weights are a face pair's.
+    const SlotScales scales =
+        slot_scales(in.areas, in.emissivity, in.rays_per_row,
+                    /*area_weights=*/false);
+    const double inv_scale = in.fp_scale > 0.0 ? 1.0 / in.fp_scale : 0.0;
+    const unsigned threads = worker_count({}, faces, faces * in.bins);
+    std::vector<RowEntries> rows(faces);
+    parallel_for_index(faces, threads, [&](std::size_t row) {
+        // Zero for a row that emitted nothing, for a face without area and
+        // for one without emissivity in this band, as for the buckets.
+        const double emission = scales.emission[row];
+        if (emission == 0.0) {
+            return;
+        }
+        const std::span<const std::uint64_t> line = cells.row(row);
+        for (std::size_t bin = 0; bin < line.size(); ++bin) {
+            if (line[bin] != 0) {
+                // Converted as the space bucket is: the cell to energy
+                // first, then the emission scale.
+                rows[row].push(bin, emission * (static_cast<double>(line[bin]) *
+                                                inv_scale));
+            }
+        }
+    });
+    return pack_rows(rows, static_cast<Eigen::Index>(in.bins), threads);
+}
+
+void match_stored_space(SparseMatrix& escape, const SparseMatrix& factors) {
+    const auto space = static_cast<Eigen::Index>(
+        factors.cols() - num_virtual_columns + space_column_offset);
+    for (Eigen::Index row = 0; row < escape.rows(); ++row) {
+        double traced = 0.0;
+        for (SparseMatrix::InnerIterator entry(escape, row); entry; ++entry) {
+            traced += entry.value();
+        }
+        if (!(traced > 0.0)) {
+            continue;
+        }
+        double stored = 0.0;
+        for (SparseMatrix::InnerIterator entry(factors, row); entry; ++entry) {
+            if (entry.col() == space) {
+                stored = entry.value();
+            }
+        }
+        const double scale = stored / traced;
+        for (SparseMatrix::InnerIterator entry(escape, row); entry; ++entry) {
+            entry.valueRef() *= scale;
+        }
+    }
+}
+
+std::uint64_t escape_balance_error(
+    ExchangeCellSource cells, EscapeCellSource escape, std::size_t bins,
+    std::span<const std::uint64_t> rays_per_row) {
+    const std::size_t faces = rays_per_row.size();
+    const EscapeRows tally(escape, faces, bins);
+    return balance_error(
+        cells, matrix_columns(faces),
+        faces + static_cast<std::size_t>(space_column_offset), tally, faces,
+        [&](std::size_t row) { return rays_per_row[row] != 0; });
+}
+
+SparseMatrix assemble_node_escape(const NodeEscapeInputs& in) {
+    const std::size_t nodes = in.num_nodes;
+    if (nodes == 0 || in.fp_scale <= 0.0 || in.rays_per_face == 0) {
+        SparseMatrix empty(static_cast<Eigen::Index>(nodes),
+                           static_cast<Eigen::Index>(in.bins));
+        return empty;
+    }
+    const EscapeRows cells(in.cells, nodes, in.bins);
+    const unsigned threads = worker_count({}, nodes, nodes * in.bins);
+    std::vector<RowEntries> rows(nodes);
+    parallel_for_index(nodes, threads, [&](std::size_t row) {
+        // The unit of the node's space bucket (assemble_node_exchange, whose
+        // cell multiplier is 1 here), so that a row sums to that bucket.
+        const double unit =
+            in.node_scale[row] /
+            (static_cast<double>(in.rays_per_face) * in.fp_scale);
+        const std::span<const std::uint64_t> line = cells.row(row);
+        for (std::size_t bin = 0; bin < line.size(); ++bin) {
+            const double value = static_cast<double>(line[bin]) * unit;
+            if (value != 0.0) {
+                rows[row].push(bin, value);
+            }
+        }
+    });
+    return pack_rows(rows, static_cast<Eigen::Index>(in.bins), threads);
+}
+
+std::uint64_t node_escape_balance_error(ExchangeCellSource cells,
+                                        EscapeCellSource escape,
+                                        std::size_t num_nodes,
+                                        std::size_t bins) {
+    const EscapeRows tally(escape, num_nodes, bins);
+    // A node row: the node columns, the column of the faces in no node,
+    // then the space / inactive / lost buckets.
+    const std::size_t stride =
+        num_nodes + 1 + static_cast<std::size_t>(num_virtual_columns);
+    return balance_error(
+        cells, stride,
+        num_nodes + 1 + static_cast<std::size_t>(space_column_offset), tally,
+        num_nodes, [](std::size_t /*row*/) { return true; });
 }
 
 }  // namespace pycanha::radiative::detail

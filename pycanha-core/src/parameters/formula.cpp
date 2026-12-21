@@ -228,8 +228,11 @@ std::unique_ptr<Formula> ExpressionFormula::clone() const {
 
 const std::string& ExpressionFormula::expression() const {
     if (_expression.empty()) {
-        _expression =
-            detail::print_expression(*_shape, _values.nodes, _values.numbers);
+        _expression = detail::print_expression(
+            *_shape, _values.nodes, _values.numbers,
+            entity().network() != nullptr
+                ? &std::as_const(*entity().network()).nodes()
+                : nullptr);
     }
     return _expression;
 }

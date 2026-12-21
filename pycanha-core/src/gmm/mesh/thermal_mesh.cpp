@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -12,6 +14,7 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/gmm/materials/optical_material.hpp"
 
 namespace pycanha::gmm {
 
@@ -116,6 +119,58 @@ MeshIndex ThermalMesh::get_number_of_pair_faces() const noexcept {
     return to_meshidx((_dir1_mesh.size() - 1U) * (_dir2_mesh.size() - 1U));
 }
 
+std::int64_t ThermalMesh::node_step(unsigned direction, unsigned side) const {
+    if (direction != 1U && direction != 2U) {
+        throw std::invalid_argument(
+            "ThermalMesh::node_step: direction must be 1 or 2");
+    }
+    check_side(side, "ThermalMesh::node_step");
+    const std::int64_t step = side == 2U ? _node2_step : _node1_step;
+    if (direction == 1U) {
+        return step;
+    }
+    const std::optional<NodeNum>& dir2_step =
+        side == 2U ? _node2_dir2_step : _node1_dir2_step;
+    if (dir2_step.has_value()) {
+        return *dir2_step;
+    }
+    // Unset, a row of face pairs continues where the previous one ended:
+    // direction 1 varies fastest, face_pair = i + j * n1. This is the face
+    // order STEP-TAS uses for a meshed surface, so a face's index here is the
+    // index it has in an exchanged model.
+    return step * static_cast<std::int64_t>(_dir1_mesh.size() - 1U);
+}
+
+const std::shared_ptr<OpticalMaterial>& ThermalMesh::get_face_optical(
+    MeshIndex face_pair, unsigned side) const {
+    if (side != 1U && side != 2U) {
+        throw std::invalid_argument(
+            "ThermalMesh::get_face_optical: side must be 1 or 2");
+    }
+    const auto own = _face_opticals.find({face_pair, side});
+    if (own != _face_opticals.end()) {
+        return own->second;
+    }
+    return side == 1U ? _side1_optical : _side2_optical;
+}
+
+void ThermalMesh::set_face_optical(MeshIndex face_pair, unsigned side,
+                                   std::shared_ptr<OpticalMaterial> optical) {
+    if (side != 1U && side != 2U) {
+        throw std::invalid_argument(
+            "ThermalMesh::set_face_optical: side must be 1 or 2");
+    }
+    if (face_pair >= get_number_of_pair_faces()) {
+        throw std::invalid_argument(
+            "ThermalMesh::set_face_optical: face_pair is out of range");
+    }
+    if (optical == nullptr) {
+        _face_opticals.erase({face_pair, side});
+        return;
+    }
+    _face_opticals[{face_pair, side}] = std::move(optical);
+}
+
 NodeNum ThermalMesh::node_of(MeshIndex i, MeshIndex j, unsigned side) const {
     if (side != 1U && side != 2U) {
         throw std::invalid_argument(
@@ -125,15 +180,10 @@ NodeNum ThermalMesh::node_of(MeshIndex i, MeshIndex j, unsigned side) const {
         throw std::invalid_argument(
             "ThermalMesh::node_of: face_pair (i, j) is out of range");
     }
-    // Direction 1 varies fastest: face_pair = i + j * n1. This is the face
-    // order STEP-TAS uses for a meshed surface, so a face's index here is the
-    // index it has in an exchanged model.
-    const auto face_pair = (static_cast<std::int64_t>(j) *
-                            static_cast<std::int64_t>(_dir1_mesh.size() - 1U)) +
-                           static_cast<std::int64_t>(i);
     const std::int64_t start = side == 2U ? _node2_start : _node1_start;
-    const std::int64_t step = side == 2U ? _node2_step : _node1_step;
-    return static_cast<NodeNum>(start + (face_pair * step));
+    return static_cast<NodeNum>(
+        start + (static_cast<std::int64_t>(i) * node_step(1U, side)) +
+        (static_cast<std::int64_t>(j) * node_step(2U, side)));
 }
 
 void ThermalMesh::validate() const {
