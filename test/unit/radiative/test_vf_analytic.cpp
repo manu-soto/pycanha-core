@@ -370,16 +370,18 @@ TEST_CASE("radiative vf: Sobol emission is reproducible and seeded",
     require_bit_identical(random_after.result(), random_fresh.result());
 }
 
-TEST_CASE("radiative vf: both ray offsets keep a 50 um gap closed",
-          "[radiative][gpu][vf][robust_offset]") {
+TEST_CASE("radiative vf: the ray offset keeps a 4 um gap closed",
+          "[radiative][gpu][vf]") {
     if (!rad::is_available()) {
         SUCCEED("no RT-capable GPU device: skipped");
         return;
     }
-    // Two unit plates 50 um apart. Both offsets start every ray of plate A
-    // short of plate B: the default push (16 float steps of 1 m, about 2 um)
-    // and the ULP offset of robust_offset (15 um here, near z = 0).
-    const double gap = 5e-5;
+    // Two unit plates 4 um apart. The push of 16 float steps of 1 m (about
+    // 2 um) starts every ray of plate A short of plate B. An offset of a fixed
+    // number of float ULPs per coordinate, as Waechter & Binder's (15 um near
+    // z = 0, up to 30 um near 1 m), starts them beyond it, and they leave
+    // through the plate: this guards the size of the push.
+    const double gap = 4e-6;
     const auto model = make_parallel_plates(gap);
     rad::Device device = rad::Device::create();
     rad::RadiativeScene scene(device, model->mesh_parts(),
@@ -390,16 +392,9 @@ TEST_CASE("radiative vf: both ray offsets keep a 50 um gap closed",
     rad::TraceSettings settings;
     settings.rays_per_face = 20'000;
     settings.seed = 7;
-    settings.robust_offset = true;
-    rad::VfAccumulator robust(scene);
-    scene.accumulate_vf(robust, settings, emitters);
-    const double vf = csr_value(robust.result().vf, 0, 2);
-    REQUIRE(vf == Catch::Approx(expected).margin(1e-3));
-
-    settings.robust_offset = false;
-    rad::VfAccumulator pushed(scene);
-    scene.accumulate_vf(pushed, settings, emitters);
-    REQUIRE(csr_value(pushed.result().vf, 0, 2) ==
+    rad::VfAccumulator acc(scene);
+    scene.accumulate_vf(acc, settings, emitters);
+    REQUIRE(csr_value(acc.result().vf, 0, 2) ==
             Catch::Approx(expected).margin(1e-3));
 }
 
