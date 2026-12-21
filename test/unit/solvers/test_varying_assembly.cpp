@@ -324,8 +324,9 @@ TEST_CASE("Without fixed_couplings the solver follows writes through pointers",
     // Two separate runs: the sparse solver's library need not sum in the
     // same order in both, so they agree to round-off, not bit for bit.
     REQUIRE((through_pointers - through_api).cwiseAbs().maxCoeff() < 1e-9);
-    // The dense assembly reads every coupling at every call: the same
-    // temperatures, to the solver's tolerance.
+    // Dense storage reads every coupling at every call too, and factorizes
+    // with another library: the same temperatures, to the solver's
+    // tolerance.
     const Eigen::MatrixXd dense_pointers =
         run_transient(&write_through_pointers, dense);
     REQUIRE((through_pointers - dense_pointers).cwiseAbs().maxCoeff() < 1e-6);
