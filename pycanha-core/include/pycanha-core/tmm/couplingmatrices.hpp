@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <tuple>
@@ -36,6 +37,16 @@ class CouplingMatrices {
     [[nodiscard]] inline Index get_num_nodes() const;
 
     // Numerical values. TODO: Make private
+    //
+    // A coupling added one at a time (add_*_coupling_from_node_idxs) that is
+    // not stored yet waits in a list of pending insertions; the blocks
+    // receive them at the first access that needs the stored entries:
+    // compress(), a value pointer, a copy, a bulk call, a new node order,
+    // and every non-const accessor of Couplings or ThermalNetwork that hands
+    // these blocks out. The value, existence and count accessors of this
+    // class see the pending insertions without applying them. Code that
+    // holds on to these members and reads them directly after adding
+    // couplings one at a time calls compress() first.
     Eigen::SparseMatrix<double, Eigen::RowMajor> sparse_dd;
     Eigen::SparseMatrix<double, Eigen::RowMajor> sparse_db;
     Eigen::SparseMatrix<double, Eigen::RowMajor> sparse_bb;
@@ -43,7 +54,9 @@ class CouplingMatrices {
     // Constructors
     CouplingMatrices();
 
-    // Add couplings
+    // Add couplings. A new value for a stored coupling is written in place;
+    // a coupling that is not stored yet joins the pending insertions, in
+    // amortised constant time, and changes structure_version() at once.
     void add_ovw_coupling_from_node_idxs(
         Index idx1, Index idx2,
         double val);  ///< Add coupling, overwriting if already exists.
@@ -68,7 +81,9 @@ class CouplingMatrices {
     // Set value
     void set_conductor_value_from_idx(Index idx1, Index idx2, double val);
 
-    // Get value ref
+    // Get value ref. Applies the pending insertions first, so the pointer is
+    // into the stored values and stays valid until structure_version()
+    // changes.
     double* get_conductor_value_ref_from_idx(Index idx1, Index idx2);
 
     // Get address of value
@@ -76,6 +91,7 @@ class CouplingMatrices {
 
     // Return the sparse matrix representation
     const Eigen::SparseMatrix<double, Eigen::RowMajor>* return_sparse_dd();
+    // A copy, with the pending insertions (it does not apply them).
     [[nodiscard]] Eigen::SparseMatrix<double, Eigen::RowMajor> get_sparse_dd()
         const;
 
@@ -84,11 +100,12 @@ class CouplingMatrices {
     Eigen::SparseMatrix<double, Eigen::RowMajor> sparse_db_copy();
     Eigen::SparseMatrix<double, Eigen::RowMajor> sparse_bb_copy();
 
-    /// Puts the three blocks in compressed storage. Compressing moves the
-    /// stored values, so a value pointer taken before it is lost, while one
-    /// taken after it stays valid until structure_version() changes: only an
-    /// insertion leaves a block uncompressed again. Does nothing to a block
-    /// already compressed.
+    /// Stores the pending insertions and puts the three blocks in compressed
+    /// storage. Both move the stored values, so a value pointer taken before
+    /// it is lost, while one taken after it stays valid until
+    /// structure_version() changes: only an insertion makes the blocks change
+    /// again. Does nothing to a block already compressed with nothing
+    /// pending.
     void compress();
 
     /// Changes whenever a coupling is inserted or removed, or the stored
@@ -100,13 +117,15 @@ class CouplingMatrices {
         return _structure_version;
     }
 
-    // Num couplings
+    // Num couplings, the pending insertions included
     [[nodiscard]] Index get_num_diff_diff_couplings() const;
     [[nodiscard]] Index get_num_diff_bound_couplings() const;
     [[nodiscard]] Index get_num_bound_bound_couplings() const;
     [[nodiscard]] Index get_num_total_couplings() const;
 
-    // For coupling iteration
+    // For coupling iteration, in storage order. With insertions pending in
+    // the block read, each call works on a merged copy of that block;
+    // compress() first keeps a loop over the couplings linear.
     [[nodiscard]] std::tuple<Index, Index, double>
     get_idxs_and_coupling_value_from_coupling_idx(Index cidx) const;
     bool coupling_exists_from_idxs(Index idx1, Index idx2);
@@ -171,6 +190,61 @@ class CouplingMatrices {
         Index added;
     };
 
+    // The entry of a position among the pending ones: open addressing with
+    // linear probing over a power-of-two table kept at most half full.
+    class PendingIndex {
+      public:
+        [[nodiscard]] const std::uint32_t* find(
+            std::uint64_t key) const noexcept;
+        // The key must not be there yet.
+        void insert(std::uint64_t key, std::uint32_t entry);
+
+      private:
+        static constexpr std::uint64_t empty_key =
+            std::numeric_limits<std::uint64_t>::max();
+        [[nodiscard]] std::size_t first_slot(std::uint64_t key) const noexcept;
+        void place(std::uint64_t key, std::uint32_t entry) noexcept;
+
+        std::vector<std::uint64_t> _keys;
+        std::vector<std::uint32_t> _entries;
+        std::size_t _count = 0;
+    };
+
+    // The couplings of one block added one at a time and not stored yet:
+    // entry i has value values[i], and `where` finds an entry by position.
+    // Each position appears once.
+    struct PendingBlock {
+        std::vector<BlockEntry> entries;
+        std::vector<double> values;
+        PendingIndex where;
+    };
+    std::array<PendingBlock, 3> _pending;
+
+    // How a single add treats a coupling that already exists, and whether
+    // it says so in the log.
+    enum class Duplicates : std::uint8_t { QUIET, LOGGED };
+
+    [[nodiscard]] static std::uint64_t pending_key(
+        BlockPosition position) noexcept;
+
+    // The value of a coupling, stored or pending; null when it is neither.
+    [[nodiscard]] double* find_value(const Resolved& resolved);
+    [[nodiscard]] const double* find_value(const Resolved& resolved) const;
+
+    // Stores the pending insertions of one block, or of every block, with
+    // one merge per block; the structure version was bumped when they were
+    // added.
+    void apply_pending(int block_id);
+    void apply_pending();
+
+    // A block with its pending insertions merged into a copy.
+    [[nodiscard]] SparseRowMatrix with_pending(int block_id) const;
+
+    // The block and position of a pair of internal indices, given in either
+    // order (the same index twice is a position on the diagonal); block -1
+    // when an index is out of range.
+    [[nodiscard]] Resolved locate(Index idx1, Index idx2) const;
+
     // Writes entries given in (row, col) order after the last stored entry
     // of a compressed block: grows the storage once, fills the row pointers
     // as the rows go by and closes them in finish().
@@ -232,6 +306,7 @@ class CouplingMatrices {
 
     // Block 0 is dd, 1 db, 2 bb.
     [[nodiscard]] SparseRowMatrix& block(int block_id) noexcept;
+    [[nodiscard]] const SparseRowMatrix& block(int block_id) const noexcept;
 
     // Places a pair of internal node indices in its block.
     [[nodiscard]] Resolved resolve(Index first, Index second) const;
@@ -286,36 +361,6 @@ class CouplingMatrices {
     inline std::tuple<Index, Index, bool> _get_internal_node_numbers(Index i,
                                                                      Index j);
 
-    // The single-coupling writers return whether they inserted a coupling
-    // that was not stored before.
-    using AddCouplingGeneric = bool (*)(
-        Eigen::SparseMatrix<double, Eigen::RowMajor>&, Index, Index, double);
-
-    // Static helpers
-    static bool _add_ovw_coupling_sparse(
-        Eigen::SparseMatrix<double, Eigen::RowMajor>& sparse, Index sp_idx1,
-        Index sp_idx2, double val);
-
-    static bool _add_sum_coupling_sparse(
-        Eigen::SparseMatrix<double, Eigen::RowMajor>& sparse, Index sp_idx1,
-        Index sp_idx2, double val);
-
-    // These can also be static (they don't use `this`)
-    static bool _add_ovw_coupling_sparse_verbose(
-        Eigen::SparseMatrix<double, Eigen::RowMajor>& sparse, Index sp_idx1,
-        Index sp_idx2, double val);
-
-    static bool _add_sum_coupling_sparse_verbose(
-        Eigen::SparseMatrix<double, Eigen::RowMajor>& sparse, Index sp_idx1,
-        Index sp_idx2, double val);
-
-    static bool _add_new_coupling_sparse(
-        Eigen::SparseMatrix<double, Eigen::RowMajor>&, Index, Index, double);
-
-    inline std::tuple<Eigen::SparseMatrix<double, Eigen::RowMajor>*, Index,
-                      Index>
-    _get_sp_ptr_and_sp_idx(Index idx1, Index idx2);
-
     // These don’t mutate object state -> const
     inline bool _validate_idxs(Index& idx1, Index& idx2) const;
     inline bool _validate_idx(Index idx) const;
@@ -323,9 +368,10 @@ class CouplingMatrices {
     // Doesn’t depend on object state -> static
     static inline bool _validate_conductor_value(double value);
 
-    void _validate_coupling_call_add_generic(
-        Index idx1, Index idx2, double val,
-        AddCouplingGeneric add_coupling_fun);
+    // The single-coupling add: merge says what happens to a coupling that
+    // already exists, stored or pending.
+    void add_single(Index idx1, Index idx2, double val, CouplingMerge merge,
+                    Duplicates duplicates);
 
     // TODO
     void _diff_to_bound(Index insert_position, Index int_bound_num);

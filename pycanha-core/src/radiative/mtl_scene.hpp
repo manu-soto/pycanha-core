@@ -76,8 +76,14 @@ struct PushConstants {
     float pad0;  // unused: keeps the 64-byte layout
     std::array<float, 3> sun_dir;
     float pad;
+    // SolarSource::SunPlane (not yet traced on Metal: zero here).
+    std::array<float, 3> plane_origin;
+    float plane_len1;
+    float plane_len2;
+    float plane_area;
+    std::array<float, 2> pad2;
 };
-static_assert(sizeof(PushConstants) == 64);
+static_assert(sizeof(PushConstants) == 96);
 
 // Instance transform as Metal wants it: MTLPackedFloat4x3 is COLUMN-major
 // 4x3 (columns[3] is the translation), the transpose of the row-major
@@ -116,6 +122,12 @@ class SceneImpl {
     }
     [[nodiscard]] std::span<const double> face_areas() const noexcept {
         return _face_areas;
+    }
+    // Active, non-planet faces with geometry: the faces that draw sun samples
+    // and the default emitters of the matrix kernels.
+    [[nodiscard]] std::span<const std::uint32_t> default_emitters()
+        const noexcept {
+        return _default_emitters;
     }
     [[nodiscard]] DeviceImpl& device() const noexcept { return _device; }
     // GPU bytes resident after construction (geometry, acceleration

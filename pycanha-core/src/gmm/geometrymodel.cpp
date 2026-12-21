@@ -7,16 +7,22 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/gmm/cutting/cutter.hpp"
 #include "pycanha-core/gmm/ids.hpp"
+#include "pycanha-core/gmm/materials/bulk_material.hpp"
+#include "pycanha-core/gmm/materials/optical_material.hpp"
 #include "pycanha-core/gmm/mesh/mesh_options.hpp"
+#include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
@@ -31,12 +37,120 @@ namespace {
 }
 }  // namespace
 
+namespace {
+
+// Copies a scene, one object at a time, children before their parent.
+// Materials are copied once each, so items sharing a material in the original
+// share its copy.
+class SceneCopy {
+  public:
+    // Copies `object`, whose children must have been copied already.
+    void add(const Geometry& object) {
+        _copies.emplace(&object, copy_of_object(object));
+    }
+
+    [[nodiscard]] const std::shared_ptr<Geometry>& copy_of(
+        const Geometry& object) const {
+        return _copies.at(&object);
+    }
+
+  private:
+    [[nodiscard]] std::shared_ptr<Geometry> copy_of_object(
+        const Geometry& object) {
+        if (const auto* item = dynamic_cast<const GeometryItem*>(&object)) {
+            return copy_item(*item);
+        }
+        if (const auto* cut =
+                dynamic_cast<const GeometryGroupCutted*>(&object)) {
+            std::vector<std::shared_ptr<Geometry>> targets(
+                cut->targets().size());
+            std::ranges::transform(
+                cut->targets(), targets.begin(),
+                [this](const auto& target) { return copy_of(*target); });
+            std::vector<std::shared_ptr<GeometryItem>> cutters(
+                cut->cutters().size());
+            std::ranges::transform(
+                cut->cutters(), cutters.begin(), [this](const auto& cutter) {
+                    return std::static_pointer_cast<GeometryItem>(
+                        copy_of(*cutter));
+                });
+            const std::vector<CutSense> senses(cut->cut_senses().begin(),
+                                               cut->cut_senses().end());
+            return std::make_shared<GeometryGroupCutted>(
+                cut->name(), std::move(targets), std::move(cutters),
+                cut->transform(), senses);
+        }
+        auto group = std::make_shared<GeometryGroup>(
+            object.name(), std::vector<std::shared_ptr<Geometry>>{},
+            object.transform());
+        for (const auto& child : object.children()) {
+            group->add(copy_of(*child));
+        }
+        return group;
+    }
+
+    [[nodiscard]] std::shared_ptr<GeometryItem> copy_item(
+        const GeometryItem& item) {
+        ThermalMesh mesh = item.thermal_mesh();
+        mesh.set_side1_material(copied(mesh.get_side1_material(), _bulk));
+        mesh.set_side2_material(copied(mesh.get_side2_material(), _bulk));
+        mesh.set_side1_optical(copied(mesh.get_side1_optical(), _optical));
+        mesh.set_side2_optical(copied(mesh.get_side2_optical(), _optical));
+        auto item_copy = std::make_shared<GeometryItem>(
+            item.name(), item.primitive(), std::move(mesh), item.transform());
+        item_copy->set_mesh_options_override(item.mesh_options_override());
+        return item_copy;
+    }
+
+    template <typename Material>
+    [[nodiscard]] static std::shared_ptr<Material> copied(
+        const std::shared_ptr<Material>& material,
+        std::unordered_map<const Material*, std::shared_ptr<Material>>&
+            copies) {
+        if (material == nullptr) {
+            return nullptr;
+        }
+        auto& material_copy = copies[material.get()];
+        if (material_copy == nullptr) {
+            material_copy = std::make_shared<Material>(*material);
+        }
+        return material_copy;
+    }
+
+    std::unordered_map<const Geometry*, std::shared_ptr<Geometry>> _copies;
+    std::unordered_map<const BulkMaterial*, std::shared_ptr<BulkMaterial>>
+        _bulk;
+    std::unordered_map<const OpticalMaterial*, std::shared_ptr<OpticalMaterial>>
+        _optical;
+};
+
+}  // namespace
+
 GeometryModel::GeometryModel(std::string name)
     : _name(std::move(name)), _root(std::make_shared<GeometryGroup>("")) {
     _root->_owning_model = this;
 }
 
 const std::string& GeometryModel::name() const noexcept { return _name; }
+
+std::shared_ptr<GeometryModel> GeometryModel::copy(std::string new_name) const {
+    auto model = std::make_shared<GeometryModel>(std::move(new_name));
+    model->_root->set_transform(_root->transform());
+    model->_auto_name_counter = _auto_name_counter;
+    model->_default_mesh_options = _default_mesh_options;
+    SceneCopy scene;
+    for (const auto& child : _root->children()) {
+        // Parents come before their children here, so the reverse order
+        // copies every child before its parent.
+        std::vector<std::shared_ptr<Geometry>> subtree;
+        collect_subtree(child, subtree);
+        for (const auto& object : std::views::reverse(subtree)) {
+            scene.add(*object);
+        }
+        model->add(scene.copy_of(*child));
+    }
+    return model;
+}
 
 std::string GeometryModel::canonicalize(const std::string& name) {
     std::string canonical = name;
