@@ -399,9 +399,9 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
         config.triangulation.mode == TriangulationMode::ConstrainedLeastSquares;
 
     std::vector<RowStats> row_stats(faces);
-    // Every row's storage comes from one block of this arena, cut once the
-    // cells say how much each row can hold (reserve_rows). Declared before
-    // the rows, so it outlives them.
+    // The rows of the tiled layout come from one block of this arena, cut
+    // once the cells say how much each row can hold (reserve_rows).
+    // Declared before the rows, so it outlives them.
     RowArena arena(tuning.chunks);
     std::vector<RowEntries> rows(faces);
     std::vector<RowEntries> full_rows(keep_full ? faces : 0);
@@ -429,8 +429,6 @@ ExchangeResult assemble_exchange(const ExchangeInputs& in,
         if (const auto* mapped =
                 std::get_if<std::span<const std::uint64_t>>(&in.cells)) {
             const DenseCells<std::uint64_t> dense = copy_dense(*mapped, faces);
-            reserve_rows(row_bounds(dense, faces, scan_threads), project, arena,
-                         rows, full_rows);
             scan_rows(dense, scan_in, scan_out, scan_threads);
             cut = DirectionalCut(dense, faces, config.cutoff, scan_threads);
             walk_dense_pairs(dense, faces, tuning, emit);

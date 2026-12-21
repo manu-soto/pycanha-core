@@ -356,7 +356,7 @@ using pycanha::utils::parallel_for_index;
                                     std::size_t work_items, std::size_t cells);
 
 // One stored matrix row, built in ascending column order. The assemblies cut
-// every row's storage from one arena block sized by row_bounds
+// the rows of the tiled layout from one arena block sized by row_bounds
 // (reserve_rows); a row made without an arena lives on the heap.
 struct RowEntries {
     std::vector<SparseIndex, ArenaAllocator<SparseIndex>> columns;
@@ -481,9 +481,12 @@ template <typename Cell>
     return cells;
 }
 
-// What an assembly can store per row, known before anything is stored, so
-// that every row's storage is cut from one block (reserve_rows) instead of
-// growing on the heap a reallocation at a time.
+// What an assembly can store per row of the tiled layout, known before
+// anything is stored, so that every row's storage is cut from one block
+// (reserve_rows) instead of growing on the heap a reallocation at a time.
+// The dense layout has no such bounds: they would take a pass over the
+// whole matrix, which on the small scenes it is for costs more than the
+// few rows' allocations.
 struct RowBounds {
     // Entries the pair walk can emit into the row: the stored cells (row, j)
     // with j >= row — buckets included — plus the stored cells (j, row) with
@@ -498,50 +501,6 @@ struct RowBounds {
 // Read off the row and column offsets: no pass over the entries.
 [[nodiscard]] RowBounds row_bounds(const SparseCells& cells, std::size_t faces,
                                    unsigned threads);
-
-// One pass over the cells, each worker counting a run of rows and the
-// below-diagonal cells of its rows by column, which are added up after.
-template <typename Cell>
-[[nodiscard]] RowBounds row_bounds(const DenseCells<Cell>& cells,
-                                   std::size_t faces, unsigned threads) {
-    RowBounds bounds;
-    bounds.pairs.assign(faces, 0);
-    bounds.cells.assign(faces, 0);
-    const std::size_t parts =
-        std::clamp<std::size_t>(threads, 1, std::max<std::size_t>(faces, 1));
-    std::vector<std::vector<std::size_t>> below(parts);
-    pycanha::utils::parallel_for_index(
-        parts, static_cast<unsigned>(parts), [&](std::size_t part) {
-            std::vector<std::size_t>& by_column = below[part];
-            by_column.assign(faces, 0);
-            const std::size_t first = faces * part / parts;
-            const std::size_t last = faces * (part + 1) / parts;
-            for (std::size_t row = first; row < last; ++row) {
-                const std::span<const Cell> line = cells.row(row);
-                std::size_t nonzero = 0;
-                std::size_t upper = 0;
-                for (std::size_t column = 0; column < line.size(); ++column) {
-                    if (line[column] == 0) {
-                        continue;
-                    }
-                    ++nonzero;
-                    if (column >= row) {
-                        ++upper;
-                    } else {
-                        ++by_column[column];
-                    }
-                }
-                bounds.cells[row] = nonzero;
-                bounds.pairs[row] = upper;
-            }
-        });
-    for (const std::vector<std::size_t>& by_column : below) {
-        for (std::size_t row = 0; row < faces; ++row) {
-            bounds.pairs[row] += by_column[row];
-        }
-    }
-    return bounds;
-}
 
 // Cuts every row's storage from one block of `arena`: rows[r] gets room for
 // bounds.pairs[r] entries (and as many variances when `with_variances`),

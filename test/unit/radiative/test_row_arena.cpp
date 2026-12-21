@@ -61,19 +61,6 @@ constexpr std::uint64_t max_cell = 1000;
     return rows;
 }
 
-[[nodiscard]] detail::DenseCells<std::uint64_t> dense_of(
-    const std::vector<detail::HostCountRow>& rows) {
-    const std::size_t faces = rows.size();
-    const std::size_t cols = detail::matrix_columns(faces);
-    std::vector<std::uint64_t> mapped(faces * cols, 0);
-    for (std::size_t row = 0; row < faces; ++row) {
-        for (const auto& [column, cell] : rows[row]) {
-            mapped[(row * cols) + column] = cell;
-        }
-    }
-    return detail::copy_dense(std::span<const std::uint64_t>(mapped), faces);
-}
-
 // Counts what the pair walk emits into each row.
 struct CountingEmit {
     std::span<std::size_t> emitted;
@@ -105,7 +92,6 @@ struct PushEmit {
 [[nodiscard]] detail::AssemblyTuning tuning(unsigned threads) {
     detail::AssemblyTuning out;
     out.threads = threads;
-    out.tile = 16;
     return out;
 }
 
@@ -115,9 +101,7 @@ struct PushEmit {
 }
 
 struct BoundCheck {
-    bool sparse_pairs_hold = false;
-    bool dense_pairs_hold = false;
-    bool layouts_agree = false;
+    bool pairs_hold = false;
     bool sum_is_stored = false;
     bool cells_exact = false;
 };
@@ -125,16 +109,10 @@ struct BoundCheck {
 [[nodiscard]] BoundCheck check_bounds(std::size_t faces, unsigned threads) {
     const std::vector<detail::HostCountRow> rows = random_rows(faces);
     const detail::SparseCells sparse = detail::build_sparse(rows, faces, 3);
-    const detail::DenseCells<std::uint64_t> dense = dense_of(rows);
     const detail::RowBounds bounds = detail::row_bounds(sparse, faces, threads);
-    const detail::RowBounds dense_bounds =
-        detail::row_bounds(dense, faces, threads);
-    std::vector<std::size_t> sparse_emitted(faces, 0);
+    std::vector<std::size_t> emitted(faces, 0);
     detail::walk_sparse_pairs(sparse, faces, tuning(threads),
-                              CountingEmit{.emitted = sparse_emitted});
-    std::vector<std::size_t> dense_emitted(faces, 0);
-    detail::walk_dense_pairs(dense, faces, tuning(threads),
-                             CountingEmit{.emitted = dense_emitted});
+                              CountingEmit{.emitted = emitted});
     std::vector<std::size_t> visited(faces, 0);
     for (std::size_t row = 0; row < faces; ++row) {
         detail::visit_row(sparse, row,
@@ -142,10 +120,7 @@ struct BoundCheck {
                               ++visited[row];
                           });
     }
-    return {.sparse_pairs_hold = within(sparse_emitted, bounds.pairs),
-            .dense_pairs_hold = within(dense_emitted, dense_bounds.pairs),
-            .layouts_agree = bounds.pairs == dense_bounds.pairs &&
-                             bounds.cells == dense_bounds.cells,
+    return {.pairs_hold = within(emitted, bounds.pairs),
             .sum_is_stored =
                 std::accumulate(bounds.pairs.begin(), bounds.pairs.end(),
                                 std::size_t{0}) == sparse.row_start[faces],
@@ -475,14 +450,8 @@ struct PoolCheck {
 // The properties of check_bounds that do not hold.
 [[nodiscard]] std::vector<std::string> failed(const BoundCheck& check) {
     std::vector<std::string> out;
-    if (!check.sparse_pairs_hold) {
-        out.emplace_back("tiled bound below the walk's output");
-    }
-    if (!check.dense_pairs_hold) {
-        out.emplace_back("dense bound below the walk's output");
-    }
-    if (!check.layouts_agree) {
-        out.emplace_back("the layouts' bounds differ");
+    if (!check.pairs_hold) {
+        out.emplace_back("a pair bound is below the walk's output");
     }
     if (!check.sum_is_stored) {
         out.emplace_back("the pair bounds do not add up to the stored cells");
@@ -632,10 +601,8 @@ TEST_CASE(
     CHECK(check.chunks <= 1);
 }
 
-TEST_CASE(
-    "radiative row arena: the row bounds hold what the pair walk emits, in "
-    "both layouts",
-    "[radiative][assemble][row_arena]") {
+TEST_CASE("radiative row arena: the row bounds hold what the pair walk emits",
+          "[radiative][assemble][row_arena]") {
     for (const std::size_t faces :
          {std::size_t{1}, std::size_t{2}, std::size_t{9}, std::size_t{70},
           std::size_t{300}}) {

@@ -324,9 +324,9 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
     VfResult result;
     result.row_sums = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(faces));
     std::vector<RowStats> row_stats(faces);
-    // Every row's storage comes from one block of this arena, cut once the
-    // counts say how much each row can hold (reserve_rows). Declared before
-    // the rows, so it outlives them.
+    // The rows of the tiled layout come from one block of this arena, cut
+    // once the counts say how much each row can hold (reserve_rows).
+    // Declared before the rows, so it outlives them.
     RowArena arena(tuning.chunks);
     std::vector<RowEntries> rows(faces);
     std::vector<RowEntries> full_rows(keep_full ? faces : 0);
@@ -353,8 +353,6 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
     if (const auto* mapped =
             std::get_if<std::span<const std::uint32_t>>(&counts)) {
         const DenseCells<std::uint32_t> dense = copy_dense(*mapped, faces);
-        reserve_rows(row_bounds(dense, faces, scan_threads), project, arena,
-                     rows, full_rows);
         scan_rows(dense, scan_in, scan_out, scan_threads);
         cut = DirectionalCut(dense, faces, config.cutoff, scan_threads);
         walk_dense_pairs(dense, faces, tuning, emit);
