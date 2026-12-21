@@ -23,7 +23,6 @@
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
-#include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -438,45 +437,24 @@ bool iparm_iterates(const Settings& settings) {
            found->second % decimal != 0;
 }
 
-// Whether reuse_factors takes PARDISO's own CGS on the one-level, minimum
-// degree factors: on a densely coupled model, where it is faster than FGMRES
-// on the two-level factors (dense_couplings_per_node), unless the level or
-// the ordering is pinned.
-bool reuse_on_one_level(const Settings& settings,
-                        const ResolvedSettings& resolved,
-                        const ResolveContext& context) {
-    return resolved.reuse_factors && !settings.pardiso.level.has_value() &&
-           settings.pardiso.ordering != PardisoOrdering::NESTED_DISSECTION &&
-           context.couplings_per_node.value_or(0.0) >= dense_couplings_per_node;
+// Parallel nested dissection on either level.
+PardisoOrdering default_pardiso_ordering(const Settings& /*settings*/,
+                                         const ResolvedSettings& /*resolved*/,
+                                         const ResolveContext& /*context*/) {
+    return PardisoOrdering::NESTED_DISSECTION;
 }
 
-// An iterating iparm[3], the minimum degree ordering and reuse on a densely
-// coupled model need the one-level factorization.
-bool needs_one_level(const Settings& settings, const ResolvedSettings& resolved,
-                     const ResolveContext& context) {
-    return iparm_iterates(settings) ||
-           reuse_on_one_level(settings, resolved, context);
-}
-
-// Minimum degree whenever the factorization is one-level: nested dissection
-// one-level can livelock, so it is never a default.
-PardisoOrdering default_pardiso_ordering(const Settings& settings,
-                                         const ResolvedSettings& resolved,
-                                         const ResolveContext& context) {
-    const bool one_level = settings.pardiso.level == PardisoLevel::ONE_LEVEL ||
-                           needs_one_level(settings, resolved, context);
-    return one_level ? PardisoOrdering::MIN_DEGREE
-                     : PardisoOrdering::NESTED_DISSECTION;
-}
-
-// One-level only when something needs it.
-PardisoLevel default_pardiso_level(const Settings& settings,
-                                   const ResolvedSettings& resolved,
-                                   const ResolveContext& context) {
-    const bool one_level =
-        settings.pardiso.ordering == PardisoOrdering::MIN_DEGREE ||
-        needs_one_level(settings, resolved, context);
-    return one_level ? PardisoLevel::ONE_LEVEL : PardisoLevel::TWO_LEVEL;
+// The classic one-level factorization. With MKL 2026.2.1 and the
+// factor-phase optimizations of iparm[1] = 43 it factorized synthetic
+// networks of 64 000 nodes or of 300 and more couplings per node up to 1.6
+// times as fast as the two-level one, 4 % slower at worst; on small sparse
+// ones (8 000 nodes, 17 couplings each) it was a quarter slower, some
+// milliseconds per factorization. The livelock of MKL 2025.3's one-level
+// factorization with nested dissection at 4 or more threads was not seen.
+PardisoLevel default_pardiso_level(const Settings& /*settings*/,
+                                   const ResolvedSettings& /*resolved*/,
+                                   const ResolveContext& /*context*/) {
+    return PardisoLevel::ONE_LEVEL;
 }
 
 // ---------------------------------------------------------------------------
@@ -618,13 +596,7 @@ std::string max_time_step_reason(const Settings& settings,
 }
 
 // Why the one-level factorization is needed, empty when nothing needs it.
-std::string one_level_cause(const Settings& settings,
-                            const ResolvedSettings& resolved,
-                            const ResolveContext& context) {
-    if (reuse_on_one_level(settings, resolved, context)) {
-        return "reuse_factors on a densely coupled model: PARDISO's own "
-               "iteration on the one-level factors is faster there";
-    }
+std::string one_level_cause(const Settings& settings) {
     if (iparm_iterates(settings)) {
         return "pardiso.iparm[3] iterates on the previous factors, which "
                "needs the one-level factorization";
@@ -637,13 +609,15 @@ std::string one_level_cause(const Settings& settings,
 }
 
 std::string pardiso_level_reason(const Settings& settings,
-                                 const ResolvedSettings& resolved,
-                                 const ResolveContext& context) {
+                                 const ResolvedSettings& /*resolved*/,
+                                 const ResolveContext& /*context*/) {
     if (settings.pardiso.level.has_value()) {
         return {};
     }
-    const std::string cause = one_level_cause(settings, resolved, context);
-    return cause.empty() ? "the factorization that does not livelock" : cause;
+    const std::string cause = one_level_cause(settings);
+    return cause.empty() ? "the classic factorization, with MKL 2026 the "
+                           "faster one on large models"
+                         : cause;
 }
 
 std::string pardiso_ordering_reason(const Settings& settings,
@@ -652,9 +626,9 @@ std::string pardiso_ordering_reason(const Settings& settings,
     if (settings.pardiso.ordering.has_value()) {
         return {};
     }
-    return resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE
-               ? "one-level factorization: nested dissection with it can "
-                 "livelock"
+    return resolved.pardiso.level == PardisoLevel::ONE_LEVEL
+               ? "parallel nested dissection, with the factor-phase "
+                 "optimizations of the one-level factorization"
                : "nested dissection, the ordering of the two-level "
                  "factorization";
 }
@@ -958,13 +932,11 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "the temperature change, A dT = b - A T, so the iteration's "
                 "residual (reuse_tolerance) stays in a change that shrinks "
                 "as the solve converges, not in the temperatures. LAPACK "
-                "and PARDISO's two-level factors iterate with FGMRES, "
-                "preconditioned by a solve on the earlier factors, 20 "
-                "iterations at most; PARDISO's one-level factors with "
-                "PARDISO's own CGS (iparm[3], overridden by pardiso.iparm), "
-                "faster on models with at least 700 couplings per diffusive "
-                "node, where pardiso.level then defaults to ONE_LEVEL. Not "
-                "with EIGEN or ACCELERATE. "
+                "and PARDISO iterate with FGMRES, preconditioned by a solve "
+                "on the earlier factors (without PARDISO's iterative "
+                "refinement), 20 iterations at most; PARDISO's own CGS on "
+                "one-level factors only when pardiso.iparm sets iparm[3]. "
+                "Not with EIGEN or ACCELERATE. "
                 "The matrix is factorized again when that iteration fails "
                 "and, in a Crank-Nicolson transient, when an iteration on "
                 "earlier factors shrinks the temperature change by less "
@@ -986,8 +958,8 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "stops (reuse_factors). It is left in each change, so the "
                 "temperatures keep about reuse_tolerance x tolerance of it "
                 "on nodes with capacity, more on weakly coupled nodes "
-                "without capacity. FGMRES stops at it; PARDISO's CGS at the "
-                "decade at or below it (iparm[3] = 10 L + 1 for 1e-L). "
+                "without capacity. FGMRES stops at it; PARDISO's own CGS, "
+                "when pardiso.iparm sets iparm[3], where iparm[3] says. "
                 "Default: 1e-2 when reuse_factors is set, 1e-4 when "
                 "reuse_factors is true by default (the direct solve's "
                 "answer within the tolerance).",
@@ -1171,8 +1143,9 @@ constexpr std::array<FieldEntry, field_count> field_table{
           &default_pardiso_ordering, &any_value<PardisoOrdering>>(
         {.name = "pardiso.ordering",
          .group = "pardiso",
-         .doc = "Fill-reducing ordering. Default: NESTED_DISSECTION, or "
-                "MIN_DEGREE with the one-level factorization.",
+         .doc = "Fill-reducing ordering. Default: NESTED_DISSECTION, "
+                "parallel, with the factor-phase optimizations of iparm[1] "
+                "= 43 on the one-level factorization.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
         &uses_pardiso, only_pardiso, &pardiso_ordering_reason),
@@ -1181,10 +1154,11 @@ constexpr std::array<FieldEntry, field_count> field_table{
           &any_value<PardisoLevel>>(
         {.name = "pardiso.level",
          .group = "pardiso",
-         .doc = "Numerical factorization. Default: TWO_LEVEL, or ONE_LEVEL "
-                "when pardiso.ordering is MIN_DEGREE, pardiso.iparm[3] "
-                "iterates, or reuse_factors is true on a model with at least "
-                "700 couplings per diffusive node.",
+         .doc = "Numerical factorization. Default: ONE_LEVEL, the classic "
+                "factorization, with MKL 2026 faster than TWO_LEVEL on large "
+                "or densely coupled networks; TWO_LEVEL needs "
+                "NESTED_DISSECTION and cannot take PARDISO's own iteration "
+                "(iparm[3]).",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
         &uses_pardiso, only_pardiso, &pardiso_level_reason),
@@ -1402,14 +1376,6 @@ void check_combinations(const Settings& settings, const ResolveContext& context,
     if (context.solver_type != SolverType::STEADY_STATE) {
         check_transient(settings, resolved, context, contradictions);
         check_adaptive_step(out);
-    }
-    if (resolved.backend == Backend::PARDISO &&
-        resolved.pardiso.level == PardisoLevel::ONE_LEVEL &&
-        resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION) {
-        out.resolved.warnings.emplace_back(
-            "pardiso.ordering = NESTED_DISSECTION with pardiso.level = "
-            "ONE_LEVEL can livelock with MKL 2025.3 at 4 or more threads on "
-            "some radiative models; MIN_DEGREE or TWO_LEVEL avoid it");
     }
 }
 
@@ -1680,13 +1646,7 @@ std::string Settings::to_string() const {
 
 ResolveContext resolve_context(SolverType type,
                                const ThermalMathematicalModel& model) {
-    const CouplingMatrices& conductive = model.network().conductive_matrices();
     const CouplingMatrices& radiative = model.network().radiative_matrices();
-    const auto diffusive =
-        static_cast<double>(model.nodes().get_num_diff_nodes());
-    const auto couplings =
-        static_cast<double>(conductive.get_num_diff_diff_couplings() +
-                            radiative.get_num_diff_diff_couplings());
     return {
         .solver_type = type,
         .has_radiation = radiative.get_num_diff_diff_couplings() != 0 ||
@@ -1694,8 +1654,6 @@ ResolveContext resolve_context(SolverType type,
         .has_one_way =
             model.network().one_way_couplings().get_num_diffusive_couplings() !=
             0,
-        .couplings_per_node =
-            diffusive > 0.0 ? (2.0 * couplings) / diffusive : 0.0,
         .mkl_available = MKL_ENABLED,
         .accelerate_available = accelerate_available()};
 }

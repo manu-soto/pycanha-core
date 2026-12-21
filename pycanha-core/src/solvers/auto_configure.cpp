@@ -75,77 +75,51 @@ constexpr std::string_view pardiso_reason =
 constexpr std::string_view auto_reason =
     "Cholesky where the matrix is symmetric, LU otherwise";
 constexpr std::string_view threads_reason = "the global thread setting";
-constexpr std::string_view safe_reason =
-    "the two-level factorization with nested dissection does not livelock";
 constexpr std::string_view sparse_reason =
     "the model is too large or too sparsely coupled for dense storage";
 constexpr std::string_view fallback_reason =
     "fallback, tried when the preferred configuration does not fit "
     "max_memory";
+constexpr std::string_view level_reason =
+    "the classic factorization, with MKL 2026 the faster one on large models";
+constexpr std::string_view nested_reason =
+    "parallel nested dissection, with the factor-phase optimizations of the "
+    "one-level factorization";
+constexpr std::string_view reuse_reason =
+    "the matrix changes little between time steps, so FGMRES on the "
+    "previous factors avoids most factorizations";
 
-// PARDISO with the two-level factorization, the safe configuration.
-AutoCandidate pardiso_two_level(bool with_reuse_field, bool reuse,
-                                std::string_view reuse_reason) {
-    AutoCandidate candidate{
-        {text("storage", "SPARSE", sparse_reason),
-         text("backend", "PARDISO", pardiso_reason),
-         text("factorization", "AUTO", auto_reason),
-         {.name = "threads",
-          .value = std::int64_t{0},
-          .reason = std::string(threads_reason)},
-         text("pardiso.level", "TWO_LEVEL", safe_reason),
-         text("pardiso.ordering", "NESTED_DISSECTION", safe_reason)}};
+// PARDISO with the one-level factorization and `ordering`, the preferred
+// sparse configuration with nested dissection and the fallback with minimum
+// degree.
+AutoCandidate pardiso_one_level(std::string_view ordering,
+                                std::string_view level_why,
+                                std::string_view ordering_why,
+                                bool with_reuse_field, bool reuse,
+                                std::string_view reuse_why) {
+    AutoCandidate candidate{{text("storage", "SPARSE", sparse_reason),
+                             text("backend", "PARDISO", pardiso_reason),
+                             text("factorization", "AUTO", auto_reason),
+                             {.name = "threads",
+                              .value = std::int64_t{0},
+                              .reason = std::string(threads_reason)},
+                             text("pardiso.level", "ONE_LEVEL", level_why),
+                             text("pardiso.ordering", ordering, ordering_why)}};
     if (with_reuse_field) {
-        candidate.fields.push_back(flag("reuse_factors", reuse, reuse_reason));
+        candidate.fields.push_back(flag("reuse_factors", reuse, reuse_why));
     }
     return candidate;
 }
 
-constexpr std::string_view two_level_reuse_reason =
-    "the matrix changes little between time steps, so iterating on the "
-    "previous factors (FGMRES on the two-level ones) avoids most "
-    "factorizations";
+AutoCandidate pardiso_nested(bool with_reuse_field, bool reuse,
+                             std::string_view reuse_why) {
+    return pardiso_one_level("NESTED_DISSECTION", level_reason, nested_reason,
+                             with_reuse_field, reuse, reuse_why);
+}
 
-// PARDISO one-level with minimum degree, reusing factors or as a fallback.
-struct MinDegreeReasons {
-    std::string_view reuse;
-    std::string_view level;
-    std::string_view ordering;
-};
-
-constexpr MinDegreeReasons reuse_reasons{
-    .reuse =
-        "the matrix changes little between time steps, so iterating on "
-        "the previous factors avoids most factorizations; the minimum "
-        "degree analysis this needs is done once, and can take long on "
-        "models where a few nodes are coupled to many",
-    .level =
-        "PARDISO's own iteration on the one-level factors reuses them "
-        "faster than FGMRES on the two-level ones on a densely coupled "
-        "model",
-    .ordering =
-        "nested dissection can livelock with the one-level "
-        "factorization"};
-
-constexpr MinDegreeReasons fallback_reasons{.reuse = fallback_reason,
-                                            .level = fallback_reason,
-                                            .ordering = fallback_reason};
-
-AutoCandidate pardiso_min_degree(bool with_reuse_field, bool reuse,
-                                 const MinDegreeReasons& reasons) {
-    AutoCandidate candidate{
-        {text("storage", "SPARSE", sparse_reason),
-         text("backend", "PARDISO", pardiso_reason),
-         text("factorization", "AUTO", auto_reason),
-         {.name = "threads",
-          .value = std::int64_t{0},
-          .reason = std::string(threads_reason)},
-         text("pardiso.level", "ONE_LEVEL", reasons.level),
-         text("pardiso.ordering", "MIN_DEGREE", reasons.ordering)}};
-    if (with_reuse_field) {
-        candidate.fields.push_back(flag("reuse_factors", reuse, reasons.reuse));
-    }
-    return candidate;
+AutoCandidate pardiso_min_degree(bool with_reuse_field, bool reuse) {
+    return pardiso_one_level("MIN_DEGREE", fallback_reason, fallback_reason,
+                             with_reuse_field, reuse, fallback_reason);
 }
 
 AutoCandidate eigen(std::string_view ordering, std::string_view reason) {
@@ -166,8 +140,7 @@ AutoCandidate accelerate(std::string_view ordering, std::string_view reason) {
 
 // The sparse candidates, preferred first.
 std::vector<AutoCandidate> sparse_candidates(SolverType type,
-                                             const Libraries& libraries,
-                                             const NetworkShape& shape) {
+                                             const Libraries& libraries) {
     if (!libraries.mkl && libraries.accelerate) {
         return {accelerate("METIS", "nested dissection, Accelerate's default"),
                 accelerate("AMD", fallback_reason)};
@@ -179,30 +152,20 @@ std::vector<AutoCandidate> sparse_candidates(SolverType type,
                 eigen("AMD", fallback_reason)};
     }
     if (type == SolverType::STEADY_STATE) {
-        return {pardiso_two_level(/*with_reuse_field=*/true, /*reuse=*/false,
-                                  "a steady state factorizes again only when "
-                                  "the matrix changes"),
-                pardiso_min_degree(/*with_reuse_field=*/true, /*reuse=*/false,
-                                   fallback_reasons)};
-    }
-    if (type == SolverType::CRANK_NICOLSON &&
-        shape.mean_couplings >= dense_couplings_per_node) {
-        return {pardiso_min_degree(/*with_reuse_field=*/true, /*reuse=*/true,
-                                   reuse_reasons),
-                pardiso_two_level(/*with_reuse_field=*/true, /*reuse=*/true,
-                                  fallback_reason)};
+        return {pardiso_nested(/*with_reuse_field=*/true, /*reuse=*/false,
+                               "a steady state factorizes again only when "
+                               "the matrix changes"),
+                pardiso_min_degree(/*with_reuse_field=*/true, /*reuse=*/false)};
     }
     if (type == SolverType::CRANK_NICOLSON) {
-        return {pardiso_two_level(/*with_reuse_field=*/true, /*reuse=*/true,
-                                  two_level_reuse_reason),
-                pardiso_min_degree(/*with_reuse_field=*/true, /*reuse=*/true,
-                                   fallback_reasons)};
+        return {pardiso_nested(/*with_reuse_field=*/true, /*reuse=*/true,
+                               reuse_reason),
+                pardiso_min_degree(/*with_reuse_field=*/true, /*reuse=*/true)};
     }
     // The sensitivity solve needs the factors of the current matrix, so
     // reuse_factors does not apply.
-    return {pardiso_two_level(/*with_reuse_field=*/false, /*reuse=*/false, {}),
-            pardiso_min_degree(/*with_reuse_field=*/false, /*reuse=*/false,
-                               fallback_reasons)};
+    return {pardiso_nested(/*with_reuse_field=*/false, /*reuse=*/false, {}),
+            pardiso_min_degree(/*with_reuse_field=*/false, /*reuse=*/false)};
 }
 
 }  // namespace
@@ -259,7 +222,7 @@ std::vector<AutoCandidate> auto_candidates(SolverType type,
         candidates.push_back(dense(
             libraries.mkl, type != SolverType::JACOBIAN_PROPAGATION, reason));
     }
-    std::ranges::move(sparse_candidates(type, libraries, shape),
+    std::ranges::move(sparse_candidates(type, libraries),
                       std::back_inserter(candidates));
     return candidates;
 }

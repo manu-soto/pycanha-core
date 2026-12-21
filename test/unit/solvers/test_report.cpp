@@ -287,28 +287,29 @@ TEST_CASE("explain() shows the PARDISO iparm entries of factor reuse",
 
     REQUIRE(has_text(text, "iparm[3]"));
     REQUIRE(has_text(text, "reuse_factors iterates with FGMRES"));
-    REQUIRE(has_text(text, "two-level factorization"));
+    REQUIRE(has_text(text, "one-level factorization"));
     REQUIRE(has_text(text, "parallel nested dissection ordering"));
+    REQUIRE(has_text(text, "factor-phase optimizations"));
 }
 
-TEST_CASE("explain() shows the iparm[3] decade of reuse_tolerance",
+TEST_CASE("explain() shows FGMRES without PARDISO's refinement",
           "[solver][explain]") {
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // On the one-level factors PARDISO iterates itself; 3e-3 stops at the
-    // decade below it: 1e-3, iparm[3] = 31.
+    // FGMRES iterates on the factors of either level, and the solves on them
+    // refine nothing.
     const auto model = models::make_plate(plate_size, /*radiation=*/true);
     Settings settings;
     settings.reuse_factors = true;
-    settings.reuse_tolerance = 3e-3;
-    settings.pardiso.level = PardisoLevel::ONE_LEVEL;
+    settings.pardiso.level = PardisoLevel::TWO_LEVEL;
     auto solver = plate_transient(model, settings, 1);
     const std::string text = solver->explain();
 
-    REQUIRE(has_text(text, "31"));
-    REQUIRE(has_text(text, "relative residual of 1e-3"));
-    REQUIRE(has_text(text, "minimum degree ordering"));
+    REQUIRE(has_text(text, "iparm[7]"));
+    REQUIRE(has_text(text, "no iterative refinement"));
+    REQUIRE(has_text(text, "two-level factorization"));
+    REQUIRE(has_text(text, "reuse_factors iterates with FGMRES"));
 }
 
 TEST_CASE("explain() shows PARDISO's own iteration set by pardiso.iparm",

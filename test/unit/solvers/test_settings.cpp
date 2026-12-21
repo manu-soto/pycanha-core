@@ -184,7 +184,7 @@ TEST_CASE("Unset settings resolve to the defaults", "[solver][settings]") {
     REQUIRE(with_mkl.tolerance == Catch::Approx(1e-3));
     REQUIRE(with_mkl.max_iterations == 10);
     REQUIRE(with_mkl.backend == Backend::PARDISO);
-    REQUIRE(with_mkl.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(with_mkl.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE(with_mkl.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(with_mkl.origin("backend") == Origin::DEFAULT);
 
@@ -243,20 +243,21 @@ TEST_CASE("Transient defaults", "[solver][settings]") {
     REQUIRE(resolved.factorization == Factorization::CHOLESKY);
 }
 
-TEST_CASE("Factor reuse keeps the two-level factorization",
+TEST_CASE("Factor reuse keeps the one-level factorization",
           "[solver][settings]") {
     Settings settings;
     settings.reuse_factors = true;
     settings.tolerance = 1e-4;
     const ResolvedSettings resolved = solvers::resolve(settings, steady());
-    REQUIRE(resolved.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
     REQUIRE(resolved.origin("pardiso.level") == Origin::DEFAULT);
     REQUIRE(resolved.warnings.empty());
-    // Reuse also works on the one-level factors.
-    settings.pardiso.level = PardisoLevel::ONE_LEVEL;
-    const ResolvedSettings one_level = solvers::resolve(settings, steady());
-    REQUIRE(one_level.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    // Reuse also works on the two-level factors.
+    settings.pardiso.level = PardisoLevel::TWO_LEVEL;
+    const ResolvedSettings two_level = solvers::resolve(settings, steady());
+    REQUIRE(two_level.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
+    REQUIRE(two_level.warnings.empty());
 }
 
 TEST_CASE("reuse_tolerance applies only with factor reuse",
@@ -280,12 +281,13 @@ TEST_CASE("An iterating iparm[3] selects the one-level factorization",
     settings.pardiso.iparm = std::map<int, int>{{3, 61}};
     const ResolvedSettings resolved = solvers::resolve(settings, steady());
     REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
-    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::MIN_DEGREE);
+    REQUIRE(resolved.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
 
-    // iparm[3] = 0 does not iterate.
+    // iparm[3] = 0 does not iterate: the two-level factorization is allowed.
     settings.pardiso.iparm = std::map<int, int>{{3, 0}};
-    REQUIRE(solvers::resolve(settings, steady()).pardiso.level ==
-            PardisoLevel::TWO_LEVEL);
+    settings.pardiso.level = PardisoLevel::TWO_LEVEL;
+    REQUIRE(contradiction_of(settings, steady()).empty());
+    settings.pardiso.level.reset();
 
     settings.pardiso.iparm = std::map<int, int>{{3, 61}};
     settings.pardiso.level = PardisoLevel::TWO_LEVEL;
@@ -293,23 +295,22 @@ TEST_CASE("An iterating iparm[3] selects the one-level factorization",
                      "pardiso.iparm[3] iterates"));
 }
 
-TEST_CASE("PARDISO level and ordering default from each other",
-          "[solver][settings]") {
+TEST_CASE("PARDISO level and ordering defaults", "[solver][settings]") {
     Settings min_degree;
     min_degree.pardiso.ordering = PardisoOrdering::MIN_DEGREE;
     REQUIRE(solvers::resolve(min_degree, steady()).pardiso.level ==
             PardisoLevel::ONE_LEVEL);
 
-    Settings one_level;
-    one_level.pardiso.level = PardisoLevel::ONE_LEVEL;
-    REQUIRE(solvers::resolve(one_level, steady()).pardiso.ordering ==
-            PardisoOrdering::MIN_DEGREE);
+    Settings two_level;
+    two_level.pardiso.level = PardisoLevel::TWO_LEVEL;
+    REQUIRE(solvers::resolve(two_level, steady()).pardiso.ordering ==
+            PardisoOrdering::NESTED_DISSECTION);
 
-    // Explicit nested dissection one-level is accepted, with a warning.
-    one_level.pardiso.ordering = PardisoOrdering::NESTED_DISSECTION;
-    const ResolvedSettings risky = solvers::resolve(one_level, steady());
-    REQUIRE(risky.warnings.size() == 1);
-    REQUIRE(contains(risky.warnings.front(), "livelock"));
+    // Nested dissection one-level, the default, warns of nothing.
+    const ResolvedSettings defaults = solvers::resolve({}, steady());
+    REQUIRE(defaults.pardiso.level == PardisoLevel::ONE_LEVEL);
+    REQUIRE(defaults.pardiso.ordering == PardisoOrdering::NESTED_DISSECTION);
+    REQUIRE(defaults.warnings.empty());
 }
 
 namespace {
@@ -794,7 +795,8 @@ TEST_CASE("Explaining settings gives each applicable field a reason",
     };
     REQUIRE(field("reuse_factors").origin == Origin::USER);
     REQUIRE(field("pardiso.level").reason ==
-            "the factorization that does not livelock");
+            "the classic factorization, with MKL 2026 the faster one on "
+            "large models");
     REQUIRE(field("pardiso.ordering").value_text == "NESTED_DISSECTION");
     REQUIRE(explanation.contradictions.empty());
 }
