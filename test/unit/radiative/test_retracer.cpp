@@ -1365,12 +1365,17 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
         rad::RetraceMethod method;
         std::uint64_t rays;
     };
-    const std::array<Run, 6> runs{{{8, rad::RetraceMethod::TRACE, 50'000},
-                                   {8, rad::RetraceMethod::TRACE, 2'000},
-                                   {8, rad::RetraceMethod::GEBHART, 2'000},
-                                   {8, rad::RetraceMethod::GEBHART, 50'000},
-                                   {16, rad::RetraceMethod::TRACE, 2'000},
-                                   {16, rad::RetraceMethod::GEBHART, 2'000}}};
+    const std::array<Run, 6> runs{
+        {{.divisions = 8, .method = rad::RetraceMethod::TRACE, .rays = 50'000},
+         {.divisions = 8, .method = rad::RetraceMethod::TRACE, .rays = 2'000},
+         {.divisions = 8, .method = rad::RetraceMethod::GEBHART, .rays = 2'000},
+         {.divisions = 8,
+          .method = rad::RetraceMethod::GEBHART,
+          .rays = 50'000},
+         {.divisions = 16, .method = rad::RetraceMethod::TRACE, .rays = 2'000},
+         {.divisions = 16,
+          .method = rad::RetraceMethod::GEBHART,
+          .rays = 2'000}}};
     Model reference;
     int reference_divisions = 0;
     for (const Run& run : runs) {

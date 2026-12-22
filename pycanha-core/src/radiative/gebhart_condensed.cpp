@@ -106,6 +106,44 @@ void check_face(double capture, Index node, Index num_nodes) {
     }
 }
 
+// Numbers, in ascending internal order, the nodes marked 0 in `node_column`
+// (a face that takes part) and, among them, those with a fixed face; gives
+// each face its column: a variable face its node column, a fixed face its
+// constant column.
+void number_columns(const GebhartInput& input, std::vector<Index>& node_column,
+                    std::vector<Index>& columns,
+                    std::vector<Index>& constant_columns, Faces& faces) {
+    for (std::size_t node = 0; node < node_column.size(); ++node) {
+        if (node_column[node] == 0) {
+            node_column[node] = static_cast<Index>(columns.size());
+            columns.push_back(static_cast<Index>(node));
+        }
+    }
+    std::vector<Index> constant(columns.size(), -1);
+    for (std::size_t face = 0; face < faces.role.size(); ++face) {
+        const Index node = input.face_node[face];
+        if (faces.role[face] == Role::OUT || node < 0) {
+            continue;
+        }
+        faces.column[face] = node_column[static_cast<std::size_t>(node)];
+        if (faces.role[face] == Role::FIXED) {
+            constant[static_cast<std::size_t>(faces.column[face])] = 0;
+        }
+    }
+    for (std::size_t column = 0; column < constant.size(); ++column) {
+        if (constant[column] == 0) {
+            constant[column] = static_cast<Index>(constant_columns.size());
+            constant_columns.push_back(static_cast<Index>(column));
+        }
+    }
+    for (std::size_t face = 0; face < faces.role.size(); ++face) {
+        if (faces.role[face] == Role::FIXED && faces.column[face] >= 0) {
+            faces.column[face] =
+                constant[static_cast<std::size_t>(faces.column[face])];
+        }
+    }
+}
+
 // Each face's role, shares and positions; `columns` receives the internal
 // index of every node with a face that takes part, ascending, and
 // `constant_columns` the positions in it of the nodes with a fixed face.
@@ -147,35 +185,7 @@ Faces classify(const GebhartInput& input, std::vector<Index>& columns,
             faces.eliminated_faces.push_back(static_cast<Index>(face));
         }
     }
-    // Node columns in ascending internal order.
-    for (std::size_t node = 0; node < node_column.size(); ++node) {
-        if (node_column[node] == 0) {
-            node_column[node] = static_cast<Index>(columns.size());
-            columns.push_back(static_cast<Index>(node));
-        }
-    }
-    std::vector<Index> constant(columns.size(), -1);
-    for (std::size_t face = 0; face < num_faces; ++face) {
-        const Index node = input.face_node[face];
-        if (faces.role[face] != Role::OUT && node >= 0) {
-            faces.column[face] = node_column[static_cast<std::size_t>(node)];
-        }
-        if (faces.role[face] == Role::FIXED && node >= 0) {
-            constant[static_cast<std::size_t>(faces.column[face])] = 0;
-        }
-    }
-    for (std::size_t column = 0; column < constant.size(); ++column) {
-        if (constant[column] == 0) {
-            constant[column] = static_cast<Index>(constant_columns.size());
-            constant_columns.push_back(static_cast<Index>(column));
-        }
-    }
-    for (std::size_t face = 0; face < num_faces; ++face) {
-        if (faces.role[face] == Role::FIXED && faces.column[face] >= 0) {
-            faces.column[face] =
-                constant[static_cast<std::size_t>(faces.column[face])];
-        }
-    }
+    number_columns(input, node_column, columns, constant_columns, faces);
     return faces;
 }
 
