@@ -35,7 +35,7 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         uint ray_index = pc.ray_index_offset + gid.x;
         Rng rng = rng_init(face, ray_index, pc.batch_seed);
         EmittedRay ray = emit_from_face(face, ray_index, rng);
-        Hit hit = trace_ray(ray.origin, ray.direction);
+        Hit hit = trace_from(ray.from, ray.direction);
         if (hit.miss) {
             missed = true;
         } else {

@@ -301,7 +301,7 @@ void trace_path(uint face, uint ray_index, uint row_base, float4 emitter,
     Rng rng = rng_init(face, ray_index, pc.batch_seed);
 
     EmittedRay ray = emit_from_face(face, ray_index, rng);
-    float3 origin = ray.origin;
+    Departure from = ray.from;
     float3 dir = ray.direction;
     float energy = 1.0;
     // The fixed-point unit of this path's energy: fp_scale, or in node rows
@@ -335,8 +335,13 @@ void trace_path(uint face, uint ray_index, uint row_base, float4 emitter,
     }
     uint lost_cell = row_base + pc.num_faces + 2u;
 
-    for (uint bounce = 0u; bounce < pc.max_bounces; ++bounce) {
-        Hit hit = trace_ray(origin, dir);
+    float push = RAY_PUSH_STEPS;
+    for (uint bounce = 0u; bounce < pc.max_bounces;) {
+        Hit hit = trace_ray(pushed_origin(from, push), dir);
+        if (must_push_farther(from, hit, push)) {
+            continue;  // the same ray again, not a bounce
+        }
+        ++bounce;
         if (hit.miss) {
             value = tail(fp_remaining, emitter);
             tails.space += value;
@@ -426,14 +431,14 @@ void trace_path(uint face, uint ray_index, uint row_base, float4 emitter,
         bool reflected = true;
         if (u_event < s) {
             dir = normalize(reflect(dir, hit.normal));
-            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
+            from = leave(hit, hit.normal);
         } else if (u_event < s + t) {
             // Thin-surface transmission: same direction, far side.
-            origin = offset_origin(hit.position, -hit.normal, hit.magnitude);
+            from = leave(hit, -hit.normal);
             reflected = false;
         } else {
             dir = cosine_hemisphere(hit.normal, rng);
-            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
+            from = leave(hit, hit.normal);
         }
         if (reflected && hit_group != NO_GROUP && s + d > 0.0) {
             score = with_component(

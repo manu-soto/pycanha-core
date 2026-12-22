@@ -376,10 +376,10 @@ TEST_CASE("radiative vf: the ray offset keeps a 4 um gap closed",
         SUCCEED("no RT-capable GPU device: skipped");
         return;
     }
-    // Two unit plates 4 um apart. The push of 16 float steps of 1 m (about
-    // 2 um) starts every ray of plate A short of plate B. An offset of a fixed
-    // number of float ULPs per coordinate, as Waechter & Binder's (15 um near
-    // z = 0, up to 30 um near 1 m), starts them beyond it, and they leave
+    // Two unit plates 4 um apart. The push of a few float steps of 1 m (well
+    // under 1 um) starts every ray of plate A short of plate B. An offset of a
+    // fixed number of float ULPs per coordinate, as Waechter & Binder's (15 um
+    // near z = 0, up to 30 um near 1 m), starts them beyond it, and they leave
     // through the plate: this guards the size of the push.
     const double gap = 4e-6;
     const auto model = make_parallel_plates(gap);
@@ -447,10 +447,10 @@ TEST_CASE("radiative vf: close plates do not depend on the scene extent",
     CHECK(both[1].self_hits == 0.0);
 }
 
-// The push must stay large enough for the float32 rounding at the emission
-// point, which grows with the distance from the origin, so that no ray hits
-// the plate it leaves. A push one float step long gives a 1.6 % self-hit
-// fraction 1 km away, hundreds of hits at this ray count.
+// No ray may hit the plate it leaves, near the origin or far from it, where
+// the float32 rounding at the emission point grows. A push one float step long
+// gives a 1.6 % self-hit fraction 1 km away, hundreds of hits at this ray
+// count, unless the rays that meet their own triangle are traced again.
 TEST_CASE("radiative vf: no self hits near or far from the origin",
           "[radiative][gpu][vf]") {
     if (!rad::is_available()) {
@@ -473,5 +473,51 @@ TEST_CASE("radiative vf: no self hits near or far from the origin",
         INFO("tilted plates " << distances.at(index) << " m from the origin");
         CHECK(traces.at(index).self_hits == 0.0);
         CHECK(traces.at(index).vf > 0.0);
+    }
+}
+
+// A plate one micrometre above another must stop every ray it emits, however
+// the plates lie. The push off the surface skips whatever is nearer than it:
+// 16 float steps (2 um near 1 m, 13 um near 7 m) put every ray of these
+// plates beyond the plate they face. The push that lets them see it is close
+// to the rounding error, so the ray that starts below its own triangle, and
+// meets it, has to be recognised: no plate may count itself.
+TEST_CASE("radiative vf: a layer a micrometre away stops every ray",
+          "[radiative][gpu][vf]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    struct Pair {
+        const char* what;
+        double corner;  // each coordinate of plate A's first corner [m]
+        double gap;     // [m]
+        bool tilted;
+    };
+    constexpr std::array<Pair, 4> pairs{
+        {{"aligned, at the origin", 0.0, 1.0e-6, false},
+         {"tilted, at the origin", 0.0, 1.0e-6, true},
+         {"aligned, 6 m away", 6.0, 8.0e-6, false},
+         {"tilted, 6 m away", 6.0, 8.0e-6, true}}};
+    pycanha::gmm::GeometryModel model("close");
+    for (std::size_t index = 0; index < pairs.size(); ++index) {
+        const Pair& pair = pairs.at(index);
+        // Out of each other's way: a metre of x between the pairs.
+        const pycanha::Point3D corner{pair.corner + (pair.tilted ? 2.0 : 0.0),
+                                      pair.corner, pair.corner};
+        const Eigen::Matrix3d axes =
+            pair.tilted ? tilted_axes() : Eigen::Matrix3d::Identity().eval();
+        add_square_plates(model, "pair_" + std::to_string(index), 0.7, pair.gap,
+                          corner, axes);
+    }
+
+    rad::Device device = rad::Device::create();
+    const std::vector<PlatesTrace> traces = trace_plate_pairs(
+        device, model, static_cast<std::uint32_t>(pairs.size()), 20'000);
+    for (std::size_t index = 0; index < pairs.size(); ++index) {
+        INFO(pairs.at(index).what);
+        // Only the rays along the gap leave between the plates: 1e-5 of them.
+        CHECK(traces.at(index).vf > 0.999);
+        CHECK(traces.at(index).self_hits == 0.0);
     }
 }

@@ -1,3 +1,5 @@
+#include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -439,4 +441,120 @@ TEST_CASE("radiative exchange: a low-emittance closed box keeps its energy",
 
     REQUIRE(acc.conservation_error() == 0);
     REQUIRE(std::abs(result.stats.lost_energy_fraction) < 1e-4);
+}
+
+TEST_CASE("radiative exchange: layers a micrometre apart keep their bounces",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // Two plates 1 um apart, emittance 0.1: a ray from between them bounces
+    // about ten times and nothing passes to their outer sides. A push off the
+    // surface longer than the gap starts each of those rays beyond the other
+    // plate, and the energy leaves at the first one.
+    const auto model = make_parallel_plates(1.0e-6);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.1F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 20'000;
+    settings.seed = 23;
+    const std::vector<std::uint32_t> emitters{0};
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings, emitters);
+    const rad::ExchangeResult result = acc.result();
+
+    // Between infinite plates the ray is absorbed by the plate it reaches
+    // first with share a / (1 - (1 - a)^2) = 1 / (2 - a), else by its own.
+    const double own = csr_value(result.factors, 0, 0) / 0.1;
+    const double facing = csr_value(result.factors, 0, 2) / 0.1;
+    CHECK(facing == Catch::Approx(1.0 / 1.9).margin(0.01));
+    CHECK(own == Catch::Approx(0.9 / 1.9).margin(0.01));
+    CHECK(csr_value(result.factors, 0, 1) == 0.0);
+    CHECK(csr_value(result.factors, 0, 3) == 0.0);
+}
+
+TEST_CASE("radiative exchange: no bounce leaves a closed box",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A closed unit box with emittance 0.1, tilted so that no coordinate is
+    // constant across a wall. A ray that starts below the wall it leaves is
+    // outside the box: it meets that wall from behind and gives it the
+    // energy of all its later bounces, so the outer sides count how often
+    // that goes unnoticed over the ten bounces of a path. (A few rays may
+    // slip out along an edge.) The box is centred on the origin, 3 x 3 cells
+    // a wall: there the coordinates, and the push with them, are smallest
+    // against the length of the rays, which their rounding grows with.
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    const Eigen::Matrix3d tilt =
+        Eigen::AngleAxisd(0.7, Eigen::Vector3d(1.0, 2.0, 3.0).normalized())
+            .toRotationMatrix();
+    pycanha::gmm::GeometryModel model("tilted_box");
+    // Corners p1, p2, p4 of each wall, (p2 - p1) x (p4 - p1) pointing in.
+    constexpr std::array<std::array<double, 9>, 6> walls{{
+        {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0},  // z = 0
+        {0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0},  // z = 1
+        {0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0},  // y = 0
+        {0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0},  // y = 1
+        {0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0},  // x = 0
+        {1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0},  // x = 1
+    }};
+    const std::vector<double> thirds{0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0};
+    for (std::size_t index = 0; index < walls.size(); ++index) {
+        const auto& c = walls.at(index);
+        const pycanha::Point3D centre(0.5, 0.5, 0.5);
+        const pycanha::Point3D p1 =
+            tilt * (pycanha::Point3D(c[0], c[1], c[2]) - centre);
+        const pycanha::Point3D p2 =
+            tilt * (pycanha::Point3D(c[3], c[4], c[5]) - centre);
+        const pycanha::Point3D p4 =
+            tilt * (pycanha::Point3D(c[6], c[7], c[8]) - centre);
+        model.add(std::make_shared<GeometryItem>(
+            "wall_" + std::to_string(index), Rectangle(p1, p2, p4),
+            ThermalMesh(thirds, thirds)));
+    }
+    constexpr std::uint32_t cells = 54;
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.1F)};
+    const std::vector<int> pair_rows(cells, 0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model.mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 10'000;
+    settings.seed = 29;
+    std::vector<std::uint32_t> emitters;
+    emitters.reserve(cells);
+    for (std::uint32_t cell = 0; cell < cells; ++cell) {
+        emitters.push_back(2 * cell);
+    }
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings, emitters);
+    const rad::ExchangeResult result = acc.result();
+
+    // Each pair of faces is stored once, in the row of the lower one, so the
+    // outer sides (odd, which emit nothing here) show up as rows too.
+    const Eigen::Index space = 2 * static_cast<Eigen::Index>(cells);
+    double outside = 0.0;
+    double total = 0.0;
+    for (Eigen::Index row = 0; row < result.factors.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(result.factors, row); entry;
+             ++entry) {
+            total += entry.value();
+            if (row % 2 == 1 || entry.col() % 2 == 1 || entry.col() == space) {
+                outside += entry.value();
+            }
+        }
+    }
+    CHECK(total > 0.0);
+    CHECK(outside < 1e-4 * total);
 }
