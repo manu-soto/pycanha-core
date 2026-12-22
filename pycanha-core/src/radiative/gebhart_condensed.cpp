@@ -222,6 +222,8 @@ SparseMatrix mirrored(const SparseMatrix& paths) {
 // columns (P_ib at num_constant + b) to row `row` of `out`.
 void add_fixed_partners(const SparseMatrix& full, const Faces& faces,
                         Index face, Index num_constant, double scale,
+                        // Written through operator().
+                        // cppcheck-suppress constParameterReference
                         Eigen::MatrixXd& out, Index row) {
     const Index num_faces = full.rows();
     for (SparseMatrix::InnerIterator it(full, face); it; ++it) {
@@ -431,12 +433,15 @@ Eigen::MatrixXd CondensedGebhart::schur_factor(
     return system;
 }
 
+// Written through operator().
+// cppcheck-suppress constParameterReference
 void CondensedGebhart::add_pair(Eigen::MatrixXd& gr, Index first, Index second,
                                 double value) {
     gr(std::max(first, second), std::min(first, second)) +=
         first == second ? 2.0 * value : value;
 }
 
+// cppcheck-suppress constParameterReference
 void CondensedGebhart::add_constant(Eigen::MatrixXd& gr,
                                     const Eigen::MatrixXd& constant) const {
     const auto num_constant = static_cast<Index>(_constant_columns.size());
@@ -591,13 +596,13 @@ NodeCouplings CondensedGebhart::to_nodes(const Eigen::MatrixXd& gr,
             _variables[k].area * a[k] * _variables[k].capture;
     }
     NodeCouplings result;
-    SparseMatrix& couplings = result.couplings;
-    couplings.resize(_num_nodes, _num_nodes);
-    couplings.reserve(num_columns * (num_columns - 1) / 2);
+    SparseMatrix& matrix = result.couplings;
+    matrix.resize(_num_nodes, _num_nodes);
+    matrix.reserve(num_columns * (num_columns - 1) / 2);
     std::vector<Triplet> space;
     Index next = 0;
     for (Index row = 0; row < _num_nodes; ++row) {
-        couplings.startVec(row);
+        matrix.startVec(row);
         if (next >= num_columns ||
             _columns[static_cast<std::size_t>(next)] != row) {
             continue;
@@ -611,8 +616,8 @@ NodeCouplings CondensedGebhart::to_nodes(const Eigen::MatrixXd& gr,
             const double smaller =
                 std::min(own, emission[static_cast<std::size_t>(n)]);
             if (value > 0.0 && value > _sparse_threshold * smaller) {
-                couplings.insertBack(
-                    row, _columns[static_cast<std::size_t>(n)]) = value;
+                matrix.insertBack(row, _columns[static_cast<std::size_t>(n)]) =
+                    value;
             }
         }
         const double to_space = gr(m, num_columns + space_column_offset);
@@ -626,13 +631,13 @@ NodeCouplings CondensedGebhart::to_nodes(const Eigen::MatrixXd& gr,
                 to_space);
         }
     }
-    couplings.finalize();
+    matrix.finalize();
     if (!space.empty()) {
         SparseMatrix to_space(_num_nodes, _num_nodes);
         to_space.setFromTriplets(space.begin(), space.end());
-        couplings += to_space;
+        matrix += to_space;
     }
-    couplings.makeCompressed();
+    matrix.makeCompressed();
     return result;
 }
 

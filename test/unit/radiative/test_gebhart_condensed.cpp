@@ -176,6 +176,15 @@ rad::detail::GebhartInput input_of(const Enclosure& e,
                                      .space_index = e.num_nodes - 1};
 }
 
+// The emissivities of `faces` in `e`, in that order.
+std::vector<double> emissivities_of(const Enclosure& e,
+                                    std::span<const Index> faces) {
+    std::vector<double> emissivity(faces.size());
+    std::ranges::transform(faces, emissivity.begin(),
+                           [&e](Index face) { return e.emissivity(face); });
+    return emissivity;
+}
+
 std::vector<double> as_vector(const Eigen::VectorXd& values) {
     return {values.begin(), values.end()};
 }
@@ -324,10 +333,8 @@ TEST_CASE("Which faces are eliminated does not change the couplings",
     const rad::detail::CondensedGebhart partial(
         input_of(e, capture, area, emissivity));
     REQUIRE(partial.eliminated_faces() > 0);
-    std::vector<double> variable_emissivity;
-    for (const Index face : partial.variable_faces()) {
-        variable_emissivity.push_back(e.emissivity(face));
-    }
+    const std::vector<double> variable_emissivity =
+        emissivities_of(e, partial.variable_faces());
     const rad::detail::NodeCouplings condensed =
         partial.couplings(variable_emissivity);
 
@@ -344,10 +351,7 @@ TEST_CASE("Which faces are eliminated does not change the couplings",
     }
     REQUIRE(whole.eliminated_faces() == without_node);
     REQUIRE(without_node < partial.eliminated_faces());
-    std::vector<double> all;
-    for (const Index face : whole.variable_faces()) {
-        all.push_back(e.emissivity(face));
-    }
+    const std::vector<double> all = emissivities_of(e, whole.variable_faces());
     const rad::detail::NodeCouplings direct = whole.couplings(all);
 
     const Eigen::MatrixXd difference = Eigen::MatrixXd(condensed.couplings) -
@@ -403,10 +407,8 @@ TEST_CASE("Without specular paths the recompute is gebhart_node_factors",
     const std::vector<double> emissivity = as_vector(e.emissivity);
     const rad::detail::CondensedGebhart condensed(
         input_of(e, capture, area, emissivity));
-    std::vector<double> variable_emissivity;
-    for (const Index face : condensed.variable_faces()) {
-        variable_emissivity.push_back(e.emissivity(face));
-    }
+    const std::vector<double> variable_emissivity =
+        emissivities_of(e, condensed.variable_faces());
     const Eigen::MatrixXd got(
         condensed.couplings(variable_emissivity).couplings);
 

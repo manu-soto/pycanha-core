@@ -1241,9 +1241,9 @@ Measured measure(rad::Device& device, const GeometryModel& gmm,
     retracer.begin_solve();
     auto& temperatures = model->nodes().T_vector;
     for (int update = 0; update < updates; ++update) {
-        for (double& temperature : temperatures) {
-            temperature += 1.0;
-        }
+        std::ranges::transform(
+            temperatures, temperatures.begin(),
+            [](double temperature) { return temperature + 1.0; });
         retracer.update();
         const rad::RetracerStatistics& statistics = retracer.statistics();
         if (statistics.last_trace_time < measured.update) {
