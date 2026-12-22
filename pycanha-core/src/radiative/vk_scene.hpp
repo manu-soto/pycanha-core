@@ -18,6 +18,7 @@
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/radiative/settings.hpp"
+#include "row_arena.hpp"
 #include "vk_device.hpp"
 
 namespace pycanha::radiative::detail {
@@ -164,6 +165,10 @@ class SceneImpl {
     [[nodiscard]] std::uint64_t scene_bytes() const noexcept {
         return _scene_bytes;
     }
+    // Where the rows of this scene's accumulators and assemblies take their
+    // memory from: one trace's blocks serve the next (each orbit position,
+    // each band) instead of going back to the system in between.
+    [[nodiscard]] ChunkPool& row_chunks() const noexcept { return _row_chunks; }
 
     // Buffer helpers shared with the accumulator implementations.
     // `alignment`: the placement the buffer's device address needs beyond the
@@ -312,6 +317,9 @@ class SceneImpl {
     // at the end of construction (build scratch is already freed by then).
     std::uint64_t _allocated_bytes = 0;
     std::uint64_t _scene_bytes = 0;
+    // Host memory of the accumulators' and assemblies' rows, kept from one
+    // trace for the next (row_arena.hpp).
+    mutable ChunkPool _row_chunks;
 
     std::vector<PartGpu> _parts;
     std::vector<InstanceDataGpu> _instances_host;  // updated by transforms

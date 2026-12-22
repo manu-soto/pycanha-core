@@ -431,16 +431,18 @@ TEST_CASE("JacobianPropagation propagates through one-way couplings",
                 Catch::Approx(expected).margin(1e-10));
     }
 
-    // A derivative of the one-way coupling itself is refused before
-    // anything is built.
+    // The derivative of the one-way coupling itself is followed: the node
+    // stays at the inlet temperature, so it is zero.
     model->parameters().add_parameter("g", flow);
     model->formulas().add_formula("GF(100,1)", "g");
     model->formulas().parameters_with_derivatives().add_parameter("g");
-    pycanha::solvers::sensitivity::JacobianPropagation refused(model);
-    refused.set_simulation_time(0.0, end_time, time_step, time_step);
-    REQUIRE_THROWS_WITH(refused.initialize(),
-                        Catch::Matchers::ContainsSubstring("GF(100,1)"));
-    REQUIRE_FALSE(refused.initialized());
+    pycanha::solvers::sensitivity::JacobianPropagation followed(model);
+    followed.set_simulation_time(0.0, end_time, time_step, time_step);
+    followed.initialize();
+    followed.solve();
+    const auto& both = followed.output_model().jacobian();
+    REQUIRE(both.cols() == 2);
+    REQUIRE(both.at(both.num_timesteps() - 1).col(1).isZero(1e-12));
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

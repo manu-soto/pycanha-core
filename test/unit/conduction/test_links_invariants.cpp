@@ -99,7 +99,7 @@ TEST_CASE("link invariants: a rectangle chain telescopes",
     check_telescoping(rectangle, {0.0, 0.05, 0.4, 0.42, 0.9, 1.0});
 }
 
-TEST_CASE("link invariants: every revolution primitive telescopes",
+TEST_CASE("link invariants: every closed form telescopes",
           "[conduction][links]") {
     const std::vector<double> skewed{0.0, 0.03, 0.31, 0.33, 0.78, 1.0};
     const std::vector<double> uniform{0.0, 0.25, 0.5, 0.75, 1.0};
@@ -116,14 +116,6 @@ TEST_CASE("link invariants: every revolution primitive telescopes",
     const Primitive cone = Cone({0.0, 0.0, 0.0}, {0.0, 0.0, 2.0},
                                 {1.5, 0.0, 0.0}, 0.4, 1.5, 0.0, pi / 2.0);
     check_telescoping(cone, skewed);
-
-    const Primitive sphere = Sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
-                                    {1.0, 0.0, 0.0}, 1.0, -0.6, 0.7, 0.0, pi);
-    check_telescoping(sphere, skewed);
-
-    const Primitive paraboloid = Paraboloid(
-        {0.0, 0.0, 0.0}, {0.0, 0.0, 2.0}, {1.0, 0.0, 0.0}, 1.0, 0.0, pi / 4.0);
-    check_telescoping(paraboloid, skewed);
 }
 
 TEST_CASE("link invariants: refining a mesh keeps the end-to-end resistance",
@@ -142,6 +134,28 @@ TEST_CASE("link invariants: refining a mesh keeps the end-to-end resistance",
         cone, unit_shell({0.0, 1.0}, fine), TmmBuildOptions{});
     REQUIRE(series_resistance(coarse_links) ==
             Catch::Approx(series_resistance(fine_links)).epsilon(1e-12));
+}
+
+TEST_CASE(
+    "link invariants: solved far fields keep it within their grid's error",
+    "[conduction][links]") {
+    // A sphere's and a paraboloid's face pairs have no closed form to add up,
+    // but the bands between the same two ends still make one resistance.
+    const std::vector<Primitive> primitives{
+        Sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0, -0.6,
+               0.7, 0.0, pi),
+        Paraboloid({0.0, 0.0, 0.0}, {0.0, 0.0, 2.0}, {1.0, 0.0, 0.0}, 1.0, 0.0,
+                   pi / 4.0)};
+    const auto chain = [](const Primitive& primitive,
+                          const std::vector<double>& cuts) {
+        return series_resistance(intra_primitive_links(
+            primitive, unit_shell({0.0, 1.0}, cuts), TmmBuildOptions{}));
+    };
+    for (const Primitive& primitive : primitives) {
+        REQUIRE(chain(primitive, {0.0, 0.1, 0.31, 0.33, 0.78, 1.0}) ==
+                Catch::Approx(chain(primitive, {0.0, 0.1, 0.78, 1.0}))
+                    .epsilon(2e-3));
+    }
 }
 
 TEST_CASE("link invariants: mirroring the mesh mirrors the conductors",

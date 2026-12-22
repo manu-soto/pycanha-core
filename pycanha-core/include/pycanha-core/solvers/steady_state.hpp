@@ -9,6 +9,7 @@
 #include "pycanha-core/solvers/solver.hpp"
 
 namespace pycanha::solvers::detail {
+class FormulaTangent;
 class LinearizedNetwork;
 }  // namespace pycanha::solvers::detail
 
@@ -70,22 +71,26 @@ class SteadyState : public Solver {
     /// one row per diffusive node, in the model's order, and one column per
     /// derivative_parameter_names() entry.
     /**
-     * The network is linearized at the converged temperatures, which gives
-     * the exact tangent of the energy balance, factorized once, and solved
-     * for the change of the balance each parameter makes through the
-     * entities whose formulas read only parameters: conductive and radiative
-     * couplings, the heat loads (QI, QS, QA, QE, QR) and the temperatures
-     * of boundary nodes. Capacities, and the temperatures of diffusive
-     * nodes (a start value), do not enter a steady state. A coupling that a
-     * callback sets from the temperatures is taken at its converged value:
-     * its own temperature dependence is not in the tangent.
+     * The network is linearized at the converged temperatures and factorized
+     * once, and solved for the change of the energy balance each parameter
+     * makes through the entities whose formulas read it, directly or
+     * through other formulas: conductive, radiative and one-way couplings,
+     * the heat loads (QI, QS, QA, QE, QR) and the temperatures of boundary
+     * nodes. A formula that reads the temperatures makes its target follow
+     * them: the tangent includes that (A - df/dT, solved by GMRES on the
+     * network's factors), so the derivatives are those of the steady state
+     * with temperature-dependent couplings, loads and boundary
+     * temperatures. Capacities, and the temperatures of diffusive nodes (a
+     * start value), do not enter a steady state. A coupling that a callback
+     * sets from the temperatures is taken at its converged value: its own
+     * temperature dependence is not in the tangent.
      *
      * Throws std::logic_error when the solver is not initialized or the last
      * solve() did not converge, std::invalid_argument when no derivative
-     * parameter is selected, a selected one is read by no formula that reads
-     * only parameters, or it is also read by a formula that reads entities
-     * (which has no derivatives), and std::runtime_error when the
-     * factorization fails.
+     * parameter is selected, a selected one is read by no formula, or
+     * formulas read each other's targets in a loop, and std::runtime_error
+     * when a formula has no derivative with respect to a selected parameter
+     * it reads, or the factorization or the solve fails.
      */
     [[nodiscard]] Eigen::MatrixXd jacobian();
     /// The parameters of the columns of the last jacobian().
@@ -96,8 +101,8 @@ class SteadyState : public Solver {
     /// First-order change of the diffusive temperatures [K] for heat [W]
     /// added to the diffusive nodes, at the temperatures of the last
     /// solve(): one row per diffusive node, in the model's order, and one
-    /// column per load case. The same factorization as jacobian(), one solve
-    /// per column. Throws as jacobian(), and std::invalid_argument when
+    /// column per load case. The same tangent and factorization as
+    /// jacobian(). Throws as jacobian(), and std::invalid_argument when
     /// `heat` does not have one row per diffusive node.
     [[nodiscard]] Eigen::MatrixXd linear_response(const Eigen::MatrixXd& heat);
 
@@ -126,14 +131,32 @@ class SteadyState : public Solver {
 
     void assemble_rhs();
     [[nodiscard]] bool factorize_and_solve_step();
+    // The cause of a failed factorization the audit finds, or a hint.
+    [[nodiscard]] std::string singular_cause_or_hint() const;
+    // With radiation, a diffusive node at or below 0 K has no radiative
+    // coupling in the linearisation: such nodes start from the hottest
+    // temperature of the model, 273.15 K or more, with a warning (the steady
+    // state does not depend on where its iteration starts).
+    void start_positive();
+    // The relative residual of the energy balance at the current
+    // temperatures and loads (see the setting residual_tolerance).
+    [[nodiscard]] double relative_residual_now();
+    // residual_tolerance is met (always, when it is 0).
+    [[nodiscard]] bool residual_accepts();
+    // The report's energy balance at the temperatures reached.
+    void record_balance();
     // Linearizes the network at the converged temperatures and factorizes
     // it, once per solve(). Throws as jacobian().
     void factorize_tangent();
-    // Solves the tangent's factors for every column of `rhs`; a zero column
-    // gives a zero column without a solve. `what` names the solve in the
-    // error message.
-    [[nodiscard]] Eigen::MatrixXd solve_tangent(const Eigen::MatrixXd& rhs,
-                                                std::string_view what);
+    // Evaluates the formulas' part of the tangent at the converged
+    // temperatures.
+    void evaluate_tangent(detail::FormulaTangent& tangent) const;
+    // Solves the tangent, with the formulas' part of `tangent`, for every
+    // column of `rhs`; a zero column gives a zero column without a solve.
+    // `what` names the solve in the error message.
+    [[nodiscard]] Eigen::MatrixXd solve_tangent(
+        const Eigen::MatrixXd& rhs, const detail::FormulaTangent& tangent,
+        std::string_view what);
     void release() noexcept;
 };
 

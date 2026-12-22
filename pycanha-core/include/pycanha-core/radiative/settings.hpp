@@ -97,12 +97,6 @@ struct TraceSettings {
     // Solar kernel: diffuse reflections followed or tallied (see
     // SolarDiffuse); the other kernels ignore it.
     SolarDiffuse solar_diffuse = SolarDiffuse::Trace;
-    // Rays leave a surface by the offset of Waechter & Binder 2019, a fixed
-    // number of float ULPs of each coordinate (15 to 30 um near 1 m), instead
-    // of the default push of 16 float steps of the largest coordinate of the
-    // point and its triangle (about 2 um near 1 m). Both follow the precision
-    // of the point, not the size of the scene.
-    bool robust_offset = false;
 };
 
 // Accumulator buffer layout. Kernels are identical in both layouts and cells

@@ -11,10 +11,13 @@
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "pair_walk.hpp"
@@ -138,26 +141,141 @@ struct ClosureSystem {
     return true;
 }
 
-[[nodiscard]] Eigen::VectorXd solve_multipliers(const ClosureSystem& system) {
+// The solution of the factorized system, or nothing when it failed or is not
+// finite.
+[[nodiscard]] std::optional<Eigen::VectorXd> solved(
+    const Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>>& solver,
+    const ClosureSystem& system) {
+    Eigen::VectorXd multiplier = solver.solve(system.deficit);
+    if (solver.info() == Eigen::Success &&
+        multiplier.size() == system.matrix.rows() && multiplier.allFinite()) {
+        return multiplier;
+    }
+    return std::nullopt;
+}
+
+// Dependent row closures make the system singular. Each diagonal entry is
+// raised by `regularization` of itself: the multipliers then minimise the
+// closure residual in the least-squares sense, which is zero where the
+// closures agree, and the part of the multipliers along the null space,
+// however large, moves no entry (V C^T maps it to zero).
+constexpr double regularization = 1e-10;
+
+[[nodiscard]] Eigen::VectorXd solve_multipliers(const ClosureSystem& system,
+                                                bool& regularized) {
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
     solver.compute(system.matrix);
-    Eigen::VectorXd multiplier;
     if (solver.info() == Eigen::Success &&
         pivots_are_sound(solver, system.matrix)) {
-        multiplier = solver.solve(system.deficit);
-        if (solver.info() == Eigen::Success &&
-            multiplier.size() == system.matrix.rows() &&
-            multiplier.allFinite()) {
-            return multiplier;
+        if (auto multiplier = solved(solver, system)) {
+            return *std::move(multiplier);
+        }
+    }
+    Eigen::SparseMatrix<double> raised = system.matrix;
+    for (Eigen::Index index = 0; index < raised.rows(); ++index) {
+        raised.coeffRef(index, index) *= 1.0 + regularization;
+    }
+    solver.compute(raised);
+    if (solver.info() == Eigen::Success) {
+        if (auto multiplier = solved(solver, system)) {
+            regularized = true;
+            return *std::move(multiplier);
         }
     }
     throw std::runtime_error(
-        "pycanha::radiative: the closure system is singular, so the "
-        "constrained least-squares triangulation has no unique solution. The "
-        "row-closure equations are not independent — a closed enclosure whose "
-        "couplings form a bipartite graph and whose rows have no space column "
-        "is the usual case. Use TriangulationMode::RayDensity for such a "
-        "model.");
+        "pycanha::radiative: the closure system of the constrained "
+        "least-squares triangulation cannot be solved even regularised (a "
+        "variance or a target that is not finite). Use "
+        "TriangulationMode::RayDensity for this model.");
+}
+
+// An entry the projection held at zero, with what it held before.
+struct Held {
+    std::size_t row = 0;
+    std::size_t at = 0;
+    double value = 0.0;
+    double variance = 0.0;
+};
+
+[[nodiscard]] double moved_value(std::span<const RowEntries> rows,
+                                 const Eigen::VectorXd& multiplier,
+                                 std::size_t faces, std::size_t row,
+                                 std::size_t at, double value,
+                                 double variance) {
+    const auto column = static_cast<std::size_t>(rows[row].columns[at]);
+    double total = multiplier(static_cast<Eigen::Index>(row));
+    if (column < faces && column != row) {
+        total += multiplier(static_cast<Eigen::Index>(column));
+    }
+    return value + (variance * total);
+}
+
+// Gives back their values to the held entries the multipliers would make
+// grow; true when one was released.
+bool release_held(std::span<RowEntries> rows, std::vector<Held>& held,
+                  const Eigen::VectorXd& multiplier, std::size_t faces) {
+    const auto first = std::ranges::partition(held, [&](const Held& entry) {
+        return !(moved_value(rows, multiplier, faces, entry.row, entry.at,
+                             entry.value, entry.variance) > 0.0);
+    });
+    if (first.empty()) {
+        return false;
+    }
+    for (const Held& entry : first) {
+        rows[entry.row].values[entry.at] = entry.value;
+        rows[entry.row].variances[entry.at] = entry.variance;
+    }
+    held.erase(first.begin(), first.end());
+    return true;
+}
+
+// Holds at zero every entry outside `signed_column` that the multipliers
+// would make negative; true when one was held.
+bool hold_negatives(std::span<RowEntries> rows, std::vector<Held>& held,
+                    const Eigen::VectorXd& multiplier, std::size_t faces,
+                    std::size_t signed_column) {
+    const std::size_t count = rows.size();
+    std::vector<std::vector<std::size_t>> negative(count);
+    const unsigned threads = worker_count({}, count, count);
+    parallel_for_index(count, threads, [&](std::size_t row) {
+        const RowEntries& entries = rows[row];
+        for (std::size_t at = 0; at < entries.values.size(); ++at) {
+            if (std::cmp_equal(entries.columns[at], signed_column)) {
+                continue;
+            }
+            if (moved_value(rows, multiplier, faces, row, at,
+                            entries.values[at], entries.variances[at]) < 0.0) {
+                negative[row].push_back(at);
+            }
+        }
+    });
+    bool any = false;
+    for (std::size_t row = 0; row < count; ++row) {
+        for (const std::size_t at : negative[row]) {
+            RowEntries& entries = rows[row];
+            held.push_back({.row = row,
+                            .at = at,
+                            .value = entries.values[at],
+                            .variance = entries.variances[at]});
+            entries.values[at] = 0.0;
+            entries.variances[at] = 0.0;
+            any = true;
+        }
+    }
+    return any;
+}
+
+// After the last allowed iteration only: an entry still negative is set to
+// zero, leaving its rows a little off their closure.
+void zero_negatives(std::span<RowEntries> rows, std::size_t signed_column) {
+    for (RowEntries& entries : rows) {
+        for (std::size_t at = 0; at < entries.values.size(); ++at) {
+            if (std::cmp_not_equal(entries.columns[at], signed_column) &&
+                entries.values[at] < 0.0) {
+                entries.values[at] = 0.0;
+            }
+        }
+    }
 }
 
 void apply_correction(std::span<RowEntries> rows,
@@ -211,19 +329,44 @@ BlueEstimate blue_combine(double forward, double backward, double u_forward,
     return {.value = forward, .variance = 0.0};
 }
 
-void project_onto_closure(std::span<RowEntries> rows,
-                          std::span<const double> targets, std::size_t faces) {
+ClosureOutcome project_onto_closure(std::span<RowEntries> rows,
+                                    std::span<const double> targets,
+                                    std::size_t faces,
+                                    std::size_t signed_column) {
     if (targets.size() != rows.size()) {
         throw std::invalid_argument(
             "pycanha::radiative: the closure projection needs one target per "
             "matrix row");
     }
+    ClosureOutcome outcome;
     if (rows.empty()) {
-        return;  // nothing to close, and no system to build
+        return outcome;  // nothing to close, and no system to build
     }
-    const RowBudget budget = row_budget(rows, targets, faces);
-    const ClosureSystem system = build_system(rows, targets, budget, faces);
-    apply_correction(rows, solve_multipliers(system), faces);
+    // A held entry is released at most in the first iterations; after them
+    // each iteration holds one more entry or stops, so the loop ends.
+    constexpr int release_iterations = 10;
+    constexpr int max_iterations = 50;
+    std::vector<Held> held;
+    while (true) {
+        ++outcome.iterations;
+        const RowBudget budget = row_budget(rows, targets, faces);
+        const ClosureSystem system = build_system(rows, targets, budget, faces);
+        const Eigen::VectorXd multiplier =
+            solve_multipliers(system, outcome.regularized);
+        bool changed = outcome.iterations <= release_iterations &&
+                       release_held(rows, held, multiplier, faces);
+        changed =
+            hold_negatives(rows, held, multiplier, faces, signed_column) ||
+            changed;
+        if (!changed || outcome.iterations >= max_iterations) {
+            apply_correction(rows, multiplier, faces);
+            if (changed) {
+                zero_negatives(rows, signed_column);
+            }
+            outcome.held = held.size();
+            return outcome;
+        }
+    }
 }
 
 }  // namespace pycanha::radiative::detail

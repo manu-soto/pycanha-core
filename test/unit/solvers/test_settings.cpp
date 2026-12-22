@@ -130,6 +130,7 @@ Settings fully_set() {
     Settings settings;
     settings.solver_type = SolverType::CRANK_NICOLSON;
     settings.tolerance = 1e-4;
+    settings.residual_tolerance = 1e-6;
     settings.max_iterations = 20;
     settings.iteration_method = IterationMethod::ESATAN;
     settings.formula_iterations = 2;

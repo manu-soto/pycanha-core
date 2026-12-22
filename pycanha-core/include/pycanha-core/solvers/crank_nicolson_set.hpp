@@ -94,9 +94,10 @@ struct CrankNicolsonSetReport {
  *
  * All cases take one Settings and step together: the same start_time,
  * end_time, time_step and output_interval. The storage, backend and
- * factorization of the Settings are those of the shared factors (DENSE
- * LAPACK suits a set of radiative models of a few thousand nodes); each case
- * keeps its matrix in sparse storage. The cases must have the same node
+ * factorization of the Settings are those of the shared factors, DENSE
+ * (LAPACK) by default in builds with MKL for cases of up to a few thousand
+ * diffusive nodes (see settings()); each case keeps its matrix in sparse
+ * storage. The cases must have the same node
  * numbers in the same order, with the same diffusive and boundary nodes;
  * their couplings may differ. Not available: iteration_method = ESATAN,
  * which builds no matrix, time_step_mode = ADAPTIVE, since the cases step
@@ -134,10 +135,30 @@ class CrankNicolsonSet {
     /// Number of cases.
     [[nodiscard]] std::size_t size() const noexcept;
 
+    /// The cases for which initialize() gives the shared factors dense
+    /// storage when neither storage nor backend is set (see settings()): at
+    /// most dense_default_max_nodes diffusive nodes, or at most
+    /// dense_default_max_coupled_nodes with dense_default_min_couplings
+    /// couplings per node or more (conductive plus radiative couplings
+    /// between diffusive nodes, each counted at both of its nodes).
+    static constexpr std::int64_t dense_default_max_nodes = 4000;
+    static constexpr std::int64_t dense_default_max_coupled_nodes = 10000;
+    static constexpr double dense_default_min_couplings = 100.0;
+
     /// The settings of every case (solver_type CRANK_NICOLSON). When the
     /// cases do not all resolve to the Cholesky form and factorization is
     /// not set, initialize() gives them factorization = LU: one shared
-    /// factorization serves them all.
+    /// factorization serves them all. When neither storage nor backend is
+    /// set, it gives them storage = DENSE in builds with MKL for cases of
+    /// the size dense_default_max_nodes and its companions allow: the dense
+    /// factors solve the Krylov steps of all cases at once as one product
+    /// with several right-hand sides, which LAPACK does several times faster
+    /// than PARDISO. In 100-step sets of 13 cases on one PC, dense took
+    /// 9.3 s against 52 s for sparse on a synthetic radiative network of
+    /// 2 500 nodes and 240 couplings per node, 5.2 s against 31.5 s on one of
+    /// 5 000 nodes and 100 couplings per node, 3.9 s against 5.3 s on the
+    /// benchmark lattice of 2 744 nodes (16 couplings per node), and 11.7 s
+    /// against 8.2 s on the lattice of 8 000.
     [[nodiscard]] Settings settings() const;
     /// Throws as CrankNicolson::set_settings() does for any case.
     void set_settings(const Settings& settings);
@@ -175,6 +196,10 @@ class CrankNicolsonSet {
     /// the factorizations are in set_report().
     [[nodiscard]] const SolverReport& report(std::size_t index) const;
     [[nodiscard]] const CrankNicolsonSetReport& set_report() const noexcept;
+    /// The effective settings of the first case, as initialize() gave them
+    /// (storage, backend and factorization are those of the shared
+    /// factors); before it, those of the settings as set.
+    [[nodiscard]] ResolvedSettings resolved_settings() const;
 
     /// The output model of case `index`, in its own thermal data.
     [[nodiscard]] DataModel& output_model(std::size_t index);

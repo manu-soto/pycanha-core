@@ -2,29 +2,29 @@
 
 #include <spdlog/spdlog.h>
 
+#include <Eigen/Core>
 #include <algorithm>
-#include <cstddef>
+#include <cmath>
+#include <cstdint>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "corrected_solver.hpp"
+#include "energy_balance.hpp"
 #include "factorizer.hpp"
+#include "formula_tangent.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
-#include "pycanha-core/parameters/entity.hpp"
-#include "pycanha-core/parameters/formula.hpp"
-#include "pycanha-core/parameters/formula_kind.hpp"
-#include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
-#include "pycanha-core/tmm/submodels.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -34,193 +34,21 @@ namespace pycanha::solvers::steady {
 
 namespace {
 
-// What each selected parameter changes in the network: d(entity)/d(parameter)
-// of every formula that reads only parameters, collected as
-// JacobianPropagation does.
-struct ParameterChanges {
-    std::vector<std::string> names;
-    // Per parameter: the upper triangle among the diffusive nodes, and the
-    // diffusive x boundary block.
-    std::vector<SpMatRow> conductive;
-    std::vector<SpMatRow> conductive_boundary;
-    std::vector<SpMatRow> radiative;
-    std::vector<SpMatRow> radiative_boundary;
-    // Diffusive nodes x parameters.
-    Eigen::MatrixXd heat;
-    // Boundary nodes x parameters.
-    Eigen::MatrixXd boundary_temperature;
-};
-
-[[nodiscard]] bool is_heat_flux_entity(EntityType type) {
-    return type == EntityType::qs || type == EntityType::qa ||
-           type == EntityType::qe || type == EntityType::qi ||
-           type == EntityType::qr;
-}
-
-// The index of the node with key `key` (see node_key).
-[[nodiscard]] Index node_index(const Nodes& nodes, NodeKey key) {
-    const auto number = node_key::number(key);
-    const auto submodel = node_key::submodel(key);
-    const auto resolved = nodes.get_idx_from_node_num(number, submodel);
-    if (!resolved.has_value()) {
-        throw std::invalid_argument(
-            "A parameter formula references the missing node " +
-            nodes.node_label(number, submodel));
-    }
-    return *resolved;
-}
-
-void add_change(const Entity& entity, Index column, double value,
-                const Nodes& nodes, Index nd, ParameterChanges& changes) {
-    const auto type = entity.type();
-    const auto parameter = to_sizet(column);
-    if (type == EntityType::gl || type == EntityType::gr) {
-        const bool conductive = type == EntityType::gl;
-        const Index first = node_index(nodes, entity.key_1());
-        const Index second = node_index(nodes, entity.key_2());
-        if (first < nd && second < nd) {
-            auto& matrix = conductive ? changes.conductive[parameter]
-                                      : changes.radiative[parameter];
-            matrix.coeffRef(std::min(first, second), std::max(first, second)) +=
-                value;
-        } else if ((first < nd) != (second < nd)) {
-            auto& matrix = conductive ? changes.conductive_boundary[parameter]
-                                      : changes.radiative_boundary[parameter];
-            const Index diffusive = (first < nd) ? first : second;
-            const Index boundary = (first < nd) ? second : first;
-            matrix.coeffRef(diffusive, boundary - nd) += value;
-        }
-        // Between two boundary nodes: no effect on the diffusive nodes.
-        return;
-    }
-    const Index index = node_index(nodes, entity.key_1());
-    if (is_heat_flux_entity(type)) {
-        if (index < nd) {
-            changes.heat(index, column) += value;
-        }
-        return;
-    }
-    if (type == EntityType::t && index >= nd) {
-        changes.boundary_temperature(index - nd, column) += value;
-    }
-    // A capacity, or the start temperature of a diffusive node: no effect on
-    // a steady state.
-}
-
-// The selected derivative parameters, in their order. Each must be read by a
-// formula that reads only parameters, and by none that also reads entities.
-[[nodiscard]] std::vector<std::string> selected_parameter_names(
-    const ThermalMathematicalModel& model) {
-    std::unordered_set<std::string> produced;
-    // Parameter -> target of the first formula that reads it together with
-    // entities. Such a formula has no derivatives, so its share of the
-    // sensitivity would be missing without an error.
-    std::unordered_map<std::string, std::string> read_with_entities;
-    for (const auto& formula : model.formulas().formulas()) {
-        const auto& dependencies = formula->parameter_dependencies();
-        if (formula->kind() != FormulaKind::Parameters) {
-            for (const auto& dependency : dependencies) {
-                if (!read_with_entities.contains(dependency)) {
-                    read_with_entities.emplace(
-                        dependency, formula->entity().string_representation());
-                }
-            }
-            continue;
-        }
-        produced.insert(dependencies.begin(), dependencies.end());
-    }
-
-    std::vector<std::string> names;
-    for (const auto& name :
-         model.formulas().parameters_with_derivatives().parameter_names()) {
-        if (!produced.contains(name)) {
-            throw std::invalid_argument(
-                "Derivative parameter '" + name +
-                "' is not read by any formula that reads only parameters");
-        }
-        const auto mixed = read_with_entities.find(name);
-        if (mixed != read_with_entities.end()) {
-            throw std::invalid_argument(
-                "Derivative parameter '" + name +
-                "' is also read by the formula of " + mixed->second +
-                ", which reads entities and has no derivatives");
-        }
-        names.push_back(name);
-    }
-    if (names.empty()) {
-        throw std::invalid_argument(
-            "SteadyState::jacobian() requires at least one selected "
-            "derivative parameter");
-    }
-    return names;
-}
-
-ParameterChanges collect_parameter_changes(ThermalMathematicalModel& model,
-                                           Index nd, Index nb) {
-    ParameterChanges changes;
-    changes.names = selected_parameter_names(model);
-
-    const std::size_t count = changes.names.size();
-    changes.conductive.assign(count, SpMatRow(nd, nd));
-    changes.conductive_boundary.assign(count, SpMatRow(nd, nb));
-    changes.radiative.assign(count, SpMatRow(nd, nd));
-    changes.radiative_boundary.assign(count, SpMatRow(nd, nb));
-    changes.heat = Eigen::MatrixXd::Zero(nd, to_idx(count));
-    changes.boundary_temperature = Eigen::MatrixXd::Zero(nb, to_idx(count));
-
-    std::unordered_map<std::string, Index> columns;
-    for (std::size_t column = 0; column < count; ++column) {
-        columns.emplace(changes.names[column], to_idx(column));
-    }
-
-    for (const auto& formula : model.formulas().formulas()) {
-        if (formula->kind() != FormulaKind::Parameters) {
-            continue;
-        }
-        formula->calculate_derivatives();
-        const auto* derivatives = formula->get_derivative_values();
-        if ((derivatives == nullptr) || derivatives->empty()) {
-            continue;
-        }
-        const auto& dependencies = formula->parameter_dependencies();
-        if (dependencies.size() != derivatives->size()) {
-            throw std::invalid_argument(
-                "Formula derivative metadata size mismatch for " +
-                formula->entity().string_representation());
-        }
-        for (std::size_t dependency = 0; dependency < dependencies.size();
-             ++dependency) {
-            const auto found = columns.find(dependencies[dependency]);
-            if (found != columns.end()) {
-                if (formula->entity().type() == EntityType::gf) {
-                    throw std::invalid_argument(
-                        "Derivative parameter '" + dependencies[dependency] +
-                        "' is read by the formula of " +
-                        formula->entity().string_representation() +
-                        ": a one-way coupling has no derivatives here");
-                }
-                add_change(formula->entity(), found->second,
-                           derivatives->at(dependency), model.nodes(), nd,
-                           changes);
-            }
-        }
-    }
-    return changes;
-}
-
-// dR_i += sum_j dG_ij (x_j - x_i) over the diffusive nodes j (the upper
-// triangle `domain`) and the boundary nodes (`boundary`).
-void add_coupling_change(const SpMatRow& domain, const SpMatRow& boundary,
-                         const Eigen::VectorXd& x_domain,
-                         const Eigen::VectorXd& x_boundary,
-                         Eigen::VectorXd& change) {
-    const auto symmetric = domain.selfadjointView<Eigen::Upper>();
-    const Eigen::VectorXd row_sums =
-        (symmetric * Eigen::VectorXd::Ones(domain.rows())) +
-        (boundary * Eigen::VectorXd::Ones(boundary.cols()));
-    change.noalias() += symmetric * x_domain;
-    change.noalias() += boundary * x_boundary;
-    change -= row_sums.cwiseProduct(x_domain);
+// The energy balance of the diffusive nodes at temperatures td, tb and loads
+// qd.
+[[nodiscard]] detail::EnergyBalance network_balance(
+    const SpMatRow& conductive, const SpMatRow& conductive_boundary,
+    const SpMatRow& radiative, const SpMatRow& radiative_boundary,
+    const OneWayMatrices& one_way, double stefan_boltzmann,
+    const Eigen::Ref<const VectorXd>& td, const Eigen::Ref<const VectorXd>& tb,
+    const Eigen::Ref<const VectorXd>& qd) {
+    return detail::energy_balance({.conductive = &conductive,
+                                   .conductive_boundary = &conductive_boundary,
+                                   .radiative = &radiative,
+                                   .radiative_boundary = &radiative_boundary,
+                                   .one_way = &one_way,
+                                   .stefan_boltzmann = stefan_boltzmann},
+                                  td, tb, qd);
 }
 
 }  // namespace
@@ -327,6 +155,16 @@ void SteadyState::assemble_rhs() {
     }
 }
 
+std::string SteadyState::singular_cause_or_hint() const {
+    std::string cause = singular_network_cause();
+    if (cause.empty()) {
+        cause =
+            "a group of diffusive nodes may have no conductive or radiative "
+            "path to a boundary node";
+    }
+    return cause;
+}
+
 bool SteadyState::factorize_and_solve_step() {
     PYCANHA_PROFILE_SCOPE("Steady state factorize and solve");
     const auto start = Clock::now();
@@ -340,10 +178,9 @@ bool SteadyState::factorize_and_solve_step() {
             SPDLOG_LOGGER_ERROR(
                 get_logger(),
                 "{}: zero pivot in the {} factorization ({}). The matrix is "
-                "singular: a group of diffusive nodes has no conductive or "
-                "radiative path to a boundary node.",
+                "singular: {}.",
                 name(), _symmetric ? "Cholesky" : "LU",
-                _network->error_message());
+                _network->error_message(), singular_cause_or_hint());
         } else {
             SPDLOG_LOGGER_ERROR(get_logger(), "{}: {}.", name(),
                                 _network->error_message());
@@ -358,9 +195,8 @@ bool SteadyState::factorize_and_solve_step() {
         SPDLOG_LOGGER_ERROR(
             get_logger(),
             "{}: {} pivots perturbed in the LU factorization. The matrix is "
-            "singular: a group of diffusive nodes has no conductive or "
-            "radiative path to a boundary node.",
-            name(), _network->perturbed_pivots());
+            "singular: {}.",
+            name(), _network->perturbed_pivots(), singular_cause_or_hint());
         _network->discard_factors();
         return false;
     }
@@ -388,6 +224,20 @@ void SteadyState::solve() {
     // the starting couplings and internal load here.
     begin_retracer();
     begin_relaxation();
+    if (_audit.steady_singular()) {
+        // The pattern alone makes the matrix singular: no factorization
+        // could succeed, so none is attempted. Checked here, once the
+        // formulas and the retracer have refused what they do not accept.
+        SPDLOG_LOGGER_ERROR(get_logger(),
+                            "{}: the network has no steady state: {}. Nothing "
+                            "was factorised.",
+                            name(), _audit.singular_cause(/*steady=*/true));
+        finish_solve_report(start, /*failed=*/true);
+        return;
+    }
+    if (_radiation) {
+        start_positive();
+    }
 
     _converged = false;
     _tangent_factorized = false;
@@ -451,7 +301,8 @@ void SteadyState::solve() {
         }
         // Judged now, against the trace this solve used: the callback below
         // may trace again at the new temperatures.
-        const bool accepted = within_tolerance && retracer_accepts();
+        const bool accepted =
+            within_tolerance && retracer_accepts() && residual_accepts();
 
         this->callback_solver_loop();
 
@@ -467,9 +318,92 @@ void SteadyState::solve() {
     }
 
     record_steady_iterations(iterations_done, converged);
+    record_balance();
     record_retracer();
-    finish_solve_report(start);
+    // Couplings of value zero may cut a group off that the pattern joins. Its
+    // last pivot is then a rounding error, which a factorization takes for a
+    // small number (PARDISO's Cholesky about every other time), and the
+    // iteration converges to temperatures nothing determines.
+    const std::string cut_off =
+        converged ? zero_coupling_cause() : std::string{};
+    if (!cut_off.empty()) {
+        SPDLOG_LOGGER_ERROR(get_logger(),
+                            "{}: couplings of value zero leave the network "
+                            "without a steady state: {}.",
+                            name(), cut_off);
+    }
+    finish_solve_report(start, /*failed=*/!cut_off.empty());
     end_retracer();
+}
+
+void SteadyState::start_positive() {
+    constexpr std::int64_t listed_nodes = 10;
+    // Not colder than 273.15 K: from a start far below the solution (deep
+    // space at 3 K may be all the model has) the first iteration overshoots
+    // by orders of magnitude, and each one after it takes back a quarter.
+    double start = 273.15;
+    if (nb > 0) {
+        start = std::max(start, Tb.maxCoeff());
+    }
+    if (nd > 0) {
+        start = std::max(start, Td.maxCoeff());
+    }
+    std::int64_t count = 0;
+    std::string listed;
+    for (Index node = 0; node < nd; ++node) {
+        if (Td(node) > 0.0) {
+            continue;
+        }
+        if (count < listed_nodes) {
+            listed += (listed.empty() ? "" : ", ") +
+                      tmm.nodes().node_label_from_idx(node);
+        } else if (count == listed_nodes) {
+            listed += ", ...";
+        }
+        ++count;
+        Td(node) = start;
+    }
+    if (count > 0) {
+        warn(std::format(
+            "{} at or below 0 K, where {} no radiative coupling in the "
+            "linearisation: the iteration starts {} at {:.6g} K: {}",
+            count == 1 ? "1 diffusive node is"
+                       : std::format("{} diffusive nodes are", count),
+            count == 1 ? "it has" : "they have", count == 1 ? "it" : "them",
+            start, listed));
+    }
+}
+
+double SteadyState::relative_residual_now() {
+    sum_loads();
+    return detail::largest_relative_residual(
+               network_balance(KLdd, KLdb, KRdd, KRdb, _one_way,
+                               tnw.stefan_boltzmann(), Td, Tb, Qd))
+        .value;
+}
+
+bool SteadyState::residual_accepts() {
+    return !(_resolved.residual_tolerance > 0.0) ||
+           relative_residual_now() <= _resolved.residual_tolerance;
+}
+
+void SteadyState::record_balance() {
+    if (nd == 0) {
+        return;
+    }
+    sum_loads();
+    const detail::EnergyBalance balance = network_balance(
+        KLdd, KLdb, KRdd, KRdb, _one_way, tnw.stefan_boltzmann(), Td, Tb, Qd);
+    Index node = 0;
+    _report.max_residual = balance.net.cwiseAbs().maxCoeff(&node);
+    _report.max_residual_node = tmm.nodes().node_label_from_idx(node);
+    _report.max_relative_residual =
+        detail::largest_relative_residual(balance).value;
+    _report.energy_imbalance = balance.net.sum();
+    _report.relative_imbalance =
+        balance.external > 0.0
+            ? std::abs(_report.energy_imbalance) / balance.external
+            : 0.0;
 }
 
 void SteadyState::factorize_tangent() {
@@ -487,17 +421,11 @@ void SteadyState::factorize_tangent() {
         return;
     }
     PYCANHA_PROFILE_SCOPE("Steady state tangent");
-    if (const std::string found = following_formulas(); !found.empty()) {
-        SPDLOG_LOGGER_WARN(get_logger(),
-                           "{}: {}; the tangent of jacobian() and "
-                           "linear_response() leaves out how they change "
-                           "with the temperatures",
-                           name(), found);
-    }
     // The last iteration linearized the network at the temperatures before
     // its change: linearize again at the converged ones, which gives the
-    // exact tangent A = -dR/dT, and factorize it (no iteration on older
-    // factors).
+    // tangent A = -dR/dT at the couplings' values, and factorize it (no
+    // iteration on older factors). How the formulas move those values with
+    // the temperatures is added by solve_tangent().
     if (_radiation) {
         _t_cubed_domain = (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
     }
@@ -518,68 +446,68 @@ void SteadyState::factorize_tangent() {
 Eigen::MatrixXd SteadyState::jacobian() {
     PYCANHA_PROFILE_SCOPE("Steady state jacobian");
     factorize_tangent();
-    ParameterChanges changes = collect_parameter_changes(tmm, nd, nb);
-    const auto count = to_idx(changes.names.size());
-
-    const double sigma = tnw.stefan_boltzmann();
-    const VectorXd t4_domain = sigma * Td.array().square().square();
-    const VectorXd t4_boundary = sigma * Tb.array().square().square();
-    const VectorXd t3_boundary = (4.0 * sigma) * Tb.array().cube();
-
-    // dR/dp: the couplings' change with x = T (conductive) or sigma T^4
-    // (radiative), the heat loads, and (GL_ib + 4 sigma GR_ib T_b^3) dT_b for
-    // a boundary temperature.
-    Eigen::MatrixXd rhs(nd, count);
-    for (Index column = 0; column < count; ++column) {
-        const auto parameter = to_sizet(column);
-        VectorXd change = changes.heat.col(column);
-        add_coupling_change(changes.conductive[parameter],
-                            changes.conductive_boundary[parameter], Td, Tb,
-                            change);
-        add_coupling_change(changes.radiative[parameter],
-                            changes.radiative_boundary[parameter], t4_domain,
-                            t4_boundary, change);
-        const VectorXd boundary_change =
-            changes.boundary_temperature.col(column);
-        change.noalias() += KLdb * boundary_change;
-        change.noalias() += KRdb * t3_boundary.cwiseProduct(boundary_change);
-        rhs.col(column) = change;
-    }
-
-    Eigen::MatrixXd derivatives = solve_tangent(rhs, "derivative");
-    _derivative_parameter_names = std::move(changes.names);
+    std::vector<std::string> names =
+        detail::selected_parameters(tmm, "SteadyState::jacobian()");
+    detail::FormulaTangent tangent(tmm, names, nd, nb);
+    // dR/dp at the converged temperatures, through every formula that reads
+    // a selected parameter.
+    evaluate_tangent(tangent);
+    Eigen::MatrixXd derivatives =
+        solve_tangent(tangent.heat_parameters(), tangent, "derivative");
+    _derivative_parameter_names = std::move(names);
     return derivatives;
 }
 
-Eigen::MatrixXd SteadyState::solve_tangent(const Eigen::MatrixXd& rhs,
-                                           std::string_view what) {
-    // A zero column is solved by a zero column. It is left out of the solve:
-    // with reuse_factors, PARDISO's iteration on the factors fails on a zero
-    // right-hand side (error -4), as in solve().
-    std::vector<Index> nonzero;
-    for (Index column = 0; column < rhs.cols(); ++column) {
-        if (!rhs.col(column).isZero(0.0)) {
-            nonzero.push_back(column);
+void SteadyState::evaluate_tangent(detail::FormulaTangent& tangent) const {
+    tangent.evaluate(
+        {.domain = Td,
+         .boundary = Tb,
+         .sigma = tnw.stefan_boltzmann(),
+         .conductive_boundary = &KLdb,
+         .radiative_boundary = &KRdb,
+         .one_way_boundary = has_one_way() ? &_one_way.boundary : nullptr});
+    if (const auto& left_out = tangent.left_out(); left_out.count > 0U) {
+        SPDLOG_LOGGER_WARN(get_logger(),
+                           "{}: {} derivatives of formulas with respect to "
+                           "temperatures are left out ({})",
+                           name(), left_out.count, left_out.example);
+    }
+}
+
+Eigen::MatrixXd SteadyState::solve_tangent(
+    const Eigen::MatrixXd& rhs, const detail::FormulaTangent& tangent,
+    std::string_view what) {
+    // The network holds the factors of A; the formulas that follow the
+    // temperatures make the tangent K = A - df/dT, and A u is what the
+    // factors were solved for. Zero columns are left out of the solves (with
+    // reuse_factors, PARDISO's iteration on the factors fails on a zero
+    // right-hand side, error -4).
+    const detail::SparseRows& follow = tangent.heat_temperatures();
+    const bool follows = tangent.follows_temperatures();
+    const detail::MatrixProduct multiply = [&follow, follows](
+                                               const Eigen::MatrixXd& preimage,
+                                               const Eigen::MatrixXd& block,
+                                               Eigen::MatrixXd& product) {
+        product = preimage;
+        if (follows) {
+            product.noalias() -= follow * block;
         }
+    };
+    // The factors are those of the converged temperatures.
+    constexpr detail::CorrectedLimits limits{.aim = 1e-10, .most_solves = 300};
+    const std::string solve_name =
+        std::string(name()) + ": the " + std::string(what) + " solve";
+    detail::CorrectedSolver solver;
+    Eigen::MatrixXd solution;
+    const detail::CorrectedSolve outcome =
+        solver.solve(*_network, multiply, rhs, Eigen::MatrixXd{}, limits,
+                     solution, solve_name);
+    if (!outcome.converged) {
+        throw std::runtime_error(
+            std::format("{} did not converge (relative residual {:.1e})",
+                        solve_name, outcome.residual));
     }
-    Eigen::MatrixXd result = Eigen::MatrixXd::Zero(nd, rhs.cols());
-    if (nonzero.empty()) {
-        return result;
-    }
-    Eigen::MatrixXd packed(nd, to_idx(nonzero.size()));
-    for (std::size_t k = 0; k < nonzero.size(); ++k) {
-        packed.col(to_idx(k)) = rhs.col(nonzero[k]);
-    }
-    Eigen::MatrixXd solution = Eigen::MatrixXd::Zero(nd, packed.cols());
-    if (!_network->solve(packed, solution)) {
-        throw std::runtime_error(std::string(name()) + ": the " +
-                                 std::string(what) + " solve failed (" +
-                                 _network->error_message() + ")");
-    }
-    for (std::size_t k = 0; k < nonzero.size(); ++k) {
-        result.col(nonzero[k]) = solution.col(to_idx(k));
-    }
-    return result;
+    return solution;
 }
 
 Eigen::MatrixXd SteadyState::linear_response(const Eigen::MatrixXd& heat) {
@@ -591,7 +519,12 @@ Eigen::MatrixXd SteadyState::linear_response(const Eigen::MatrixXd& heat) {
                                     "diffusive node (" + std::to_string(nd) +
                                     "), not " + std::to_string(heat.rows()));
     }
-    return solve_tangent(heat, "response");
+    // No parameter: the temperature part of the formulas alone.
+    detail::FormulaTangent tangent(tmm, {}, nd, nb);
+    if (tangent.follows_temperatures()) {
+        evaluate_tangent(tangent);
+    }
+    return solve_tangent(heat, tangent, "response");
 }
 
 void SteadyState::deinitialize() { release(); }

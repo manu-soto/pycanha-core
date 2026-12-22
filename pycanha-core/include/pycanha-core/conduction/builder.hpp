@@ -23,21 +23,31 @@ namespace pycanha::conduction {
  * takes part in neither contributes nothing, even when the other side of the
  * same face pair carries the same node number.
  *
- * Conductors are conduction-only. Every pair of adjacent face pairs on a
- * conductively active side contributes an in-plane conductor, and face pairs
- * whose two sides conduct and carry different node numbers additionally get a
- * through-thickness conductor. A node fed by radiative-only faces therefore
- * exists, with capacitance, but with no conductor attached.
+ * Every pair of adjacent face pairs on a conductively active side contributes
+ * an in-plane conductor, and face pairs whose two sides carry different node
+ * numbers get what the mesh's gmm::ThroughThickness asks for through the
+ * thickness: by default a conductor when both sides conduct, with Bulk also
+ * when a side only radiates, with Effective a conductor and a radiative
+ * conductor of their own, with None nothing. A node fed by radiative-only
+ * faces therefore exists, with capacitance, but with no conductor attached
+ * unless its shell asks for one through the thickness.
+ *
+ * What the gmm holds beside its scene joins the network the same way, each
+ * as one network part more (model_parts): its nodes without geometry, the
+ * volume nodes and conductors of its lumped solids, and the conductors of its
+ * fused edge interfaces between two items. Its temperature tables are given
+ * to the tmm's parameters that do not hold them.
  *
  * An item inside a boolean-cut group gets its nodes too: each face pair's
  * capacity and through-thickness conductance are scaled by the fraction of its
  * area that survives the cut, read off the cut triangulation, and the in-plane
- * conductors touching a cut face pair are removed and reported (a correction
- * model for them is future work). The node area `a` is not set: it is the
- * triangulated area, see assign_node_areas. Radiative couplings, parameters
- * and thermal data are left untouched, and so are the formulas except those
- * of origin conduction_builder. Nothing connects two different geometries --
- * conductive interfaces need a gmm entity that does not exist yet.
+ * conductors touching a cut face pair are taken over what the cut keeps
+ * (options.cut_face_pair_links chooses the form) and reported. The node area
+ * `a` is not set: it is the triangulated area, see assign_node_areas. Thermal
+ * data are left untouched,
+ * and so are the radiative couplings but for the Effective ones, which are
+ * added to them, the parameters but for the tables the gmm gives, and the
+ * formulas but for those of origin conduction_builder.
  *
  * A bulk material that names a conductivity or a specific-heat table makes
  * the conductances and capacities it feeds follow the temperatures
@@ -52,9 +62,10 @@ namespace pycanha::conduction {
  * before anything is written, so a throwing build leaves the tmm untouched.
  *
  * @throws std::invalid_argument if the tmm already holds nodes or conductive
- *         couplings, or for a table that cannot be followed (see
- *         commit_network_parts). There is no merge semantics and no
- *         provenance tracking.
+ *         couplings, if a node without geometry or a volume node of a lumped
+ *         solid has a number another node has, or for a table that cannot be
+ *         followed (see commit_network_parts). There is no merge semantics
+ *         and no provenance tracking.
  */
 [[nodiscard]] TmmBuildReport build_tmm_from_gmm(
     ThermalModel& model, const TmmBuildOptions& options = {});

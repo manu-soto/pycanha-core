@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "exchange_assemble.hpp"
+#include "pair_walk.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/settings.hpp"
@@ -73,7 +74,7 @@ class VfAccumImpl {
     GpuBuffer _readback;  // host-visible mirror of _counts, filled per read
     // Tiled layout: accumulated counts per row (column -> count). Dense
     // keeps everything in the GPU buffer instead.
-    std::vector<HostCountRow> _host_rows;
+    HostRows _host_rows;
     // Rays emitted per matrix row, accumulated across batches (rows in an
     // emitter subset differ from rows that never emitted).
     std::vector<std::uint64_t> _rays_per_row;
@@ -156,7 +157,7 @@ class ExchangeAccumImpl {
     GpuBuffer _cells;     // device-local u64 fixed point, stride faces + 3
     GpuBuffer _readback;  // host-visible mirror of _cells, filled per read
     // Tiled layout: host-side accumulation (Dense reads the GPU buffer).
-    std::vector<HostCountRow> _host_rows;
+    HostRows _host_rows;
     // The escape tally, empty without one: its device cells, and Tiled, one
     // host row per face, empty until the face has an escape, then dense.
     std::uint32_t _escape_resolution = 0;
@@ -306,7 +307,7 @@ class NodeExchangeAccumImpl {
     // float4 per face (share, u, u rest, w): w is 0, or with an allocation
     // the face's ray weight N_ref / N (its rays carry that much of the unit)
     GpuBuffer _face_weights_buf;
-    std::vector<HostCountRow> _host_rows;  // Tiled: per node row
+    HostRows _host_rows;                   // Tiled: per node row
     std::vector<std::uint32_t> _emitters;  // fixed by the first batch
     double _fp_scale = 0.0;
     std::uint64_t _rays_per_face = 0;

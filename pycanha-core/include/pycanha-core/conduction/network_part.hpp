@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -95,13 +96,22 @@ struct NetworkPart {
     std::vector<double> position_z;
     /// The weight behind each position: the node's (surviving) face area
     /// over its active sides. Parts that share a node combine their
-    /// positions with it.
+    /// positions with it; a position of weight zero (a node with no face: a
+    /// volume node, a node without geometry, a node a conductor only names)
+    /// is used only when no part gives the node a weighted one.
     std::vector<double> position_weight;
 
     std::vector<std::int32_t> coupling_index_1;
     std::vector<std::int32_t> coupling_index_2;
     /// [W/K]
     std::vector<double> conductance;
+
+    /// Radiative conductors the part gives (through the thickness of a face
+    /// pair set to gmm::ThroughThickness::Effective), by node position as the
+    /// conductive ones: index_1 < index_2, sorted and unique. [m^2]
+    std::vector<std::int32_t> radiative_index_1;
+    std::vector<std::int32_t> radiative_index_2;
+    std::vector<double> radiative_conductance;
 
     /// Which sides fed each node (bit 0: side 1, bit 1: side 2), with each
     /// side's bulk material: what tells a node that gathers two different
@@ -166,9 +176,10 @@ struct SharedEdgePiece {
  * @brief What a cut leaves of each face pair of one item, read from its cut
  * triangulation; per face pair, direction 1 fastest, points in the root frame.
  *
- * The fraction and centroid are what the overload above takes. The rest is
- * what keeps the in-plane conductors of face pairs a cut leaves in part
- * (TmmBuildOptions::cut_face_pair_links); without it they are removed as
+ * The fraction and centroid are what the overload above takes. The rest gives
+ * the in-plane conductors of face pairs a cut leaves in part: `kept` by far
+ * fields, the whole centroids and shared edges the trimmed estimate
+ * (TmmBuildOptions::cut_face_pair_links); without either they are removed as
  * above.
  */
 struct CutFacePairs {
@@ -182,15 +193,22 @@ struct CutFacePairs {
     /// Every surviving piece of a shared edge, sorted by (face_pair_a,
     /// face_pair_b).
     std::vector<SharedEdgePiece> shared_edges{};
+    /// Which points of the root frame the cuts keep, when known: an in-plane
+    /// link touching a face pair cut in part then takes the far fields of
+    /// what is kept (far_field_cut_shape), unless
+    /// TmmBuildOptions::cut_face_pair_links asks for the trimmed estimate.
+    std::function<bool(const Point3D&)> kept{};
 };
 
 /**
  * @brief The network part of one item cut by other geometry.
  *
- * As the overload above, from @p cut. With options.cut_face_pair_links and
- * the whole centroids of @p cut, an in-plane link touching a face pair that
- * is cut in part is kept over the surviving pieces of its shared edge, with
- * the value cut_link_conductance gives; a link with no piece left is removed.
+ * As the overload above, from @p cut. An in-plane link touching a face pair
+ * that is cut in part takes the far fields of what cut.kept keeps
+ * (far_field_cut_shape). With options.cut_face_pair_links and the whole
+ * centroids of @p cut it is taken over the surviving pieces of its shared edge
+ * instead, with the value cut_link_conductance gives. A link with nothing left
+ * is removed.
  *
  * @throws std::invalid_argument if a non-empty fraction, centroid or whole
  *         centroid array does not have one entry per face pair.
@@ -205,7 +223,8 @@ struct CutFacePairs {
  * Parts whose node numbers do not interleave are appended one after the
  * other, straight from their arrays, with the bulk calls. Parts that share or
  * interleave node numbers are first merged: capacities and conductances are
- * summed and positions combined with their weights. Every node is diffusive,
+ * summed and positions combined with their weights. The parts' radiative
+ * conductors are added to the radiative couplings. Every node is diffusive,
  * at options.initial_temperature; conductances at or below
  * options.min_conductance are dropped. The node area is not set, see
  * assign_node_areas. The parts' diagnostics are logged here, in part order.

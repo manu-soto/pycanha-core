@@ -38,6 +38,16 @@ class SparseAssembly {
 
     /// Memory of everything the assembly holds [bytes].
     [[nodiscard]] virtual std::int64_t bytes() const noexcept = 0;
+
+    /// The threads assemble() may run on: the solver's `threads` setting, 0
+    /// for pycanha::solver_threads(). The values do not depend on it.
+    void set_threads(int threads) noexcept { _threads = threads; }
+
+  protected:
+    [[nodiscard]] int threads() const noexcept { return _threads; }
+
+  private:
+    int _threads = 0;
 };
 
 /// The pattern of A with zero values: both triangles, or the upper one in

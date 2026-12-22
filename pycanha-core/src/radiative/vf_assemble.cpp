@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
-#include <utility>
 #include <variant>
 #include <vector>
 
@@ -29,6 +28,7 @@
 #include "pair_walk.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
+#include "row_arena.hpp"
 
 namespace pycanha::radiative::detail {
 
@@ -265,20 +265,25 @@ class VfEmit {
 
 // Drops the negligible entries the projection was deliberately not allowed
 // to drop earlier. Buckets are closure accounting and always survive.
+// The kept entries move up in place; the variances are not needed any more.
 void prune_rows(std::span<RowEntries> rows, std::span<const double> areas,
                 double threshold, std::size_t faces, unsigned threads) {
     parallel_for_index(rows.size(), threads, [&](std::size_t row) {
-        RowEntries kept;
-        const RowEntries& entries = rows[row];
+        RowEntries& entries = rows[row];
+        std::size_t kept = 0;
         for (std::size_t at = 0; at < entries.values.size(); ++at) {
             const auto column = static_cast<std::size_t>(entries.columns[at]);
             const double value = entries.values[at];
             if (column >= faces ||
                 keep_pair(value, areas[row], areas[column], threshold)) {
-                kept.push(column, value);
+                entries.columns[kept] = entries.columns[at];
+                entries.values[kept] = value;
+                ++kept;
             }
         }
-        rows[row] = std::move(kept);
+        entries.columns.resize(kept);
+        entries.values.resize(kept);
+        entries.variances.clear();
     });
 }
 
@@ -313,10 +318,16 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
     const std::vector<double> ratio = slot_ratios(areas, rays_per_row);
     const Weighting weighting(config.triangulation, tuning);
     const bool keep_full = config.triangulation.keep_full_matrix;
+    const bool project =
+        config.triangulation.mode == TriangulationMode::ConstrainedLeastSquares;
 
     VfResult result;
     result.row_sums = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(faces));
     std::vector<RowStats> row_stats(faces);
+    // The rows of the tiled layout come from one block of this arena, cut
+    // once the counts say how much each row can hold (reserve_rows).
+    // Declared before the rows, so it outlives them.
+    RowArena arena(tuning.chunks);
     std::vector<RowEntries> rows(faces);
     std::vector<RowEntries> full_rows(keep_full ? faces : 0);
     std::vector<double> residual(faces, 0.0);
@@ -349,6 +360,8 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
         const SparseCells sparse =
             build_sparse(std::get<std::span<const HostCountRow>>(counts), faces,
                          scan_threads);
+        reserve_rows(row_bounds(sparse, faces, scan_threads), project, arena,
+                     rows, full_rows);
         scan_rows(sparse, scan_in, scan_out, scan_threads);
         cut = DirectionalCut(sparse, faces, config.cutoff, scan_threads);
         walk_sparse_pairs(sparse, faces, tuning, emit);
@@ -356,7 +369,10 @@ VfResult assemble_vf(CountSource counts, std::span<const double> areas,
 
     if (config.triangulation.mode ==
         TriangulationMode::ConstrainedLeastSquares) {
-        project_onto_closure(rows, closure_targets(areas, rays_per_row), faces);
+        const ClosureOutcome closure = project_onto_closure(
+            rows, closure_targets(areas, rays_per_row), faces);
+        result.stats.closure_held = closure.held;
+        result.stats.closure_regularized = closure.regularized;
         prune_rows(rows, areas, config.sparse_threshold, faces, scan_threads);
     }
 
