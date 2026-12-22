@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -262,9 +263,10 @@ void RadiativeRetracer::initialize() {
     std::vector<SparseMatrix> traces;
     if (tabled) {
         // Without a table every state has the rows of the current one.
-        for (const PatternState state : _pattern_states) {
-            traces.push_back(couplings_at(row_state(state)));
-        }
+        std::ranges::transform(_pattern_states, std::back_inserter(traces),
+                               [this](PatternState state) {
+                                   return couplings_at(row_state(state));
+                               });
     }
     traces.push_back(couplings_at(RowState::CURRENT));
     _statistics.initialize_traces =
