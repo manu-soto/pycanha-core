@@ -494,11 +494,22 @@ TEST_CASE("radiative vf: a layer a micrometre away stops every ray",
         double gap;     // [m]
         bool tilted;
     };
-    constexpr std::array<Pair, 4> pairs{
-        {{"aligned, at the origin", 0.0, 1.0e-6, false},
-         {"tilted, at the origin", 0.0, 1.0e-6, true},
-         {"aligned, 6 m away", 6.0, 8.0e-6, false},
-         {"tilted, 6 m away", 6.0, 8.0e-6, true}}};
+    constexpr std::array<Pair, 4> pairs{{{.what = "aligned, at the origin",
+                                          .corner = 0.0,
+                                          .gap = 1.0e-6,
+                                          .tilted = false},
+                                         {.what = "tilted, at the origin",
+                                          .corner = 0.0,
+                                          .gap = 1.0e-6,
+                                          .tilted = true},
+                                         {.what = "aligned, 6 m away",
+                                          .corner = 6.0,
+                                          .gap = 8.0e-6,
+                                          .tilted = false},
+                                         {.what = "tilted, 6 m away",
+                                          .corner = 6.0,
+                                          .gap = 8.0e-6,
+                                          .tilted = true}}};
     pycanha::gmm::GeometryModel model("close");
     for (std::size_t index = 0; index < pairs.size(); ++index) {
         const Pair& pair = pairs.at(index);
