@@ -198,6 +198,23 @@ void check_black_sheet_on_plate() {
           Catch::Approx(solar_constant).margin(layer_margin));
 }
 
+// One clear sheet 1 um over the black plate: the plate is in the sheet's
+// shadow and gets its one sun through the sheet, so the ray that leaves the
+// sheet downwards must not start beyond the plate.
+void check_clear_sheet_on_plate() {
+    constexpr double gap = 1e-6;
+    const std::array<std::array<double, 2>, 1> sheets{{{gap, gap}}};
+    const auto model = make_plate_under_sheets(sheets);
+    const std::array<std::array<float, 6>, 2> rows{gray_row(1.0F), clear_row};
+    const std::array<int, 2> pair_rows{0, 1};
+    const rad::SolarResult result = trace_vertical_sun(*model, rows, pair_rows);
+    CHECK(result.direct(0) == 0.0);
+    CHECK(result.total(0) ==
+          Catch::Approx(solar_constant).margin(layer_margin));
+    CHECK(result.total.sum() ==
+          Catch::Approx(solar_constant).margin(layer_margin));
+}
+
 }  // namespace
 
 TEST_CASE("radiative solar: direct flux follows the cosine law",
@@ -318,6 +335,15 @@ TEST_CASE("radiative solar: close layers still shadow",
     check_clear_sheets_apart();
     check_clear_sheets_meeting();
     check_black_sheet_on_plate();
+}
+
+TEST_CASE("radiative solar: a clear sheet a micrometre away passes its light",
+          "[radiative][gpu][solar]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    check_clear_sheet_on_plate();
 }
 
 TEST_CASE("radiative solar: a close layer still shadows at grazing sun",

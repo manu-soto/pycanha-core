@@ -45,29 +45,32 @@ bool roulette(inout float energy, inout Rng rng) {
 }
 
 // Event selection among the non-absorbed part (1 draw + 2 when diffuse):
-// updates the outgoing direction and offsets the origin off the chosen side
-// (`magnitude` is the offset scale of the point, see offset_origin).
-void scatter(inout float3 origin, inout float3 dir, float3 position, float3 n,
-             float magnitude, float s, float t, float d, inout Rng rng) {
+// updates the outgoing direction and `from`, which comes in on the side the
+// light arrived at and goes out on the side the ray leaves by.
+void scatter(inout Departure from, inout float3 dir, float s, float t, float d,
+             inout Rng rng) {
     float u_event = rng_next(rng) * (s + t + d);
     if (u_event < s) {
-        dir = normalize(reflect(dir, n));
-        origin = offset_origin(position, n, magnitude);
+        dir = normalize(reflect(dir, from.normal));
     } else if (u_event < s + t) {
         // Thin-surface transmission: leave from the far side.
-        origin = offset_origin(position, -n, magnitude);
+        from.normal = -from.normal;
     } else {
-        dir = cosine_hemisphere(n, rng);
-        origin = offset_origin(position, n, magnitude);
+        dir = cosine_hemisphere(from.normal, rng);
     }
 }
 
 // The reflected / transmitted path after the first interaction, shared by
 // both ray sources: absorption scored into total[] at every hit.
-void follow_reflections(float3 origin, float3 dir, float energy,
+void follow_reflections(Departure from, float3 dir, float energy,
                         inout Rng rng) {
-    for (uint bounce = 0u; bounce < pc.max_bounces; ++bounce) {
-        Hit hit = trace_ray(origin, dir);
+    float push = RAY_PUSH_STEPS;
+    for (uint bounce = 0u; bounce < pc.max_bounces;) {
+        Hit hit = trace_ray(pushed_origin(from, push), dir);
+        if (must_push_farther(from, hit, push)) {
+            continue;  // the same ray again, not a bounce
+        }
+        ++bounce;
         if (hit.miss) {
             return;  // escaped to space
         }
@@ -90,8 +93,8 @@ void follow_reflections(float3 origin, float3 dir, float energy,
         if (!roulette(energy, rng)) {
             return;
         }
-        scatter(origin, dir, hit.position, hit.normal, hit.magnitude, s, t, d,
-                rng);
+        from = leave(hit, hit.normal);
+        scatter(from, dir, s, t, d, rng);
     }
 }
 
@@ -152,9 +155,9 @@ void trace_from_sun_plane(uint ray_index) {
         return;
     }
     float3 dir = sun_dir;
-    scatter(origin, dir, hit.position, hit.normal, hit.magnitude, s, t, d,
-            rng);
-    follow_reflections(origin, dir, energy, rng);
+    Departure from = leave(hit, hit.normal);
+    scatter(from, dir, s, t, d, rng);
+    follow_reflections(from, dir, energy, rng);
 }
 
 // Longest lift of a face sample's shadow-ray origin along its shadow line, in
@@ -234,7 +237,7 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         return;
     }
     float3 dir = sun_dir;
-    scatter(origin, dir, sample.position, sample.normal, sample.magnitude, s,
-            t, d, rng);
-    follow_reflections(origin, dir, energy, rng);
+    Departure from = leave(sample, sample.normal);
+    scatter(from, dir, s, t, d, rng);
+    follow_reflections(from, dir, energy, rng);
 }

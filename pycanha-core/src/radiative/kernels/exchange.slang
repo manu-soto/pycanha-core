@@ -48,15 +48,20 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
     uint lost_col = pc.num_faces + 2u;
 
     EmittedRay ray = emit_from_face(face, ray_index, rng);
-    float3 origin = ray.origin;
+    Departure from = ray.from;
     float3 dir = ray.direction;
     float energy = 1.0;
     // fp_scale is a power of two, so to_fp(1.0) equals it exactly and the
     // host can compute rays * fp_scale without rounding.
     uint64_t fp_remaining = to_fp(1.0);
 
-    for (uint bounce = 0u; bounce < pc.max_bounces; ++bounce) {
-        Hit hit = trace_ray(origin, dir);
+    float push = RAY_PUSH_STEPS;
+    for (uint bounce = 0u; bounce < pc.max_bounces;) {
+        Hit hit = trace_ray(pushed_origin(from, push), dir);
+        if (must_push_farther(from, hit, push)) {
+            continue;  // the same ray again, not a bounce
+        }
+        ++bounce;
         if (hit.miss) {
             fp_add_raw(acc, row_base + space_col, fp_remaining);
             return;
@@ -123,13 +128,13 @@ void csMain(uint3 gid: SV_DispatchThreadID) {
         float u_event = rng_next(rng) * (s + t + d);
         if (u_event < s) {
             dir = normalize(reflect(dir, hit.normal));
-            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
+            from = leave(hit, hit.normal);
         } else if (u_event < s + t) {
             // Thin-surface transmission: same direction, far side.
-            origin = offset_origin(hit.position, -hit.normal, hit.magnitude);
+            from = leave(hit, -hit.normal);
         } else {
             dir = cosine_hemisphere(hit.normal, rng);
-            origin = offset_origin(hit.position, hit.normal, hit.magnitude);
+            from = leave(hit, hit.normal);
         }
     }
     // The max_bounces safety bound killed the ray.

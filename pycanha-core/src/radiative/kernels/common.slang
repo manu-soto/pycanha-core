@@ -377,22 +377,73 @@ public float max_abs(float3 v) {
 }
 
 // Self-intersection avoidance: a ray leaves its surface from the point pushed
-// along the geometric normal by RAY_OFFSET_STEPS float32 steps (2^-23
-// relative) of `magnitude`, the largest coordinate that went into computing
-// the point and into the ray-triangle test against its own triangle (see
-// SurfaceSample and Hit). The push is set by the rounding error at the point
-// and by nothing else. It must not follow the size of the scene: the push
-// moves the emitter toward whatever it faces, so a push that grows with
-// far-away geometry biases every close coupling (the view factor of two
-// 0.7 m plates 0.2 m apart rose 2.6 % with a plate added 100 m away when the
-// push was 1e-4 of the scene diagonal). Far from the world origin float32
-// positions are coarse whatever the push, so models belong near the origin.
-// The step count: on an AMD RDNA3 GPU, tilted plates emitting 1e6 rays hit
-// themselves with 1 step and never from 4 steps on, up to 1e4 m from the
-// origin; 16 keeps a 4x margin for other ray-tracing hardware.
+// along the geometric normal by a few float32 steps (2^-23 relative) of
+// `magnitude`, the largest coordinate that went into computing the point and
+// into the ray-triangle test against its own triangle (see SurfaceSample and
+// Hit). The push is set by the rounding error at the point and by nothing
+// else. It must not follow the size of the scene: the push moves the emitter
+// toward whatever it faces, so a push that grows with far-away geometry
+// biases every close coupling (the view factor of two 0.7 m plates 0.2 m
+// apart rose 2.6 % with a plate added 100 m away when the push was 1e-4 of
+// the scene diagonal). Far from the world origin float32 positions are coarse
+// whatever the push, so models belong near the origin.
+//
+// A layer nearer to the surface than the push is never seen: every ray starts
+// beyond it. The push must therefore be small, and no fixed push is both small
+// enough and safe: at RAY_PUSH_STEPS up to a few rays in a thousand start on
+// the wrong side of their own triangle after a bounce. Those are recognised by
+// what they hit. A flat triangle cannot see itself, so a ray whose first hit
+// is the triangle it left started on the wrong side of it, and it is traced
+// again from RAY_PUSH_GROWTH times farther, until it leaves. The test costs
+// one comparison, the second trace only the rays that need it, and the result
+// does not rest on the rounding of one ray-tracing unit.
+//
+// RAY_PUSH_STEPS: with 2 steps a layer from about 4 steps on is closed (0.5
+// um for coordinates of 1 m, 4 um at 10 m). With 1 step some rays land beyond
+// it when they are traced again.
+static const float FLOAT_STEP = 1.1920929e-7;
+public static const float RAY_PUSH_STEPS = 2.0;
+static const float RAY_PUSH_GROWTH = 8.0;
+static const float RAY_PUSH_MAX_STEPS = 1024.0;
+
+// A point of a surface that a ray leaves, on the side `normal` points to.
+public struct Departure {
+    public float3 position;
+    public float3 normal;
+    public float magnitude;
+    public uint2 tri_id;  // instance and primitive index
+};
+
+// The ray's origin, `steps` float32 steps off the surface.
+public float3 pushed_origin(Departure from, float steps) {
+    return from.position + from.normal * (steps * FLOAT_STEP * from.magnitude);
+}
+
+// Whether a ray that left `from` pushed by `steps` must be traced again,
+// because it met the triangle it left. Sets `steps` for the next trace: grown
+// for the same ray, or back to RAY_PUSH_STEPS for the path's next one.
+//
+// A path calls it in its bounce loop and goes round the loop again (without
+// counting a bounce) rather than in a loop of its own around the trace, where
+// the lanes of a subgroup would wait for the one that repeats.
+public bool must_push_farther(Departure from, Hit hit, inout float steps) {
+    if (any(hit.tri_id != from.tri_id) || steps >= RAY_PUSH_MAX_STEPS) {
+        steps = RAY_PUSH_STEPS;
+        return false;
+    }
+    steps *= RAY_PUSH_GROWTH;
+    return true;
+}
+
+// The origin of the solar kernel's shadow rays, which only ask whether
+// anything is in the way and so cannot tell their own triangle from another:
+// a push that never meets it. The step count: on an AMD RDNA3 GPU, tilted
+// plates emitting 1e6 rays hit themselves with 1 step and never from 4 steps
+// on, up to 1e4 m from the origin; 16 keeps a 4x margin for other ray-tracing
+// hardware. What it skips, the solar kernel checks with a ray traced back.
 public static const float RAY_OFFSET_STEPS = 16.0;
 public float3 offset_origin(float3 p, float3 n_geom, float magnitude) {
-    float eps = RAY_OFFSET_STEPS * 1.1920929e-7 * magnitude;
+    float eps = RAY_OFFSET_STEPS * FLOAT_STEP * magnitude;
     return p + n_geom * eps;
 }
 
@@ -402,21 +453,31 @@ public float3 offset_origin(float3 p, float3 n_geom, float magnitude) {
 // mode).
 // ---------------------------------------------------------------------------
 public struct EmittedRay {
-    public float3 origin;
+    public Departure from;
     public float3 direction;
 };
 
 // A uniformly-sampled surface point with the side-resolved normal. The
-// position is NOT offset yet — callers push it out with offset_origin along
-// whatever side they trace from.
+// position is NOT pushed yet: see Departure.
 public struct SurfaceSample {
     public float3 position;
     public float3 normal;
     // Largest coordinate of the point and of its triangle's local vertices
     // (the ray-triangle test runs in the part's local space): the scale of
-    // offset_origin.
+    // the push.
     public float magnitude;
+    public uint2 tri_id;  // instance and primitive index
 };
+
+// The point as one a ray leaves on the `side` given (a unit normal).
+public Departure leave(SurfaceSample sample, float3 side) {
+    Departure from;
+    from.position = sample.position;
+    from.normal = side;
+    from.magnitude = sample.magnitude;
+    from.tri_id = sample.tri_id;
+    return from;
+}
 
 // Draws u0 (triangle pick) + u1/u2 (barycentric point) — the first three
 // draws of the frozen emission order. In QMC mode (FLAG_QMC) no draw is taken:
@@ -489,6 +550,7 @@ public SurfaceSample sample_face_point(uint face, uint ray_index, inout Rng rng)
     sample.normal = n;
     sample.magnitude = max(max_abs(p_world),
                            max(max_abs(v0), max(max_abs(v1), max_abs(v2))));
+    sample.tri_id = uint2(part, prim);
     return sample;
 }
 
@@ -508,8 +570,7 @@ public EmittedRay emit_from_face(uint face, uint ray_index, inout Rng rng) {
     }
 
     EmittedRay ray;
-    ray.origin =
-        offset_origin(sample.position, sample.normal, sample.magnitude);
+    ray.from = leave(sample, sample.normal);
     ray.direction = dir;
     return ray;
 }
@@ -526,11 +587,24 @@ public struct Hit {
     public float3 normal;  // geometric, flipped so dot(n, ray_dir) < 0
     public float3 position;
     // Largest coordinate of the ray origin, the hit point and the hit
-    // triangle's local vertices: the scale of offset_origin. The origin is
-    // in it because the hit point is origin + t * direction, so its rounding
-    // grows with the distance travelled.
+    // triangle's local vertices: the scale of the push. The origin is in it
+    // because the hit point is origin + t * direction, so its rounding grows
+    // with the distance travelled.
     public float magnitude;
+    // Instance and primitive index; no triangle's on a miss.
+    public uint2 tri_id;
 };
+
+// The hit point as one a ray leaves on the `side` given: hit.normal to go
+// back, -hit.normal to go through.
+public Departure leave(Hit hit, float3 side) {
+    Departure from;
+    from.position = hit.position;
+    from.normal = side;
+    from.magnitude = hit.magnitude;
+    from.tri_id = hit.tri_id;
+    return from;
+}
 
 public Hit trace_ray(float3 origin, float3 direction) {
     RayDesc ray;
@@ -550,6 +624,7 @@ public Hit trace_ray(float3 origin, float3 direction) {
         hit.normal = float3(0.0, 0.0, 1.0);
         hit.position = origin;
         hit.magnitude = max_abs(origin);
+        hit.tri_id = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
         return hit;
     }
 
@@ -593,6 +668,19 @@ public Hit trace_ray(float3 origin, float3 direction) {
     // Flip toward the incoming ray (same convention as the parity above:
     // front face <=> side 1 <=> winding normal against the ray).
     hit.normal = dot(n, direction) < 0.0 ? n : -n;
+    hit.tri_id = uint2(inst_index, prim);
+    return hit;
+}
+
+// The first hit of a ray that leaves a surface, for a kernel with no bounce
+// loop to repeat it in (see must_push_farther).
+public Hit trace_from(Departure from, float3 direction) {
+    float steps = RAY_PUSH_STEPS;
+    Hit hit;
+    [loop]
+    do {
+        hit = trace_ray(pushed_origin(from, steps), direction);
+    } while (must_push_farther(from, hit, steps));
     return hit;
 }
 
