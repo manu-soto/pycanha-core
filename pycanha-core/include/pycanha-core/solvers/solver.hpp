@@ -132,26 +132,26 @@ class Solver {
      *
      * | Solver              | # | With MKL                     | Without MKL  |
      * |---------------------|---|------------------------------|--------------|
-     * | SteadyState         | 1 | DENSE LAPACK, reuse (rule S) | DENSE EIGEN  |
+     * | SteadyState         | 1 | DENSE LAPACK, reuse          | DENSE EIGEN  |
      * | SteadyState         | 2 | PARDISO ONE_LEVEL ND         | EIGEN COLAMD |
      * | SteadyState         | 3 | PARDISO ONE_LEVEL MD         | EIGEN AMD    |
-     * | CrankNicolson       | 1 | DENSE LAPACK, reuse (rule T) | DENSE EIGEN  |
+     * | CrankNicolson       | 1 | DENSE LAPACK, reuse          | DENSE EIGEN  |
      * | CrankNicolson       | 2 | PARDISO ONE_LEVEL ND, reuse  | EIGEN COLAMD |
      * | CrankNicolson       | 3 | PARDISO ONE_LEVEL MD, reuse  | EIGEN AMD    |
-     * | JacobianPropagation | 1 | DENSE LAPACK (rule T)        | DENSE EIGEN  |
+     * | JacobianPropagation | 1 | DENSE LAPACK                 | DENSE EIGEN  |
      * | JacobianPropagation | 2 | PARDISO ONE_LEVEL ND         | EIGEN COLAMD |
      * | JacobianPropagation | 3 | PARDISO ONE_LEVEL MD         | EIGEN AMD    |
      *
      * Candidates 2 and 3 are SPARSE; ND is NESTED_DISSECTION, MD MIN_DEGREE
-     * and "reuse" reuse_factors = true. Candidate 1 exists only when its rule
-     * holds, with n the diffusive nodes and a coupling a conductive or
-     * radiative link between two of them:
-     * - rule S: n <= 5000 and at least 100 couplings per node on average;
-     * - rule T: n <= 2000 and at least 20 % of the n x n matrix filled.
-     * Dense storage wins where nodes see hundreds of others: it needs no
-     * analysis, and the sparse factors of such a matrix are nearly dense
-     * anyway. Rule T is stricter because a sparse transient does its
-     * analysis once for all its steps.
+     * and "reuse" reuse_factors = true. Candidate 1 exists only when the
+     * dense rule holds, the same for every solver type: n <= 2000 diffusive
+     * nodes and at least 20 % of the n x n matrix filled (the diagonal and
+     * the conductive or radiative links between two diffusive nodes). Dense
+     * storage wins on such a matrix: it needs no analysis, and its sparse
+     * factors are nearly dense anyway. The couplings per node alone do not
+     * decide it: the sparse factors of a model whose nodes are coupled in
+     * groups fill less than those of a random network with as many
+     * couplings.
      *
      * Every candidate sets factorization = AUTO (Cholesky without radiative
      * couplings, except with sparse Eigen; LU otherwise) and, with MKL,
