@@ -83,9 +83,6 @@ public static const uint FLAG_SUN_PLANE = 8u;
 // Solar kernel, sun plane: the scene holds a planet part, so each ray first
 // checks that the sun is not eclipsed upstream of the plane.
 public static const uint FLAG_SCENE_HAS_PLANET = 16u;
-// Every kernel: rays leave surfaces by offset_robust (TraceSettings::
-// robust_offset) instead of the scene-scaled epsilon. Dispatch-uniform.
-public static const uint FLAG_ROBUST_OFFSET = 32u;
 // Solar kernel, sun plane: rays on the regular grid of SolarSource::SunGrid
 // (pc.sun_grid_cols) instead of sampled points. Dispatch-uniform. Bit 13,
 // clear of the bits the other kernels give their own flags.
@@ -392,27 +389,6 @@ public float max_abs(float3 v) {
     return max(a.x, max(a.y, a.z));
 }
 
-// TraceSettings::robust_offset: Waechter & Binder, "A Fast and Robust Method
-// for Avoiding Self-Intersection" (Ray Tracing Gems, 2019, ch. 6). Each
-// coordinate moves along the normal by up to 256 of its own float ULPs (an
-// integer add to its bits), near the origin by a fixed distance. Like the
-// default push below it follows the precision of the point and not the size
-// of the scene; it works per coordinate, without the triangle's magnitude,
-// and is the larger of the two (15 to 30 um near 1 m, against about 2 um).
-public float3 offset_robust(float3 p, float3 n) {
-    const float origin = 1.0 / 32.0;
-    const float float_scale = 1.0 / 65536.0;
-    const float int_scale = 256.0;
-    int3 of_i = int3(int(int_scale * n.x), int(int_scale * n.y),
-                     int(int_scale * n.z));
-    float3 p_i = float3(asfloat(asint(p.x) + ((p.x < 0.0) ? -of_i.x : of_i.x)),
-                        asfloat(asint(p.y) + ((p.y < 0.0) ? -of_i.y : of_i.y)),
-                        asfloat(asint(p.z) + ((p.z < 0.0) ? -of_i.z : of_i.z)));
-    return float3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x,
-                  abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
-                  abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
-}
-
 // Self-intersection avoidance: a ray leaves its surface from the point pushed
 // along the geometric normal by RAY_OFFSET_STEPS float32 steps (2^-23
 // relative) of `magnitude`, the largest coordinate that went into computing
@@ -427,12 +403,8 @@ public float3 offset_robust(float3 p, float3 n) {
 // The step count: on an AMD RDNA3 GPU, tilted plates emitting 1e6 rays hit
 // themselves with 1 step and never from 4 steps on, up to 1e4 m from the
 // origin; 16 keeps a 4x margin for other ray-tracing hardware.
-// TraceSettings::robust_offset selects offset_robust instead.
 public static const float RAY_OFFSET_STEPS = 16.0;
 public float3 offset_origin(float3 p, float3 n_geom, float magnitude) {
-    if ((pc.flags & FLAG_ROBUST_OFFSET) != 0u) {
-        return offset_robust(p, n_geom);
-    }
     float eps = RAY_OFFSET_STEPS * 1.1920929e-7 * magnitude;
     return p + n_geom * eps;
 }

@@ -315,9 +315,9 @@ TEST_CASE("radiative solar: close layers still shadow",
         return;
     }
     // Three scenes with layers 50 um apart. A shadow ray leaves a face by the
-    // ray-origin offset (about 2 um in these unit scenes, 15 um or more with
-    // robust_offset), and the ray traced back along the shadow line checks
-    // the stretch it skips: a layer that close to a face must shadow it.
+    // ray-origin offset (about 2 um in these unit scenes, more far from the
+    // origin), and the ray traced back along the shadow line checks the
+    // stretch it skips: a layer that close to a face must shadow it.
     check_clear_sheets_apart();
     check_clear_sheets_meeting();
     check_black_sheet_on_plate();
