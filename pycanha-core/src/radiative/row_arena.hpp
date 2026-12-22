@@ -129,8 +129,8 @@ class RowArena {
 
     [[nodiscard]] static void* bump(Chunk& chunk, std::size_t bytes,
                                     std::size_t alignment) noexcept;
-    // Adds a chunk of at least `bytes` + `alignment` and makes it current.
-    // Called with `_grow` held.
+    // Adds a chunk of at least `bytes` + `alignment`, which the caller makes
+    // current. Called with `_grow` held.
     Chunk& add_chunk(std::size_t bytes, std::size_t alignment);
     // Hands a chunk's memory back: to the pool, or to the system.
     void release(std::unique_ptr<Chunk> chunk) noexcept;

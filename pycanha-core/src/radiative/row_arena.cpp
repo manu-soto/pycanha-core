@@ -130,7 +130,6 @@ RowArena::Chunk& RowArena::add_chunk(std::size_t bytes, std::size_t alignment) {
     Chunk& added = *_chunks.back();
     _next_chunk =
         std::max(std::min(size, max_growth_chunk / 2) * 2, default_first_chunk);
-    _current.store(&added, std::memory_order_release);
     return added;
 }
 
@@ -150,7 +149,12 @@ void* RowArena::allocate(std::size_t bytes, std::size_t alignment) {
         chunk = _current.load(std::memory_order_acquire);
         pointer = chunk != nullptr ? bump(*chunk, bytes, alignment) : nullptr;
         if (pointer == nullptr) {
-            pointer = bump(add_chunk(bytes, alignment), bytes, alignment);
+            // This block is cut before the others can see the chunk: they
+            // take from the current one without the lock, and could use up
+            // a chunk already current before the block it was made for.
+            Chunk& added = add_chunk(bytes, alignment);
+            pointer = bump(added, bytes, alignment);
+            _current.store(&added, std::memory_order_release);
         }
     }
     _allocated.fetch_add(bytes, std::memory_order_relaxed);
@@ -179,7 +183,8 @@ void RowArena::reserve(std::size_t bytes) {
         return;
     }
     _next_chunk = bytes;
-    add_chunk(bytes, alignof(std::max_align_t));
+    _current.store(&add_chunk(bytes, alignof(std::max_align_t)),
+                   std::memory_order_release);
 }
 
 bool RowArena::rewind() {
