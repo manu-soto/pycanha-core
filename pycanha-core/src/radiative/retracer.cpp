@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "cutoff_impl.hpp"
+#include "gebhart_condensed.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/ids.hpp"
@@ -197,7 +198,8 @@ RadiativeRetracer::RadiativeRetracer(
     std::shared_ptr<ThermalMathematicalModel> tmm, NodeNum space_node,
     TraceSettings trace, AccumConfig accum,
     std::set<PatternState> pattern_states, RetraceThreshold retrace_dT,
-    bool write_back, std::optional<double> retrace_d_emissivity)
+    bool write_back, std::optional<double> retrace_d_emissivity,
+    RetraceMethod method)
     : _tmm(std::move(tmm)),
       _space_node(space_node),
       _trace(trace),
@@ -206,6 +208,7 @@ RadiativeRetracer::RadiativeRetracer(
       _retrace_dT(std::move(retrace_dT)),
       _write_back(write_back),
       _retrace_d_emissivity(retrace_d_emissivity),
+      _method(method),
       _geometry(read_geometry(gmm)),
       _scene(device, gmm.mesh_parts(), _geometry.rows),
       _accumulator(_scene, Band::IR, face_rows(_accum)) {
@@ -245,9 +248,13 @@ void RadiativeRetracer::initialize() {
     _statistics = RetracerStatistics{};
     _overflow = SparseMatrix();
     _load.clear();
+    _gebhart.reset();
     check_model();
     resolve_tables();
     build_checks();
+    if (_method == RetraceMethod::GEBHART) {
+        prepare_gebhart();
+    }
 
     const bool tabled = std::ranges::any_of(
         _geometry.materials,
@@ -256,13 +263,12 @@ void RadiativeRetracer::initialize() {
     if (tabled) {
         // Without a table every state has the rows of the current one.
         for (const PatternState state : _pattern_states) {
-            fill_rows(row_state(state));
-            traces.push_back(trace_nodes());
+            traces.push_back(couplings_at(row_state(state)));
         }
     }
-    fill_rows(RowState::CURRENT);
-    traces.push_back(trace_nodes());
-    _statistics.initialize_traces = static_cast<int>(traces.size());
+    traces.push_back(couplings_at(RowState::CURRENT));
+    _statistics.initialize_traces =
+        _method == RetraceMethod::GEBHART ? 1 : static_cast<int>(traces.size());
     _statistics.traces = _statistics.initialize_traces;
 
     std::vector<const SparseMatrix*> patterns(traces.size());
@@ -285,6 +291,7 @@ void RadiativeRetracer::initialize() {
     _structure = _tmm->structure_versions();
     _parameters_structure = _tmm->parameters().get_structure_version();
     _statistics.pattern_couplings = matrices.get_num_total_couplings();
+    _statistics.initialize_time = seconds_since(start);
     _initialized = true;
     SPDLOG_LOGGER_INFO(get_logger(),
                        "RadiativeRetracer initialized: {} traces, {} radiative "
@@ -495,6 +502,30 @@ double RadiativeRetracer::face_temperature(std::size_t face) const {
                      : _tmm->nodes().T_vector[static_cast<std::size_t>(index)];
 }
 
+double RadiativeRetracer::face_emissivity(std::size_t face,
+                                          const Material& material,
+                                          RowState state) const {
+    if (!material.view.has_value()) {
+        return static_cast<double>(material.properties[0]);
+    }
+    const pycanha::detail::TableView& view = *material.view;
+    switch (state) {
+        case RowState::LOW:
+            return pycanha::detail::table_value(view, material.low_temperature);
+        case RowState::HIGH:
+            return pycanha::detail::table_value(view,
+                                                material.high_temperature);
+        case RowState::MID:
+            return 0.5 * (pycanha::detail::table_value(
+                              view, material.low_temperature) +
+                          pycanha::detail::table_value(
+                              view, material.high_temperature));
+        case RowState::CURRENT:
+            break;
+    }
+    return pycanha::detail::table_value(view, face_temperature(face));
+}
+
 void RadiativeRetracer::fill_rows(RowState state) {
     for (std::size_t face = 0; face < _face_index.size(); ++face) {
         const int material_row = _geometry.face_materials[face];
@@ -506,31 +537,17 @@ void RadiativeRetracer::fill_rows(RowState state) {
         if (!material.view.has_value()) {
             continue;
         }
-        const pycanha::detail::TableView& view = *material.view;
-        double emissivity = 0.0;
-        switch (state) {
-            case RowState::LOW:
-                emissivity = pycanha::detail::table_value(
-                    view, material.low_temperature);
-                break;
-            case RowState::HIGH:
-                emissivity = pycanha::detail::table_value(
-                    view, material.high_temperature);
-                break;
-            case RowState::MID:
-                emissivity = 0.5 * (pycanha::detail::table_value(
-                                        view, material.low_temperature) +
-                                    pycanha::detail::table_value(
-                                        view, material.high_temperature));
-                break;
-            case RowState::CURRENT:
-                emissivity =
-                    pycanha::detail::table_value(view, face_temperature(face));
-                break;
-        }
         _geometry.rows.properties(static_cast<Eigen::Index>(face), 0) =
-            static_cast<float>(emissivity);
+            static_cast<float>(face_emissivity(face, material, state));
     }
+}
+
+SparseMatrix RadiativeRetracer::couplings_at(RowState state) {
+    if (_method == RetraceMethod::GEBHART) {
+        return recompute_nodes(state);
+    }
+    fill_rows(state);
+    return trace_nodes();
 }
 
 SparseMatrix RadiativeRetracer::trace_nodes() {
@@ -538,14 +555,85 @@ SparseMatrix RadiativeRetracer::trace_nodes() {
     _accumulator.reset();
     _scene.accumulate_exchange(_accumulator, _trace);
     const ExchangeResult result = _accumulator.result();
-    detail::NodeCouplings nodes = detail::reduce_to_nodes(
+    _statistics.last_trace = result.stats;
+    return finish_nodes(detail::reduce_to_nodes(
         result.factors, _face_index, _space_index,
-        static_cast<Index>(_tmm->nodes().T_vector.size()));
+        static_cast<Index>(_tmm->nodes().T_vector.size())));
+}
+
+void RadiativeRetracer::prepare_gebhart() {
+    // The paths are traced with every face absorbing what it does not
+    // reflect specularly or transmit, so that none reflects diffusely. The
+    // capture is kept in double, as the tables were checked against it.
+    MaterialTable rows = _geometry.rows;
+    const std::size_t num_faces = _face_index.size();
+    std::vector<double> capture(num_faces, 0.0);
+    std::vector<double> emissivity(num_faces, 0.0);
+    std::vector<std::uint8_t> variable(num_faces, 0);
+    for (std::size_t face = 0; face < num_faces; ++face) {
+        const auto row = static_cast<Eigen::Index>(face);
+        const float specular = rows.properties(row, 1);
+        const float transmitted = rows.properties(row, 2);
+        rows.properties(row, 0) = std::max(1.0F - specular - transmitted, 0.0F);
+        if (!_geometry.face_active[face]) {
+            continue;
+        }
+        capture[face] = std::max(1.0 - static_cast<double>(specular) -
+                                     static_cast<double>(transmitted),
+                                 0.0);
+        const int material_row = _geometry.face_materials[face];
+        if (material_row < 0) {
+            emissivity[face] = 1.0;  // a black body
+            continue;
+        }
+        const Material& material =
+            _geometry.materials[static_cast<std::size_t>(material_row)];
+        if (material.view.has_value() && _face_index[face] >= 0) {
+            variable[face] = 1;
+        } else {
+            emissivity[face] =
+                face_emissivity(face, material, RowState::CURRENT);
+        }
+    }
+    _scene.update_materials(rows);
+    _accumulator.reset();
+    _scene.accumulate_exchange(_accumulator, _trace);
+    const ExchangeResult paths = _accumulator.result();
+    _scene.update_materials(_geometry.rows);
+    _statistics.last_trace = paths.stats;
+    const detail::GebhartInput input{
+        .paths = &paths.factors,
+        .capture = capture,
+        .area = _scene.face_areas(),
+        .face_node = _face_index,
+        .variable = variable,
+        .emissivity = emissivity,
+        .num_nodes = static_cast<Index>(_tmm->nodes().T_vector.size()),
+        .space_index = _space_index,
+        .sparse_threshold = _accum.sparse_threshold};
+    _gebhart = std::make_unique<detail::CondensedGebhart>(input);
+    _statistics.variable_faces =
+        static_cast<std::int64_t>(_gebhart->variable_faces().size());
+    _statistics.eliminated_faces = _gebhart->eliminated_faces();
+}
+
+SparseMatrix RadiativeRetracer::recompute_nodes(RowState state) {
+    const std::span<const Index> faces = _gebhart->variable_faces();
+    _variable_emissivity.resize(faces.size());
+    for (std::size_t k = 0; k < faces.size(); ++k) {
+        const auto face = static_cast<std::size_t>(faces[k]);
+        const Material& material = _geometry.materials[static_cast<std::size_t>(
+            _geometry.face_materials[face])];
+        _variable_emissivity[k] = face_emissivity(face, material, state);
+    }
+    return finish_nodes(_gebhart->couplings(_variable_emissivity));
+}
+
+SparseMatrix RadiativeRetracer::finish_nodes(detail::NodeCouplings nodes) {
     _statistics.space_total = nodes.space_total;
     _statistics.inactive_total = nodes.inactive_total;
     _statistics.lost_total = nodes.lost_total;
     _statistics.intra_node_total = nodes.intra_node_total;
-    _statistics.last_trace = result.stats;
     if (_accum.cutoff.fraction > 0.0) {
         // The space node is the space column of a face result: kept, and
         // where the Space remainder goes.
@@ -573,17 +661,20 @@ void RadiativeRetracer::write_couplings(const SparseMatrix& couplings) {
 
 void RadiativeRetracer::retrace() {
     const auto start = std::chrono::steady_clock::now();
-    fill_rows(RowState::CURRENT);
-    write_couplings(trace_nodes());
+    write_couplings(couplings_at(RowState::CURRENT));
     store_trace_temperatures();
     ++_solve_traces;
-    ++_statistics.traces;
+    if (_method == RetraceMethod::GEBHART) {
+        ++_statistics.recomputes;
+    } else {
+        ++_statistics.traces;
+    }
     _statistics.last_trace_time = seconds_since(start);
     _statistics.trace_time += _statistics.last_trace_time;
     SPDLOG_LOGGER_DEBUG(get_logger(),
-                        "RadiativeRetracer: trace {}, {} overflow couplings, "
+                        "RadiativeRetracer: update {}, {} overflow couplings, "
                         "{:.3g} s",
-                        _statistics.traces, _statistics.overflow_couplings,
+                        _solve_traces, _statistics.overflow_couplings,
                         _statistics.last_trace_time);
 }
 

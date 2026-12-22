@@ -192,6 +192,7 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/cutoff.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/exchange_assemble.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/gebhart.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/gebhart_condensed.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/optical_tables.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/pair_walk.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/radiative/retracer.cpp
