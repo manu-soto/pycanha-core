@@ -18,6 +18,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_profile.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_rebuild.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_rebuild_in_place.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_rebuild_model_parts.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/conduction/test_rebuild_solvers.cpp"
 #  "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/mesh/test_export_meshes.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/gmm/materials/test_materials.cpp"
