@@ -343,11 +343,15 @@ void RadiativeRetracer::build_checks() {
     _checked.clear();
     _thresholds.clear();
     if (const auto* uniform = std::get_if<double>(&_options.retrace_dT)) {
-        // Every node owning an active face; a per-node map narrows it.
+        // Every node owning an active face with an emissivity table: a trace
+        // reads no other temperature. A per-node map narrows it.
         std::set<Index> owners;
-        for (const Index node : _face_index) {
-            if (node >= 0) {
-                owners.insert(node);
+        for (std::size_t face = 0; face < _face_index.size(); ++face) {
+            const int material = _geometry.face_materials[face];
+            if (_face_index[face] >= 0 && material >= 0 &&
+                _geometry.materials[static_cast<std::size_t>(material)]
+                    .view.has_value()) {
+                owners.insert(_face_index[face]);
             }
         }
         _checked.assign(owners.begin(), owners.end());

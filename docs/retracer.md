@@ -49,7 +49,7 @@ RadiativeRetracer(Device& device,
 | `trace` | Rays per face, seed and the other trace settings. The seed is fixed, so two runs of the same model give the same couplings. |
 | `accum` | Accumulator layout (`AccumLayout::Dense` by default, or `Tiled` with its `tile_rows`) and sparse threshold, as for any exchange trace. |
 | `pattern_states` | Optical states (`LOW`, `MID` and `HIGH` by default) traced by `initialize()` to find which node pairs need a coupling (see below). |
-| `retrace_dT` | Temperature change [K] that triggers a new trace, 0 by default: one value for every node owning an active face, or a `std::map<NodeNum, double>` checked on the listed nodes only. `0` traces again on any change. Must not be negative. |
+| `retrace_dT` | Temperature change [K] that triggers a new trace, 0 by default: one value for every node owning an active face whose emissivity is a table (the only temperatures a trace reads), or a `std::map<NodeNum, double>` checked on the listed nodes only. `0` traces again on any change. Must not be negative. |
 | `write_back` | Whether the couplings that had no place in the model are inserted into it after the solve (`true` by default). |
 | `existing.values` | What `initialize()` does with the radiative couplings that you or a file already gave: `keep` (default), `replace_zero` or `replace_all`. See the next section. |
 
@@ -185,7 +185,7 @@ A traced coupling without a place in the model (the *overflow*) is not lost: it 
 
 Before each callback the retracer traces again when a checked node moved more than its `retrace_dT` since the last trace. After each linear solve whose own test passed, it accepts convergence only when every checked node is within `max(retrace_dT, tolerance)` of the temperatures of the trace that solve used. With `retrace_dT = 0` the couplings at convergence belong to a trace at the final temperatures.
 
-Tracing has a cost comparable to a solver iteration: with 1000 rays per face, a retrace costs about one Crank–Nicolson iteration above a few hundred nodes, and more than that on smaller models. With `retrace_dT = 0` a transient step needs at least one trace per iteration, and tracing can take most of the run. A positive threshold traces less, at the price of couplings up to the threshold old. Measured on a 32 × 32 plate (1024 nodes) with an emissivity going from 0.15 to 0.75 over 250-350 K, 300 steps of 10 s:
+Tracing has a cost comparable to a solver iteration: with 1000 rays per face, a retrace costs about one Crank–Nicolson iteration above a few hundred nodes, and more than that on smaller models. With `retrace_dT = 0` a transient step needs at least one trace per iteration while a checked node moves, and tracing can take most of the run. A positive threshold traces less, at the price of couplings up to the threshold old. Measured on a 32 × 32 plate (1024 nodes) with an emissivity going from 0.15 to 0.75 over 250-350 K, 300 steps of 10 s:
 
 | `retrace_dT` | retraces | solve time | max difference from `retrace_dT = 0` |
 |---|---|---|---|

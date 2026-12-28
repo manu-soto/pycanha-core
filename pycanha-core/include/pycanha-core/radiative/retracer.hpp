@@ -47,8 +47,8 @@ enum class PatternState : std::uint8_t {
 };
 
 /// The temperature change [K] that makes a RadiativeRetracer trace again:
-/// one value for every node owning an active face, or a value per node
-/// number, checked on the listed nodes only.
+/// one value for every node owning an active face whose emissivity is a
+/// table, or a value per node number, checked on the listed nodes only.
 using RetraceThreshold = std::variant<double, std::map<NodeNum, double>>;
 
 /// Knobs of a RadiativeRetracer, fixed when it is made.

@@ -406,6 +406,65 @@ TEST_CASE("Retraced couplings of a closed box match the Gebhart method",
     REQUIRE(box_gebhart_deviation(device, 6, 10'000) < 0.01);
 }
 
+TEST_CASE("Only a node with an emissivity table triggers a new trace",
+          "[radiative][gpu][retracer]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    rad::Device device = rad::Device::create();
+    // Two plates facing each other: 1 has the paint's table, 2 is gray.
+    auto gmm = std::make_shared<GeometryModel>("plates");
+    gmm->add(std::make_shared<GeometryItem>(
+        "painted", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+        one_sided(paint(), 1)));
+    gmm->add(std::make_shared<GeometryItem>(
+        "gray", Rectangle({0.0, 0.0, 0.5}, {0.0, 1.0, 0.5}, {1.0, 0.0, 0.5}),
+        one_sided(std::make_shared<OpticalMaterial>("gray", 0.5, 0.5), 2)));
+
+    const auto run = [&](pycanha::NodeNum heated,
+                         rad::RetraceThreshold threshold) {
+        const std::array<std::pair<int, double>, 2> nodes{
+            {{1, 300.0}, {2, 300.0}}};
+        auto model = make_tmm(nodes);
+        add_paint_table(*model);
+        // The other plate keeps its temperature.
+        model->nodes().set_type(3 - heated, pycanha::BOUNDARY_NODE);
+        model->nodes().set_qi(heated, 200.0);
+        rad::RetracerOptions options = few_ray_options();
+        options.pattern_states.clear();
+        options.retrace_dT = std::move(threshold);
+        auto retracer = std::make_shared<rad::RadiativeRetracer>(
+            device, gmm, model, space_node, options);
+        retracer->initialize();
+        CrankNicolson solver(model);
+        Settings settings = converging(50, 1e-6);
+        settings.output_name = "two_plates";
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, 500.0, 50.0, 50.0);
+        solver.set_retracer(retracer);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        return std::pair{solver.report().retraces,
+                         model->nodes().get_T(heated)};
+    };
+
+    // The gray plate moves and the painted one does not: no trace would give
+    // other couplings. Naming the gray node traces again all the same, and
+    // ends at the same temperature.
+    const std::map<pycanha::NodeNum, double> both{{1, 0.0}, {2, 0.0}};
+    const auto [gray_retraces, gray_temperature] = run(2, 0.0);
+    const auto [named_retraces, named_temperature] = run(2, both);
+    REQUIRE(gray_retraces == 0);
+    REQUIRE(named_retraces > 0);
+    REQUIRE(std::abs(gray_temperature - named_temperature) < 1e-5);
+    REQUIRE(gray_temperature > 301.0);
+
+    // The painted plate is followed when it is the one that moves.
+    REQUIRE(run(1, 0.0).first > 0);
+}
+
 TEST_CASE("Couplings outside the pattern overflow and are written back",
           "[radiative][gpu][retracer]") {
     if (!rad::is_available()) {
