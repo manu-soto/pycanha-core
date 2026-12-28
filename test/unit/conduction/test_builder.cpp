@@ -130,6 +130,19 @@ TEST_CASE("builder: a split plate produces one node pair and one conductor",
             Catch::Approx(2.0));
 }
 
+TEST_CASE("builder: nodes numbered below zero get their areas",
+          "[conduction][builder]") {
+    ThermalModel model("below_zero");
+    // Nodes -3 and -2, and a face that the numbering leaves without a node.
+    model.gmm().add(make_plate(
+        "plate", side1_shell({0.0, 0.25, 0.75, 1.0}, {0.0, 1.0}, -3, 1)));
+
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.nodes_created == 2U);
+    REQUIRE(triangulated_area(model, -3) == Catch::Approx(0.25));
+    REQUIRE(triangulated_area(model, -2) == Catch::Approx(0.5));
+}
+
 TEST_CASE("builder: parallel paths between the same node pair are summed",
           "[conduction][builder]") {
     ThermalModel model("parallel_paths");
