@@ -218,7 +218,7 @@ void collect_neighbours(const CouplingMatrices& matrices, Index num_diffusive,
                         bool radiative,
                         const std::unordered_map<Index, std::size_t>& held,
                         std::vector<std::vector<Neighbour>>& neighbours) {
-    const RowMatrix& dd = matrices.sparse_dd;
+    const RowMatrix& dd = matrices.sparse_dd();
     for (Index row = 0; row < dd.outerSize(); ++row) {
         const auto row_slot = held.find(row);
         for (RowMatrix::InnerIterator it(dd, row); it; ++it) {
@@ -242,7 +242,7 @@ void collect_neighbours(const CouplingMatrices& matrices, Index num_diffusive,
             }
         }
     }
-    const RowMatrix& db = matrices.sparse_db;
+    const RowMatrix& db = matrices.sparse_db();
     for (const auto& [row, slot] : held) {
         if (row >= db.outerSize()) {
             continue;
@@ -796,9 +796,6 @@ void Heaters::begin_solve(ThermalMathematicalModel& tmm, bool steady) {
                 entry->reference_time = tmm.time;
             }
         }
-    }
-    if (steady) {
-        update(tmm);
     }
 }
 

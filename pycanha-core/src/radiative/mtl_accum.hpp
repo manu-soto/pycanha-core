@@ -31,6 +31,7 @@
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/settings.hpp"
+#include "sunlit_area.hpp"
 #include "vf_assemble.hpp"
 
 namespace pycanha::radiative::detail {
@@ -182,7 +183,8 @@ class SolarAccumImpl {
     bool _sun_recorded = false;
     double _fp_scale = 0.0;
     // Deposits carry the emitting face's area, so the fixed-point budget
-    // scales with the summed face area (rounded up, at least 1).
+    // scales with the area that takes sunlight (rounded up, at least 1).
+    SunlitArea _sunlit;
     std::uint64_t _area_units = 1;
     std::uint64_t _rays_per_face = 0;
     std::uint64_t _total_rays = 0;

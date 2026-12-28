@@ -22,6 +22,7 @@
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
 #include "pycanha-core/radiative/materials.hpp"
+#include "pycanha-core/radiative/memory.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/settings.hpp"
@@ -44,22 +45,22 @@ constexpr auto num_faces = static_cast<std::uint32_t>(2 * num_pairs);
 // accumulator rows stay relative to the block's row_offset.
 constexpr std::uint32_t tile_rows = 1500;
 
-[[nodiscard]] std::vector<double> uniform_cuts() {
-    std::vector<double> cuts(cells_per_side + 1);
+[[nodiscard]] std::vector<double> uniform_cuts(std::size_t cells) {
+    std::vector<double> cuts(cells + 1);
     for (std::size_t i = 0; i < cuts.size(); ++i) {
-        cuts[i] = static_cast<double>(i) / static_cast<double>(cells_per_side);
+        cuts[i] = static_cast<double>(i) / static_cast<double>(cells);
     }
     return cuts;
 }
 
 // Two meshed unit plates half a unit apart, facing each other (the
 // parallel-plates fixture, subdivided).
-[[nodiscard]] std::unique_ptr<pycanha::gmm::GeometryModel>
-make_meshed_plates() {
+[[nodiscard]] std::unique_ptr<pycanha::gmm::GeometryModel> make_meshed_plates(
+    std::size_t cells) {
     using pycanha::gmm::GeometryItem;
     using pycanha::gmm::Rectangle;
     using pycanha::gmm::ThermalMesh;
-    const ThermalMesh mesh(uniform_cuts(), uniform_cuts());
+    const ThermalMesh mesh(uniform_cuts(cells), uniform_cuts(cells));
     auto model = std::make_unique<pycanha::gmm::GeometryModel>("plates");
     model->add(std::make_shared<GeometryItem>(
         "plate_a", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
@@ -184,7 +185,7 @@ TEST_CASE("radiative vulkan: batched emitter launches match one launch",
         SUCCEED("no RT-capable GPU device: skipped");
         return;
     }
-    const auto model = make_meshed_plates();
+    const auto model = make_meshed_plates(cells_per_side);
     const std::array<std::array<float, 6>, 1> rows{gray_row(0.5F)};
     const std::vector<int> pair_rows(num_pairs, 0);
     rad::Device device = rad::Device::create();
@@ -220,7 +221,7 @@ TEST_CASE("radiative vulkan: compacted Tiled exchange blocks match Dense",
         SUCCEED("no RT-capable GPU device: skipped");
         return;
     }
-    const auto model = make_meshed_plates();
+    const auto model = make_meshed_plates(cells_per_side);
     const std::array<std::array<float, 6>, 1> rows{gray_row(0.5F)};
     const std::vector<int> pair_rows(num_pairs, 0);
     rad::Device device = rad::Device::create();
@@ -253,4 +254,44 @@ TEST_CASE("radiative vulkan: the emitter-limit hook only lowers the limit",
     require_rejected(device, 1001U);
     require_rejected(device, 0U);
     REQUIRE(rad::detail::max_dispatch_emitters(device) == 1000U);
+}
+
+TEST_CASE("radiative vulkan: a table past the buffer limit is traced in blocks",
+          "[radiative][gpu][vulkan]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // 4356 faces need 145 MiB of exchange cells, past the 128 MiB that a
+    // software device (Mesa's lavapipe) reports. A GPU holds them in one
+    // buffer, and there this only compares the two layouts.
+    constexpr std::size_t cells = 33;
+    const auto model = make_meshed_plates(cells);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.5F)};
+    const std::vector<int> pair_rows(2 * cells * cells, 0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    rad::TraceSettings settings;
+    settings.rays_per_face = 16;
+
+    rad::ExchangeAccumulator dense(scene, rad::Band::IR);
+    const std::uint64_t table = rad::estimate_memory(scene).gpu_bytes_dense;
+    const std::uint64_t limit = rad::detail::max_buffer_bytes(device);
+    const std::uint32_t held = rad::detail::device_rows(dense);
+    REQUIRE((held == scene.num_faces()) == (table <= limit));
+    REQUIRE(table / scene.num_faces() * held <= limit);
+    scene.accumulate_exchange(dense, settings);
+
+    rad::ExchangeAccumulator tiled(
+        scene, rad::Band::IR,
+        rad::AccumConfig{.layout = rad::AccumLayout::Tiled,
+                         .tile_rows = tile_rows,
+                         .sparse_threshold = 0.0,
+                         .triangulation = {}});
+    scene.accumulate_exchange(tiled, settings);
+    const rad::ExchangeResult result = dense.result();
+    REQUIRE(result.factors.nonZeros() > 0);
+    REQUIRE(csr_bit_identical(result.factors, tiled.result().factors));
+    REQUIRE(dense.conservation_error() == 0);
 }

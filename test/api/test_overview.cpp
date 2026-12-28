@@ -136,7 +136,7 @@ TEST_CASE("A minimal ThermalModel solves steady state end to end",
     solver.set_settings(settings);
 
     solver.initialize();
-    REQUIRE(solver.initialized());
+    REQUIRE(solver.is_initialized());
 
     solver.solve();
     REQUIRE(solver.converged());

@@ -293,7 +293,7 @@ TEST_CASE("One-way couplings rule out Cholesky",
     solver.set_settings(settings);
     REQUIRE_THROWS_WITH(solver.initialize(),
                         Catch::Matchers::ContainsSubstring("one-way"));
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 
     // AUTO takes LU, and says why.
     settings.factorization = Factorization::AUTO;

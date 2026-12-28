@@ -86,10 +86,10 @@ NetworkCouplings couplings_of(pycanha::ThermalMathematicalModel& model) {
     auto& radiative = network.radiative_matrices();
     conductive.compress();
     radiative.compress();
-    return {.conductive = &conductive.sparse_dd,
-            .conductive_boundary = &conductive.sparse_db,
-            .radiative = &radiative.sparse_dd,
-            .radiative_boundary = &radiative.sparse_db};
+    return {.conductive = &conductive.sparse_dd(),
+            .conductive_boundary = &conductive.sparse_db(),
+            .radiative = &radiative.sparse_dd(),
+            .radiative_boundary = &radiative.sparse_db()};
 }
 
 // One assembly kept over several calls, checked at every call against an

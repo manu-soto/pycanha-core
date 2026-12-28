@@ -115,25 +115,41 @@ TEST_CASE("A generated formula never replaces a user formula",
     const auto report =
         model.generate(Origin::etms_reader, {{1, "7.0"}, {2, "1.0"}});
 
-    REQUIRE(report.kept_user == 1U);
+    REQUIRE(report.kept_formula == 1U);
     REQUIRE(report.added == 1U);
     REQUIRE(model.origin_of(1) == Origin::user);
     model.formulas.apply_formulas();
     REQUIRE(model.network->nodes().get_qi(1) == Catch::Approx(5.0));
 }
 
-TEST_CASE("A generated formula replaces another generated one, at the end",
+TEST_CASE("A generated formula replaces one of no higher rank, at the end",
           "[formulas][origin]") {
     GeneratedModel model;
     static_cast<void>(
-        model.generate(Origin::etms_reader, {{1, "1.0"}, {2, "2.0"}}));
+        model.generate(Origin::conduction_builder, {{1, "1.0"}, {2, "2.0"}}));
+    static_cast<void>(model.generate(Origin::esatan_tmm_reader, {{3, "3.0"}}));
     const auto report =
-        model.generate(Origin::conduction_builder, {{1, "3.0"}});
+        model.generate(Origin::etms_reader, {{1, "4.0"}, {3, "5.0"}});
 
-    REQUIRE(report.replaced == 1U);
+    REQUIRE(report.replaced == 2U);
     REQUIRE(report.added == 0U);
-    REQUIRE(model.origin_of(1) == Origin::conduction_builder);
-    REQUIRE(model.order() == std::vector<std::string>{"QI2", "QI1"});
+    REQUIRE(model.origin_of(1) == Origin::etms_reader);
+    REQUIRE(model.origin_of(3) == Origin::etms_reader);
+    REQUIRE(model.order() == std::vector<std::string>{"QI2", "QI1", "QI3"});
+}
+
+TEST_CASE("A generated formula never replaces a file formula",
+          "[formulas][origin]") {
+    GeneratedModel model;
+    static_cast<void>(model.generate(Origin::etms_reader, {{1, "1.0"}}));
+    const auto report =
+        model.generate(Origin::orbital_loads, {{1, "3.0"}, {2, "2.0"}});
+
+    REQUIRE(report.kept_formula == 1U);
+    REQUIRE(report.added == 1U);
+    REQUIRE(model.origin_of(1) == Origin::etms_reader);
+    model.formulas.apply_formulas();
+    REQUIRE(model.network->nodes().get_qi(1) == Catch::Approx(1.0));
 }
 
 TEST_CASE("A generator replaces its own formula on a repeated target",

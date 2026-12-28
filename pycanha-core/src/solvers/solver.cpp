@@ -37,6 +37,7 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/heaters.hpp"
+#include "pycanha-core/tmm/modelstatus.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
@@ -149,12 +150,12 @@ Solver::Solver(std::shared_ptr<ThermalMathematicalModel> tmm_shptr,
       tnw(tmm.network()),
       ltcs(tnw.conductive_matrices()),
       rtcs(tnw.radiative_matrices()),
-      KLdd(ltcs.sparse_dd),
-      KLdb(ltcs.sparse_db),
-      KLbb(ltcs.sparse_bb),
-      KRdd(rtcs.sparse_dd),
-      KRdb(rtcs.sparse_db),
-      KRbb(rtcs.sparse_bb),
+      KLdd(ltcs.sparse_dd()),
+      KLdb(ltcs.sparse_db()),
+      KLbb(ltcs.sparse_bb()),
+      KRdd(rtcs.sparse_dd()),
+      KRdb(rtcs.sparse_db()),
+      KRbb(rtcs.sparse_bb()),
       T(nullptr, Index{0}),
       Td(nullptr, Index{0}),
       Tb(nullptr, Index{0}),
@@ -218,9 +219,16 @@ ResolvedSettings Solver::resolved_settings() const {
 Solver::FormulaExecutionGuard::FormulaExecutionGuard(Solver& solver)
     : _solver(solver) {
     _solver.prepare_formulas_for_execution();
+    // Last, because nothing undoes it when the constructor throws.
+    _solver.ltcs.enter_solve();
+    _solver.rtcs.enter_solve();
+    _solver.tnw.nodes().enter_solve();
 }
 
 Solver::FormulaExecutionGuard::~FormulaExecutionGuard() {
+    _solver.ltcs.leave_solve();
+    _solver.rtcs.leave_solve();
+    _solver.tnw.nodes().leave_solve();
     _solver.release_formulas_after_execution();
 }
 
@@ -249,15 +257,10 @@ void Solver::initialize_common(bool log_warnings) {
             warn(warning);
         }
     }
-    _initialized_structure = tmm.structure_versions();
+    _initialized_status = tmm.status();
 
-    KLdd.makeCompressed();
-    KLdb.makeCompressed();
-    KLbb.makeCompressed();
-
-    KRdd.makeCompressed();
-    KRdb.makeCompressed();
-    KRbb.makeCompressed();
+    ltcs.compress();
+    rtcs.compress();
 
     OneWayCouplings& one_way = tnw.one_way_couplings();
     _one_way = one_way.get_num_diffusive_couplings() != 0
@@ -346,13 +349,13 @@ void Solver::refresh_live_settings() {
 }
 
 void Solver::check_model_unchanged(std::string_view callback) const {
+    const StructureVersions& before = _initialized_status.structure;
     const StructureVersions now = tmm.structure_versions();
-    if (now == _initialized_structure) {
+    if (now == before) {
         return;
     }
     std::string message = std::string(name()) + ": the model's " +
-                          describe_changes(_initialized_structure, now) +
-                          " changed ";
+                          describe_changes(before, now) + " changed ";
     if (callback.empty()) {
         message += "after initialize()";
     } else {
@@ -362,6 +365,30 @@ void Solver::check_model_unchanged(std::string_view callback) const {
     }
     message += "; call initialize() again";
     throw ModelChangedError(message);
+}
+
+bool Solver::is_initialized() const noexcept {
+    return _initialized && fits_model() &&
+           (_retracer == nullptr || _retracer->is_initialized());
+}
+
+// What solve() refuses: check_model_unchanged() and
+// prepare_formulas_for_execution().
+bool Solver::fits_model() const noexcept {
+    return tmm.structure_versions() == _initialized_status.structure &&
+           tmm.formulas().is_compiled_current();
+}
+
+void Solver::apply_formulas() {
+    {
+        const ScopeTimer timer(_report.callback_time);
+        const pycanha::detail::ThreadCountScope formula_threads(
+            _resolved.threads);
+        const ActiveSolverCallbackScope active_solver_scope(tmm, *this);
+        _tmm_shptr->internal_callback_solver_loop();
+    }
+    // A callable formula can change the model.
+    check_model_unchanged("solver loop");
 }
 
 void Solver::callback_transient_time_change() {
@@ -432,6 +459,7 @@ void Solver::refuse_following_formulas() const {
             "{}: {}, which fixed_couplings = true forbids", name(), found));
     }
 }
+void Solver::compile_formulas() { tmm.formulas().compile_formulas(); }
 
 void Solver::prepare_formulas_for_execution() {
     // A formula added since initialize() is checked here.
@@ -439,42 +467,21 @@ void Solver::prepare_formulas_for_execution() {
         refuse_following_formulas();
     }
     tmm.parameters().reset_table_ranges();
-    tmm.formulas().validate_for_execution();
-    tmm.formulas().compile_formulas();
-    warn_overwritten_targets();
+    if (!tmm.formulas().is_compiled_current()) {
+        throw ModelChangedError(std::format(
+            "{}: the formulas changed after initialize() in a way that "
+            "cannot be edited in place (a formula moved, a parameter added or "
+            "removed, or a formula added whose target or inputs do not "
+            "exist); a solve never compiles them: call initialize() again",
+            name()));
+    }
     // Before the lock: a heater refused here leaves the parameters free.
     tmm.heaters().begin_solve(tmm, _solver_type == SolverType::STEADY_STATE);
     tmm.formulas().lock_parameters_for_execution();
 }
 
-void Solver::warn_overwritten_targets() {
-    constexpr std::size_t quoted = 5U;
-    const auto [count, targets] =
-        tmm.formulas().generated_targets_changed(quoted);
-    if (count == 0U) {
-        return;
-    }
-    std::string names;
-    for (const auto& target : targets) {
-        names += (names.empty() ? "" : ", ") + target.string_representation();
-    }
-    warn(std::format(
-        "{} values were set by hand on the targets of generated formulas "
-        "since those formulas last wrote them ({}{}); the formulas overwrite "
-        "them. To keep such a value, remove the formula or replace it with a "
-        "user formula",
-        count, names, count > targets.size() ? ", ..." : ""));
-}
-
 void Solver::release_formulas_after_execution() noexcept {
     tmm.formulas().unlock_parameters();
-    try {
-        tmm.formulas().record_generated_targets();
-    } catch (const std::exception& exception) {
-        log_noexcept(spdlog::level::err,
-                     std::string("Values of generated formulas not kept: ") +
-                         exception.what());
-    }
     try {
         report_table_ranges();
     } catch (const std::exception& exception) {
@@ -558,7 +565,8 @@ void Solver::mark_prepared() {
 }
 
 bool Solver::preparation_matches() const {
-    return _prepared && tmm.structure_versions() == _initialized_structure &&
+    return _prepared &&
+           tmm.structure_versions() == _initialized_status.structure &&
            changed_init_fields(_prepared_settings, _settings,
                                resolve_context(_solver_type, tmm))
                .empty();

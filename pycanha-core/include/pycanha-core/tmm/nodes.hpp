@@ -26,10 +26,7 @@
  * values that pointers already refer to.
  *
  * The sparse storage is used for node attributes that are tipically zero,
- * including the a, fx, fy, fz, eps and aph. This type of
- * storage is also used for the literals. Tipically the attributes are just
- * numbers, but some of them might be defined by formula. The formula in these
- * cases is saved as a string in a sparse vector. The order of these vector is
+ * including the a, fx, fy, fz, eps and aph. The order of these vector is
  * also based on the internal node number but the storage is handled by an Eigen
  * Sparse Vector (see
  * https://eigen.tuxfamily.org/dox/classEigen_1_1SparseVector.html for more
@@ -66,19 +63,32 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
-#include "pycanha-core/tmm/literalstring.hpp"
+#include "pycanha-core/tmm/nodesources.hpp"
+#include "pycanha-core/tmm/solvedepth.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 
 class Couplings;
+class Formulas;
 class Node;
+namespace detail {
+class CouplingClaim;
+class NetworkMerge;
+}  // namespace detail
+
 class Nodes {
     friend class Node;
     friend class Couplings;
     friend class ThermalNetwork;
     friend class ThermalMathematicalModel;
+    // Marks the node quantities its formulas target (see formula_mark).
+    friend class Formulas;
+    // Merges a generator's new network into these nodes.
+    friend class detail::CouplingClaim;
+    friend class detail::NetworkMerge;
 
   public:
     int estimated_number_of_nodes{100};  // TODO: Is this useful? Delete?
@@ -144,46 +154,6 @@ class Nodes {
     Eigen::SparseVector<double>
         aph_vector;  ///< Solar absortivity sparse vector ordered by internal
                      ///< node number.
-
-    // Literals storage, typically empty
-    // NOLINTBEGIN(readability-identifier-naming)
-    Eigen::SparseVector<LiteralString>
-        literals_C;  ///< Thermal capacity literal sparse vector ordered by
-                     ///< internal node number.
-    // NOLINTEND(readability-identifier-naming)
-    Eigen::SparseVector<LiteralString>
-        literals_qs;  ///< Solar load literal sparse vector ordered by internal
-                      ///< node number.
-    Eigen::SparseVector<LiteralString>
-        literals_qa;  ///< Albedo load literal sparse vector ordered by internal
-                      ///< node number.
-    Eigen::SparseVector<LiteralString>
-        literals_qe;  ///< Earth IR load literal sparse vector ordered by
-                      ///< internal node number.
-    Eigen::SparseVector<LiteralString>
-        literals_qi;  ///< Internal load literal sparse vector ordered by
-                      ///< internal node number.
-    Eigen::SparseVector<LiteralString>
-        literals_qr;  ///< Other load literal sparse vector ordered by internal
-                      ///< node number.
-    Eigen::SparseVector<LiteralString>
-        literals_a;  ///< Area literal sparse vector ordered by internal node
-                     ///< number.
-    Eigen::SparseVector<LiteralString>
-        literals_fx;  ///< X coordinate literal sparse vector ordered by
-                      ///< internal node number.
-    Eigen::SparseVector<LiteralString>
-        literals_fy;  ///< Y coordinate literal sparse vector ordered by
-                      ///< internal node number.
-    Eigen::SparseVector<LiteralString>
-        literals_fz;  ///< Z coordinate literal sparse vector ordered by
-                      ///< internal node number.
-    Eigen::SparseVector<LiteralString>
-        literals_eps;  ///< IR emissivity literal sparse vector ordered by
-                       ///< internal node number.
-    Eigen::SparseVector<LiteralString>
-        literals_aph;  ///< Solar absortivity literal sparse vector ordered by
-                       ///< internal node number.
 
   private:
     /**
@@ -272,6 +242,25 @@ class Nodes {
      * of them is told so right away and remaps its stored couplings.
      */
     Couplings* _first_observer{nullptr};
+
+    /// Who made each node and each of its quantities.
+    NodeSources _sources;
+
+    /// Inside a solve a write changes values only, never who made them.
+    SolveDepth _solve_depth;
+
+    // The formulas of the model these nodes belong to, and their counts of
+    // formulas on node quantities. A value written outside a solve removes a
+    // formula of a lower rank on its node quantity, which would overwrite
+    // it. The link is this object's, not its nodes': a copy has none.
+    std::weak_ptr<Formulas> _formulas;
+    std::shared_ptr<const NodeFormulaCounts> _formula_counts;
+
+    // The structure version for which the formulas marked every node
+    // quantity they target (see formula_mark); no_marks when they have not.
+    // A copy has none: its formulas mark it when they are compiled.
+    static constexpr std::uint64_t no_marks = ~std::uint64_t{0};
+    std::uint64_t _formula_marks_at{no_marks};
 
   public:
     // Constructors
@@ -426,11 +415,6 @@ class Nodes {
     double get_eps(NodeNum node_num);  ///< IR emissivity getter.
     double get_aph(NodeNum node_num);  ///< Solar absortivity getter.
 
-    // NOLINTBEGIN(readability-identifier-naming)
-    std::string get_literal_C(
-        NodeNum node_num) const;  ///< Literal thermal capacity getter.
-    // NOLINTEND(readability-identifier-naming)
-
     /// Type setter: 'D' diffusive, 'B' boundary. The node moves to the other
     /// block, which reorders every node and coupling once; for many nodes
     /// use set_types, which does it once for all of them.
@@ -514,16 +498,9 @@ class Nodes {
     double* get_aph_value_ref(NodeNum node_num, SubmodelId submodel);
     char get_type(NodeNum node_num, SubmodelId submodel);
     bool set_type(NodeNum node_num, char type, SubmodelId submodel);
-    std::string get_literal_C(NodeNum node_num, SubmodelId submodel) const;
-    bool set_literal_C(NodeNum node_num, const std::string& str,
-                       SubmodelId submodel);
     // NOLINTEND(readability-identifier-naming)
 
     // NOLINTBEGIN(readability-identifier-naming)
-    bool set_literal_C(
-        NodeNum node_num,
-        const std::string& str);  ///< Literal thermal capacity setter.
-
     double* get_T_value_ref(
         NodeNum node_num);  ///< Pointer where the temperature value is stored.
     double* get_C_value_ref(
@@ -625,21 +602,28 @@ class Nodes {
     /// other attribute.
     [[nodiscard]] bool is_load_dense(NodeAttribute attribute) const noexcept;
 
-    /// Sets one attribute of many nodes. Unknown nodes are skipped and
-    /// reported; for a node given twice the last value wins. An empty load
-    /// stays empty when every value is zero. A sparse attribute is rebuilt
-    /// once, dropping values at or below ZERO_THR_ATTR.
-    BulkReport set_values(NodeAttribute attribute,
-                          std::span<const NodeNum> node_nums,
-                          std::span<const double> values);
-    /// The same for nodes of one submodel, or of one submodel per node.
-    BulkReport set_values(NodeAttribute attribute,
-                          std::span<const NodeNum> node_nums,
-                          std::span<const double> values, SubmodelId submodel);
+    /// Sets one attribute of many nodes, as @p source. Unknown nodes are
+    /// skipped and reported; for a node given twice the last value wins. A
+    /// value whose node holds one of a higher rank (a user value under a
+    /// file's or a generator's, a file value under a generator's) is dropped
+    /// and counted as kept (see source()); inside a solve every temperature
+    /// is taken. An empty load stays empty when every value is zero. A
+    /// sparse attribute is rebuilt once, dropping values at or below
+    /// ZERO_THR_ATTR. Origin::none writes nothing.
     BulkReport set_values(NodeAttribute attribute,
                           std::span<const NodeNum> node_nums,
                           std::span<const double> values,
-                          std::span<const SubmodelId> submodels);
+                          Origin source = Origin::user);
+    /// The same for nodes of one submodel, or of one submodel per node.
+    BulkReport set_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<const double> values, SubmodelId submodel,
+                          Origin source = Origin::user);
+    BulkReport set_values(NodeAttribute attribute,
+                          std::span<const NodeNum> node_nums,
+                          std::span<const double> values,
+                          std::span<const SubmodelId> submodels,
+                          Origin source = Origin::user);
 
     /// Reads one attribute of many nodes into @p values (same length as
     /// @p node_nums). Unknown nodes read as NaN and are reported.
@@ -657,6 +641,44 @@ class Nodes {
 
     /// One attribute of every node, in internal order.
     [[nodiscard]] std::vector<double> get_values(NodeAttribute attribute) const;
+
+    // Who made the nodes and their values
+
+    /// Who made the node; nullopt when it does not exist. A node added one at
+    /// a time is the user's; a batch says who makes it (NodeBatch::source).
+    [[nodiscard]] std::optional<NodeOwners> owners(NodeNum node_num) const;
+    [[nodiscard]] std::optional<NodeOwners> owners(NodeNum node_num,
+                                                   SubmodelId submodel) const;
+
+    /**
+     * Who made the value of @p attribute of the node; nullopt when the node
+     * does not exist. FX, FY and FZ share one maker, the position's.
+     *
+     * A node's values start with its maker. A setter (set_T, set_qi, ...) is
+     * the user's, and the user's value always replaces the one that was
+     * there; set_values writes as its @p source says. Outside a solve the
+     * value takes its writer as maker and removes a formula of a lower rank
+     * on that quantity of the node (a user value removes a generator's or a
+     * file's formula; a file value, a generator's). During a solve only the
+     * value changes. A write through a pointer or a view changes the value
+     * only. The maker of T is who set the initial temperature.
+     */
+    [[nodiscard]] std::optional<Origin> source(NodeNum node_num,
+                                               NodeAttribute attribute) const;
+    [[nodiscard]] std::optional<Origin> source(NodeNum node_num,
+                                               NodeAttribute attribute,
+                                               SubmodelId submodel) const;
+
+    /// Who made every node and quantity, in internal order.
+    [[nodiscard]] const NodeSources& sources() const noexcept;
+
+    /// Between enter_solve() and leave_solve(), which a solver calls once
+    /// per solve, a write changes values only (see source()).
+    void enter_solve() noexcept { _solve_depth.enter(); }
+    void leave_solve() noexcept { _solve_depth.leave(); }
+    [[nodiscard]] bool solving() const noexcept {
+        return _solve_depth.solving();
+    }
 
   private:
     /**
@@ -714,7 +736,7 @@ class Nodes {
     // `entry`, if it exists, and describe(entry) names it.
     template <typename IndexOf, typename Describe>
     BulkReport set_values_impl(NodeAttribute attribute,
-                               std::span<const double> values,
+                               std::span<const double> values, Origin source,
                                const IndexOf& index_of,
                                const Describe& describe);
     template <typename IndexOf, typename Describe>
@@ -725,7 +747,7 @@ class Nodes {
     BulkReport set_values_sm(NodeAttribute attribute,
                              std::span<const NodeNum> node_nums,
                              std::span<const double> values,
-                             const SubmodelColumn& submodels);
+                             const SubmodelColumn& submodels, Origin source);
     BulkReport get_values_sm(NodeAttribute attribute,
                              std::span<const NodeNum> node_nums,
                              std::span<double> values,
@@ -747,11 +769,17 @@ class Nodes {
     // `keys` is the old internal order of the node keys.
     void reorder_storage(std::span<const NodeKey> keys,
                          std::span<const Index> new_to_old, Index diff_count);
+    // The same for who made each node and value.
+    void reorder_sources(std::span<const Index> new_to_old);
     // Removes the nodes at internal indices [diff_first, diff_last) and
     // [bound_first, bound_last) (boundary indices counted from the first
     // boundary node), with their couplings.
     void remove_ranges(Index diff_first, Index diff_last, Index bound_first,
                        Index bound_last);
+    // Removes the nodes marked in `removing` (one entry per node, in
+    // internal order), with their couplings, in one pass over the storage
+    // and one over each coupling block.
+    void remove_marked(std::span<const std::uint8_t> removing);
 
     [[nodiscard]] std::vector<double>* dense_storage(
         NodeAttribute attribute) noexcept;
@@ -765,6 +793,11 @@ class Nodes {
         NodeAttribute attribute) noexcept;
     [[nodiscard]] const Eigen::SparseVector<double>* sparse_storage(
         NodeAttribute attribute) const noexcept;
+    /// The WARN of a lookup that found no node; @p prefix says what for.
+    void warn_missing_node(const char* prefix, NodeNum node_num,
+                           SubmodelId submodel) const;
+    /// False when there is no such node, with a WARN unless @p error_prefix
+    /// is null.
     bool find_node_index(NodeNum node_num, Index& index,
                          const char* error_prefix) const;
     /// Same as find_node_index(node_num, ...) for a node of @p submodel.
@@ -777,8 +810,9 @@ class Nodes {
     double resolve_get_dense_attr(const std::vector<double>& storage,
                                   const char* prefix, Where... where) const;
     template <typename... Where>
-    bool resolve_set_dense_attr(std::vector<double>& storage, double value,
-                                const char* prefix, Where... where) const;
+    bool resolve_set_dense_attr(std::vector<double>& storage,
+                                NodeQuantity quantity, double value,
+                                const char* prefix, Where... where);
     template <typename... Where>
     double* resolve_get_dense_attr_ref(std::vector<double>& storage,
                                        const char* prefix,
@@ -788,8 +822,8 @@ class Nodes {
                                    const char* prefix, Where... where) const;
     template <typename... Where>
     bool resolve_set_sparse_attr(Eigen::SparseVector<double>& storage,
-                                 double value, const char* prefix,
-                                 Where... where) const;
+                                 NodeQuantity quantity, double value,
+                                 const char* prefix, Where... where);
     template <typename... Where>
     double* resolve_get_sparse_attr_ref(Eigen::SparseVector<double>& storage,
                                         const char* prefix,
@@ -798,41 +832,83 @@ class Nodes {
     double resolve_get_load_attr(const std::vector<double>& storage,
                                  const char* prefix, Where... where) const;
     template <typename... Where>
-    bool resolve_set_load_attr(std::vector<double>& storage, double value,
-                               const char* prefix, Where... where) const;
+    bool resolve_set_load_attr(std::vector<double>& storage,
+                               NodeQuantity quantity, double value,
+                               const char* prefix, Where... where);
     template <typename... Where>
     double* resolve_get_load_attr_ref(std::vector<double>& storage,
                                       const char* prefix, Where... where) const;
     // An empty load gets one zero per node.
     void make_dense(std::vector<double>& load) const;
+
+    // Links the formulas of the model (see _formulas).
+    void link_formulas(const std::weak_ptr<Formulas>& formulas) noexcept;
+    // After a setter wrote `quantity` of the node at internal index `index`:
+    // outside a solve the value becomes the user's and a formula of a lower
+    // rank on it goes. All but that removal happens here, in the setter.
+    // The value drops its formula mark: nothing below the user goes on a
+    // user's value again without marking it. A formula is looked up only
+    // where the mark was set, or where the marks are not complete.
+    void after_user_write(NodeQuantity quantity, Index index) {
+        if (_solve_depth.solving()) {
+            return;
+        }
+        std::uint8_t& made_by = _sources.of(quantity)[to_sizet(index)];
+        // Without a formula of a lower rank on this quantity anywhere, the
+        // maker is only stored: reading it first would cost a cache miss on
+        // a large model.
+        if (_formula_counts == nullptr ||
+            !_formula_counts->may_hold_below(quantity, OriginRank::user)) {
+            made_by = std::to_underlying(Origin::user);
+            return;
+        }
+        const bool marked = detail::has_formula_mark(made_by);
+        made_by = std::to_underlying(Origin::user);
+        if (marked || !formula_marks_complete()) {
+            release_user_formula(quantity, index);
+        }
+    }
+    // Removes the formula a user value on `quantity` of the node at internal
+    // index `index` outranks, if there is one. Out of line: it is rare.
+    void release_user_formula(NodeQuantity quantity, Index index);
+    // Whether every node quantity that a formula targets carries the mark:
+    // the formulas marked them for this structure.
+    [[nodiscard]] bool formula_marks_complete() const noexcept {
+        return _formula_marks_at == _structure_version;
+    }
+    // The formulas marked every node quantity they target, for this
+    // structure.
+    void complete_formula_marks() noexcept {
+        _formula_marks_at = _structure_version;
+    }
+    // The marks no longer tell where the formulas are.
+    void forget_formula_marks() noexcept { _formula_marks_at = no_marks; }
+    // Sets or clears the formula mark of `quantity` of the node whose value
+    // is at `value`, which a compiled formula holds; nothing for a pointer
+    // into no value of that quantity.
+    void set_formula_mark(NodeQuantity quantity, const double* value,
+                          bool marked) noexcept;
+    // The linked formulas when a value of rank `writer` written now may
+    // remove one on `quantity`: outside a solve, with a formula of a lower
+    // rank on that quantity of some node. Reads counters only until then.
+    [[nodiscard]] std::shared_ptr<Formulas> formulas_to_release(
+        NodeQuantity quantity, OriginRank writer) const;
+    // Removes the formula on `quantity` of the node at internal index
+    // `index` when its origin ranks below `writer`, and clears the formula
+    // mark there unless a formula the writer cannot remove stays.
+    void release_formula(Formulas& formulas, NodeQuantity quantity, Index index,
+                         OriginRank writer);
+    // After a bulk write of `quantity` by `source` onto the nodes at the
+    // internal indices `written`: outside a solve the values take their
+    // writer as maker, and a formula of a lower rank on them goes.
+    void after_bulk_write(
+        NodeQuantity quantity,
+        std::span<const std::pair<Index, std::size_t>> written, Origin source);
+    // The internal index of a node, or nullopt (no log).
+    template <typename... Where>
+    [[nodiscard]] std::optional<Index> index_of_node(Where... where) const;
     // The five loads, in the order QS, QA, QE, QI, QR.
     [[nodiscard]] std::array<std::vector<double>*, 5> loads() noexcept;
-    template <typename... Where>
-    std::string resolve_get_literal_attr(
-        const Eigen::SparseVector<LiteralString>& storage, const char* prefix,
-        Where... where) const;
-    template <typename... Where>
-    bool resolve_set_literal_attr(Eigen::SparseVector<LiteralString>& storage,
-                                  const std::string& value, const char* prefix,
-                                  Where... where) const;
-
-    // Insert methods for SparseVectors
-
-    /**
-     * Helper method to insert a LiteralString value in the middle of a Sparse
-     * vector. The size of the vector is increased by one, and the elements
-     * after the inserted one are displaced one position.
-     */
-    static void insert_displace(Eigen::SparseVector<LiteralString>& sparse,
-                                Index index, const LiteralString& string);
-
-    /**
-     * Helper method to insert a string value in the middle of a Sparse
-     * vector. The size of the vector is increased by one, and the elements
-     * after the inserted one are displaced one position.
-     */
-    static void insert_displace(Eigen::SparseVector<LiteralString>& sparse,
-                                Index index, const std::string& string);
 
     /**
      * Helper method to insert a double value in the middle of a Sparse vector.

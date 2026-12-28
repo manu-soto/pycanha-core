@@ -44,6 +44,10 @@ class Retracer {
     Retracer(Retracer&&) = delete;
     Retracer& operator=(Retracer&&) = delete;
 
+    /// Whether begin_solve() can run on the model as it is now, without
+    /// another initialisation of the retracer. Part of the solver's
+    /// is_initialized().
+    [[nodiscard]] virtual bool is_initialized() const noexcept = 0;
     /// Before the iteration loop: traces again when the temperatures moved
     /// since the last trace, writes its couplings and computes the internal
     /// load. Throws when the model no longer matches the retracer.

@@ -85,22 +85,6 @@ class Node {
         double fz = 0.0;   // Z coordinate
         double eps = 0.0;  // IR emissivity
         double aph = 0.0;  // Solar absortivity
-
-        // NOLINTBEGIN(readability-identifier-naming)
-        std::string literal_C;  // Literal Thermal capacity
-        // NOLINTEND(readability-identifier-naming)
-
-        std::string literal_qs;   // Literal Solar load
-        std::string literal_qa;   // Literal Albedo load
-        std::string literal_qe;   // Literal Earth IR load
-        std::string literal_qi;   // Literal Internal load
-        std::string literal_qr;   // Literal Other load
-        std::string literal_a;    // Literal Area
-        std::string literal_fx;   // Literal X coordinate
-        std::string literal_fy;   // Literal Y coordinate
-        std::string literal_fz;   // Literal Z coordinate
-        std::string literal_eps;  // Literal IR emissivity
-        std::string literal_aph;  // Literal Solar absortivity
     };
 
     /**
@@ -190,11 +174,6 @@ class Node {
     double get_eps();  ///< IR emissivity getter.
     double get_aph();  ///< Solar absortivity getter.
 
-    // NOLINTBEGIN(readability-identifier-naming)
-    [[nodiscard]] std::string get_literal_C()
-        const;  ///< Literal thermal capacity getter.
-    // NOLINTEND(readability-identifier-naming)
-
     // TODO: Inconsistent nomenclature
     void set_node_num(NodeNum node_num);  ///< Internal node number setter.
     /**
@@ -218,11 +197,6 @@ class Node {
     void set_fz(double value);   ///< Z coordinate [m] setter.
     void set_eps(double value);  ///< IR emissivity setter.
     void set_aph(double value);  ///< Solar absortivity setter.
-
-    // NOLINTBEGIN(readability-identifier-naming)
-    void set_literal_C(
-        const std::string& str);  ///< Literal thermal capacity setter.
-    // NOLINTEND(readability-identifier-naming)
 
     // Other getters
     //-------------

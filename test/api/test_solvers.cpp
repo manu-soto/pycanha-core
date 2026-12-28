@@ -105,7 +105,7 @@ TEST_CASE("SolverRegistry keeps a stable, model-owned solver surface",
     steady.initialize();
     steady.solve();
 
-    REQUIRE(steady.initialized());
+    REQUIRE(steady.is_initialized());
     REQUIRE(steady.converged());
     REQUIRE(tm.tmm().nodes().get_T(1) == Catch::Approx(260.0));
 

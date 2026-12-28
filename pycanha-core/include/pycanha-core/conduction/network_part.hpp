@@ -218,13 +218,13 @@ struct CutFacePairs {
     const TmmBuildOptions& options, const CutFacePairs& cut);
 
 /**
- * @brief Merges network parts and writes them into an empty tmm.
+ * @brief Merges network parts and writes them into the tmm.
  *
  * Parts whose node numbers do not interleave are appended one after the
  * other, straight from their arrays, with the bulk calls. Parts that share or
  * interleave node numbers are first merged: capacities and conductances are
  * summed and positions combined with their weights. The parts' radiative
- * conductors are added to the radiative couplings. Every node is diffusive,
+ * conductors go into the radiative couplings. Every node is diffusive,
  * at options.initial_temperature; conductances at or below
  * options.min_conductance are dropped. The node area is not set, see
  * assign_node_areas. The parts' diagnostics are logged here, in part order.
@@ -235,10 +235,13 @@ struct CutFacePairs {
  * every formula of that origin the tmm held. Formulas of the same laws
  * share one template, so a whole model takes a few formula shapes.
  *
- * @throws std::invalid_argument if the tmm already holds nodes or conductive
- *         couplings, or if a table that a share follows is not in the tmm's
- *         parameters, extrapolates linearly or periodically, or has a
- *         negative value; nothing is written then.
+ * A tmm that already holds nodes or conductive couplings is rebuilt, as
+ * build_tmm_from_gmm describes, with options.existing.
+ *
+ * @throws std::invalid_argument when a rebuild is refused (see
+ *         ExistingDataOptions), or if a table that a share follows is not in
+ *         the tmm's parameters, extrapolates linearly or periodically, or has
+ *         a negative value; nothing is written then.
  */
 [[nodiscard]] TmmBuildReport commit_network_parts(
     ThermalMathematicalModel& tmm, std::span<const NetworkPart> parts,
@@ -257,7 +260,9 @@ struct CutFacePairs {
  * an uncut item (the same closed-form area its capacity is built from), and
  * what the cut leaves of the triangulation for a cut one. A node of the gmm
  * that is not in the tmm is skipped and reported. This is the one place the
- * conduction path triangulates; build_tmm_from_gmm never sets `a`.
+ * conduction path triangulates; build_tmm_from_gmm never sets `a`. The areas
+ * are the builder's: an area the user or a file set on a node stays, and is
+ * counted as kept.
  */
 BulkReport assign_node_areas(ThermalModel& model);
 

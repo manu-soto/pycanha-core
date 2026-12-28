@@ -59,9 +59,6 @@ void assert_tn_has_same_values_as_tns(Node& tn, Nodes& tns,
     REQUIRE(tn.get_fz() == tns.get_fz(usr_num));
     REQUIRE(tn.get_eps() == tns.get_eps(usr_num));
     REQUIRE(tn.get_aph() == tns.get_aph(usr_num));
-
-    // TODO: The Sparse Vector for LiteralString is not working properly. FIX
-    // REQUIRE(tn.get_literal_C().compare(tns.get_literal_C(usr_num)) == 0);
 }
 
 void assert_trivial_zeros(const std::vector<Index>& non_zero_nodes,
@@ -82,16 +79,6 @@ void assert_trivial_zeros(const std::vector<Index>& blank_nodes,
     }
     for (const Index index : blank_nodes) {
         REQUIRE(load[to_sizet(index)] == 0.0);
-    }
-}
-
-void assert_trivial_zeros(const std::vector<Index>& non_zero_nodes,
-                          Eigen::SparseVector<LiteralString>& attr_sp_vector) {
-    for (Index i = 0; i < attr_sp_vector.nonZeros(); i++) {
-        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-        REQUIRE(non_zero_nodes[to_sizet(i)] ==
-                attr_sp_vector.innerIndexPtr()[i]);
-        // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     }
 }
 
@@ -120,7 +107,6 @@ void assert_blank_nodes_attributes_are_trivial_zeros(
     assert_trivial_zeros(non_blank_internal_number, tns.fz_vector);
     assert_trivial_zeros(non_blank_internal_number, tns.eps_vector);
     assert_trivial_zeros(non_blank_internal_number, tns.aph_vector);
-    assert_trivial_zeros(non_blank_internal_number, tns.literals_C);
 }
 
 }  // namespace
@@ -317,7 +303,6 @@ TEST_CASE("Nodes Testing", "[nodes]") {
             node.set_fz(rand_gen.generate_random());
             node.set_eps(rand_gen.generate_random());
             node.set_aph(rand_gen.generate_random());
-            node.set_literal_C(std::to_string(rand_gen.generate_random()));
         }
 
         if (std::find(bound_nodes.begin(), bound_nodes.end(), usr_num) !=

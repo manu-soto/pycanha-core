@@ -351,6 +351,29 @@ TEST_CASE("Generated tables never replace a user table", "[tables]") {
         std::invalid_argument);
 }
 
+TEST_CASE("Generated tables follow the ranks of their origins", "[tables]") {
+    Parameters parameters;
+    REQUIRE(parameters.add_generated_table(Origin::esatan_tmm_reader, "k",
+                                           linear_table()) ==
+            TableGeneration::added);
+    const LookupTable1D wider(Eigen::Vector2d(0.0, 10.0),
+                              Eigen::Vector2d(0.0, 1.0));
+    REQUIRE(parameters.add_generated_table(Origin::conduction_builder, "k",
+                                           wider) ==
+            TableGeneration::kept_file);
+    REQUIRE(parameters.table("k").origin() == Origin::esatan_tmm_reader);
+    REQUIRE(parameters.table("k").evaluate(2.0) == Catch::Approx(20.0));
+
+    REQUIRE(parameters.add_generated_table(Origin::etms_reader, "k", wider) ==
+            TableGeneration::overwritten);
+    REQUIRE(parameters.table("k").origin() == Origin::etms_reader);
+    REQUIRE(parameters.add_generated_table(Origin::conduction_builder, "k_gen",
+                                           linear_table()) ==
+            TableGeneration::added);
+    REQUIRE(parameters.add_generated_table(Origin::radiative, "k_gen", wider) ==
+            TableGeneration::overwritten);
+}
+
 TEST_CASE("Tables cannot change structure while it is locked", "[tables]") {
     Parameters parameters;
     parameters.add_table("k", linear_table());

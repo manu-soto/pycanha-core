@@ -22,10 +22,13 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/couplings.hpp"
-#include "pycanha-core/tmm/literalstring.hpp"
 #include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/nodesources.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
@@ -60,22 +63,11 @@ Nodes::Nodes(const Nodes& other)
       fz_vector(other.fz_vector),
       eps_vector(other.eps_vector),
       aph_vector(other.aph_vector),
-      literals_C(other.literals_C),
-      literals_qs(other.literals_qs),
-      literals_qa(other.literals_qa),
-      literals_qe(other.literals_qe),
-      literals_qi(other.literals_qi),
-      literals_qr(other.literals_qr),
-      literals_a(other.literals_a),
-      literals_fx(other.literals_fx),
-      literals_fy(other.literals_fy),
-      literals_fz(other.literals_fz),
-      literals_eps(other.literals_eps),
-      literals_aph(other.literals_aph),
       _root_table(other._root_table),
       _submodel_tables(other._submodel_tables),
       _structure_version(other._structure_version),
-      _mapped_version(other._mapped_version) {
+      _mapped_version(other._mapped_version),
+      _sources(other._sources) {
     SPDLOG_LOGGER_TRACE(pycanha::get_logger(),
                         "Copy constructor of TNs called");
 
@@ -108,20 +100,9 @@ Nodes& Nodes::operator=(const Nodes& other) {
         fz_vector = other.fz_vector;
         eps_vector = other.eps_vector;
         aph_vector = other.aph_vector;
-        literals_C = other.literals_C;
-        literals_qs = other.literals_qs;
-        literals_qa = other.literals_qa;
-        literals_qe = other.literals_qe;
-        literals_qi = other.literals_qi;
-        literals_qr = other.literals_qr;
-        literals_a = other.literals_a;
-        literals_fx = other.literals_fx;
-        literals_fy = other.literals_fy;
-        literals_fz = other.literals_fz;
-        literals_eps = other.literals_eps;
-        literals_aph = other.literals_aph;
         _root_table = other._root_table;
         _submodel_tables = other._submodel_tables;
+        _sources = other._sources;
         // A whole new structure under whatever observes this instance: a
         // version neither side has used yet.
         _structure_version =
@@ -154,22 +135,12 @@ Nodes::Nodes(Nodes&& other) noexcept
       fz_vector(std::move(other.fz_vector)),
       eps_vector(std::move(other.eps_vector)),
       aph_vector(std::move(other.aph_vector)),
-      literals_C(std::move(other.literals_C)),
-      literals_qs(std::move(other.literals_qs)),
-      literals_qa(std::move(other.literals_qa)),
-      literals_qe(std::move(other.literals_qe)),
-      literals_qi(std::move(other.literals_qi)),
-      literals_qr(std::move(other.literals_qr)),
-      literals_a(std::move(other.literals_a)),
-      literals_fx(std::move(other.literals_fx)),
-      literals_fy(std::move(other.literals_fy)),
-      literals_fz(std::move(other.literals_fz)),
-      literals_eps(std::move(other.literals_eps)),
-      literals_aph(std::move(other.literals_aph)),
       _root_table(std::move(other._root_table)),
       _submodel_tables(std::move(other._submodel_tables)),
       _structure_version(other._structure_version),
-      _mapped_version(other._mapped_version) {
+      _mapped_version(other._mapped_version),
+      _sources(std::move(other._sources)),
+      _formula_marks_at(other._formula_marks_at) {
     SPDLOG_LOGGER_TRACE(pycanha::get_logger(),
                         "Move constructor of TNs called");
 
@@ -201,21 +172,10 @@ Nodes& Nodes::operator=(Nodes&& other) noexcept {
         fz_vector = std::move(other.fz_vector);
         eps_vector = std::move(other.eps_vector);
         aph_vector = std::move(other.aph_vector);
-        literals_C = std::move(other.literals_C);
-        literals_qs = std::move(other.literals_qs);
-        literals_qa = std::move(other.literals_qa);
-        literals_qe = std::move(other.literals_qe);
-        literals_qi = std::move(other.literals_qi);
-        literals_qr = std::move(other.literals_qr);
-        literals_a = std::move(other.literals_a);
-        literals_fx = std::move(other.literals_fx);
-        literals_fy = std::move(other.literals_fy);
-        literals_fz = std::move(other.literals_fz);
-        literals_eps = std::move(other.literals_eps);
-        literals_aph = std::move(other.literals_aph);
         const bool other_mapped = other.is_mapped();
         _root_table = std::move(other._root_table);
         _submodel_tables = std::move(other._submodel_tables);
+        _sources = std::move(other._sources);
         _structure_version =
             std::max(_structure_version, other._structure_version) + 1U;
         _mapped_version = other_mapped ? _structure_version : 0U;
@@ -321,14 +281,22 @@ std::optional<Index> Nodes::lookup_key(NodeKey key) const {
     return lookup_node_index(node_key::number(key), node_key::submodel(key));
 }
 
+// Kept out of the lookups, which are on the path of every getter and setter:
+// building the text there slows them down even when no node is missing.
+void Nodes::warn_missing_node(const char* prefix, NodeNum node_num,
+                              SubmodelId submodel) const {
+    SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                       "{} error: node {} does not exist", prefix,
+                       node_label(node_num, submodel));
+}
+
 bool Nodes::find_node_index(NodeNum node_num, Index& index,
                             const char* error_prefix) const {
     ensure_node_map();
     const std::optional<Index> found = lookup_node_index(node_num);
     if (!found.has_value()) {
         if (error_prefix != nullptr) {
-            SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                               "{} Error: Node does not exist.", error_prefix);
+            warn_missing_node(error_prefix, node_num, ROOT_SUBMODEL);
         }
         return false;
     }
@@ -342,8 +310,7 @@ bool Nodes::find_node_index(NodeNum node_num, SubmodelId submodel, Index& index,
     const std::optional<Index> found = lookup_node_index(node_num, submodel);
     if (!found.has_value()) {
         if (error_prefix != nullptr) {
-            SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                               "{} Error: Node does not exist.", error_prefix);
+            warn_missing_node(error_prefix, node_num, submodel);
         }
         return false;
     }
@@ -365,14 +332,31 @@ double Nodes::resolve_get_dense_attr(const std::vector<double>& storage,
     return storage[to_sizet(index)];
 }
 
+std::shared_ptr<Formulas> Nodes::formulas_to_release(NodeQuantity quantity,
+                                                     OriginRank writer) const {
+    if (_formula_counts == nullptr || _solve_depth.solving() ||
+        !_formula_counts->may_hold_below(quantity, writer)) {
+        return nullptr;
+    }
+    return _formulas.lock();
+}
+
+void Nodes::release_user_formula(NodeQuantity quantity, Index index) {
+    if (const auto formulas = _formulas.lock(); formulas != nullptr) {
+        release_formula(*formulas, quantity, index, OriginRank::user);
+    }
+}
+
 template <typename... Where>
-bool Nodes::resolve_set_dense_attr(std::vector<double>& storage, double value,
-                                   const char* prefix, Where... where) const {
+bool Nodes::resolve_set_dense_attr(std::vector<double>& storage,
+                                   NodeQuantity quantity, double value,
+                                   const char* prefix, Where... where) {
     Index index = 0;
     if (!find_node_index(where..., index, prefix)) {
         return false;
     }
     storage[to_sizet(index)] = value;
+    after_user_write(quantity, index);
     return true;
 }
 
@@ -400,13 +384,14 @@ double Nodes::resolve_get_sparse_attr(
 
 template <typename... Where>
 bool Nodes::resolve_set_sparse_attr(Eigen::SparseVector<double>& storage,
-                                    double value, const char* prefix,
-                                    Where... where) const {
+                                    NodeQuantity quantity, double value,
+                                    const char* prefix, Where... where) {
     Index index = 0;
     if (!find_node_index(where..., index, prefix)) {
         return false;
     }
     storage.coeffRef(index) = value;
+    after_user_write(quantity, index);
     return true;
 }
 
@@ -442,17 +427,20 @@ double Nodes::resolve_get_load_attr(const std::vector<double>& storage,
 }
 
 template <typename... Where>
-bool Nodes::resolve_set_load_attr(std::vector<double>& storage, double value,
-                                  const char* prefix, Where... where) const {
+bool Nodes::resolve_set_load_attr(std::vector<double>& storage,
+                                  NodeQuantity quantity, double value,
+                                  const char* prefix, Where... where) {
     Index index = 0;
     if (!find_node_index(where..., index, prefix)) {
         return false;
     }
-    if (storage.empty() && value == 0.0) {
-        return true;  // an empty load already reads zero everywhere
+    // An empty load already reads zero everywhere: it stays empty, and the
+    // zero is the user's all the same.
+    if (!storage.empty() || value != 0.0) {
+        make_dense(storage);
+        storage[to_sizet(index)] = value;
     }
-    make_dense(storage);
-    storage[to_sizet(index)] = value;
+    after_user_write(quantity, index);
     return true;
 }
 
@@ -466,29 +454,6 @@ double* Nodes::resolve_get_load_attr_ref(std::vector<double>& storage,
     }
     make_dense(storage);
     return &storage[to_sizet(index)];
-}
-
-template <typename... Where>
-std::string Nodes::resolve_get_literal_attr(
-    const Eigen::SparseVector<LiteralString>& storage, const char* prefix,
-    Where... where) const {
-    Index index = 0;
-    if (!find_node_index(where..., index, prefix)) {
-        return {};
-    }
-    return storage.coeff(index).get_literal();
-}
-
-template <typename... Where>
-bool Nodes::resolve_set_literal_attr(
-    Eigen::SparseVector<LiteralString>& storage, const std::string& value,
-    const char* prefix, Where... where) const {
-    Index index = 0;
-    if (!find_node_index(where..., index, prefix)) {
-        return false;
-    }
-    storage.coeffRef(index) = value;
-    return true;
 }
 
 void Nodes::add_node(Node& node) { add_node(node, ROOT_SUBMODEL); }
@@ -573,11 +538,13 @@ double Nodes::get_T(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_T(NodeNum node_num, double T) {
-    return resolve_set_dense_attr(T_vector, T, "Set", node_num);
+    return resolve_set_dense_attr(T_vector, NodeQuantity::T, T, "Set",
+                                  node_num);
 }
 
 bool Nodes::set_T(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_dense_attr(T_vector, value, "Set", node_num, submodel);
+    return resolve_set_dense_attr(T_vector, NodeQuantity::T, value, "Set",
+                                  node_num, submodel);
 }
 
 double* Nodes::get_T_value_ref(NodeNum node_num) {
@@ -597,11 +564,13 @@ double Nodes::get_C(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_C(NodeNum node_num, double C) {
-    return resolve_set_dense_attr(C_vector, C, "Set", node_num);
+    return resolve_set_dense_attr(C_vector, NodeQuantity::C, C, "Set",
+                                  node_num);
 }
 
 bool Nodes::set_C(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_dense_attr(C_vector, value, "Set", node_num, submodel);
+    return resolve_set_dense_attr(C_vector, NodeQuantity::C, value, "Set",
+                                  node_num, submodel);
 }
 
 double* Nodes::get_C_value_ref(NodeNum node_num) {
@@ -621,11 +590,13 @@ double Nodes::get_qs(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_qs(NodeNum node_num, double value) {
-    return resolve_set_load_attr(qs_vector, value, "Set", node_num);
+    return resolve_set_load_attr(qs_vector, NodeQuantity::QS, value, "Set",
+                                 node_num);
 }
 
 bool Nodes::set_qs(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_load_attr(qs_vector, value, "Set", node_num, submodel);
+    return resolve_set_load_attr(qs_vector, NodeQuantity::QS, value, "Set",
+                                 node_num, submodel);
 }
 
 double* Nodes::get_qs_value_ref(NodeNum node_num) {
@@ -645,11 +616,13 @@ double Nodes::get_qa(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_qa(NodeNum node_num, double value) {
-    return resolve_set_load_attr(qa_vector, value, "Set", node_num);
+    return resolve_set_load_attr(qa_vector, NodeQuantity::QA, value, "Set",
+                                 node_num);
 }
 
 bool Nodes::set_qa(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_load_attr(qa_vector, value, "Set", node_num, submodel);
+    return resolve_set_load_attr(qa_vector, NodeQuantity::QA, value, "Set",
+                                 node_num, submodel);
 }
 
 double* Nodes::get_qa_value_ref(NodeNum node_num) {
@@ -669,11 +642,13 @@ double Nodes::get_qe(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_qe(NodeNum node_num, double value) {
-    return resolve_set_load_attr(qe_vector, value, "Set", node_num);
+    return resolve_set_load_attr(qe_vector, NodeQuantity::QE, value, "Set",
+                                 node_num);
 }
 
 bool Nodes::set_qe(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_load_attr(qe_vector, value, "Set", node_num, submodel);
+    return resolve_set_load_attr(qe_vector, NodeQuantity::QE, value, "Set",
+                                 node_num, submodel);
 }
 
 double* Nodes::get_qe_value_ref(NodeNum node_num) {
@@ -693,11 +668,13 @@ double Nodes::get_qi(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_qi(NodeNum node_num, double value) {
-    return resolve_set_load_attr(qi_vector, value, "Set", node_num);
+    return resolve_set_load_attr(qi_vector, NodeQuantity::QI, value, "Set",
+                                 node_num);
 }
 
 bool Nodes::set_qi(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_load_attr(qi_vector, value, "Set", node_num, submodel);
+    return resolve_set_load_attr(qi_vector, NodeQuantity::QI, value, "Set",
+                                 node_num, submodel);
 }
 
 double* Nodes::get_qi_value_ref(NodeNum node_num) {
@@ -717,11 +694,13 @@ double Nodes::get_qr(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_qr(NodeNum node_num, double value) {
-    return resolve_set_load_attr(qr_vector, value, "Set", node_num);
+    return resolve_set_load_attr(qr_vector, NodeQuantity::QR, value, "Set",
+                                 node_num);
 }
 
 bool Nodes::set_qr(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_load_attr(qr_vector, value, "Set", node_num, submodel);
+    return resolve_set_load_attr(qr_vector, NodeQuantity::QR, value, "Set",
+                                 node_num, submodel);
 }
 
 double* Nodes::get_qr_value_ref(NodeNum node_num) {
@@ -741,11 +720,13 @@ double Nodes::get_a(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_a(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(a_vector, value, "Set", node_num);
+    return resolve_set_sparse_attr(a_vector, NodeQuantity::A, value, "Set",
+                                   node_num);
 }
 
 bool Nodes::set_a(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_sparse_attr(a_vector, value, "Set", node_num, submodel);
+    return resolve_set_sparse_attr(a_vector, NodeQuantity::A, value, "Set",
+                                   node_num, submodel);
 }
 
 double* Nodes::get_a_value_ref(NodeNum node_num) {
@@ -765,11 +746,13 @@ double Nodes::get_fx(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_fx(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(fx_vector, value, "Set", node_num);
+    return resolve_set_sparse_attr(fx_vector, NodeQuantity::POSITION, value,
+                                   "Set", node_num);
 }
 
 bool Nodes::set_fx(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_sparse_attr(fx_vector, value, "Set", node_num, submodel);
+    return resolve_set_sparse_attr(fx_vector, NodeQuantity::POSITION, value,
+                                   "Set", node_num, submodel);
 }
 
 double* Nodes::get_fx_value_ref(NodeNum node_num) {
@@ -789,11 +772,13 @@ double Nodes::get_fy(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_fy(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(fy_vector, value, "Set", node_num);
+    return resolve_set_sparse_attr(fy_vector, NodeQuantity::POSITION, value,
+                                   "Set", node_num);
 }
 
 bool Nodes::set_fy(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_sparse_attr(fy_vector, value, "Set", node_num, submodel);
+    return resolve_set_sparse_attr(fy_vector, NodeQuantity::POSITION, value,
+                                   "Set", node_num, submodel);
 }
 
 double* Nodes::get_fy_value_ref(NodeNum node_num) {
@@ -813,11 +798,13 @@ double Nodes::get_fz(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_fz(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(fz_vector, value, "Set", node_num);
+    return resolve_set_sparse_attr(fz_vector, NodeQuantity::POSITION, value,
+                                   "Set", node_num);
 }
 
 bool Nodes::set_fz(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_sparse_attr(fz_vector, value, "Set", node_num, submodel);
+    return resolve_set_sparse_attr(fz_vector, NodeQuantity::POSITION, value,
+                                   "Set", node_num, submodel);
 }
 
 double* Nodes::get_fz_value_ref(NodeNum node_num) {
@@ -837,12 +824,13 @@ double Nodes::get_eps(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_eps(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(eps_vector, value, "Set", node_num);
+    return resolve_set_sparse_attr(eps_vector, NodeQuantity::EPS, value, "Set",
+                                   node_num);
 }
 
 bool Nodes::set_eps(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_sparse_attr(eps_vector, value, "Set", node_num,
-                                   submodel);
+    return resolve_set_sparse_attr(eps_vector, NodeQuantity::EPS, value, "Set",
+                                   node_num, submodel);
 }
 
 double* Nodes::get_eps_value_ref(NodeNum node_num) {
@@ -862,12 +850,13 @@ double Nodes::get_aph(NodeNum node_num, SubmodelId submodel) {
 }
 
 bool Nodes::set_aph(NodeNum node_num, double value) {
-    return resolve_set_sparse_attr(aph_vector, value, "Set", node_num);
+    return resolve_set_sparse_attr(aph_vector, NodeQuantity::APH, value, "Set",
+                                   node_num);
 }
 
 bool Nodes::set_aph(NodeNum node_num, double value, SubmodelId submodel) {
-    return resolve_set_sparse_attr(aph_vector, value, "Set", node_num,
-                                   submodel);
+    return resolve_set_sparse_attr(aph_vector, NodeQuantity::APH, value, "Set",
+                                   node_num, submodel);
 }
 
 double* Nodes::get_aph_value_ref(NodeNum node_num) {
@@ -876,23 +865,6 @@ double* Nodes::get_aph_value_ref(NodeNum node_num) {
 
 double* Nodes::get_aph_value_ref(NodeNum node_num, SubmodelId submodel) {
     return resolve_get_sparse_attr_ref(aph_vector, "Get", node_num, submodel);
-}
-
-std::string Nodes::get_literal_C(NodeNum node_num) const {
-    return resolve_get_literal_attr(literals_C, "Get", node_num);
-}
-
-std::string Nodes::get_literal_C(NodeNum node_num, SubmodelId submodel) const {
-    return resolve_get_literal_attr(literals_C, "Get", node_num, submodel);
-}
-
-bool Nodes::set_literal_C(NodeNum node_num, const std::string& str) {
-    return resolve_set_literal_attr(literals_C, str, "Set", node_num);
-}
-
-bool Nodes::set_literal_C(NodeNum node_num, const std::string& str,
-                          SubmodelId submodel) {
-    return resolve_set_literal_attr(literals_C, str, "Set", node_num, submodel);
 }
 
 /////////////////////////////////////////////////////////////////////////
@@ -1123,8 +1095,7 @@ std::uint64_t Nodes::structure_version() const noexcept {
 
 std::optional<Index> Nodes::get_idx_from_node_num(NodeNum node_num) const {
     Index index = 0;
-    if (!find_node_index(node_num, index, nullptr)) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
+    if (!find_node_index(node_num, index, "Index")) {
         return std::nullopt;
     }
     return index;
@@ -1133,8 +1104,7 @@ std::optional<Index> Nodes::get_idx_from_node_num(NodeNum node_num) const {
 std::optional<Index> Nodes::get_idx_from_node_num(NodeNum node_num,
                                                   SubmodelId submodel) const {
     Index index = 0;
-    if (!find_node_index(node_num, submodel, index, nullptr)) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
+    if (!find_node_index(node_num, submodel, index, "Index")) {
         return std::nullopt;
     }
     return index;
@@ -1142,7 +1112,8 @@ std::optional<Index> Nodes::get_idx_from_node_num(NodeNum node_num,
 
 std::optional<NodeNum> Nodes::get_node_num_from_idx(Index idx) const {
     if (idx < 0 || idx >= num_nodes()) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "No node has the internal index {}", idx);
         return std::nullopt;
     }
     const NodeKey key = key_at(idx);
@@ -1157,7 +1128,8 @@ std::optional<NodeNum> Nodes::get_node_num_from_idx(Index idx) const {
 std::optional<std::pair<NodeNum, SubmodelId>> Nodes::get_node_num_sm_from_idx(
     Index idx) const {
     if (idx < 0 || idx >= num_nodes()) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node does not exist");
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "No node has the internal index {}", idx);
         return std::nullopt;
     }
     const NodeKey key = key_at(idx);
@@ -1215,30 +1187,6 @@ Node Nodes::get_node_from_idx(Index idx) {
     return {node->first, _self_pointer, node->second};
 }
 
-void Nodes::insert_displace(Eigen::SparseVector<LiteralString>& sparse,
-                            Index index, const LiteralString& string) {
-    Eigen::SparseVector<LiteralString> result(sparse.size() + 1);
-    result.reserve(sparse.nonZeros() + (string.is_empty() ? 0 : 1));
-
-    for (Eigen::SparseVector<LiteralString>::InnerIterator it(sparse); it;
-         ++it) {
-        const Index target_index =
-            it.index() >= index ? it.index() + 1 : it.index();
-        result.coeffRef(target_index) = it.value();
-    }
-
-    if (!string.is_empty()) {
-        result.coeffRef(index) = string;
-    }
-
-    sparse = result;
-}
-
-void Nodes::insert_displace(Eigen::SparseVector<LiteralString>& sparse,
-                            Eigen::Index index, const std::string& string) {
-    insert_displace(sparse, index, LiteralString(string));
-}
-
 void Nodes::insert_displace(Eigen::SparseVector<double>& sparse, Index index,
                             double value) {
     // In place: only the entries at or after `index` move, so appending at
@@ -1285,13 +1233,12 @@ void insert_load(std::vector<double>& load, std::size_t old_size, Index index,
 namespace {
 
 // Drops the entries of a sparse attribute whose index maps to -1 and moves
-// the others to their new index, in place; the order is kept. The vector
-// loses one slot for every removed index below its size: a literal vector
-// can be shorter than the node count.
-template <typename Scalar, typename NewIndex, typename RemovedBelow>
-void drop_entries(Eigen::SparseVector<Scalar>& sparse, NewIndex new_index,
-                  RemovedBelow removed_below) {
-    using StorageIndex = Eigen::SparseVector<Scalar>::StorageIndex;
+// the others to their new index, in place; the order is kept. `nodes_left` is
+// the size afterwards.
+template <typename NewIndex>
+void drop_entries(Eigen::SparseVector<double>& sparse, NewIndex new_index,
+                  Index nodes_left) {
+    using StorageIndex = Eigen::SparseVector<double>::StorageIndex;
     auto& data = sparse.data();
     const Index stored = sparse.nonZeros();
     Index kept = 0;
@@ -1302,12 +1249,12 @@ void drop_entries(Eigen::SparseVector<Scalar>& sparse, NewIndex new_index,
         }
         data.index(kept) = static_cast<StorageIndex>(target);
         if (kept != entry) {
-            data.value(kept) = std::move(data.value(entry));
+            data.value(kept) = data.value(entry);
         }
         ++kept;
     }
     data.resize(kept);
-    sparse.conservativeResize(sparse.size() - removed_below(sparse.size()));
+    sparse.conservativeResize(nodes_left);
 }
 
 // Old -> new position in a block of `size` nodes after removing
@@ -1355,15 +1302,8 @@ void Nodes::remove_ranges(Index diff_first, Index diff_last, Index bound_first,
             erase_ranges(*load);
         }
     }
+    _sources.for_each(erase_ranges);
 
-    // Removed indices below `size`, for a vector of that size.
-    const auto removed_below = [&](Index size) {
-        const auto overlap = [size](Index first, Index last) {
-            return std::max(Index{0}, std::min(last, size) - first);
-        };
-        return overlap(diff_first, diff_last) +
-               overlap(diff_count + bound_first, diff_count + bound_last);
-    };
     const auto new_index = [&](Index old_index) -> Index {
         if (old_index < diff_first) {
             return old_index;
@@ -1379,15 +1319,11 @@ void Nodes::remove_ranges(Index diff_first, Index diff_last, Index bound_first,
         }
         return old_index - diff_removed - bound_removed;
     };
+    const Index nodes_left =
+        diff_count + bound_count - diff_removed - bound_removed;
     for (auto* sparse : {&a_vector, &fx_vector, &fy_vector, &fz_vector,
                          &eps_vector, &aph_vector}) {
-        drop_entries(*sparse, new_index, removed_below);
-    }
-    for (auto* literals :
-         {&literals_C, &literals_qs, &literals_qa, &literals_qe, &literals_qi,
-          &literals_qr, &literals_a, &literals_fx, &literals_fy, &literals_fz,
-          &literals_eps, &literals_aph}) {
-        drop_entries(*literals, new_index, removed_below);
+        drop_entries(*sparse, new_index, nodes_left);
     }
 
     _diff_node_keys.erase(_diff_node_keys.begin() + diff_first,
@@ -1397,16 +1333,118 @@ void Nodes::remove_ranges(Index diff_first, Index diff_last, Index bound_first,
     ++_structure_version;
 
     // Every coupling container drops the rows and columns of the removed
-    // nodes and moves the later nodes of the same block up.
+    // nodes and moves the later nodes of the same block up, both blocks at
+    // once: remapping one block after the other would size the second one
+    // to its new count before its nodes are moved.
     if (_first_observer != nullptr) {
-        if (diff_removed > 0) {
-            notify_block_remap(
-                'D', block_after_removal(diff_count, diff_first, diff_last));
+        const std::vector<Index> diff_map =
+            diff_removed > 0
+                ? block_after_removal(diff_count, diff_first, diff_last)
+                : std::vector<Index>{};
+        const std::vector<Index> bound_map =
+            bound_removed > 0
+                ? block_after_removal(bound_count, bound_first, bound_last)
+                : std::vector<Index>{};
+        for (Couplings* observer = _first_observer; observer != nullptr;
+             observer = observer->_next_observer) {
+            observer->remap_both_blocks(diff_map, bound_map);
         }
-        if (bound_removed > 0) {
-            notify_block_remap(
-                'B', block_after_removal(bound_count, bound_first, bound_last));
+    }
+}
+
+namespace {
+
+// Where every node goes when the marked ones are removed: its new internal
+// index (-1 for a removed one), and how many nodes stay below each index.
+struct MarkedRemoval {
+    std::vector<Index> new_index;
+    std::vector<Index> kept_before;
+
+    [[nodiscard]] Index kept() const { return kept_before.back(); }
+};
+
+[[nodiscard]] MarkedRemoval marked_removal(
+    std::span<const std::uint8_t> removing) {
+    MarkedRemoval removal{
+        .new_index = std::vector<Index>(removing.size()),
+        .kept_before = std::vector<Index>(removing.size() + 1U)};
+    Index kept = 0;
+    for (std::size_t node = 0; node < removing.size(); ++node) {
+        removal.kept_before[node] = kept;
+        removal.new_index[node] = removing[node] != 0U ? Index{-1} : kept++;
+    }
+    removal.kept_before.back() = kept;
+    return removal;
+}
+
+// Keeps the entries of `values` whose mark in `removing` is not set, in
+// order.
+template <typename Values>
+void keep_unmarked(Values& values, std::span<const std::uint8_t> removing) {
+    std::size_t write = 0;
+    for (std::size_t node = 0; node < removing.size(); ++node) {
+        if (removing[node] == 0U) {
+            values[write] = values[node];
+            ++write;
         }
+    }
+    values.resize(write);
+}
+
+// The new position in its block of each of the `count` nodes from internal
+// index `first`, -1 for a removed one; empty when the block loses none.
+[[nodiscard]] std::vector<Index> block_map(const MarkedRemoval& removal,
+                                           std::size_t first,
+                                           std::size_t count) {
+    const Index new_first = removal.kept_before[first];
+    if (std::cmp_equal(removal.kept_before[first + count] - new_first, count)) {
+        return {};
+    }
+    std::vector<Index> map(count);
+    std::ranges::transform(
+        std::span<const Index>(removal.new_index).subspan(first, count),
+        map.begin(), [new_first](Index index) {
+            return index < 0 ? index : index - new_first;
+        });
+    return map;
+}
+
+}  // namespace
+
+void Nodes::remove_marked(std::span<const std::uint8_t> removing) {
+    const MarkedRemoval removal = marked_removal(removing);
+    if (std::cmp_equal(removal.kept(), removing.size())) {
+        return;
+    }
+
+    keep_unmarked(T_vector, removing);
+    keep_unmarked(C_vector, removing);
+    for (auto* load : loads()) {
+        if (!load->empty()) {
+            keep_unmarked(*load, removing);
+        }
+    }
+    _sources.for_each(
+        [removing](auto& made_by) { keep_unmarked(made_by, removing); });
+    const auto new_index_of = [&removal](Index old_index) {
+        return removal.new_index[to_sizet(old_index)];
+    };
+    for (auto* sparse : {&a_vector, &fx_vector, &fy_vector, &fz_vector,
+                         &eps_vector, &aph_vector}) {
+        drop_entries(*sparse, new_index_of, removal.kept());
+    }
+
+    const std::size_t diff_count = _diff_node_keys.size();
+    const std::vector<Index> diff_map = block_map(removal, 0U, diff_count);
+    const std::vector<Index> bound_map =
+        block_map(removal, diff_count, removing.size() - diff_count);
+    keep_unmarked(_diff_node_keys, removing.first(diff_count));
+    keep_unmarked(_bound_node_keys, removing.subspan(diff_count));
+    ++_structure_version;
+
+    for (Couplings* observer = _first_observer; observer != nullptr;
+         observer = observer->_next_observer) {
+        observer->remap_both_blocks(diff_map, bound_map);
     }
 }
 
@@ -1415,17 +1453,15 @@ void Nodes::remove_node(NodeNum node_num) {
 }
 
 void Nodes::remove_node(NodeNum node_num, SubmodelId submodel) {
-    const auto idx = get_idx_from_node_num(node_num, submodel);
-    if (!idx.has_value()) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "Node {} does not exist.",
-                           node_num);
+    Index index = 0;
+    if (!find_node_index(node_num, submodel, index, "Remove")) {
         return;
     }
     const Index diff_count = to_idx(_diff_node_keys.size());
-    if (*idx < diff_count) {
-        remove_ranges(*idx, *idx + 1, 0, 0);
+    if (index < diff_count) {
+        remove_ranges(index, index + 1, 0, 0);
     } else {
-        remove_ranges(0, 0, *idx - diff_count, *idx - diff_count + 1);
+        remove_ranges(0, 0, index - diff_count, index - diff_count + 1);
     }
 }
 
@@ -1483,6 +1519,45 @@ bool Nodes::has_submodel_nodes() const noexcept {
             node_key::in_submodel(_bound_node_keys.back()));
 }
 
+namespace {
+
+// A node added on its own is the user's, and so is every value it gives. A
+// Node holds every attribute, so a zero cannot be told from one left unset:
+// a zero is nobody's.
+[[nodiscard]] NodeMakers makers_of(Node& node) {
+    const auto given = [](double value) {
+        return value != 0.0 ? Origin::user : Origin::none;
+    };
+    const bool position =
+        node.get_fx() != 0.0 || node.get_fy() != 0.0 || node.get_fz() != 0.0;
+    return {.node = Origin::user,
+            .values = {given(node.get_T()), given(node.get_C()),
+                       given(node.get_qs()), given(node.get_qa()),
+                       given(node.get_qe()), given(node.get_qi()),
+                       given(node.get_qr()), given(node.get_a()),
+                       position ? Origin::user : Origin::none,
+                       given(node.get_eps()), given(node.get_aph())}};
+}
+
+// The nodes of a batch are its source's, and so is every value of a column
+// the batch gives; the values of an empty column are nobody's.
+[[nodiscard]] NodeMakers makers_of(const NodeBatch& batch) {
+    const Origin source = batch.source;
+    const auto given = [source](std::span<const double> column) {
+        return column.empty() ? Origin::none : source;
+    };
+    const bool position =
+        !batch.fx.empty() || !batch.fy.empty() || !batch.fz.empty();
+    return {.node = source,
+            .values = {given(batch.temperature), given(batch.capacity),
+                       given(batch.qs), given(batch.qa), given(batch.qe),
+                       given(batch.qi), given(batch.qr), given(batch.a),
+                       position ? source : Origin::none, given(batch.eps),
+                       given(batch.aph)}};
+}
+
+}  // namespace
+
 void Nodes::add_node_insert_idx(Node& node, Index insert_idx, NodeKey key) {
     // Info obtained from "node"
     const char type = node.get_type();
@@ -1522,10 +1597,10 @@ void Nodes::add_node_insert_idx(Node& node, Index insert_idx, NodeKey key) {
     insert_displace(fz_vector, insert_idx, node.get_fz());
     insert_displace(eps_vector, insert_idx, node.get_eps());
     insert_displace(aph_vector, insert_idx, node.get_aph());
-
-    // TODO: The Sparse Vector for LiteralString is not working properly. FIX
-    // _insert_displace(literals_C, insert_idx, node.get_literal_C());
-    // _insert_displace(literals_C, insert_idx, "NOT IMPLEMENTED");
+    _sources.for_each_with(
+        makers_of(node), [insert_idx](auto& made_by, auto maker) {
+            made_by.insert(made_by.begin() + insert_idx, maker);
+        });
 
     // The node instance now points to this TNs instance
     node.set_thermal_nodes_parent(_self_pointer);
@@ -1606,6 +1681,7 @@ void Nodes::reserve(Index num_nodes) {
             load->reserve(size);
         }
     }
+    _sources.for_each([size](auto& made_by) { made_by.reserve(size); });
     _diff_node_keys.reserve(size);
 }
 
@@ -1705,19 +1781,65 @@ namespace {
     return new_to_old;
 }
 
-void reorder_dense(std::vector<double>& values,
+template <typename Value>
+void reorder_dense(std::vector<Value>& values,
                    std::span<const Index> new_to_old) {
-    std::vector<double> reordered(new_to_old.size());
+    std::vector<Value> reordered(new_to_old.size());
+    // A span, not the vector: a byte store may alias the vector, and each
+    // read would load its data again.
+    const std::span<const Value> from(values);
     std::ranges::transform(
         new_to_old, reordered.begin(),
-        [&values](Index old_index) { return values[to_sizet(old_index)]; });
+        [from](Index old_index) { return from[to_sizet(old_index)]; });
     values.swap(reordered);
+}
+
+// A piece of a new order where consecutive old positions stay together:
+// new positions [to, to + count) take the old ones [from, from + count).
+struct Run {
+    std::size_t to;
+    std::size_t from;
+    std::size_t count;
+};
+
+// The pieces of `new_to_old`, in new order. The current piece stays in
+// locals: growing it in the vector would make each step wait for the last.
+[[nodiscard]] std::vector<Run> runs_of(std::span<const Index> new_to_old) {
+    std::vector<Run> runs;
+    if (new_to_old.empty()) {
+        return runs;
+    }
+    Run current{.to = 0U, .from = to_sizet(new_to_old.front()), .count = 1U};
+    for (std::size_t to = 1; to < new_to_old.size(); ++to) {
+        const auto from = to_sizet(new_to_old[to]);
+        if (from == current.from + current.count) {
+            ++current.count;
+        } else {
+            runs.push_back(current);
+            current = {.to = to, .from = from, .count = 1U};
+        }
+    }
+    runs.push_back(current);
+    return runs;
+}
+
+// reorder_dense by copying runs, into `scratch`, which then swaps with
+// `values`: vectors of one size reuse one another's storage instead of
+// allocating new storage each.
+template <typename Value>
+void reorder_runs(std::vector<Value>& values, std::vector<Value>& scratch,
+                  std::span<const Run> runs) {
+    scratch.resize(values.size());
+    for (const Run& run : runs) {
+        std::copy_n(values.begin() + to_idx(run.from), run.count,
+                    scratch.begin() + to_idx(run.to));
+    }
+    values.swap(scratch);
 }
 
 // A sparse attribute in the new order: where every old index keeps its value,
 // then one pass over the new positions, so the cost is linear.
-template <typename Scalar>
-void reorder_sparse(Eigen::SparseVector<Scalar>& sparse,
+void reorder_sparse(Eigen::SparseVector<double>& sparse,
                     std::span<const Index> new_to_old) {
     if (sparse.nonZeros() == 0) {
         return;
@@ -1726,7 +1848,7 @@ void reorder_sparse(Eigen::SparseVector<Scalar>& sparse,
     for (Index entry = 0; entry < sparse.nonZeros(); ++entry) {
         stored_at[to_sizet(sparse.data().index(entry))] = entry;
     }
-    Eigen::SparseVector<Scalar> reordered(sparse.size());
+    Eigen::SparseVector<double> reordered(sparse.size());
     reordered.reserve(sparse.nonZeros());
     for (Index new_index = 0; new_index < to_idx(new_to_old.size());
          ++new_index) {
@@ -1765,6 +1887,23 @@ std::vector<std::uint8_t> Nodes::retype_marks(
     return moving;
 }
 
+void Nodes::reorder_sources(std::span<const Index> new_to_old) {
+    // A retype keeps long runs of nodes together: copying the runs costs
+    // little more than a copy. A renumbering may scatter every node.
+    constexpr std::size_t min_mean_run = 16U;
+    const std::vector<Run> runs = runs_of(new_to_old);
+    if (runs.size() * min_mean_run > new_to_old.size()) {
+        _sources.for_each([new_to_old](auto& made_by) {
+            reorder_dense(made_by, new_to_old);
+        });
+        return;
+    }
+    std::vector<std::uint8_t> scratch;
+    for (std::vector<std::uint8_t>* made_by : _sources.byte_vectors()) {
+        reorder_runs(*made_by, scratch, runs);
+    }
+}
+
 void Nodes::reorder_storage(std::span<const NodeKey> keys,
                             std::span<const Index> new_to_old,
                             Index diff_count) {
@@ -1787,15 +1926,10 @@ void Nodes::reorder_storage(std::span<const NodeKey> keys,
             reorder_dense(*load, new_to_old);
         }
     }
+    reorder_sources(new_to_old);
     for (auto* sparse : {&a_vector, &fx_vector, &fy_vector, &fz_vector,
                          &eps_vector, &aph_vector}) {
         reorder_sparse(*sparse, new_to_old);
-    }
-    for (auto* literals :
-         {&literals_C, &literals_qs, &literals_qa, &literals_qe, &literals_qi,
-          &literals_qr, &literals_a, &literals_fx, &literals_fy, &literals_fz,
-          &literals_eps, &literals_aph}) {
-        reorder_sparse(*literals, new_to_old);
     }
 }
 
@@ -1955,16 +2089,15 @@ struct BatchPlacement {
     }
 };
 
-// Inserts the batch's values into a dense per-node vector.
-void place_dense(std::vector<double>& storage, const BatchPlacement& placement,
-                 std::span<const double> column) {
+// Inserts the batch's values into a dense per-node vector; `value_of(j)` is
+// the value of the j-th accepted entry.
+template <typename Value, typename ValueOf>
+void place_values(std::vector<Value>& storage, const BatchPlacement& placement,
+                  const ValueOf& value_of) {
     const Index block_end = placement.block_start + placement.old_block_size;
-    const auto value_of = [&](Index j) {
-        return column.empty() ? 0.0 : column[placement.batch_position(j)];
-    };
     if (placement.append) {
         storage.insert(storage.begin() + block_end, to_sizet(placement.count),
-                       0.0);
+                       Value{});
         for (Index j = 0; j < placement.count; ++j) {
             storage[to_sizet(block_end + j)] = value_of(j);
         }
@@ -1974,18 +2107,44 @@ void place_dense(std::vector<double>& storage, const BatchPlacement& placement,
     storage.resize(to_sizet(before + placement.count));
     std::move_backward(storage.begin() + block_end, storage.begin() + before,
                        storage.end());
+    // Locals rather than the vector and the placement: a byte store may
+    // alias them, and the loops would read them again after every store.
+    const std::span<Value> values(storage);
+    const std::span<const Index> old_to_new(placement.old_to_new);
+    const std::span<const Index> new_local(placement.new_local_positions);
+    const auto start = to_sizet(placement.block_start);
     // Old entries only ever move towards the end, so walking them from the
     // last one down never overwrites one that has not moved yet.
     for (Index old_local = placement.old_block_size - 1; old_local >= 0;
          --old_local) {
-        storage[to_sizet(placement.block_start +
-                         placement.old_local_to_new(old_local))] =
-            storage[to_sizet(placement.block_start + old_local)];
+        values[start + to_sizet(old_to_new[to_sizet(old_local)])] =
+            values[start + to_sizet(old_local)];
     }
     for (Index j = 0; j < placement.count; ++j) {
-        storage[to_sizet(placement.block_start + placement.new_local(j))] =
-            value_of(j);
+        values[start + to_sizet(new_local[to_sizet(j)])] = value_of(j);
     }
+}
+
+// Inserts a batch's column into a dense per-node vector.
+void place_dense(std::vector<double>& storage, const BatchPlacement& placement,
+                 std::span<const double> column) {
+    place_values(storage, placement, [&](Index j) {
+        return column.empty() ? 0.0 : column[placement.batch_position(j)];
+    });
+}
+
+// Gives every accepted entry of a batch the same value in a per-node vector.
+template <typename Value>
+void place_constant(std::vector<Value>& storage,
+                    const BatchPlacement& placement, Value value) {
+    if (placement.append) {
+        const Index block_end =
+            placement.block_start + placement.old_block_size;
+        storage.insert(storage.begin() + block_end, to_sizet(placement.count),
+                       value);
+        return;
+    }
+    place_values(storage, placement, [value](Index /*j*/) { return value; });
 }
 
 // Same for a load, which stays empty when the batch has no non-zero value
@@ -2121,6 +2280,9 @@ namespace {
                                                        Index num_nodes) {
     if (batch.type != 'D' && batch.type != 'B') {
         return std::string("wrong node type '") + batch.type + "'";
+    }
+    if (batch.source == Origin::none) {
+        return "a batch needs a maker, and none is nobody";
     }
     if (to_idx(batch.numbers.size()) > MAX_NUM_NODES - num_nodes) {
         return "the model would exceed the maximum of " +
@@ -2447,6 +2609,10 @@ BulkReport Nodes::add_keyed_nodes(
         for (const auto& [column, storage] : sparse_columns) {
             place_sparse(*storage, placement, column);
         }
+        _sources.for_each_with(makers_of(batch),
+                               [&placement](auto& made_by, auto maker) {
+                                   place_constant(made_by, placement, maker);
+                               });
 
         if (placement.append) {
             update_map_after_append(
@@ -2641,13 +2807,92 @@ void merge_sparse_values(Eigen::SparseVector<double>& sparse,
 
 }  // namespace
 
+namespace {
+
+// A value refused by a node value that outranks it is dropped. For a
+// generated value that is how it works; for a value of a file the user is
+// told, once per call.
+void warn_dropped_file_values(Origin source, std::size_t kept,
+                              std::size_t count) {
+    if (kept > 0U && rank(source) == OriginRank::file) {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "set_values: {} of {} nodes keep the value the "
+                           "user set, the value of {} is dropped",
+                           kept, count, to_string(source));
+    }
+}
+
+}  // namespace
+
+void Nodes::after_bulk_write(
+    NodeQuantity quantity,
+    std::span<const std::pair<Index, std::size_t>> written, Origin source) {
+    if (_solve_depth.solving()) {
+        return;
+    }
+    // A span, not the vector: a byte store may alias the vector.
+    const std::span<std::uint8_t> made_by(_sources.of(quantity));
+    const std::uint8_t maker = std::to_underlying(source);
+    const auto formulas = formulas_to_release(quantity, rank(source));
+    const bool marks_complete = formula_marks_complete();
+    // Which written values had the mark, while the release needs it.
+    std::vector<std::uint8_t> marked;
+    if (formulas != nullptr && marks_complete) {
+        marked.reserve(written.size());
+        std::ranges::transform(
+            written, std::back_inserter(marked), [made_by](const auto& target) {
+                return static_cast<std::uint8_t>(
+                    made_by[to_sizet(target.first)] & detail::formula_mark);
+            });
+    }
+    // A user value drops the formula mark (see after_user_write); any other
+    // keeps it.
+    if (rank(source) == OriginRank::user) {
+        for (const auto& target : written) {
+            made_by[to_sizet(target.first)] = maker;
+        }
+    } else {
+        for (const auto& target : written) {
+            std::uint8_t& byte = made_by[to_sizet(target.first)];
+            const auto mark =
+                static_cast<std::uint8_t>(byte & detail::formula_mark);
+            byte = static_cast<std::uint8_t>(mark | maker);
+        }
+    }
+    if (formulas == nullptr) {
+        return;
+    }
+    for (std::size_t entry = 0; entry < written.size(); ++entry) {
+        if (!marks_complete || marked[entry] != 0U) {
+            release_formula(*formulas, quantity, written[entry].first,
+                            rank(source));
+        }
+    }
+}
+
 template <typename IndexOf, typename Describe>
 BulkReport Nodes::set_values_impl(NodeAttribute attribute,
-                                  std::span<const double> values,
+                                  std::span<const double> values, Origin source,
                                   const IndexOf& index_of,
                                   const Describe& describe) {
+    if (source == Origin::none) {
+        BulkReport report = BulkReport::reject_all(
+            values.size(), "a value needs a writer, and none is nobody");
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(), "set_values: {}",
+                           report.first_rejections.front());
+        return report;
+    }
     BulkReport report;
     ensure_node_map();
+    const NodeQuantity quantity = quantity_of(attribute);
+    const std::vector<std::uint8_t>& made_by = _sources.of(quantity);
+    // A user value outranks every other, so only a file or a generator
+    // reads who made each value first. Inside a solve the temperatures are
+    // the solution being computed, not the initial ones their makers set:
+    // every writer may change them.
+    const bool reads_makers =
+        rank(source) != OriginRank::user &&
+        (quantity != NodeQuantity::T || !_solve_depth.solving());
     std::vector<std::pair<Index, std::size_t>> targets;  // (index, entry)
     targets.reserve(values.size());
     for (std::size_t entry = 0; entry < values.size(); ++entry) {
@@ -2656,9 +2901,15 @@ BulkReport Nodes::set_values_impl(NodeAttribute attribute,
             report.reject("node " + describe(entry) + " does not exist");
             continue;
         }
+        if (reads_makers &&
+            !may_overwrite(source,
+                           detail::origin_in(made_by[to_sizet(*index)]))) {
+            ++report.kept;
+            continue;
+        }
         targets.emplace_back(*index, entry);
     }
-    report.accepted = targets.size();
+    report.accepted = targets.size() + report.kept;
 
     if (auto* dense = dense_storage(attribute); dense != nullptr) {
         for (const auto& [index, entry] : targets) {
@@ -2681,6 +2932,8 @@ BulkReport Nodes::set_values_impl(NodeAttribute attribute,
         merge_sparse_values(*sparse, targets, values);
     }
 
+    after_bulk_write(quantity, targets, source);
+    warn_dropped_file_values(source, report.kept, values.size());
     if (report.rejected > 0) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "set_values: {} of {} nodes skipped, e.g. {}",
@@ -2692,7 +2945,7 @@ BulkReport Nodes::set_values_impl(NodeAttribute attribute,
 
 BulkReport Nodes::set_values(NodeAttribute attribute,
                              std::span<const NodeNum> node_nums,
-                             std::span<const double> values) {
+                             std::span<const double> values, Origin source) {
     if (node_nums.size() != values.size()) {
         BulkReport report = BulkReport::reject_all(
             node_nums.size(), std::to_string(values.size()) + " values for " +
@@ -2703,7 +2956,7 @@ BulkReport Nodes::set_values(NodeAttribute attribute,
         return report;
     }
     return set_values_impl(
-        attribute, values,
+        attribute, values, source,
         [this, node_nums](std::size_t entry) {
             return lookup_node_index(node_nums[entry]);
         },
@@ -2715,28 +2968,31 @@ BulkReport Nodes::set_values(NodeAttribute attribute,
 BulkReport Nodes::set_values(NodeAttribute attribute,
                              std::span<const NodeNum> node_nums,
                              std::span<const double> values,
-                             SubmodelId submodel) {
+                             SubmodelId submodel, Origin source) {
     return set_values_sm(attribute, node_nums, values,
-                         SubmodelColumn{.scalar = submodel, .array = {}});
+                         SubmodelColumn{.scalar = submodel, .array = {}},
+                         source);
 }
 
 BulkReport Nodes::set_values(NodeAttribute attribute,
                              std::span<const NodeNum> node_nums,
                              std::span<const double> values,
-                             std::span<const SubmodelId> submodels) {
+                             std::span<const SubmodelId> submodels,
+                             Origin source) {
     if (submodels.size() != node_nums.size()) {
         return submodel_length_mismatch("set_values", submodels.size(),
                                         node_nums.size());
     }
     return set_values_sm(
         attribute, node_nums, values,
-        SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels});
+        SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels}, source);
 }
 
 BulkReport Nodes::set_values_sm(NodeAttribute attribute,
                                 std::span<const NodeNum> node_nums,
                                 std::span<const double> values,
-                                const SubmodelColumn& submodels) {
+                                const SubmodelColumn& submodels,
+                                Origin source) {
     if (node_nums.size() != values.size()) {
         BulkReport report = BulkReport::reject_all(
             node_nums.size(), std::to_string(values.size()) + " values for " +
@@ -2747,7 +3003,7 @@ BulkReport Nodes::set_values_sm(NodeAttribute attribute,
         return report;
     }
     return set_values_impl(
-        attribute, values,
+        attribute, values, source,
         [this, node_nums, submodels](std::size_t entry) {
             return lookup_node_index(node_nums[entry], submodels[entry]);
         },
@@ -2872,4 +3128,161 @@ std::vector<double> Nodes::get_values(NodeAttribute attribute) const {
         values[to_sizet(it.index())] = it.value();
     }
     return values;
+}
+
+// ---------------------------------------------------------------------------
+// Who made the nodes and their values
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The formula target type of a node quantity; nullopt for a quantity no
+// formula can target.
+[[nodiscard]] std::optional<EntityType> entity_type_of(
+    NodeQuantity quantity) noexcept {
+    switch (quantity) {
+        case NodeQuantity::T:
+            return EntityType::t;
+        case NodeQuantity::C:
+            return EntityType::c;
+        case NodeQuantity::QS:
+            return EntityType::qs;
+        case NodeQuantity::QA:
+            return EntityType::qa;
+        case NodeQuantity::QE:
+            return EntityType::qe;
+        case NodeQuantity::QI:
+            return EntityType::qi;
+        case NodeQuantity::QR:
+            return EntityType::qr;
+        case NodeQuantity::A:
+        case NodeQuantity::POSITION:
+        case NodeQuantity::EPS:
+        case NodeQuantity::APH:
+            break;
+    }
+    return std::nullopt;
+}
+
+// The attribute that holds the values of a node quantity formulas can
+// target; nullopt for any other.
+[[nodiscard]] std::optional<NodeAttribute> attribute_of(
+    NodeQuantity quantity) noexcept {
+    switch (quantity) {
+        case NodeQuantity::T:
+            return NodeAttribute::T;
+        case NodeQuantity::C:
+            return NodeAttribute::C;
+        case NodeQuantity::QS:
+            return NodeAttribute::QS;
+        case NodeQuantity::QA:
+            return NodeAttribute::QA;
+        case NodeQuantity::QE:
+            return NodeAttribute::QE;
+        case NodeQuantity::QI:
+            return NodeAttribute::QI;
+        case NodeQuantity::QR:
+            return NodeAttribute::QR;
+        case NodeQuantity::A:
+        case NodeQuantity::POSITION:
+        case NodeQuantity::EPS:
+        case NodeQuantity::APH:
+            break;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+template <typename... Where>
+std::optional<Index> Nodes::index_of_node(Where... where) const {
+    ensure_node_map();
+    return lookup_node_index(where...);
+}
+
+std::optional<NodeOwners> Nodes::owners(NodeNum node_num) const {
+    const auto index = index_of_node(node_num);
+    if (!index.has_value()) {
+        return std::nullopt;
+    }
+    return _sources.owners(*index);
+}
+
+std::optional<NodeOwners> Nodes::owners(NodeNum node_num,
+                                        SubmodelId submodel) const {
+    const auto index = index_of_node(node_num, submodel);
+    if (!index.has_value()) {
+        return std::nullopt;
+    }
+    return _sources.owners(*index);
+}
+
+std::optional<Origin> Nodes::source(NodeNum node_num,
+                                    NodeAttribute attribute) const {
+    const auto index = index_of_node(node_num);
+    if (!index.has_value()) {
+        return std::nullopt;
+    }
+    return _sources.origin(quantity_of(attribute), *index);
+}
+
+std::optional<Origin> Nodes::source(NodeNum node_num, NodeAttribute attribute,
+                                    SubmodelId submodel) const {
+    const auto index = index_of_node(node_num, submodel);
+    if (!index.has_value()) {
+        return std::nullopt;
+    }
+    return _sources.origin(quantity_of(attribute), *index);
+}
+
+const NodeSources& Nodes::sources() const noexcept { return _sources; }
+
+void Nodes::link_formulas(const std::weak_ptr<Formulas>& formulas) noexcept {
+    _formulas = formulas;
+    const auto linked = _formulas.lock();
+    _formula_counts = linked != nullptr ? linked->_node_counts : nullptr;
+}
+
+void Nodes::release_formula(Formulas& formulas, NodeQuantity quantity,
+                            Index index, OriginRank writer) {
+    const auto type = entity_type_of(quantity);
+    if (!type.has_value()) {
+        return;
+    }
+    const auto release = formulas.remove_formula_below(
+        *type, key_at(index), Entity::invalid_node, writer);
+    // No formula is left that a write of this rank leaves alone.
+    if ((release != Formulas::Release::kept) || (writer == OriginRank::user)) {
+        std::uint8_t& made_by = _sources.of(quantity).at(to_sizet(index));
+        made_by = static_cast<std::uint8_t>(made_by & detail::origin_bits);
+    }
+}
+
+void Nodes::set_formula_mark(NodeQuantity quantity, const double* value,
+                             bool marked) noexcept {
+    const auto attribute = attribute_of(quantity);
+    if (!attribute.has_value()) {
+        return;
+    }
+    const std::vector<double>* values = dense_storage(*attribute);
+    if (values == nullptr) {
+        values = load_storage(*attribute);
+    }
+    if (values == nullptr) {
+        return;
+    }
+    // std::less orders pointers into different arrays too.
+    const std::less<> before;
+    if (before(value, values->data()) ||
+        !before(value, std::to_address(values->end()))) {
+        return;
+    }
+    std::vector<std::uint8_t>& made_by = _sources.of(quantity);
+    const auto index = to_sizet(std::distance(values->data(), value));
+    if (index >= made_by.size()) {
+        return;
+    }
+    made_by[index] = static_cast<std::uint8_t>(
+        marked ? (made_by[index] | detail::formula_mark)
+               : (made_by[index] & detail::origin_bits));
 }

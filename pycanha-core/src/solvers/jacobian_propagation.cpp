@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -21,6 +22,7 @@
 #include "pycanha-core/parameters/formula.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
@@ -86,6 +88,37 @@ void JacobianPropagation::initialize() {
     _mt = DenseJacobian::Zero(nd, count);
     _mb = DenseJacobian::Zero(nd, count);
     _corrected = std::make_unique<detail::CorrectedSolver>();
+}
+
+bool JacobianPropagation::fits_model() const noexcept {
+    return CrankNicolson::fits_model() && formulas_unchanged();
+}
+
+bool JacobianPropagation::formulas_unchanged() const noexcept {
+    return tmm.formulas().structure_version() == initialized_status().formulas;
+}
+
+void JacobianPropagation::check_formulas_unchanged(
+    std::string_view callback) const {
+    if (!formulas_unchanged()) {
+        throw_formulas_changed(callback);
+    }
+}
+
+void JacobianPropagation::throw_formulas_changed(
+    std::string_view callback) const {
+    std::string message = std::string(name()) + ": the formulas changed ";
+    if (callback.empty()) {
+        message += "after initialize()";
+    } else {
+        message += "in the ";
+        message += callback;
+        message += " callback";
+    }
+    message +=
+        " (a formula added, removed or moved), and the derivatives come from "
+        "the formulas initialize() read; call initialize() again";
+    throw ModelChangedError(message);
 }
 
 void JacobianPropagation::collect_parameter_names() {
@@ -313,6 +346,7 @@ void JacobianPropagation::solve_temperatures() {
         iterations = solver_iter + 1;
         _iteration = iterations;
         callback_solver_loop();
+        check_formulas_unchanged("solver loop");
         build_conductance_matrix();
         build_heat_flux();
         if (_renew_factors || !solve_on_held_factors()) {
@@ -342,6 +376,7 @@ void JacobianPropagation::solve_temperatures() {
 void JacobianPropagation::solve() {
     // Throws first when the solver is not initialised.
     restart_solve();
+    check_formulas_unchanged({});
     const auto start = Clock::now();
     begin_solve_report();
     refresh_live_settings();
@@ -373,7 +408,9 @@ void JacobianPropagation::solve() {
     }
 
     callback_transient_time_change();
+    check_formulas_unchanged("time change");
     callback_solver_loop();
+    check_formulas_unchanged("solver loop");
     outputs_first_last();
     save_jacobian_data();
 
@@ -381,6 +418,7 @@ void JacobianPropagation::solve() {
         _iteration = 0;
         set_step_length();
         callback_solver_loop();
+        check_formulas_unchanged("solver loop");
         build_conductance_matrix();
         build_heat_flux();
         store_heat_flux_at_n0();
@@ -388,11 +426,13 @@ void JacobianPropagation::solve() {
 
         advance_time();
         callback_transient_time_change();
+        check_formulas_unchanged("time change");
 
         solve_temperatures();
         finish_jacobian_step();
 
         callback_transient_after_timestep();
+        check_formulas_unchanged("after time step");
         outputs();
         if (output_due()) {
             save_jacobian_data();

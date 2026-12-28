@@ -15,6 +15,7 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
+#include "pycanha-core/tmm/modelstatus.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -39,9 +40,9 @@ using WrappVectorXd = Eigen::Map<Eigen::VectorXd, Eigen::Unaligned>;
  *
  * solve() throws ModelChangedError when the model's nodes or coupling
  * patterns changed since initialize(), checked at the start and after every
- * callback. An iteration loop that stops at max_iterations logs one WARN
- * (and, in a transient, one summary WARN at the end); report() has the
- * details.
+ * callback; is_initialized() tells it before. An iteration loop that stops at
+ * max_iterations logs one WARN (and, in a transient, one summary WARN at the
+ * end); report() has the details.
  *
  * A Retracer attached with set_retracer() recomputes radiative couplings
  * during the solve (see Retracer for when it is called).
@@ -77,7 +78,23 @@ class Solver {
     /// The settings resolved for the current model, as initialize() would.
     [[nodiscard]] ResolvedSettings resolved_settings() const;
 
-    [[nodiscard]] bool initialized() const noexcept { return _initialized; }
+    /// Whether solve() can run without another initialize(): initialize()
+    /// completed, and what this solver, and its retracer when it has one,
+    /// built then still fits the model.
+    /**
+     * False before initialize() and after deinitialize(), and from the
+     * moment the model's nodes or stored couplings change, a parameter or a
+     * table is added, removed or resized, or a formula changes in a way that
+     * needs a new compile (see Formulas::compile_formulas).
+     * JacobianPropagation, which reads the formulas in its initialize(),
+     * also needs their list unchanged. New values (of couplings,
+     * capacities, temperatures, loads or parameters) never make it false.
+     *
+     * An attached retracer has its own initialize() and its own reasons
+     * (see Retracer::is_initialized): it is false while the retracer needs
+     * one, whatever the state of the solver.
+     */
+    [[nodiscard]] bool is_initialized() const noexcept;
     /// The last solve() converged in every iteration loop.
     [[nodiscard]] bool converged() const noexcept { return _converged; }
 
@@ -180,6 +197,9 @@ class Solver {
     Solver(std::shared_ptr<ThermalMathematicalModel> tmm_shptr,
            SolverType type);
 
+    // Held for the whole of one solve: the formulas are ready to run, and
+    // the couplings know that writes change values only (see
+    // CouplingMatrices::enter_solve).
     class FormulaExecutionGuard {
       public:
         explicit FormulaExecutionGuard(Solver& solver);
@@ -200,13 +220,14 @@ class Solver {
     CouplingMatrices& ltcs;
     CouplingMatrices& rtcs;
 
-    SpMatRow& KLdd;
-    SpMatRow& KLdb;
-    SpMatRow& KLbb;
+    // The coupling blocks, read only: only the coupling classes change them.
+    const SpMatRow& KLdd;
+    const SpMatRow& KLdb;
+    const SpMatRow& KLbb;
 
-    SpMatRow& KRdd;
-    SpMatRow& KRdb;
-    SpMatRow& KRbb;
+    const SpMatRow& KRdd;
+    const SpMatRow& KRdb;
+    const SpMatRow& KRbb;
 
     /// The one-way couplings into the diffusive nodes, row = downstream
     /// node, column = upstream node [W/K]: built by initialize_common(),
@@ -249,14 +270,22 @@ class Solver {
     /// The settings resolved by initialize(); its LIVE fields are refreshed
     /// at the start of every solve().
     ResolvedSettings _resolved;
+    // initialize() completed and deinitialize() was not called since. Whether
+    // the model is still the same is is_initialized()'s to say.
     bool _initialized = false;
     bool _converged = false;
 
     /// Resolves the settings for the current model, warns about the set
     /// fields that do not apply (with log_warnings), sizes the shared
-    /// vectors and records the model's structure versions. Throws
+    /// vectors and records the model's status. Throws
     /// std::invalid_argument for contradictory settings.
     void initialize_common(bool log_warnings = true);
+
+    /// Compiles the model's formulas, so that solve() never does: it
+    /// throws ModelChangedError when they changed afterwards in a way that
+    /// cannot be edited in place (see Formulas::compile_formulas). Called by
+    /// initialize(), after the matrices took their final storage.
+    void compile_formulas();
 
     /// Builds what initialize() needs that depends only on the settings and
     /// the model's structure (sizes, patterns, the analysis of the
@@ -326,6 +355,18 @@ class Solver {
     // it must be initialised again. `callback` names the callback that has
     // just run, empty at the start of solve().
     void check_model_unchanged(std::string_view callback = {}) const;
+
+    /// Whether what initialize() built still fits the model: the part of
+    /// is_initialized() that depends on it.
+    [[nodiscard]] virtual bool fits_model() const noexcept;
+    /// The model's status when initialize() last ran.
+    [[nodiscard]] const ModelStatus& initialized_status() const noexcept {
+        return _initialized_status;
+    }
+
+    /// The model's time parameter and its formulas, as every callback runs
+    /// them, without the retracer and the user's callbacks.
+    void apply_formulas();
 
     [[nodiscard]] bool temperature_convergence_check();
 
@@ -410,9 +451,6 @@ class Solver {
 
   private:
     void prepare_formulas_for_execution();
-    /// Warns, by name, about the targets of generated formulas set by hand
-    /// since those formulas last wrote them: the formulas overwrite them.
-    void warn_overwritten_targets();
     void release_formulas_after_execution() noexcept;
     void report_table_ranges();
     void record_nonconverged(int step, double time, int iterations);
@@ -432,8 +470,8 @@ class Solver {
     Settings _prepared_settings;
     std::vector<AutoValue> _auto_values;
     std::vector<std::string> _initialize_warnings;
-    // The model's structure versions when initialize() last ran.
-    StructureVersions _initialized_structure;
+    // The model's status when initialize() last ran.
+    ModelStatus _initialized_status;
 
     // The adaptive relaxation: the change of the previous iteration of the
     // loop, a work vector, and the factor that iteration applied.

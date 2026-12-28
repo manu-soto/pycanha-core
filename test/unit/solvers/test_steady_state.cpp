@@ -254,7 +254,7 @@ TEST_CASE(
     settings.fixed_couplings = fixed;
     configure(solver, settings, 1e-6);
     solver.initialize();
-    REQUIRE(solver.initialized());
+    REQUIRE(solver.is_initialized());
     REQUIRE(solver.uses_cholesky() ==
             expects_cholesky(config, /*radiation=*/false));
     solver.solve();
@@ -298,7 +298,7 @@ TEST_CASE("SteadyState refuses Cholesky with radiation", "[solver][steady]") {
     SteadyState solver(model);
     solver.set_settings(eigen_cholesky().settings);
     REQUIRE_THROWS_AS(solver.initialize(), std::invalid_argument);
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 }
 
 TEST_CASE("SteadyState ignores the settings of the other backend",
@@ -325,7 +325,7 @@ TEST_CASE("SteadyState refuses PARDISO in a build without MKL",
     settings.backend = Backend::PARDISO;
     solver.set_settings(settings);
     REQUIRE_THROWS_AS(solver.initialize(), std::invalid_argument);
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 }
 
 TEST_CASE("SteadyState refuses ACCELERATE where it is not available",
@@ -337,7 +337,7 @@ TEST_CASE("SteadyState refuses ACCELERATE where it is not available",
     SteadyState solver(model);
     solver.set_settings(accelerate(AccelerateOrdering::METIS).settings);
     REQUIRE_THROWS_AS(solver.initialize(), std::invalid_argument);
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 }
 
 TEST_CASE("SteadyState with Accelerate refactorizes and reinitializes",
@@ -427,12 +427,12 @@ TEST_CASE("SteadyState lifecycle", "[solver][steady]") {
     solver.deinitialize();
     solver.initialize();
     solver.initialize();
-    REQUIRE(solver.initialized());
+    REQUIRE(solver.is_initialized());
     solver.solve();
     REQUIRE(solver.converged());
     solver.deinitialize();
     solver.deinitialize();
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
     solver.solve();
     solver.initialize();
     solver.solve();
@@ -536,7 +536,7 @@ TEST_CASE("Factor reuse needs PARDISO or LAPACK", "[solver][steady][reuse]") {
     settings.reuse_factors = true;
     solver.set_settings(settings);
     REQUIRE_THROWS_AS(solver.initialize(), std::invalid_argument);
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 }
 
 TEST_CASE("Factor reuse matches a direct solve on a radiative plate",
@@ -669,7 +669,7 @@ TEST_CASE("SteadyState refuses LAPACK in a build without MKL",
     SteadyState solver(model);
     solver.set_settings(dense(Backend::LAPACK).settings);
     REQUIRE_THROWS_AS(solver.initialize(), std::invalid_argument);
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 }
 
 TEST_CASE("Factor reuse uses Cholesky on a conduction model",

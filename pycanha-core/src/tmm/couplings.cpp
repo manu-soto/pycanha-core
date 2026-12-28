@@ -7,8 +7,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -18,6 +20,9 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/coupling.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
@@ -46,16 +51,6 @@ namespace {
 [[nodiscard]] std::uint64_t replaced_structure_version(
     std::uint64_t old_version, const CouplingMatrices& replacement) noexcept {
     return std::max(old_version, replacement.structure_version()) + 1U;
-}
-
-template <typename SparseMatrix>
-void ensure_sparse_dimensions(SparseMatrix& matrix, Index rows, Index cols) {
-    // Nodes appended at the end of their block only add empty rows and
-    // columns, which a conservative resize adds in place; the stored entries
-    // do not move.
-    if (matrix.rows() != rows || matrix.cols() != cols) {
-        matrix.conservativeResize(rows, cols);
-    }
 }
 
 }  // namespace
@@ -140,9 +135,77 @@ const CouplingMatrices& Couplings::get_coupling_matrices() const noexcept {
 
 CouplingMatrices& Couplings::get_coupling_matrices() noexcept {
     synchronize_structure();
-    // The caller may read the blocks directly: they get every coupling.
-    _matrices.apply_pending();
     return _matrices;
+}
+
+std::optional<Origin> Couplings::source(Index node_num_1, Index node_num_2) {
+    const auto indices = get_indices_from_node_numbers(node_num_1, node_num_2);
+    if (!indices.has_value()) {
+        return std::nullopt;
+    }
+    return _matrices.get_source_from_idx(indices->first, indices->second);
+}
+
+std::optional<Origin> Couplings::source(NodeNum node_num_1, NodeNum node_num_2,
+                                        SubmodelId submodel_1,
+                                        SubmodelId submodel_2) {
+    const auto indices = get_indices_from_node_numbers(node_num_1, node_num_2,
+                                                       submodel_1, submodel_2);
+    if (!indices.has_value()) {
+        return std::nullopt;
+    }
+    return _matrices.get_source_from_idx(indices->first, indices->second);
+}
+
+void Couplings::link_formulas(std::weak_ptr<Formulas> formulas,
+                              EntityType target) noexcept {
+    _formulas = std::move(formulas);
+    _formula_target = target;
+}
+
+std::shared_ptr<Formulas> Couplings::formulas_to_release(Origin source) const {
+    if (rank(source) == OriginRank::generated || _matrices.solving()) {
+        return nullptr;
+    }
+    auto formulas = _formulas.lock();
+    if (formulas == nullptr ||
+        !formulas->watches_writes(_formula_target, rank(source))) {
+        return nullptr;
+    }
+    return formulas;
+}
+
+void Couplings::release_formula(Formulas& formulas, Index idx1, Index idx2,
+                                Origin source) {
+    const auto release = formulas.remove_formula_below(
+        _formula_target, key_at(idx1), key_at(idx2), rank(source));
+    // A user write dropped the mark already (see
+    // CouplingMatrices::write_user_value).
+    if ((rank(source) != OriginRank::user) &&
+        (release != Formulas::Release::kept)) {
+        _matrices.clear_formula_mark(idx1, idx2);
+    }
+}
+
+void Couplings::after_user_write(bool written, Index idx1, Index idx2) {
+    // The write dropped the coupling's mark (see
+    // CouplingMatrices::write_user_value); a formula is looked up only where
+    // it was set, or where the marks are not complete. Inside a solve
+    // nothing is looked up.
+    if (!written || _matrices.solving() ||
+        (!_matrices._write_marked && _matrices.formula_marks_complete())) {
+        return;
+    }
+    if (const auto formulas = formulas_to_release(Origin::user);
+        formulas != nullptr) {
+        release_formula(*formulas, idx1, idx2, Origin::user);
+    }
+}
+
+NodeNum Couplings::key_at(Index idx) const {
+    const auto num_diff = to_idx(_nodes->_diff_node_keys.size());
+    return idx < num_diff ? _nodes->_diff_node_keys[to_sizet(idx)]
+                          : _nodes->_bound_node_keys[to_sizet(idx - num_diff)];
 }
 
 double Couplings::get_coupling_value(Index node_num_1, Index node_num_2) {
@@ -162,8 +225,9 @@ void Couplings::set_coupling_value(Index node_num_1, Index node_num_2,
         return;
     }
 
-    _matrices.set_conductor_value_from_idx(indices->first, indices->second,
-                                           value);
+    const bool written = _matrices.set_conductor_value_from_idx(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_ovw_coupling(Index node_num_1, Index node_num_2,
@@ -173,8 +237,9 @@ void Couplings::add_ovw_coupling(Index node_num_1, Index node_num_2,
         return;
     }
 
-    _matrices.add_ovw_coupling_from_node_idxs(indices->first, indices->second,
-                                              value);
+    const bool written = _matrices.add_ovw_coupling_from_node_idxs(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_ovw_coupling(const Coupling& coupling) {
@@ -189,8 +254,9 @@ void Couplings::add_ovw_coupling_verbose(Index node_num_1, Index node_num_2,
         return;
     }
 
-    _matrices.add_ovw_coupling_from_node_idxs_verbose(indices->first,
-                                                      indices->second, value);
+    const bool written = _matrices.add_ovw_coupling_from_node_idxs_verbose(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_ovw_coupling_verbose(const Coupling& coupling) {
@@ -205,8 +271,9 @@ void Couplings::add_sum_coupling(Index node_num_1, Index node_num_2,
         return;
     }
 
-    _matrices.add_sum_coupling_from_node_idxs(indices->first, indices->second,
-                                              value);
+    const bool written = _matrices.add_sum_coupling_from_node_idxs(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_sum_coupling(const Coupling& coupling) {
@@ -221,8 +288,9 @@ void Couplings::add_sum_coupling_verbose(Index node_num_1, Index node_num_2,
         return;
     }
 
-    _matrices.add_sum_coupling_from_node_idxs_verbose(indices->first,
-                                                      indices->second, value);
+    const bool written = _matrices.add_sum_coupling_from_node_idxs_verbose(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_sum_coupling_verbose(const Coupling& coupling) {
@@ -237,8 +305,9 @@ void Couplings::add_new_coupling(Index node_num_1, Index node_num_2,
         return;
     }
 
-    _matrices.add_new_coupling_from_node_idxs(indices->first, indices->second,
-                                              value);
+    const bool written = _matrices.add_new_coupling_from_node_idxs(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_new_coupling(const Coupling& coupling) {
@@ -306,8 +375,9 @@ void Couplings::set_coupling_value(NodeNum node_num_1, NodeNum node_num_2,
     if (!indices.has_value()) {
         return;
     }
-    _matrices.set_conductor_value_from_idx(indices->first, indices->second,
-                                           value);
+    const bool written = _matrices.set_conductor_value_from_idx(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_ovw_coupling(NodeNum node_num_1, NodeNum node_num_2,
@@ -318,8 +388,9 @@ void Couplings::add_ovw_coupling(NodeNum node_num_1, NodeNum node_num_2,
     if (!indices.has_value()) {
         return;
     }
-    _matrices.add_ovw_coupling_from_node_idxs(indices->first, indices->second,
-                                              value);
+    const bool written = _matrices.add_ovw_coupling_from_node_idxs(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_ovw_coupling_verbose(NodeNum node_num_1, NodeNum node_num_2,
@@ -330,8 +401,9 @@ void Couplings::add_ovw_coupling_verbose(NodeNum node_num_1, NodeNum node_num_2,
     if (!indices.has_value()) {
         return;
     }
-    _matrices.add_ovw_coupling_from_node_idxs_verbose(indices->first,
-                                                      indices->second, value);
+    const bool written = _matrices.add_ovw_coupling_from_node_idxs_verbose(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_sum_coupling(NodeNum node_num_1, NodeNum node_num_2,
@@ -342,8 +414,9 @@ void Couplings::add_sum_coupling(NodeNum node_num_1, NodeNum node_num_2,
     if (!indices.has_value()) {
         return;
     }
-    _matrices.add_sum_coupling_from_node_idxs(indices->first, indices->second,
-                                              value);
+    const bool written = _matrices.add_sum_coupling_from_node_idxs(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_sum_coupling_verbose(NodeNum node_num_1, NodeNum node_num_2,
@@ -354,8 +427,9 @@ void Couplings::add_sum_coupling_verbose(NodeNum node_num_1, NodeNum node_num_2,
     if (!indices.has_value()) {
         return;
     }
-    _matrices.add_sum_coupling_from_node_idxs_verbose(indices->first,
-                                                      indices->second, value);
+    const bool written = _matrices.add_sum_coupling_from_node_idxs_verbose(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_new_coupling(NodeNum node_num_1, NodeNum node_num_2,
@@ -366,8 +440,9 @@ void Couplings::add_new_coupling(NodeNum node_num_1, NodeNum node_num_2,
     if (!indices.has_value()) {
         return;
     }
-    _matrices.add_new_coupling_from_node_idxs(indices->first, indices->second,
-                                              value);
+    const bool written = _matrices.add_new_coupling_from_node_idxs(
+        indices->first, indices->second, value);
+    after_user_write(written, indices->first, indices->second);
 }
 
 void Couplings::add_coupling(NodeNum node_num_1, NodeNum node_num_2,
@@ -413,8 +488,6 @@ bool Couplings::coupling_exists(NodeNum node_num_1, NodeNum node_num_2,
 }
 
 Coupling Couplings::get_coupling_from_coupling_idx(Index cidx) {
-    // Stored first, so a loop over the coupling indices reads the blocks.
-    _matrices.apply_pending();
     const auto [idx1, idx2, value] =
         _matrices.get_idxs_and_coupling_value_from_coupling_idx(cidx);
     if (idx1 < 0 || idx2 < 0) {
@@ -481,36 +554,51 @@ void Couplings::synchronize_structure() {
         return;
     }
 
-    const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
-    const auto bound_count = to_idx(_nodes->_bound_node_keys.size());
-
-    ensure_sparse_dimensions(_matrices.sparse_dd, diff_count, diff_count);
-    ensure_sparse_dimensions(_matrices.sparse_db, diff_count, bound_count);
-    ensure_sparse_dimensions(_matrices.sparse_bb, bound_count, bound_count);
+    // Nodes appended at the end of their block only add empty rows and
+    // columns: the stored couplings do not move.
+    _matrices.resize_blocks(to_idx(_nodes->_diff_node_keys.size()),
+                            to_idx(_nodes->_bound_node_keys.size()));
     _synced_version = _nodes->structure_version();
 }
 
 void Couplings::remap_nodes(char type, std::span<const Index> old_to_new) {
     // The remap sizes every block to the current nodes, so appends that were
-    // still pending are applied on the way. Couplings added one at a time
-    // and not stored yet are in the old order: stored first.
-    _matrices.apply_pending();
+    // still pending are applied on the way.
     const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
     const auto bound_count = to_idx(_nodes->_bound_node_keys.size());
     const std::span<const Index> identity;
     if (type == 'D') {
-        CouplingMatrices::remap(_matrices.sparse_dd, old_to_new, old_to_new,
-                                diff_count, diff_count);
-        CouplingMatrices::remap(_matrices.sparse_db, old_to_new, identity,
-                                diff_count, bound_count);
-        ensure_sparse_dimensions(_matrices.sparse_bb, bound_count, bound_count);
+        _matrices.remap_block(0, old_to_new, old_to_new, diff_count,
+                              diff_count);
+        _matrices.remap_block(1, old_to_new, identity, diff_count, bound_count);
+        _matrices.resize_block(2, bound_count, bound_count);
     } else {
-        ensure_sparse_dimensions(_matrices.sparse_dd, diff_count, diff_count);
-        CouplingMatrices::remap(_matrices.sparse_db, identity, old_to_new,
-                                diff_count, bound_count);
-        CouplingMatrices::remap(_matrices.sparse_bb, old_to_new, old_to_new,
-                                bound_count, bound_count);
+        _matrices.resize_block(0, diff_count, diff_count);
+        _matrices.remap_block(1, identity, old_to_new, diff_count, bound_count);
+        _matrices.remap_block(2, old_to_new, old_to_new, bound_count,
+                              bound_count);
     }
+    _matrices.note_structure_change();
+    _synced_version = _nodes->structure_version();
+}
+
+void Couplings::remap_both_blocks(std::span<const Index> diff_old_to_new,
+                                  std::span<const Index> bound_old_to_new) {
+    const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
+    const auto bound_count = to_idx(_nodes->_bound_node_keys.size());
+    // A block whose rows and columns all keep their positions is only sized.
+    const auto remap = [this](int block_id, std::span<const Index> row_map,
+                              std::span<const Index> col_map, Index rows,
+                              Index cols) {
+        if (row_map.empty() && col_map.empty()) {
+            _matrices.resize_block(block_id, rows, cols);
+        } else {
+            _matrices.remap_block(block_id, row_map, col_map, rows, cols);
+        }
+    };
+    remap(0, diff_old_to_new, diff_old_to_new, diff_count, diff_count);
+    remap(1, diff_old_to_new, bound_old_to_new, diff_count, bound_count);
+    remap(2, bound_old_to_new, bound_old_to_new, bound_count, bound_count);
     _matrices.note_structure_change();
     _synced_version = _nodes->structure_version();
 }
@@ -546,6 +634,16 @@ BulkReport length_mismatch(const char* function, std::size_t count,
     return report;
 }
 
+// The WARN and report of a bulk call by Origin::none. It marks a value
+// nobody gave: such a value may be stored, but nobody writes one.
+BulkReport refuse_none(const char* function, std::size_t count) {
+    constexpr const char* reason =
+        "a coupling needs a writer, and none is nobody";
+    BulkReport report = BulkReport::reject_all(count, reason);
+    SPDLOG_LOGGER_WARN(pycanha::get_logger(), "{}: {}", function, reason);
+    return report;
+}
+
 // Whether a submodel column fits a call of `count` entries.
 bool fits(const SubmodelColumn& submodels, std::size_t count) {
     return submodels.array.empty() || submodels.array.size() == count;
@@ -558,6 +656,19 @@ bool all_root(const SubmodelColumn& submodels_1,
            submodels_2.scalar == ROOT_SUBMODEL;
 }
 
+// A value refused by a coupling that outranks it is dropped. For a generated
+// value that is how it works; for a value of a file the user is told, once
+// per call.
+void warn_dropped_file_values(const char* function, Origin source,
+                              std::size_t kept, std::size_t count) {
+    if (kept > 0U && rank(source) == OriginRank::file) {
+        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
+                           "{}: {} of {} couplings keep the value the user "
+                           "set, the value of {} is dropped",
+                           function, kept, count, to_string(source));
+    }
+}
+
 constexpr const char* submodel_length_reason =
     "submodel and value arrays differ in length";
 constexpr const char* node_length_reason =
@@ -567,7 +678,7 @@ constexpr const char* node_length_reason =
 
 template <typename IndexOf, typename Describe>
 BulkReport Couplings::add_couplings_impl(std::span<const double> values,
-                                         CouplingMerge merge,
+                                         CouplingMerge merge, Origin source,
                                          const IndexOf& index_of,
                                          const Describe& describe) {
     BulkReport report;
@@ -592,7 +703,8 @@ BulkReport Couplings::add_couplings_impl(std::span<const double> values,
         return resolved;
     };
 
-    CouplingMatrices::BulkWriter writer(_matrices);
+    CouplingMatrices::BulkWriter writer(
+        _matrices, CouplingMatrices::EntryOrigins{.all = source});
     for (std::size_t entry = 0; entry < count; ++entry) {
         const auto resolved = resolve(entry, /*first_pass=*/true);
         if (resolved.block_id >= 0) {
@@ -619,6 +731,7 @@ BulkReport Couplings::add_couplings_impl(std::span<const double> values,
             "add_couplings: {} of {} couplings rejected, e.g. {}",
             report.rejected, count, report.first_rejections.front());
     }
+    warn_dropped_file_values("add_couplings", source, report.kept, count);
     if (merge == CouplingMerge::NEW && report.merged > 0) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "add_couplings: {} duplicated couplings dropped, "
@@ -628,11 +741,41 @@ BulkReport Couplings::add_couplings_impl(std::span<const double> values,
     return report;
 }
 
+void Couplings::release_formulas(
+    std::size_t count, Origin source,
+    const std::function<std::optional<Index>(std::size_t, int)>& index_of) {
+    const auto formulas = formulas_to_release(source);
+    if (formulas == nullptr) {
+        return;
+    }
+    const bool marks_complete = _matrices.formula_marks_complete();
+    for (std::size_t entry = 0; entry < count; ++entry) {
+        const auto first = index_of(entry, 0);
+        const auto second = index_of(entry, 1);
+        if (!first.has_value() || !second.has_value()) {
+            continue;
+        }
+        // A coupling the call did not take (NEW, or a value of a higher
+        // rank) keeps its formula.
+        const auto stored = _matrices.stored_source_from_idx(*first, *second);
+        if (stored.has_value() &&
+            rank(detail::origin_in(*stored)) == rank(source) &&
+            (!marks_complete || detail::has_formula_mark(*stored))) {
+            release_formula(*formulas, *first, *second, source);
+            // The merge kept the mark, which a user value drops.
+            if ((rank(source) == OriginRank::user) &&
+                detail::has_formula_mark(*stored)) {
+                _matrices.clear_formula_mark(*first, *second);
+            }
+        }
+    }
+}
+
 template <typename NodeNumber>
 BulkReport Couplings::add_couplings_sm(std::span<const NodeNumber> node_nums_1,
                                        std::span<const NodeNumber> node_nums_2,
                                        std::span<const double> values,
-                                       CouplingMerge merge,
+                                       CouplingMerge merge, Origin source,
                                        const SubmodelColumn& submodels_1,
                                        const SubmodelColumn& submodels_2) {
     const std::size_t count = values.size();
@@ -647,10 +790,14 @@ BulkReport Couplings::add_couplings_sm(std::span<const NodeNumber> node_nums_1,
     if (!fits(submodels_1, count) || !fits(submodels_2, count)) {
         return length_mismatch("add_couplings", count, submodel_length_reason);
     }
+    if (source == Origin::none) {
+        return refuse_none("add_couplings", count);
+    }
+    BulkReport report;
     if (all_root(submodels_1, submodels_2)) {
         // A number outside the node number range is simply not found.
-        return add_couplings_impl(
-            values, merge,
+        report = add_couplings_impl(
+            values, merge, source,
             [this, node_nums_1, node_nums_2](std::size_t entry, int end) {
                 return _nodes->lookup_node_index(static_cast<NodeNum>(
                     end == 0 ? node_nums_1[entry] : node_nums_2[entry]));
@@ -658,9 +805,35 @@ BulkReport Couplings::add_couplings_sm(std::span<const NodeNumber> node_nums_1,
             [node_nums_1, node_nums_2](std::size_t entry) {
                 return describe_pair(node_nums_1[entry], node_nums_2[entry]);
             });
+    } else {
+        report = add_couplings_impl(
+            values, merge, source,
+            [this, node_nums_1, node_nums_2, submodels_1, submodels_2](
+                std::size_t entry, int end) {
+                return end == 0 ? _nodes->lookup_node_index(
+                                      static_cast<NodeNum>(node_nums_1[entry]),
+                                      submodels_1[entry])
+                                : _nodes->lookup_node_index(
+                                      static_cast<NodeNum>(node_nums_2[entry]),
+                                      submodels_2[entry]);
+            },
+            [this, node_nums_1, node_nums_2, submodels_1,
+             submodels_2](std::size_t entry) {
+                return "(" +
+                       _nodes->node_label(
+                           static_cast<NodeNum>(node_nums_1[entry]),
+                           submodels_1[entry]) +
+                       ", " +
+                       _nodes->node_label(
+                           static_cast<NodeNum>(node_nums_2[entry]),
+                           submodels_2[entry]) +
+                       ")";
+            });
     }
-    return add_couplings_impl(
-        values, merge,
+    // Apart from the loops above, and with a lookup of its own: one more use
+    // of theirs keeps compilers from inlining it there.
+    release_formulas(
+        count, source,
         [this, node_nums_1, node_nums_2, submodels_1, submodels_2](
             std::size_t entry, int end) {
             return end == 0 ? _nodes->lookup_node_index(
@@ -669,32 +842,23 @@ BulkReport Couplings::add_couplings_sm(std::span<const NodeNumber> node_nums_1,
                             : _nodes->lookup_node_index(
                                   static_cast<NodeNum>(node_nums_2[entry]),
                                   submodels_2[entry]);
-        },
-        [this, node_nums_1, node_nums_2, submodels_1,
-         submodels_2](std::size_t entry) {
-            return "(" +
-                   _nodes->node_label(static_cast<NodeNum>(node_nums_1[entry]),
-                                      submodels_1[entry]) +
-                   ", " +
-                   _nodes->node_label(static_cast<NodeNum>(node_nums_2[entry]),
-                                      submodels_2[entry]) +
-                   ")";
         });
+    return report;
 }
 
 BulkReport Couplings::add_couplings(std::span<const NodeNum> node_nums_1,
                                     std::span<const NodeNum> node_nums_2,
                                     std::span<const double> values,
-                                    CouplingMerge merge) {
-    return add_couplings_sm(node_nums_1, node_nums_2, values, merge,
+                                    CouplingMerge merge, Origin source) {
+    return add_couplings_sm(node_nums_1, node_nums_2, values, merge, source,
                             SubmodelColumn{}, SubmodelColumn{});
 }
 
 BulkReport Couplings::add_couplings(std::span<const std::int32_t> node_nums_1,
                                     std::span<const std::int32_t> node_nums_2,
                                     std::span<const double> values,
-                                    CouplingMerge merge) {
-    return add_couplings_sm(node_nums_1, node_nums_2, values, merge,
+                                    CouplingMerge merge, Origin source) {
+    return add_couplings_sm(node_nums_1, node_nums_2, values, merge, source,
                             SubmodelColumn{}, SubmodelColumn{});
 }
 
@@ -702,8 +866,8 @@ BulkReport Couplings::add_couplings(std::span<const NodeNum> node_nums_1,
                                     std::span<const NodeNum> node_nums_2,
                                     std::span<const double> values,
                                     CouplingMerge merge, SubmodelId submodel_1,
-                                    SubmodelId submodel_2) {
-    return add_couplings_sm(node_nums_1, node_nums_2, values, merge,
+                                    SubmodelId submodel_2, Origin source) {
+    return add_couplings_sm(node_nums_1, node_nums_2, values, merge, source,
                             SubmodelColumn{.scalar = submodel_1, .array = {}},
                             SubmodelColumn{.scalar = submodel_2, .array = {}});
 }
@@ -713,14 +877,15 @@ BulkReport Couplings::add_couplings(std::span<const NodeNum> node_nums_1,
                                     std::span<const double> values,
                                     CouplingMerge merge,
                                     std::span<const SubmodelId> submodels_1,
-                                    std::span<const SubmodelId> submodels_2) {
+                                    std::span<const SubmodelId> submodels_2,
+                                    Origin source) {
     if (submodels_1.size() != values.size() ||
         submodels_2.size() != values.size()) {
         return length_mismatch("add_couplings", values.size(),
                                submodel_length_reason);
     }
     return add_couplings_sm(
-        node_nums_1, node_nums_2, values, merge,
+        node_nums_1, node_nums_2, values, merge, source,
         SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels_1},
         SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels_2});
 }
@@ -729,8 +894,8 @@ BulkReport Couplings::add_couplings(std::span<const std::int32_t> node_nums_1,
                                     std::span<const std::int32_t> node_nums_2,
                                     std::span<const double> values,
                                     CouplingMerge merge, SubmodelId submodel_1,
-                                    SubmodelId submodel_2) {
-    return add_couplings_sm(node_nums_1, node_nums_2, values, merge,
+                                    SubmodelId submodel_2, Origin source) {
+    return add_couplings_sm(node_nums_1, node_nums_2, values, merge, source,
                             SubmodelColumn{.scalar = submodel_1, .array = {}},
                             SubmodelColumn{.scalar = submodel_2, .array = {}});
 }
@@ -740,21 +905,31 @@ BulkReport Couplings::add_couplings(std::span<const std::int32_t> node_nums_1,
                                     std::span<const double> values,
                                     CouplingMerge merge,
                                     std::span<const SubmodelId> submodels_1,
-                                    std::span<const SubmodelId> submodels_2) {
+                                    std::span<const SubmodelId> submodels_2,
+                                    Origin source) {
     if (submodels_1.size() != values.size() ||
         submodels_2.size() != values.size()) {
         return length_mismatch("add_couplings", values.size(),
                                submodel_length_reason);
     }
     return add_couplings_sm(
-        node_nums_1, node_nums_2, values, merge,
+        node_nums_1, node_nums_2, values, merge, source,
         SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels_1},
         SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels_2});
 }
 
-BulkReport Couplings::append_couplings(std::span<const CouplingChunk> chunks) {
+BulkReport Couplings::append_couplings(std::span<const CouplingChunk> chunks,
+                                       Origin source) {
+    if (source == Origin::none) {
+        return refuse_none(
+            "append_couplings",
+            std::accumulate(chunks.begin(), chunks.end(), std::size_t{0},
+                            [](std::size_t sum, const CouplingChunk& chunk) {
+                                return sum + chunk.values.size();
+                            }));
+    }
     synchronize_structure();
-    return _matrices.append_couplings(chunks);
+    return _matrices.append_couplings(chunks, source);
 }
 
 template <typename IndexOf, typename Describe>
@@ -791,29 +966,46 @@ BulkReport Couplings::get_values_impl(std::span<double> values,
 
 template <typename IndexOf, typename Describe>
 BulkReport Couplings::set_values_impl(std::span<const double> values,
-                                      const IndexOf& index_of,
+                                      Origin source, const IndexOf& index_of,
                                       const Describe& describe) {
     BulkReport report;
     synchronize_structure();
     _nodes->ensure_node_map();
+    if (!_matrices.solving()) {
+        // With the sources laid out, every write changes its own at once.
+        _matrices.compress();
+    }
+    const auto formulas = formulas_to_release(source);
+    const bool marks_complete = _matrices.formula_marks_complete();
     for (std::size_t entry = 0; entry < values.size(); ++entry) {
-        const auto first = index_of(entry, 0);
-        const auto second = index_of(entry, 1);
-        double* value =
-            first.has_value() && second.has_value() && *first != *second
-                ? _matrices.get_conductor_value_ref_from_idx(*first, *second)
-                : nullptr;
-        if (value == nullptr || !std::isfinite(values[entry]) ||
-            values[entry] < 0.0) {
+        // -1 for an unknown node.
+        const Index first = index_of(entry, 0).value_or(-1);
+        const Index second = index_of(entry, 1).value_or(-1);
+        const bool is_pair = first >= 0 && second >= 0 && first != second;
+        if (!std::isfinite(values[entry]) || values[entry] < 0.0) {
+            const bool exists =
+                is_pair && _matrices.coupling_exists_from_idxs(first, second);
             report.reject(describe(entry) +
-                          (value == nullptr
-                               ? ": no such coupling"
-                               : ": negative or non-finite value"));
+                          (exists ? ": negative or non-finite value"
+                                  : ": no such coupling"));
             continue;
         }
-        *value = values[entry];
+        const auto write = is_pair ? _matrices.write_value(
+                                         first, second, values[entry], source)
+                                   : CouplingMatrices::ValueWrite::missing;
+        if (write == CouplingMatrices::ValueWrite::missing) {
+            report.reject(describe(entry) + ": no such coupling");
+            continue;
+        }
         ++report.accepted;
+        if (write == CouplingMatrices::ValueWrite::kept) {
+            ++report.kept;
+        } else if ((formulas != nullptr) &&
+                   (_matrices._write_marked || !marks_complete)) {
+            release_formula(*formulas, first, second, source);
+        }
     }
+    warn_dropped_file_values("set_values", source, report.kept, values.size());
     if (report.rejected > 0) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "set_values: {} of {} couplings skipped, e.g. {}",
@@ -843,13 +1035,17 @@ BulkReport Couplings::get_values(std::span<const NodeNum> node_nums_1,
 
 BulkReport Couplings::set_values(std::span<const NodeNum> node_nums_1,
                                  std::span<const NodeNum> node_nums_2,
-                                 std::span<const double> values) {
+                                 std::span<const double> values,
+                                 Origin source) {
     if (node_nums_1.size() != values.size() ||
         node_nums_2.size() != values.size() || _nodes == nullptr) {
         return length_mismatch("set_values", values.size(), node_length_reason);
     }
+    if (source == Origin::none) {
+        return refuse_none("set_values", values.size());
+    }
     return set_values_impl(
-        values,
+        values, source,
         [this, node_nums_1, node_nums_2](std::size_t entry, int end) {
             return _nodes->lookup_node_index(end == 0 ? node_nums_1[entry]
                                                       : node_nums_2[entry]);
@@ -895,6 +1091,7 @@ BulkReport Couplings::get_values_sm(std::span<const NodeNum> node_nums_1,
 BulkReport Couplings::set_values_sm(std::span<const NodeNum> node_nums_1,
                                     std::span<const NodeNum> node_nums_2,
                                     std::span<const double> values,
+                                    Origin source,
                                     const SubmodelColumn& submodels_1,
                                     const SubmodelColumn& submodels_2) {
     if (node_nums_1.size() != values.size() ||
@@ -906,8 +1103,11 @@ BulkReport Couplings::set_values_sm(std::span<const NodeNum> node_nums_1,
         return length_mismatch("set_values", values.size(),
                                submodel_length_reason);
     }
+    if (source == Origin::none) {
+        return refuse_none("set_values", values.size());
+    }
     return set_values_impl(
-        values,
+        values, source,
         [this, node_nums_1, node_nums_2, submodels_1, submodels_2](
             std::size_t entry, int end) {
             return end == 0 ? _nodes->lookup_node_index(node_nums_1[entry],
@@ -953,8 +1153,9 @@ BulkReport Couplings::get_values(std::span<const NodeNum> node_nums_1,
 BulkReport Couplings::set_values(std::span<const NodeNum> node_nums_1,
                                  std::span<const NodeNum> node_nums_2,
                                  std::span<const double> values,
-                                 SubmodelId submodel_1, SubmodelId submodel_2) {
-    return set_values_sm(node_nums_1, node_nums_2, values,
+                                 SubmodelId submodel_1, SubmodelId submodel_2,
+                                 Origin source) {
+    return set_values_sm(node_nums_1, node_nums_2, values, source,
                          SubmodelColumn{.scalar = submodel_1, .array = {}},
                          SubmodelColumn{.scalar = submodel_2, .array = {}});
 }
@@ -963,21 +1164,21 @@ BulkReport Couplings::set_values(std::span<const NodeNum> node_nums_1,
                                  std::span<const NodeNum> node_nums_2,
                                  std::span<const double> values,
                                  std::span<const SubmodelId> submodels_1,
-                                 std::span<const SubmodelId> submodels_2) {
+                                 std::span<const SubmodelId> submodels_2,
+                                 Origin source) {
     if (submodels_1.size() != values.size() ||
         submodels_2.size() != values.size()) {
         return length_mismatch("set_values", values.size(),
                                submodel_length_reason);
     }
     return set_values_sm(
-        node_nums_1, node_nums_2, values,
+        node_nums_1, node_nums_2, values, source,
         SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels_1},
         SubmodelColumn{.scalar = ROOT_SUBMODEL, .array = submodels_2});
 }
 
 Couplings::CouplingArrays Couplings::to_arrays() {
     synchronize_structure();
-    _matrices.apply_pending();
     CouplingArrays arrays;
     if (_nodes == nullptr) {
         return arrays;
@@ -1001,9 +1202,9 @@ Couplings::CouplingArrays Couplings::to_arrays() {
         std::tuple<const Eigen::SparseMatrix<double, Eigen::RowMajor>*,
                    std::span<const NodeNum>, std::span<const NodeNum>>,
         3>
-        blocks{{{&_matrices.sparse_dd, diff, diff},
-                {&_matrices.sparse_db, diff, bound},
-                {&_matrices.sparse_bb, bound, bound}}};
+        blocks{{{&_matrices.sparse_dd(), diff, diff},
+                {&_matrices.sparse_db(), diff, bound},
+                {&_matrices.sparse_bb(), bound, bound}}};
     std::size_t entry = 0U;
     for (const auto& [matrix, rows, cols] : blocks) {
         for (Index row = 0; row < matrix->outerSize(); ++row) {
@@ -1022,7 +1223,6 @@ Couplings::CouplingArrays Couplings::to_arrays() {
 
 Couplings::CouplingArraysSm Couplings::to_arrays_sm() {
     synchronize_structure();
-    _matrices.apply_pending();
     CouplingArraysSm arrays;
     if (_nodes == nullptr) {
         return arrays;
@@ -1039,9 +1239,9 @@ Couplings::CouplingArraysSm Couplings::to_arrays_sm() {
         std::tuple<const Eigen::SparseMatrix<double, Eigen::RowMajor>*,
                    std::span<const NodeKey>, std::span<const NodeKey>>,
         3>
-        blocks{{{&_matrices.sparse_dd, diff, diff},
-                {&_matrices.sparse_db, diff, bound},
-                {&_matrices.sparse_bb, bound, bound}}};
+        blocks{{{&_matrices.sparse_dd(), diff, diff},
+                {&_matrices.sparse_db(), diff, bound},
+                {&_matrices.sparse_bb(), bound, bound}}};
     for (const auto& [matrix, rows, cols] : blocks) {
         for (Index row = 0; row < matrix->outerSize(); ++row) {
             const NodeKey row_key = rows[to_sizet(row)];
@@ -1085,16 +1285,16 @@ std::optional<std::pair<Index, Index>> Couplings::get_indices_from_node_numbers(
         return std::nullopt;
     }
     synchronize_structure();
-    const auto idx1 = _nodes->get_idx_from_node_num(node_num_1, submodel_1);
-    const auto idx2 = _nodes->get_idx_from_node_num(node_num_2, submodel_2);
-    if (!idx1.has_value() || !idx2.has_value()) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                           "Couplings: Invalid nodes {}, {}",
-                           _nodes->node_label(node_num_1, submodel_1),
-                           _nodes->node_label(node_num_2, submodel_2));
+    Index idx1 = 0;
+    Index idx2 = 0;
+    const bool found_1 =
+        _nodes->find_node_index(node_num_1, submodel_1, idx1, "Coupling");
+    const bool found_2 =
+        _nodes->find_node_index(node_num_2, submodel_2, idx2, "Coupling");
+    if (!found_1 || !found_2) {
         return std::nullopt;
     }
-    return ordered_pair(*idx1, *idx2);
+    return ordered_pair(idx1, idx2);
 }
 
 std::optional<std::pair<Index, Index>> Couplings::get_indices_from_node_numbers(
@@ -1115,31 +1315,19 @@ std::optional<std::pair<Index, Index>> Couplings::get_indices_from_node_numbers(
         return std::nullopt;
     }
 
-    auto idx1 = _nodes->get_idx_from_node_num(*node_num_1_int);
-    auto idx2 = _nodes->get_idx_from_node_num(*node_num_2_int);
-
-    if (!idx1.has_value() || !idx2.has_value()) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                           "Couplings: Invalid node numbers {}, {}", node_num_1,
-                           node_num_2);
+    Index idx1 = 0;
+    Index idx2 = 0;
+    const bool found_1 =
+        _nodes->find_node_index(*node_num_1_int, idx1, "Coupling");
+    const bool found_2 =
+        _nodes->find_node_index(*node_num_2_int, idx2, "Coupling");
+    if (!found_1 || !found_2) {
         return std::nullopt;
     }
-
-    if (*idx1 == *idx2) {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                           "Couplings: Node numbers correspond to the same "
-                           "node.");
-        return std::nullopt;
-    }
-
-    if (*idx1 > *idx2) {
-        std::swap(idx1, idx2);
-    }
-
-    return std::pair<Index, Index>{*idx1, *idx2};
+    return ordered_pair(idx1, idx2);
 }
 
-std::tuple<Index, Index, Eigen::SparseMatrix<double, Eigen::RowMajor>*>
+std::tuple<Index, Index, const Eigen::SparseMatrix<double, Eigen::RowMajor>*>
 Couplings::get_indices_and_sparse_from_node_numbers(Index node_num_1,
                                                     Index node_num_2) {
     const auto indices = get_indices_from_node_numbers(node_num_1, node_num_2);
@@ -1149,18 +1337,15 @@ Couplings::get_indices_and_sparse_from_node_numbers(Index node_num_1,
 
     auto sp_idx1 = indices->first;
     auto sp_idx2 = indices->second;
-    auto* sparse_ptr =
-        static_cast<Eigen::SparseMatrix<double, Eigen::RowMajor>*>(nullptr);
-
-    const auto num_diff_nodes = _matrices.sparse_dd.rows();
-
+    const auto num_diff_nodes = _matrices.sparse_dd().rows();
+    const Eigen::SparseMatrix<double, Eigen::RowMajor>* sparse_ptr =
+        &_matrices.sparse_bb();
     if (sp_idx2 < num_diff_nodes) {
-        sparse_ptr = &_matrices.sparse_dd;
+        sparse_ptr = &_matrices.sparse_dd();
     } else if (sp_idx1 < num_diff_nodes) {
-        sparse_ptr = &_matrices.sparse_db;
+        sparse_ptr = &_matrices.sparse_db();
         sp_idx2 -= num_diff_nodes;
     } else {
-        sparse_ptr = &_matrices.sparse_bb;
         sp_idx1 -= num_diff_nodes;
         sp_idx2 -= num_diff_nodes;
     }

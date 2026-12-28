@@ -33,10 +33,14 @@ struct TableRange {
 // What a generator's table write did, see Parameters::add_generated_table.
 enum class TableGeneration : std::uint8_t {
     added,
-    // A generated table of the same name had its data replaced.
+    // A table of the same name, made by an origin of the same rank or of a
+    // lower one, had its data replaced.
     overwritten,
     // A user table of the same name exists; it stays and nothing was written.
     kept_user,
+    // A table of the same name read from a file exists and the writer ranks
+    // below a file; it stays and nothing was written.
+    kept_file,
 };
 
 namespace detail {

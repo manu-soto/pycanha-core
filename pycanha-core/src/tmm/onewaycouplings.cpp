@@ -234,9 +234,9 @@ OneWayMatrices OneWayCouplings::solver_matrices() {
     for (const bool from_lower : {true, false}) {
         const CouplingMatrices& stored =
             (from_lower ? _from_lower : _from_higher).get_coupling_matrices();
-        place_block(stored.sparse_dd, 0, from_lower, numbers, diff_count,
+        place_block(stored.sparse_dd(), 0, from_lower, numbers, diff_count,
                     domain, boundary);
-        place_block(stored.sparse_db, diff_count, from_lower, numbers,
+        place_block(stored.sparse_db(), diff_count, from_lower, numbers,
                     diff_count, domain, boundary);
     }
     OneWayMatrices matrices;

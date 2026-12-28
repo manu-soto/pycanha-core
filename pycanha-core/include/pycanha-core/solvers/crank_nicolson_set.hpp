@@ -187,7 +187,7 @@ class CrankNicolsonSet {
     /// the run.
     void use_gpu(bool enabled, std::int32_t device = -1);
 
-    [[nodiscard]] bool initialized() const noexcept;
+    [[nodiscard]] bool is_initialized() const noexcept;
     /// The last solve() converged in every step of every case.
     [[nodiscard]] bool converged() const noexcept;
 

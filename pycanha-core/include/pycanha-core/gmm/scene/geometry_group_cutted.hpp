@@ -69,7 +69,9 @@ class GeometryGroupCutted final : public Geometry {
     mutable TriMeshD _walk_result;
 };
 
-// True if `primitive` is a closed solid usable as a cutter.
+// True if `primitive` is a closed solid usable as a cutter: a cube, a prism
+// with a volume, or a sphere, cylinder or cone of a full turn (the sphere not
+// truncated either).
 [[nodiscard]] bool is_closed_solid(const Primitive& primitive) noexcept;
 
 }  // namespace pycanha::gmm

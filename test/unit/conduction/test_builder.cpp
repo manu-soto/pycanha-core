@@ -276,7 +276,8 @@ TEST_CASE("builder: an item that only radiates still builds its nodes",
     REQUIRE(num_conductors(model) == 0);
 }
 
-TEST_CASE("builder: a non-empty tmm is refused", "[conduction][builder]") {
+TEST_CASE("builder: a node the user also made is refused by default",
+          "[conduction][builder]") {
     ThermalModel model("non_empty");
     model.gmm().add(
         make_plate("plate", side1_shell({0.0, 1.0}, {0.0, 1.0}, 1, 0)));

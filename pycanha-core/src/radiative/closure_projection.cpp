@@ -125,12 +125,16 @@ struct ClosureSystem {
 // factorization does not pivot, so a rank-deficient system shows up that way
 // rather than as a failure code, and comparing each pivot to the
 // corresponding diagonal of the system keeps the test free of the wide scale
-// spread between a capacity and an identity row.
+// spread between a capacity and an identity row. The solver reorders the rows,
+// so its pivots are put back in the order of the system first.
 [[nodiscard]] bool pivots_are_sound(
     const Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>>& solver,
     const Eigen::SparseMatrix<double>& matrix) {
     constexpr double pivot_tolerance = 1e-12;
-    const Eigen::VectorXd pivots = solver.vectorD();
+    Eigen::VectorXd pivots = solver.vectorD();
+    if (solver.permutationPinv().size() > 0) {
+        pivots = solver.permutationPinv() * pivots;
+    }
     for (Eigen::Index index = 0; index < matrix.rows(); ++index) {
         const double scale = matrix.coeff(index, index);
         if (scale > 0.0 &&

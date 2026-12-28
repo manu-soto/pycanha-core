@@ -21,6 +21,7 @@
 #include "pycanha-core/radiative/cutoff.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
+#include "radiative/closure_projection.hpp"
 #include "radiative/pair_walk.hpp"
 #include "radiative/vf_assemble.hpp"
 
@@ -701,6 +702,49 @@ TEST_CASE(
     REQUIRE(value_at(disagreeing.vf, 0, 1) == Catch::Approx(1.5).epsilon(1e-6));
     // The same model is perfectly fine for the independent-pair mode.
     REQUIRE_NOTHROW(unequal.dense(ray_density()));
+}
+
+TEST_CASE("radiative assemble: small faces do not make closure look singular",
+          "[radiative][vf][assemble][closure]") {
+    // The inside of a closed box, and a face that emitted nothing. The six
+    // walls all see each other, so their equations are independent, but on
+    // walls this small they are 1e-13 of the equation that stands for the
+    // seventh face.
+    constexpr std::size_t walls = 6;
+    Counts counts(walls + 1);
+    for (std::size_t row = 0; row < walls; ++row) {
+        counts.set_area(row, 0x1p-16);
+        counts.set_rays(row, 1280);
+        for (std::size_t column = 0; column < walls; ++column) {
+            if (column != row) {
+                counts.set(row, column, 256);
+            }
+        }
+    }
+    const rad::VfResult result = counts.dense(least_squares());
+    for (Eigen::Index row = 0; row < 6; ++row) {
+        REQUIRE(closure_of(result.vf, row, 7) ==
+                Catch::Approx(0x1p-16).epsilon(1e-12));
+    }
+}
+
+TEST_CASE("radiative assemble: small faces do not hide a singular closure",
+          "[radiative][vf][assemble][closure]") {
+    // Faces 0, 1, 2 and 4 see each other in a ring of four, whose equations
+    // are not independent. Faces 3, 5 and 6 are far smaller and regular. The
+    // solver factorizes the faces in another order, where the pivot of the
+    // ring that collapses to rounding lies at the place of a small face.
+    std::vector<detail::RowEntries> rows(7);
+    rows[0].push(2, 0.0, 0.1);
+    rows[0].push(4, 0.0, 0.2);
+    rows[1].push(2, 0.0, 0.3);
+    rows[1].push(4, 0.0, 0.7);
+    rows[3].push(5, 0.0, 1e-8);
+    rows[3].push(6, 0.0, 1e-8);
+    rows[5].push(6, 0.0, 1e-8);
+    const std::vector<double> targets{1.0, 2.0, 3.0, 1e-8, 4.0, 1e-8, 1e-8};
+    REQUIRE_THROWS_AS(detail::project_onto_closure(rows, targets, 7),
+                      std::runtime_error);
 }
 
 TEST_CASE("radiative assemble: least squares is layout and thread invariant",

@@ -19,6 +19,7 @@
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
@@ -44,10 +45,18 @@ struct TemplateModel {
             node.set_T(10.0 * number);
             network->add_node(node);
         }
+        // Made by the conduction builder, like the couplings its formulas
+        // go on.
+        std::vector<NodeNum> first;
+        std::vector<NodeNum> second;
         for (int number = 1; number < node_count; ++number) {
-            network->conductive_couplings().add_coupling(number, number + 1,
-                                                         1.0);
+            first.push_back(number);
+            second.push_back(number + 1);
         }
+        const std::vector<double> values(first.size(), 1.0);
+        static_cast<void>(network->conductive_couplings().add_couplings(
+            first, second, values, CouplingMerge::OVERWRITE,
+            Origin::conduction_builder));
         parameters->add_parameter("p", 2.0);
         parameters->add_table("k", LookupTable1D(Eigen::Vector2d(0.0, 1000.0),
                                                  Eigen::Vector2d(0.0, 100.0)));
@@ -259,28 +268,36 @@ TEST_CASE("Generated templates follow the collision rules per formula",
         std::vector<GeneratedFormula>{
             {.target = Entity::gl(*model.network, 3, 4),
              .expression = "2.0"}}));
+    static_cast<void>(model.formulas.add_generated_formulas(
+        Origin::conduction_builder,
+        std::vector<GeneratedFormula>{
+            {.target = Entity::gl(*model.network, 4, 5),
+             .expression = "3.0"}}));
+    model.network->conductive_couplings().set_coupling_value(5, 6, 4.0);
 
     // GL(12,13) does not exist, so its temperatures are not read either.
-    std::vector<NodeNum> a{1, 2, 3, 12};
-    std::vector<NodeNum> b{2, 3, 4, 13};
-    std::vector<double> g{1.0, 1.0, 1.0, 1.0};
+    std::vector<NodeNum> a{1, 2, 3, 4, 5, 12};
+    std::vector<NodeNum> b{2, 3, 4, 5, 6, 13};
+    std::vector<double> g(a.size(), 1.0);
     const auto report = model.formulas.add_generated_formulas(
         Origin::conduction_builder, coupling_template(),
         std::vector<NodeSlot>{{.name = "a", .values = a},
                               {.name = "b", .values = b}},
         std::vector<NumberSlot>{{.name = "g", .values = g}});
     REQUIRE(report.added == 1U);
-    REQUIRE(report.kept_user == 1U);
+    REQUIRE(report.kept_formula == 2U);
+    REQUIRE(report.kept_value == 1U);
     REQUIRE(report.replaced == 1U);
     REQUIRE(report.failed.size() == 1U);
     REQUIRE(model.formulas.find("GL(2,3)")->origin() == Origin::user);
     REQUIRE(model.formulas.find("GL(3,4)")->origin() ==
-            Origin::conduction_builder);
-    REQUIRE(model.order() ==
-            std::vector<std::string>{"GL(2,3)", "GL(1,2)", "GL(3,4)"});
+            Origin::esatan_tmm_reader);
+    REQUIRE_FALSE(model.formulas.contains("GL(5,6)"));
+    REQUIRE(model.order() == std::vector<std::string>{"GL(2,3)", "GL(3,4)",
+                                                      "GL(1,2)", "GL(4,5)"});
 
     REQUIRE(model.formulas.remove_formulas(Origin::conduction_builder) == 2U);
-    REQUIRE(model.order() == std::vector<std::string>{"GL(2,3)"});
+    REQUIRE(model.order() == std::vector<std::string>{"GL(2,3)", "GL(3,4)"});
 }
 
 TEST_CASE("One formula of a template is removed and added back on its own",
@@ -335,7 +352,7 @@ TEST_CASE("Removing most formulas of a template packs it and keeps the rest",
     REQUIRE(model.order().size() == 5U);
 }
 
-TEST_CASE("Adding formulas to a compiled template makes it stale",
+TEST_CASE("Adding formulas to a compiled template edits it",
           "[formulas][templates]") {
     TemplateModel model;
     const CouplingSlots slots(1, 2);
@@ -348,7 +365,7 @@ TEST_CASE("Adding formulas to a compiled template makes it stale",
     const CouplingSlots more(3, 11);
     model.formulas.add_formulas(coupling_template(), more.nodes(),
                                 more.numbers());
-    REQUIRE_FALSE(model.formulas.is_compiled_current());
+    REQUIRE(model.formulas.is_compiled_current());
     model.formulas.apply_formulas();
     for (int node = 1; node <= 11; ++node) {
         REQUIRE(model.gl(node, node + 1) ==

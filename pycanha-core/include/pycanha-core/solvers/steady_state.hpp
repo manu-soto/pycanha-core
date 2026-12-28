@@ -29,6 +29,10 @@ namespace pycanha::solvers::steady {
  * A dT = b - A T, so the residual of the iteration on old factors stays in a
  * change that shrinks as the solve converges.
  *
+ * The formulas run once before the first linear solve and then after each
+ * one, before the user's callbacks. A value written by hand on something a
+ * formula writes is therefore replaced when the solve starts.
+ *
  * A singular matrix (a group of diffusive nodes without a path to a boundary
  * node) is reported as an ERROR and leaves the temperatures of that solve
  * untouched; a solve that does not converge within max_iterations logs a

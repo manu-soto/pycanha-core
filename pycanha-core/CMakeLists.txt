@@ -147,6 +147,9 @@ add_library(${LIB_NAME} STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/coupling.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/couplings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/couplingmatrices.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/couplingsources.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/couplingclaim.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/networkmerge.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/conductivecouplings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/radiativecouplings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tmm/onewaycouplings.cpp

@@ -1,11 +1,16 @@
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
 #include <numbers>
 #include <vector>
 
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/primitives/cone.hpp"
+#include "pycanha-core/gmm/primitives/cylinder.hpp"
+#include "pycanha-core/gmm/primitives/primitive.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
 #include "pycanha-core/gmm/primitives/sphere.hpp"
+#include "pycanha-core/gmm/primitives/triangular_prism.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
@@ -14,14 +19,18 @@
 
 namespace {
 
+using pycanha::gmm::Cone;
 using pycanha::gmm::CoordinateTransformation;
+using pycanha::gmm::Cylinder;
 using pycanha::gmm::Geometry;
 using pycanha::gmm::GeometryGroup;
 using pycanha::gmm::GeometryGroupCutted;
 using pycanha::gmm::GeometryItem;
+using pycanha::gmm::Primitive;
 using pycanha::gmm::Rectangle;
 using pycanha::gmm::Sphere;
 using pycanha::gmm::ThermalMesh;
+using pycanha::gmm::TriangularPrism;
 
 [[nodiscard]] std::shared_ptr<GeometryItem> make_panel(const char* name) {
     return std::make_shared<GeometryItem>(
@@ -81,4 +90,34 @@ TEST_CASE("GeometryGroupCutted only accepts closed solid cutters",
 
     auto flat = make_panel("flat_cutter");
     REQUIRE_THROWS(cut_group.cut_with(flat));
+}
+
+TEST_CASE("Open shapes are not closed solids", "[gmm][scene]") {
+    using pycanha::gmm::is_closed_solid;
+    using std::numbers::pi;
+    const auto cylinder = [](double end_angle) {
+        return Cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                        0.0, end_angle);
+    };
+    const auto cone = [](double end_angle) {
+        return Cone({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0, 0.5,
+                    0.0, end_angle);
+    };
+    const auto sphere = [](double base, double apex, double end_angle) {
+        return Sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                      base, apex, 0.0, end_angle);
+    };
+    const std::vector<Primitive> closed{cylinder(2.0 * pi), cone(2.0 * pi),
+                                        sphere(-1.0, 1.0, 2.0 * pi)};
+    REQUIRE(std::ranges::all_of(closed, is_closed_solid));
+    // The prism has its extrusion in the plane of its base: no volume.
+    const std::vector<Primitive> open{
+        cylinder(pi),
+        cone(pi),
+        sphere(-1.0, 1.0, pi),
+        sphere(-0.5, 1.0, 2.0 * pi),
+        sphere(-1.0, 0.5, 2.0 * pi),
+        TriangularPrism({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0},
+                        {1.0, 1.0, 0.0})};
+    REQUIRE(std::ranges::none_of(open, is_closed_solid));
 }

@@ -1,4 +1,6 @@
 // NOLINTBEGIN(readability-function-cognitive-complexity)
+#include <spdlog/common.h>
+
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
@@ -31,6 +33,7 @@
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
@@ -40,14 +43,19 @@
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/utils/log_record.hpp"
+#include "pycanha-core/utils/logger.hpp"
+#include "retracer_fixtures.hpp"
 
 namespace {
 
@@ -61,29 +69,23 @@ using pycanha::gmm::ThermalMesh;
 using pycanha::solvers::Settings;
 using pycanha::solvers::steady::SteadyState;
 using pycanha::solvers::transient::CrankNicolson;
-using Model = std::shared_ptr<pycanha::ThermalMathematicalModel>;
-
-constexpr int space_node = 1000;
-constexpr double space_temperature = 3.0;
-
-// The emissivity of the paint: 0.2 at 200 K to 0.9 at 400 K, held outside.
-constexpr double eps_low = 0.2;
-constexpr double eps_high = 0.9;
-constexpr double t_low = 200.0;
-constexpr double t_high = 400.0;
-
-double paint_emissivity(double temperature) {
-    const double clamped = std::clamp(temperature, t_low, t_high);
-    return eps_low +
-           ((eps_high - eps_low) * (clamped - t_low) / (t_high - t_low));
-}
-
-void add_paint_table(pycanha::ThermalMathematicalModel& model) {
-    model.parameters().add_table(
-        "eps_paint",
-        pycanha::LookupTable1D(Eigen::Vector2d(t_low, t_high),
-                               Eigen::Vector2d(eps_low, eps_high)));
-}
+using pycanha::test_retracer::add_paint_table;
+using pycanha::test_retracer::converging;
+using pycanha::test_retracer::eps_high;
+using pycanha::test_retracer::eps_low;
+using pycanha::test_retracer::few_ray_options;
+using pycanha::test_retracer::few_rays;
+using pycanha::test_retracer::Geometry;
+using pycanha::test_retracer::make_lone_plate;
+using pycanha::test_retracer::make_tmm;
+using pycanha::test_retracer::Model;
+using pycanha::test_retracer::one_sided;
+using pycanha::test_retracer::paint;
+using pycanha::test_retracer::paint_emissivity;
+using pycanha::test_retracer::space_node;
+using pycanha::test_retracer::space_temperature;
+using pycanha::test_retracer::t_high;
+using pycanha::test_retracer::t_low;
 
 // A solver-loop callback that writes the paint's table again with the values
 // it holds, as one that refreshes its data at every iteration would.
@@ -92,59 +94,12 @@ void rewrite_paint_table(pycanha::ThermalMathematicalModel* model) {
     model->parameters().set_table_values("eps_paint", values);
 }
 
-std::shared_ptr<OpticalMaterial> paint() {
-    auto material = std::make_shared<OpticalMaterial>("paint", 0.5, 0.3);
-    material->set_emissivity_ir_table("eps_paint");
-    return material;
-}
+// The values of a paint table of three points with its flat stretch raised,
+// and a solver-loop callback that writes them.
+const std::vector<double> raised_paint{0.6, 0.6, eps_high};
 
-// Side 1 radiates with `material` and belongs to `node`; side 2 is inactive
-// and has no node.
-ThermalMesh one_sided(std::shared_ptr<OpticalMaterial> material,
-                      pycanha::NodeNum node) {
-    ThermalMesh mesh;
-    mesh.set_side1_optical(std::move(material));
-    mesh.set_node1_start(node);
-    mesh.set_radiative_active_side(ActiveSide::Side1);
-    return mesh;
-}
-
-Model make_tmm(std::span<const std::pair<int, double>> nodes) {
-    auto model = std::make_shared<pycanha::ThermalMathematicalModel>("tmm");
-    for (const auto& [number, temperature] : nodes) {
-        pycanha::Node node(number);
-        node.set_T(temperature);
-        node.set_C(500.0);
-        model->add_node(node);
-    }
-    pycanha::Node space(space_node);
-    space.set_type(pycanha::BOUNDARY_NODE);
-    space.set_T(space_temperature);
-    model->add_node(space);
-    return model;
-}
-
-// A unit plate facing +z, painted on side 1, node 1.
-std::unique_ptr<GeometryModel> make_lone_plate() {
-    auto gmm = std::make_unique<GeometryModel>("plate");
-    gmm->add(std::make_shared<GeometryItem>(
-        "plate", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
-        one_sided(paint(), 1)));
-    return gmm;
-}
-
-rad::TraceSettings few_rays() {
-    rad::TraceSettings trace;
-    trace.rays_per_face = 2'000;
-    trace.seed = 1;
-    return trace;
-}
-
-Settings converging(int max_iterations, double tolerance) {
-    Settings settings;
-    settings.max_iterations = max_iterations;
-    settings.tolerance = tolerance;
-    return settings;
+void raise_paint_table(pycanha::ThermalMathematicalModel* model) {
+    model->parameters().set_table_values("eps_paint", raised_paint);
 }
 
 // A closed unit cube, side 1 facing inward, each wall one node (1 to 6, in
@@ -153,7 +108,7 @@ Settings converging(int max_iterations, double tolerance) {
 // node of its own instead: wall w numbers its faces from w * 10000 + 1.
 using WallMaterials = std::array<std::shared_ptr<OpticalMaterial>, 6>;
 
-std::unique_ptr<GeometryModel> make_box(int divisions,
+std::shared_ptr<GeometryModel> make_box(int divisions,
                                         const WallMaterials& materials,
                                         bool node_per_face = false) {
     const std::array<Rectangle, 6> walls{
@@ -167,7 +122,7 @@ std::unique_ptr<GeometryModel> make_box(int divisions,
     for (int point = 0; point <= divisions; ++point) {
         grid.push_back(static_cast<double>(point) / divisions);
     }
-    auto gmm = std::make_unique<GeometryModel>("box");
+    auto gmm = std::make_shared<GeometryModel>("box");
     for (std::size_t wall = 0; wall < walls.size(); ++wall) {
         ThermalMesh mesh(grid, grid);
         mesh.set_side1_optical(materials.at(wall));
@@ -234,19 +189,20 @@ double box_gebhart_deviation(
     auto model = make_tmm(nodes);
     add_paint_table(*model);
 
-    rad::TraceSettings trace;
-    trace.rays_per_face = rays_per_face;
-    trace.seed = 7;
+    rad::RetracerOptions options;
+    options.trace.rays_per_face = rays_per_face;
+    options.trace.seed = 7;
     // Only the trace at the current temperatures is compared.
-    rad::RadiativeRetracer retracer(
-        device, *gmm, model, space_node, trace, rad::AccumConfig{},
-        std::set<rad::PatternState>{}, 0.0, /*write_back=*/true, 0.0, method);
+    options.pattern_states.clear();
+    options.method = method;
+    rad::RadiativeRetracer retracer(device, gmm, model, space_node, options);
     retracer.initialize();
     // Closed: only rays slipping through the edges reach space.
     CHECK(retracer.statistics().space_total < 1e-3);
 
     rad::RadiativeScene scene(device, gmm->mesh_parts(), gmm->material_table());
     rad::VfAccumulator view_factors(scene);
+    rad::TraceSettings trace = options.trace;
     trace.seed = 11;
     scene.accumulate_vf(view_factors, trace);
     const auto& node_numbers = gmm->mesh().node_numbers;
@@ -294,18 +250,25 @@ TEST_CASE("A lone plate follows its emissivity table",
     add_paint_table(*model);
     constexpr double dissipation = 200.0;
     model->nodes().set_qi(1, dissipation);
-    // A coupling the geometry does not produce, to a node without geometry:
-    // the retracer owns it too.
+    // A coupling of an earlier trace that this geometry does not produce, to
+    // a node without geometry: the retracer owns it too.
     pycanha::Node radiator(50);
     radiator.set_type(pycanha::BOUNDARY_NODE);
     radiator.set_T(300.0);
     model->add_node(radiator);
-    model->add_radiative_coupling(1, 50, 0.1);
+    const std::vector<pycanha::NodeNum> plate_node{1};
+    const std::vector<pycanha::NodeNum> radiator_node{50};
+    const std::vector<double> earlier{0.1};
+    REQUIRE(model
+                ->add_radiative_couplings(plate_node, radiator_node, earlier,
+                                          pycanha::CouplingMerge::OVERWRITE,
+                                          pycanha::Origin::radiative)
+                .accepted == 1U);
 
     auto retracer = std::make_shared<rad::RadiativeRetracer>(
-        device, *gmm, model, space_node, few_rays());
+        device, gmm, model, space_node, few_ray_options());
     retracer->initialize();
-    REQUIRE(retracer->initialized());
+    REQUIRE(retracer->is_initialized());
     REQUIRE(retracer->statistics().faces_without_node == 0);
     // No other face: everything the plate emits leaves to space.
     REQUIRE(model->radiative_couplings().get_coupling_value(1, space_node) ==
@@ -362,28 +325,28 @@ TEST_CASE("A lone plate follows its emissivity table",
     }
 
     SECTION("a positive retrace_dT traces less") {
-        const auto transient_retraces =
-            [&](rad::RadiativeRetracer::RetraceThreshold threshold) {
-                const std::array<std::pair<int, double>, 1> plate{{{1, 300.0}}};
-                auto tmm = make_tmm(plate);
-                add_paint_table(*tmm);
-                tmm->nodes().set_qi(1, dissipation);
-                auto tracer = std::make_shared<rad::RadiativeRetracer>(
-                    device, *gmm, tmm, space_node, few_rays(),
-                    rad::AccumConfig{}, std::set<rad::PatternState>{},
-                    std::move(threshold));
-                tracer->initialize();
-                CrankNicolson solver(tmm);
-                Settings settings = converging(50, 1e-3);
-                settings.output_name = "threshold_run";
-                solver.set_settings(settings);
-                solver.set_simulation_time(0.0, 2000.0, 50.0, 50.0);
-                solver.set_retracer(tracer);
-                solver.initialize();
-                solver.solve();
-                REQUIRE(solver.converged());
-                return solver.report().retraces;
-            };
+        const auto transient_retraces = [&](rad::RetraceThreshold threshold) {
+            const std::array<std::pair<int, double>, 1> plate{{{1, 300.0}}};
+            auto tmm = make_tmm(plate);
+            add_paint_table(*tmm);
+            tmm->nodes().set_qi(1, dissipation);
+            rad::RetracerOptions options = few_ray_options();
+            options.pattern_states.clear();
+            options.retrace_dT = std::move(threshold);
+            auto tracer = std::make_shared<rad::RadiativeRetracer>(
+                device, gmm, tmm, space_node, options);
+            tracer->initialize();
+            CrankNicolson solver(tmm);
+            Settings settings = converging(50, 1e-3);
+            settings.output_name = "threshold_run";
+            solver.set_settings(settings);
+            solver.set_simulation_time(0.0, 2000.0, 50.0, 50.0);
+            solver.set_retracer(tracer);
+            solver.initialize();
+            solver.solve();
+            REQUIRE(solver.converged());
+            return solver.report().retraces;
+        };
         const int every_change = transient_retraces(0.0);
         const int uniform = transient_retraces(5.0);
         const int per_node =
@@ -403,6 +366,41 @@ TEST_CASE("A lone plate follows its emissivity table",
         solver.solve();
         REQUIRE(solver.converged());
         REQUIRE(solver.report().retraces <= solver.report().iterations);
+    }
+
+    SECTION("a second initialize() adds nothing and warns of nothing") {
+        const auto before = model->status();
+        static_cast<void>(pycanha::drain_log_records());
+        retracer->initialize();
+        const auto log = pycanha::drain_log_records();
+        REQUIRE(model->status().structure == before.structure);
+        // The INFO line of initialize() shows that the log was captured.
+        REQUIRE_FALSE(log.records.empty());
+        REQUIRE(std::ranges::none_of(
+            log.records, [](const pycanha::LogRecord& record) {
+                return record.level >= spdlog::level::warn;
+            }));
+        REQUIRE(
+            model->radiative_couplings().get_coupling_value(1, space_node) ==
+            Catch::Approx(paint_emissivity(300.0)).epsilon(1e-6));
+    }
+
+    SECTION("a value of the user stays") {
+        auto& couplings = model->radiative_couplings();
+        couplings.set_coupling_value(1, space_node, 0.5);
+        couplings.set_coupling_value(1, 50, 0.2);
+        retracer->initialize();
+        REQUIRE(couplings.get_coupling_value(1, space_node) == 0.5);
+        SteadyState solver(model);
+        solver.set_settings(converging(100, 1e-6));
+        solver.set_retracer(retracer);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        REQUIRE(solver.report().retraces > 0);
+        REQUIRE(couplings.get_coupling_value(1, space_node) == 0.5);
+        REQUIRE(couplings.get_coupling_value(1, 50) == 0.2);
+        REQUIRE(couplings.source(1, space_node) == pycanha::Origin::user);
     }
 
     SECTION("a formula on a coupling the retracer writes wins") {
@@ -445,7 +443,7 @@ TEST_CASE("A steep coating needs a relaxed steady state",
                                    Eigen::Vector2d(steep_low, steep_high)));
         model->nodes().set_qi(1, dissipation);
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays());
+            device, gmm, model, space_node, few_ray_options());
         retracer->initialize();
         SteadyState solver(model);
         // Above the noise of the traced couplings (float sums, about 1e-6
@@ -501,7 +499,7 @@ TEST_CASE("Couplings outside the pattern overflow and are written back",
     // Plate 1 (z = 0, facing up) is black to IR below 249 K and has an
     // emissivity of 0.8 above 251 K; plate 2 (z = 0.5, facing down) is
     // gray, 0.5. Plate 1 starts at 200 K and is heated.
-    auto gmm = std::make_unique<GeometryModel>("plates");
+    auto gmm = std::make_shared<GeometryModel>("plates");
     auto switching = std::make_shared<OpticalMaterial>("switching", 0.0, 0.3);
     switching->set_emissivity_ir_table("eps_switch");
     gmm->add(std::make_shared<GeometryItem>(
@@ -519,9 +517,10 @@ TEST_CASE("Couplings outside the pattern overflow and are written back",
                                                  Eigen::Vector2d(0.0, 0.8)));
         model->nodes().set_C(1, 100.0);
         model->nodes().set_qi(1, 300.0);
+        rad::RetracerOptions options = few_ray_options();
+        options.pattern_states = std::move(states);
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
-            std::move(states));
+            device, gmm, model, space_node, options);
         retracer->initialize();
         CrankNicolson solver(model);
         Settings settings = converging(100, 1e-6);
@@ -533,7 +532,7 @@ TEST_CASE("Couplings outside the pattern overflow and are written back",
         solver.solve();
         REQUIRE(solver.converged());
         return std::make_tuple(model, retracer, solver.report(),
-                               solver.initialized());
+                               solver.is_initialized());
     };
 
     // Traced only at 200 K, plate 1 couples to nothing.
@@ -543,7 +542,7 @@ TEST_CASE("Couplings outside the pattern overflow and are written back",
     REQUIRE(partial_report.overflow_share > 0.0);
     // Written back: the solver and the retracer need initialize() again.
     REQUIRE_FALSE(partial_initialized);
-    REQUIRE_FALSE(partial_retracer->initialized());
+    REQUIRE_FALSE(partial_retracer->is_initialized());
     REQUIRE(partial->radiative_couplings().get_coupling_value(1, 2) > 0.0);
     REQUIRE(partial->radiative_couplings().get_coupling_value(1, space_node) >
             0.0);
@@ -569,7 +568,7 @@ TEST_CASE("Only the owners of tabled faces trigger a retrace",
     rad::Device device = rad::Device::create();
     // Plate 1 (z = 0, facing up) is painted; plate 2 (z = 0.5, facing down)
     // is gray, 0.5, with no table. Plate 2 is heated.
-    auto gmm = std::make_unique<GeometryModel>("plates");
+    auto gmm = std::make_shared<GeometryModel>("plates");
     gmm->add(std::make_shared<GeometryItem>(
         "plate_1", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
         one_sided(paint(), 1)));
@@ -578,18 +577,19 @@ TEST_CASE("Only the owners of tabled faces trigger a retrace",
         one_sided(std::make_shared<OpticalMaterial>("gray", 0.5, 0.5), 2)));
     const std::array<std::pair<int, double>, 2> nodes{{{1, 300.0}, {2, 250.0}}};
 
-    const auto run = [&](char plate_1_type,
-                         rad::RadiativeRetracer::RetraceThreshold threshold,
+    const auto run = [&](char plate_1_type, rad::RetraceThreshold threshold,
                          std::optional<double> d_emissivity = 0.0) {
         auto model = make_tmm(nodes);
         add_paint_table(*model);
         model->nodes().set_type(1, plate_1_type);
         model->nodes().set_qi(1, 100.0);
         model->nodes().set_qi(2, 400.0);
+        rad::RetracerOptions options = few_ray_options();
+        options.pattern_states.clear();
+        options.retrace_dT = std::move(threshold);
+        options.retrace_d_emissivity = d_emissivity;
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
-            std::set<rad::PatternState>{}, std::move(threshold),
-            /*write_back=*/true, d_emissivity);
+            device, gmm, model, space_node, options);
         retracer->initialize();
         CrankNicolson solver(model);
         Settings settings = converging(50, 1e-6);
@@ -607,8 +607,7 @@ TEST_CASE("Only the owners of tabled faces trigger a retrace",
 
     SECTION("plate 1 held: nothing to trace again") {
         const auto [statistics, retraces] =
-            run(pycanha::BOUNDARY_NODE,
-                rad::RadiativeRetracer::RetraceThreshold{0.0});
+            run(pycanha::BOUNDARY_NODE, rad::RetraceThreshold{0.0});
         REQUIRE(statistics.checked_nodes == 1);
         REQUIRE(retraces == 0);
         REQUIRE(statistics.traces == statistics.initialize_traces);
@@ -627,15 +626,13 @@ TEST_CASE("Only the owners of tabled faces trigger a retrace",
     }
     SECTION("plate 1 free: it traces again") {
         const auto [statistics, retraces] =
-            run(pycanha::DIFFUSIVE_NODE,
-                rad::RadiativeRetracer::RetraceThreshold{0.0});
+            run(pycanha::DIFFUSIVE_NODE, rad::RetraceThreshold{0.0});
         REQUIRE(statistics.checked_nodes == 1);
         REQUIRE(retraces > 0);
     }
     SECTION("without the emissivity test every radiating node is checked") {
-        const auto [statistics, retraces] =
-            run(pycanha::BOUNDARY_NODE,
-                rad::RadiativeRetracer::RetraceThreshold{0.0}, std::nullopt);
+        const auto [statistics, retraces] = run(
+            pycanha::BOUNDARY_NODE, rad::RetraceThreshold{0.0}, std::nullopt);
         REQUIRE(statistics.checked_nodes == 2);
         REQUIRE(retraces > 0);
         const auto [listed, listed_retraces] =
@@ -677,11 +674,11 @@ TEST_CASE("A flat stretch of an emissivity table traces nothing",
                               model->nodes().get_T(1));
     };
 
-    SECTION("on the flat stretch nothing; an edited table traces again") {
+    SECTION("on the flat stretch nothing; an edited table needs a new start") {
         // 150 W settle near 270 K, on the flat stretch.
         auto model = make_model(150.0);
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays());
+            device, gmm, model, space_node, few_ray_options());
         retracer->initialize();
         SteadyState solver(model);
         solver.set_settings(converging(100, 1e-6));
@@ -694,18 +691,36 @@ TEST_CASE("A flat stretch of an emissivity table traces nothing",
         REQUIRE(emitted(flat, temperature) ==
                 Catch::Approx(150.0).epsilon(1e-5));
 
-        // The same temperatures, a new table: the next solve traces again.
-        const std::vector<double> raised{0.6, 0.6, eps_high};
-        model->parameters().set_table_values("eps_paint", raised);
+        // The same temperatures, a new table: the couplings are of the old
+        // one until initialize() traces again.
+        model->parameters().set_table_values("eps_paint", raised_paint);
+        REQUIRE_THROWS_AS(solver.solve(), pycanha::solvers::ModelChangedError);
+        retracer->initialize();
         const auto [edited_retraces, cooler] = solve(solver, model);
-        REQUIRE(edited_retraces > 0);
+        REQUIRE(edited_retraces == 0);
         REQUIRE(emitted(0.6, cooler) == Catch::Approx(150.0).epsilon(1e-5));
+    }
+    SECTION("a table a callback edits during the solve traces again") {
+        auto model = make_model(150.0);
+        model->c_extern_callback_solver_loop = &raise_paint_table;
+        model->c_callbacks_active = true;
+        auto retracer = std::make_shared<rad::RadiativeRetracer>(
+            device, gmm, model, space_node, few_ray_options());
+        retracer->initialize();
+        SteadyState solver(model);
+        solver.set_settings(converging(100, 1e-6));
+        solver.set_retracer(retracer);
+        solver.initialize();
+        const auto [callback_retraces, temperature] = solve(solver, model);
+        REQUIRE(callback_retraces > 0);
+        REQUIRE(emitted(0.6, temperature) ==
+                Catch::Approx(150.0).epsilon(1e-5));
     }
     SECTION("on the slope it traces") {
         // 600 W settle above 300 K.
         auto model = make_model(600.0);
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays());
+            device, gmm, model, space_node, few_ray_options());
         retracer->initialize();
         SteadyState solver(model);
         solver.set_settings(converging(100, 1e-6));
@@ -735,11 +750,12 @@ TEST_CASE("An emissivity threshold traces less and bounds the couplings' age",
         auto model = make_tmm(nodes);
         add_paint_table(*model);
         model->nodes().set_qi(1, dissipation);
+        rad::RetracerOptions options = few_ray_options();
+        options.pattern_states.clear();
+        options.retrace_dT = d_temperature;
+        options.retrace_d_emissivity = threshold;
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
-            std::set<rad::PatternState>{},
-            rad::RadiativeRetracer::RetraceThreshold{d_temperature},
-            /*write_back=*/true, threshold);
+            device, gmm, model, space_node, options);
         retracer->initialize();
         CrankNicolson solver(model);
         Settings settings = converging(50, 1e-6);
@@ -805,7 +821,7 @@ TEST_CASE("The retracer cuts node couplings, not face couplings",
         Rectangle({0.0, 0.0, 0.0}, {0.0, 0.0, 3.0}, {1.0, 0.0, 0.0}),
         Rectangle({0.0, 1.0, 0.0}, {1.0, 1.0, 0.0}, {0.0, 1.0, 3.0})};
     const std::vector<double> grid{0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0};
-    auto gmm = std::make_unique<GeometryModel>("long_box");
+    auto gmm = std::make_shared<GeometryModel>("long_box");
     const auto black = std::make_shared<OpticalMaterial>("black", 1.0, 1.0);
     for (std::size_t wall = 0; wall < walls.size(); ++wall) {
         ThermalMesh mesh(grid, grid);
@@ -826,11 +842,12 @@ TEST_CASE("The retracer cuts node couplings, not face couplings",
     trace.seed = 5;
     const auto traced = [&](const rad::CouplingCutoff& cutoff) {
         auto model = make_tmm(nodes);
-        rad::AccumConfig accum;
-        accum.cutoff = cutoff;
+        rad::RetracerOptions options;
+        options.trace = trace;
+        options.accum.cutoff = cutoff;
+        options.pattern_states.clear();
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, trace, accum,
-            std::set<rad::PatternState>{});
+            device, gmm, model, space_node, options);
         retracer->initialize();
         return std::make_pair(model, retracer);
     };
@@ -894,25 +911,27 @@ TEST_CASE("The retracer checks the model and the tables",
     const std::array<std::pair<int, double>, 1> nodes{{{1, 300.0}}};
     auto model = make_tmm(nodes);
 
-    REQUIRE_THROWS_AS(
-        std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
-            std::set<rad::PatternState>{}, -1.0),
-        std::invalid_argument);
+    rad::RetracerOptions negative = few_ray_options();
+    negative.retrace_dT = -1.0;
     REQUIRE_THROWS_AS(std::make_shared<rad::RadiativeRetracer>(
-                          device, *gmm, model, space_node, few_rays(),
-                          rad::AccumConfig{}, std::set<rad::PatternState>{},
-                          rad::RadiativeRetracer::RetraceThreshold{0.0},
-                          /*write_back=*/true, -0.01),
+                          device, gmm, model, space_node, negative),
+                      std::invalid_argument);
+    rad::RetracerOptions negative_emissivity = few_ray_options();
+    negative_emissivity.retrace_d_emissivity = -0.01;
+    REQUIRE_THROWS_AS(std::make_shared<rad::RadiativeRetracer>(
+                          device, gmm, model, space_node, negative_emissivity),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(std::make_shared<rad::RadiativeRetracer>(
+                          device, nullptr, model, space_node),
                       std::invalid_argument);
 
     SECTION("a missing table") {
-        rad::RadiativeRetracer retracer(device, *gmm, model, space_node);
+        rad::RadiativeRetracer retracer(device, gmm, model, space_node);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
     }
     SECTION("a missing space node") {
         add_paint_table(*model);
-        rad::RadiativeRetracer retracer(device, *gmm, model, 77);
+        rad::RadiativeRetracer retracer(device, gmm, model, 77);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
     }
     SECTION("linear extrapolation") {
@@ -922,7 +941,7 @@ TEST_CASE("The retracer checks the model and the tables",
                                    Eigen::Vector2d(eps_low, eps_high),
                                    pycanha::InterpolationMethod::Linear,
                                    pycanha::ExtrapolationMethod::Linear));
-        rad::RadiativeRetracer retracer(device, *gmm, model, space_node);
+        rad::RadiativeRetracer retracer(device, gmm, model, space_node);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
     }
     SECTION("a table that is periodic in the temperature") {
@@ -932,12 +951,12 @@ TEST_CASE("The retracer checks the model and the tables",
                                    Eigen::Vector2d(eps_low, eps_low),
                                    pycanha::InterpolationMethod::Linear,
                                    pycanha::ExtrapolationMethod::Periodic));
-        rad::RadiativeRetracer retracer(device, *gmm, model, space_node);
+        rad::RadiativeRetracer retracer(device, gmm, model, space_node);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
     }
     SECTION("IR properties adding up to more than 1") {
         add_paint_table(*model);
-        auto shiny = std::make_unique<GeometryModel>("shiny");
+        auto shiny = std::make_shared<GeometryModel>("shiny");
         auto material = std::make_shared<OpticalMaterial>(
             "shiny", OpticalMaterial::Properties{0.2, 0.3, 0.0, 0.3, 0.0, 0.0});
         material->set_emissivity_ir_table("eps_paint");
@@ -945,15 +964,15 @@ TEST_CASE("The retracer checks the model and the tables",
             "plate",
             Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
             one_sided(material, 1)));
-        rad::RadiativeRetracer retracer(device, *shiny, model, space_node);
+        rad::RadiativeRetracer retracer(device, shiny, model, space_node);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
     }
     SECTION("a threshold on a node that is not in the model") {
         add_paint_table(*model);
-        rad::RadiativeRetracer retracer(
-            device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
-            std::set<rad::PatternState>{},
-            std::map<pycanha::NodeNum, double>{{42, 1.0}});
+        rad::RetracerOptions options = few_ray_options();
+        options.retrace_dT = std::map<pycanha::NodeNum, double>{{42, 1.0}};
+        rad::RadiativeRetracer retracer(device, gmm, model, space_node,
+                                        options);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
     }
     SECTION("a face without a node is counted") {
@@ -963,22 +982,54 @@ TEST_CASE("The retracer checks the model and the tables",
             "orphan",
             Rectangle({0.0, 0.0, 2.0}, {1.0, 0.0, 2.0}, {0.0, 1.0, 2.0}),
             one_sided(paint(), pycanha::gmm::NO_NODE)));
-        rad::RadiativeRetracer retracer(device, *orphan, model, space_node,
-                                        few_rays());
+        rad::RadiativeRetracer retracer(device, orphan, model, space_node,
+                                        few_ray_options());
         retracer.initialize();
         REQUIRE(retracer.statistics().faces_without_node == 1);
+    }
+    SECTION("an active face whose node is not in the model") {
+        add_paint_table(*model);
+        auto stray = std::make_shared<GeometryModel>("stray");
+        stray->add(std::make_shared<GeometryItem>(
+            "plate",
+            Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+            one_sided(paint(), 77)));
+        rad::RadiativeRetracer retracer(device, stray, model, space_node);
+        REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
+    }
+    SECTION("an inactive face whose node is not in the model") {
+        // The table throws at the temperature a face without a node takes, so
+        // this also checks that an inactive face reads no emissivity.
+        model->parameters().add_table(
+            "eps_paint",
+            pycanha::LookupTable1D(Eigen::Vector2d(290.0, t_high),
+                                   Eigen::Vector2d(eps_low, eps_high),
+                                   pycanha::InterpolationMethod::Linear,
+                                   pycanha::ExtrapolationMethod::Throw));
+        pycanha::gmm::ThermalMesh mesh = one_sided(paint(), 1);
+        mesh.set_side2_optical(paint());
+        mesh.set_node2_start(77);
+        auto plate = std::make_shared<GeometryModel>("plate");
+        plate->add(std::make_shared<GeometryItem>(
+            "plate",
+            Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+            mesh));
+        rad::RadiativeRetracer retracer(device, plate, model, space_node,
+                                        few_ray_options());
+        retracer.initialize();
+        REQUIRE(retracer.statistics().faces_without_node == 0);
     }
     SECTION("a solve after a change of the model's structure") {
         add_paint_table(*model);
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays());
+            device, gmm, model, space_node, few_ray_options());
         retracer->initialize();
         const pycanha::Node extra(5);
         model->add_node(extra);
         SteadyState solver(model);
         solver.set_retracer(retracer);
         solver.initialize();
-        REQUIRE_THROWS_AS(solver.solve(), std::runtime_error);
+        REQUIRE_THROWS_AS(solver.solve(), pycanha::solvers::ModelChangedError);
     }
 }
 
@@ -1005,10 +1056,11 @@ TEST_CASE("The Gebhart method is the trace where no face reflects",
         model->parameters().add_table(
             "eps_black", pycanha::LookupTable1D(Eigen::Vector2d(200.0, 400.0),
                                                 Eigen::Vector2d(0.5, 1.0)));
-        rad::RadiativeRetracer retracer(device, *gmm, model, space_node,
-                                        few_rays(), rad::AccumConfig{},
-                                        std::set<rad::PatternState>{}, 0.0,
-                                        /*write_back=*/true, 0.0, method);
+        rad::RetracerOptions options = few_ray_options();
+        options.pattern_states.clear();
+        options.method = method;
+        rad::RadiativeRetracer retracer(device, gmm, model, space_node,
+                                        options);
         retracer.initialize();
         REQUIRE(retracer.statistics().traces == 1);
         return std::make_tuple(
@@ -1059,13 +1111,11 @@ TEST_CASE("A lone plate follows its emissivity table without tracing again",
     add_paint_table(*model);
     constexpr double dissipation = 200.0;
     model->nodes().set_qi(1, dissipation);
+    rad::RetracerOptions options = few_ray_options();
+    options.method = rad::RetraceMethod::GEBHART;
     auto retracer = std::make_shared<rad::RadiativeRetracer>(
-        device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
-        std::set<rad::PatternState>{rad::PatternState::LOW,
-                                    rad::PatternState::MID,
-                                    rad::PatternState::HIGH},
-        0.0, /*write_back=*/true, 0.0, rad::RetraceMethod::GEBHART);
-    REQUIRE(retracer->method() == rad::RetraceMethod::GEBHART);
+        device, gmm, model, space_node, options);
+    REQUIRE(retracer->options().method == rad::RetraceMethod::GEBHART);
     retracer->initialize();
     REQUIRE(model->radiative_couplings().get_coupling_value(1, space_node) ==
             Catch::Approx(paint_emissivity(300.0)).epsilon(1e-6));
@@ -1104,10 +1154,11 @@ TEST_CASE("A transient with the Gebhart method keeps the couplings exact",
         add_paint_table(*model);
         model->nodes().set_qi(1, 300.0);
         model->nodes().set_qi(2, 50.0);
+        rad::RetracerOptions options = few_ray_options();
+        options.pattern_states.clear();
+        options.method = method;
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, few_rays(), rad::AccumConfig{},
-            std::set<rad::PatternState>{}, 0.0, /*write_back=*/true, 0.0,
-            method);
+            device, gmm, model, space_node, options);
         retracer->initialize();
         CrankNicolson solver(model);
         Settings settings = converging(50, 1e-6);
@@ -1134,10 +1185,10 @@ TEST_CASE("A transient with the Gebhart method keeps the couplings exact",
     for (int node = 1; node <= 6; ++node) {
         check->nodes().set_T(node, model->nodes().get_T(node));
     }
-    rad::RadiativeRetracer fresh(
-        device, *gmm, check, space_node, few_rays(), rad::AccumConfig{},
-        std::set<rad::PatternState>{}, 0.0,
-        /*write_back=*/true, 0.0, rad::RetraceMethod::GEBHART);
+    rad::RetracerOptions fresh_options = few_ray_options();
+    fresh_options.pattern_states.clear();
+    fresh_options.method = rad::RetraceMethod::GEBHART;
+    rad::RadiativeRetracer fresh(device, gmm, check, space_node, fresh_options);
     fresh.initialize();
     REQUIRE(largest_relative_difference(wall_couplings(model),
                                         wall_couplings(check)) < 1e-6);
@@ -1172,13 +1223,13 @@ TEST_CASE("The Gebhart method follows specular reflections",
         model->parameters().add_table(
             "eps_mirror", pycanha::LookupTable1D(Eigen::Vector2d(200.0, 400.0),
                                                  Eigen::Vector2d(0.1, 0.5)));
-        rad::TraceSettings trace;
-        trace.rays_per_face = 10'000;
-        trace.seed = 3;
-        rad::RadiativeRetracer retracer(device, *gmm, model, space_node, trace,
-                                        rad::AccumConfig{},
-                                        std::set<rad::PatternState>{}, 0.0,
-                                        /*write_back=*/true, 0.0, method);
+        rad::RetracerOptions options;
+        options.trace.rays_per_face = 10'000;
+        options.trace.seed = 3;
+        options.pattern_states.clear();
+        options.method = method;
+        rad::RadiativeRetracer retracer(device, gmm, model, space_node,
+                                        options);
         retracer.initialize();
         return wall_couplings(model);
     };
@@ -1220,15 +1271,15 @@ struct Measured {
 
 // initialize(), then `updates` updates, each after moving every node by
 // +1 K.
-Measured measure(rad::Device& device, const GeometryModel& gmm,
-                 const Model& model, rad::RetraceMethod method,
-                 std::uint64_t rays, int updates) {
-    rad::TraceSettings trace;
-    trace.rays_per_face = rays;
-    trace.seed = 5;
-    rad::RadiativeRetracer retracer(
-        device, gmm, model, space_node, trace, rad::AccumConfig{},
-        std::set<rad::PatternState>{}, 0.0, /*write_back=*/false, 0.0, method);
+Measured measure(rad::Device& device, const Geometry& gmm, const Model& model,
+                 rad::RetraceMethod method, std::uint64_t rays, int updates) {
+    rad::RetracerOptions options;
+    options.trace.rays_per_face = rays;
+    options.trace.seed = 5;
+    options.pattern_states.clear();
+    options.write_back = false;
+    options.method = method;
+    rad::RadiativeRetracer retracer(device, gmm, model, space_node, options);
     retracer.initialize();
     Measured measured;
     measured.initialize = retracer.statistics().initialize_time;
@@ -1297,7 +1348,7 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
     for (const auto& [name, materials] : sets) {
         for (const int divisions : {1, 3, 6, 10}) {
             const auto gmm = make_box(divisions, materials);
-            const auto couplings = [&](const GeometryModel& geometry,
+            const auto couplings = [&](const Geometry& geometry,
                                        rad::RetraceMethod method,
                                        std::uint64_t rays) {
                 auto model = make_tmm(box_nodes);
@@ -1305,7 +1356,7 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
                 return measure(device, geometry, model, method, rays, 0).walls;
             };
             const auto reference =
-                couplings(*gmm, rad::RetraceMethod::TRACE, 100'000);
+                couplings(gmm, rad::RetraceMethod::TRACE, 100'000);
             WallMaterials matte_walls = materials;
             matte_walls.front() = matte;
             const auto matte_box = make_box(divisions, matte_walls);
@@ -1316,11 +1367,11 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
                 "{:<8} {:>4} {:>5} | {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} "
                 "{:>9.2e}",
                 name, divisions, 6 * divisions * divisions,
-                distance(couplings(*gmm, rad::RetraceMethod::TRACE, 2'000)),
-                distance(couplings(*gmm, rad::RetraceMethod::GEBHART, 2'000)),
-                distance(couplings(*gmm, rad::RetraceMethod::GEBHART, 20'000)),
-                distance(couplings(*gmm, rad::RetraceMethod::TRACE, 20'000)),
-                distance(couplings(*matte_box, rad::RetraceMethod::GEBHART,
+                distance(couplings(gmm, rad::RetraceMethod::TRACE, 2'000)),
+                distance(couplings(gmm, rad::RetraceMethod::GEBHART, 2'000)),
+                distance(couplings(gmm, rad::RetraceMethod::GEBHART, 20'000)),
+                distance(couplings(gmm, rad::RetraceMethod::TRACE, 20'000)),
+                distance(couplings(matte_box, rad::RetraceMethod::GEBHART,
                                    20'000))));
         }
     }
@@ -1343,7 +1394,7 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
             const auto run = [&](rad::RetraceMethod method) {
                 auto model = make_box_faces_tmm(divisions);
                 add_tables(*model);
-                return measure(device, *gmm, model, method, 2'000, 5);
+                return measure(device, gmm, model, method, 2'000, 5);
             };
             const Measured traced = run(rad::RetraceMethod::TRACE);
             const Measured recomputed = run(rad::RetraceMethod::GEBHART);
@@ -1386,13 +1437,13 @@ TEST_CASE("Gebhart recompute against retrace: time and accuracy",
         add_tables(*model);
         model->nodes().set_qi(1, 30.0);
         model->nodes().set_qi(10'001, 10.0);
-        rad::TraceSettings trace;
-        trace.rays_per_face = run.rays;
-        trace.seed = 1;
+        rad::RetracerOptions options;
+        options.trace.rays_per_face = run.rays;
+        options.trace.seed = 1;
+        options.pattern_states.clear();
+        options.method = run.method;
         auto retracer = std::make_shared<rad::RadiativeRetracer>(
-            device, *gmm, model, space_node, trace, rad::AccumConfig{},
-            std::set<rad::PatternState>{}, 0.0, /*write_back=*/true, 0.0,
-            run.method);
+            device, gmm, model, space_node, options);
         retracer->initialize();
         CrankNicolson solver(model);
         Settings settings = converging(50, 1e-4);

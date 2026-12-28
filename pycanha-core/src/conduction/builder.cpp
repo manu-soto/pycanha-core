@@ -27,7 +27,10 @@
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/gmm/scene/resolve.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/parameters/table.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
 #include "pycanha-core/utils/parallel_for.hpp"
@@ -222,19 +225,64 @@ void check_own_numbers(const gmm::GeometryModel& gmm,
     }
 }
 
-// The gmm's temperature tables the parameters do not hold yet, given to
-// them; returns their names, so a build that throws can take them back.
-[[nodiscard]] std::vector<std::string> add_temperature_tables(
-    const gmm::GeometryModel& gmm, Parameters& parameters) {
-    std::vector<std::string> added;
-    for (const auto& [name, table] : gmm.temperature_tables()) {
-        if (!parameters.has_table(name)) {
-            parameters.add_table(name, table);
-            added.push_back(name);
+[[nodiscard]] bool same_table(const LookupTable1D& first,
+                              const LookupTable1D& second) {
+    return first.interpolation_method() == second.interpolation_method() &&
+           first.extrapolation_method() == second.extrapolation_method() &&
+           first.size() == second.size() && first.x() == second.x() &&
+           first.y() == second.y();
+}
+
+// The gmm's temperature tables given to the thermal model's parameters, as
+// tables of the builder. One of the user or a file with the same name stays;
+// one an earlier build gave takes the geometry's data as they are now, and
+// stays as it is when they are the same. A build that throws takes back what
+// was written.
+class TemperatureTables {
+  public:
+    TemperatureTables(const gmm::GeometryModel& gmm, Parameters& parameters)
+        : _parameters(&parameters) {
+        for (const auto& [name, table] : gmm.temperature_tables()) {
+            const Table* const held = parameters.find_table(name);
+            if (held == nullptr) {
+                _added.push_back(name);
+            } else if (rank(held->origin()) != OriginRank::generated ||
+                       same_table(held->lookup_table(), table)) {
+                continue;
+            } else {
+                _replaced.push_back({.name = name,
+                                     .origin = held->origin(),
+                                     .data = held->lookup_table(),
+                                     .evaluated_at = held->evaluated_at()});
+            }
+            static_cast<void>(parameters.add_generated_table(
+                Origin::conduction_builder, name, table));
         }
     }
-    return added;
-}
+
+    void take_back() {
+        for (const std::string& name : _added) {
+            static_cast<void>(_parameters->remove_table(name));
+        }
+        for (Replaced& table : _replaced) {
+            static_cast<void>(_parameters->add_generated_table(
+                table.origin, table.name, std::move(table.data),
+                table.evaluated_at));
+        }
+    }
+
+  private:
+    struct Replaced {
+        std::string name;
+        Origin origin;
+        LookupTable1D data;
+        std::string evaluated_at;
+    };
+
+    Parameters* _parameters;
+    std::vector<std::string> _added;
+    std::vector<Replaced> _replaced;
+};
 
 }  // namespace
 
@@ -277,7 +325,6 @@ std::string_view to_string(DiagnosticCode code) noexcept {
 TmmBuildReport build_tmm_from_gmm(ThermalModel& model,
                                   const TmmBuildOptions& options) {
     ThermalMathematicalModel& tmm = model.tmm();
-    detail::require_empty_tmm(tmm);
 
     // Every item with its placement and the cutters that apply to it; no
     // triangulation.
@@ -333,14 +380,11 @@ TmmBuildReport build_tmm_from_gmm(ThermalModel& model,
     }
 
     PYCANHA_PROFILE_SCOPE("build_tmm_from_gmm: commit");
-    const std::vector<std::string> added =
-        add_temperature_tables(model.gmm(), tmm.parameters());
+    TemperatureTables tables(model.gmm(), tmm.parameters());
     try {
         return commit_network_parts(tmm, parts, options);
     } catch (...) {
-        for (const std::string& name : added) {
-            static_cast<void>(tmm.parameters().remove_table(name));
-        }
+        tables.take_back();
         throw;
     }
 }

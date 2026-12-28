@@ -105,7 +105,7 @@ TEST_CASE("CrankNicolson allocates and writes configured outputs",
                pycanha::DataModelAttribute::KR});
     solver.initialize();
 
-    REQUIRE(solver.initialized());
+    REQUIRE(solver.is_initialized());
     REQUIRE(solver.wait_n_dtimes_value() == 2);
     REQUIRE(solver.num_outputs_value() == 3);
 

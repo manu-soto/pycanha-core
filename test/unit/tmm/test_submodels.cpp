@@ -362,6 +362,34 @@ TEST_CASE("submodels: removing a submodel removes its nodes and couplings",
     REQUIRE_THROWS_AS(nodes.remove_submodel(panel), std::invalid_argument);
 }
 
+TEST_CASE("submodels: removing a submodel of both types keeps later couplings",
+          "[submodels]") {
+    pycanha::ThermalMathematicalModel tmm("model");
+    auto& nodes = tmm.nodes();
+    const SubmodelId first = nodes.add_submodel("first");
+    const SubmodelId second = nodes.add_submodel("second");
+    auto first_diffusive = node(1, 1.0);
+    nodes.add_node(first_diffusive, first);
+    auto first_boundary = node(2, 2.0, 'B');
+    nodes.add_node(first_boundary, first);
+    for (const NodeNum number : {NodeNum{1}, NodeNum{2}}) {
+        auto boundary = node(number, 10.0, 'B');
+        nodes.add_node(boundary, second);
+    }
+    auto root_boundary = node(9, 9.0, 'B');
+    nodes.add_node(root_boundary);
+    auto& couplings = tmm.conductive_couplings();
+    couplings.add_coupling(1, 2, 0.5, second, second);
+    couplings.add_coupling(9, 1, 0.25, ROOT_SUBMODEL, second);
+    couplings.add_coupling(1, 2, 0.75, first, first);
+
+    nodes.remove_submodel(first);
+    REQUIRE(nodes.num_nodes() == 3);
+    REQUIRE(couplings.get_coupling_value(1, 2, second, second) == 0.5);
+    REQUIRE(couplings.get_coupling_value(9, 1, ROOT_SUBMODEL, second) == 0.25);
+    REQUIRE(couplings.matrices().get_num_total_couplings() == 2);
+}
+
 TEST_CASE("submodels: removing one node of a submodel", "[submodels]") {
     pycanha::Nodes nodes;
     const SubmodelId panel = nodes.add_submodel("panel");

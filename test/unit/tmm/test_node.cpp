@@ -1,7 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <memory>
-#include <string>
 
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
@@ -30,9 +29,6 @@ void assert_node_default_values(Node& tn) {
     REQUIRE(tn.get_fz() == 0.0);
     REQUIRE(tn.get_eps() == 0.0);
     REQUIRE(tn.get_aph() == 0.0);
-
-    // Literals
-    REQUIRE(tn.get_literal_C().empty());
     // NOLINTEND(bugprone-chained-comparison)
 }
 
@@ -54,7 +50,6 @@ void assert_nodes_have_same_attribute_values_except_usr_number(Node& tn1,
     REQUIRE(tn1.get_fz() == tn2.get_fz());
     REQUIRE(tn1.get_eps() == tn2.get_eps());
     REQUIRE(tn1.get_aph() == tn2.get_aph());
-    REQUIRE(tn1.get_literal_C() == tn2.get_literal_C());
     // NOLINTEND(bugprone-chained-comparison)
 }
 
@@ -92,7 +87,6 @@ TEST_CASE("Node Default Values", "[node]") {
     const double fz = 11.3;
     const double eps = 12.3;
     const double aph = 13.3;
-    std::string literal_c = "7e3*5.0/2+2.1";
 
     assert_node_default_values(tn);
     assert_node_default_values(tn);
@@ -121,7 +115,6 @@ TEST_CASE("Node Default Values", "[node]") {
             tn2.set_fz(fz);
             tn2.set_eps(eps);
             tn2.set_aph(aph);
-            tn2.set_literal_C(literal_c);
 
             // NOLINTBEGIN(bugprone-chained-comparison)
             REQUIRE(usr_num == tn2.get_node_num());
@@ -140,7 +133,6 @@ TEST_CASE("Node Default Values", "[node]") {
             REQUIRE(tn2.get_fz() == fz);
             REQUIRE(tn2.get_eps() == eps);
             REQUIRE(tn2.get_aph() == aph);
-            REQUIRE(literal_c == tn2.get_literal_C());
             // NOLINTEND(bugprone-chained-comparison)
 
             // Check the copied node is a copy, so tn still holds old values
@@ -166,7 +158,6 @@ TEST_CASE("Node Default Values", "[node]") {
             REQUIRE(tn.get_fz() == fz);
             REQUIRE(tn.get_eps() == eps);
             REQUIRE(tn.get_aph() == aph);
-            REQUIRE(literal_c == tn.get_literal_C());
             // NOLINTEND(bugprone-chained-comparison)
         }
 
@@ -188,7 +179,6 @@ TEST_CASE("Node Default Values", "[node]") {
         REQUIRE(tn.get_fz() == fz);
         REQUIRE(tn.get_eps() == eps);
         REQUIRE(tn.get_aph() == aph);
-        REQUIRE(literal_c == tn.get_literal_C());
         // NOLINTEND(bugprone-chained-comparison)
     }
 

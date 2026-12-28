@@ -13,13 +13,17 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/io/esatan.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/thermaldata/dense_time_series.hpp"
 #include "pycanha-core/thermaldata/named_constants.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
+#include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/nodesources.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 
 namespace {
@@ -112,7 +116,7 @@ TEST_CASE("ESATANReader can import real TMD and model is solvable",
     solver.set_settings(iteration_settings(2, 1.0));
 
     REQUIRE_NOTHROW(solver.initialize());
-    REQUIRE(solver.initialized());
+    REQUIRE(solver.is_initialized());
     REQUIRE_NOTHROW(solver.solve());
 }
 
@@ -360,4 +364,23 @@ TEST_CASE("The TMD readers take the Stefan-Boltzmann constant of the file",
         get_reference_tmd_path().string(), thermal_data, "transient"));
     REQUIRE(thermal_data.models().get_model("transient").stefan_boltzmann() ==
             file_sigma);
+}
+
+TEST_CASE("a TMD file makes its nodes and every value of them",
+          "[tmm][esatan][sources]") {
+    auto model =
+        std::make_shared<pycanha::ThermalMathematicalModel>("esatan-makers");
+    pycanha::ESATANReader reader(*model);
+    REQUIRE_NOTHROW(reader.read_tmd(get_reference_tmd_path().string()));
+    const pycanha::Nodes& nodes = model->nodes();
+    REQUIRE(nodes.get_num_nodes() > 0);
+    for (const pycanha::NodeNum number : nodes.node_numbers()) {
+        REQUIRE(nodes.owners(number) == pycanha::NodeOwners{.file = true});
+        for (const pycanha::NodeAttribute attribute :
+             {pycanha::NodeAttribute::T, pycanha::NodeAttribute::C,
+              pycanha::NodeAttribute::QS, pycanha::NodeAttribute::FX}) {
+            REQUIRE(nodes.source(number, attribute) ==
+                    pycanha::Origin::esatan_tmm_reader);
+        }
+    }
 }

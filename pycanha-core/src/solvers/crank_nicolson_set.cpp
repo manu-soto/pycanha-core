@@ -612,21 +612,21 @@ void CrankNicolsonSet::share_radiation_if_equal() {
         auto& network = case_solver->model().network();
         network.synchronize_structure();
         auto& radiative = network.radiative_matrices();
-        radiative.sparse_dd.makeCompressed();
-        radiative.sparse_db.makeCompressed();
-        if (radiative.sparse_dd.nonZeros() + radiative.sparse_db.nonZeros() ==
+        radiative.compress();
+        if (radiative.sparse_dd().nonZeros() +
+                    radiative.sparse_db().nonZeros() ==
                 0 ||
             formulas_set_radiation(case_solver->model())) {
             return;
         }
     }
     const auto& first = member(0).model().network().radiative_matrices();
-    auto shared = std::make_unique<detail::SharedRadiation>(first.sparse_dd,
-                                                            first.sparse_db);
+    auto shared = std::make_unique<detail::SharedRadiation>(first.sparse_dd(),
+                                                            first.sparse_db());
     for (std::size_t index = 1; index < _members.size(); ++index) {
         const auto& radiative =
             member(index).model().network().radiative_matrices();
-        if (!shared->matches(radiative.sparse_dd, radiative.sparse_db)) {
+        if (!shared->matches(radiative.sparse_dd(), radiative.sparse_db())) {
             return;
         }
     }
@@ -648,7 +648,8 @@ void CrankNicolsonSet::check_shared_radiation() const {
     for (std::size_t index = 0; index < _members.size(); ++index) {
         const auto& radiative =
             member(index).model().network().radiative_matrices();
-        if (!_radiation->matches(radiative.sparse_dd, radiative.sparse_db)) {
+        if (!_radiation->matches(radiative.sparse_dd(),
+                                 radiative.sparse_db())) {
             throw std::runtime_error(std::format(
                 "CrankNicolsonSet: the radiative couplings of case {} changed "
                 "during the run; the cases share them, so they must stay as "
@@ -738,7 +739,12 @@ void CrankNicolsonSet::use_gpu(bool enabled, std::int32_t device) {
     _gpu_device = device;
 }
 
-bool CrankNicolsonSet::initialized() const noexcept { return _initialized; }
+bool CrankNicolsonSet::is_initialized() const noexcept {
+    return _initialized &&
+           std::ranges::all_of(_members, [](const auto& case_solver) {
+               return case_solver->is_initialized();
+           });
+}
 
 bool CrankNicolsonSet::converged() const noexcept { return _converged; }
 

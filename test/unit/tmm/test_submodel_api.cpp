@@ -1,3 +1,5 @@
+#include <spdlog/common.h>
+
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -5,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -17,6 +20,7 @@
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/utils/logger.hpp"
 
 using pycanha::BulkReport;
 using pycanha::CouplingMerge;
@@ -64,7 +68,43 @@ struct Fixture {
     }
 };
 
+// The warnings of a call, as texts.
+template <typename Call>
+std::vector<std::string> warnings_of(Call call) {
+    static_cast<void>(pycanha::drain_log_records());
+    call();
+    const auto log = pycanha::drain_log_records();
+    std::vector<std::string> warnings;
+    for (const auto& record : log.records) {
+        if (record.level >= spdlog::level::warn) {
+            warnings.push_back(record.message);
+        }
+    }
+    return warnings;
+}
+
 }  // namespace
+
+TEST_CASE("submodel api: one warning names the missing node", "[submodels]") {
+    using Texts = std::vector<std::string>;
+    Fixture model;
+    auto& nodes = model.tmm.nodes();
+    const SubmodelId panel = model.panel;
+    REQUIRE(warnings_of([&] { nodes.get_T(9); }) ==
+            Texts{"Get error: node 9 does not exist"});
+    REQUIRE(warnings_of([&] { nodes.set_T(9, 1.0, panel); }) ==
+            Texts{"Set error: node panel:9 does not exist"});
+    REQUIRE(warnings_of([&] { nodes.remove_node(9, panel); }) ==
+            Texts{"Remove error: node panel:9 does not exist"});
+    REQUIRE(warnings_of([&] {
+                static_cast<void>(nodes.get_node_num_sm_from_idx(99));
+            }) == Texts{"No node has the internal index 99"});
+    REQUIRE(warnings_of([&] {
+                static_cast<void>(
+                    model.tmm.conductive_couplings().get_coupling_value(
+                        1, 9, panel, panel));
+            }) == Texts{"Coupling error: node panel:9 does not exist"});
+}
 
 TEST_CASE("submodel api: one coupling per call", "[submodels]") {
     Fixture model;

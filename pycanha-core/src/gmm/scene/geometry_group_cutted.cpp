@@ -1,8 +1,10 @@
 #include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <memory>
+#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -25,15 +27,13 @@
 
 namespace pycanha::gmm {
 
-bool is_closed_solid(const Primitive& primitive) noexcept {
-    return std::holds_alternative<Sphere>(primitive) ||
-           std::holds_alternative<Cylinder>(primitive) ||
-           std::holds_alternative<Cone>(primitive) ||
-           std::holds_alternative<Cube>(primitive) ||
-           std::holds_alternative<TriangularPrism>(primitive);
-}
-
 namespace {
+
+[[nodiscard]] bool spans_full_turn(double start_angle,
+                                   double end_angle) noexcept {
+    return std::abs((end_angle - start_angle) - (2.0 * std::numbers::pi)) <=
+           1.0e-6;
+}
 
 void validate_cutter(const std::shared_ptr<GeometryItem>& cutter) {
     if (cutter == nullptr) {
@@ -46,11 +46,31 @@ void validate_cutter(const std::shared_ptr<GeometryItem>& cutter) {
     if (!is_closed_solid(cutter->primitive())) {
         throw std::invalid_argument(
             "GeometryGroupCutted: cutter primitive must be a closed solid "
-            "(Sphere, Cylinder, Cone, Cube, TriangularPrism)");
+            "(Sphere, Cylinder, Cone, Cube, TriangularPrism), of a full turn "
+            "and not truncated");
     }
 }
 
 }  // namespace
+
+bool is_closed_solid(const Primitive& primitive) noexcept {
+    if (const auto* sphere = std::get_if<Sphere>(&primitive)) {
+        return spans_full_turn(sphere->start_angle(), sphere->end_angle()) &&
+               std::abs(sphere->base_truncation() + sphere->radius()) <=
+                   1.0e-6 &&
+               std::abs(sphere->apex_truncation() - sphere->radius()) <= 1.0e-6;
+    }
+    if (const auto* cylinder = std::get_if<Cylinder>(&primitive)) {
+        return spans_full_turn(cylinder->start_angle(), cylinder->end_angle());
+    }
+    if (const auto* cone = std::get_if<Cone>(&primitive)) {
+        return spans_full_turn(cone->start_angle(), cone->end_angle());
+    }
+    if (const auto* prism = std::get_if<TriangularPrism>(&primitive)) {
+        return prism->is_valid();
+    }
+    return std::holds_alternative<Cube>(primitive);
+}
 
 GeometryGroupCutted::GeometryGroupCutted(
     std::string name, std::vector<std::shared_ptr<Geometry>> targets,

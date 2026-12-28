@@ -6,10 +6,13 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/radiative/results.hpp"
+#include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
@@ -44,10 +47,15 @@ std::shared_ptr<pycanha::ThermalMathematicalModel> make_model() {
         node.set_type(pycanha::BOUNDARY_NODE);
         model->add_node(node);
     }
-    model->add_radiative_coupling(1, 2, 1.0);
-    model->add_radiative_coupling(1, 8, 1.0);
-    model->add_radiative_coupling(2, 3, 1.0);
-    model->add_radiative_coupling(8, 9, 1.0);
+    // As a trace leaves them: a later trace may write them again.
+    const std::vector<pycanha::NodeNum> first{1, 1, 2, 8};
+    const std::vector<pycanha::NodeNum> second{2, 8, 3, 9};
+    const std::vector<double> values(4U, 1.0);
+    REQUIRE(model
+                ->add_radiative_couplings(first, second, values,
+                                          pycanha::CouplingMerge::OVERWRITE,
+                                          pycanha::Origin::radiative)
+                .accepted == 4U);
     model->network().synchronize_structure();
     model->network().radiative_matrices().compress();
     return model;
@@ -128,6 +136,26 @@ TEST_CASE("A trace is split into the coupling slots and an overflow",
     REQUIRE(split.overflow.coeff(i3, i9) == 0.125);
     REQUIRE(split.overflow_total == Catch::Approx(0.375));
     REQUIRE(split.trace_total == Catch::Approx(2.875));
+
+    SECTION("a pattern of zeros gives the pairs without a slot") {
+        const std::array<const SparseMatrix*, 1> traces{&trace};
+        const SparseMatrix missing =
+            rad::detail::split_into_slots(rad::detail::pattern_union(traces, 5),
+                                          matrices)
+                .overflow;
+        REQUIRE(missing.nonZeros() == 2);
+        REQUIRE(missing.isCompressed());
+        std::vector<std::pair<Index, Index>> pairs;
+        for (Index row = 0; row < missing.outerSize(); ++row) {
+            for (SparseMatrix::InnerIterator it(missing, row); it; ++it) {
+                REQUIRE(it.value() == 0.0);
+                pairs.emplace_back(row, it.col());
+            }
+        }
+        REQUIRE(pairs ==
+                std::vector<std::pair<Index, Index>>{{i1, i3}, {i3, i9}});
+        REQUIRE(matrices.structure_version() == version);
+    }
 
     SECTION("a trace with a slot for every entry leaves no overflow") {
         const SparseMatrix inside = make_matrix(

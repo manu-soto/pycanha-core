@@ -207,9 +207,9 @@ class Heaters {
     // its own outside a solve (a deck's blocks) may call them too.
 
     /// At the start of a solve: checks the heaters against the model
-    /// (throws std::invalid_argument naming the heater), starts the PID terms
-    /// and the steady damping again, and in a steady state evaluates the
-    /// heaters once.
+    /// (throws std::invalid_argument naming the heater) and starts the PID
+    /// terms and the steady damping again. It evaluates no heater: update()
+    /// does, once the formulas ran.
     void begin_solve(ThermalMathematicalModel& tmm, bool steady);
     /// Evaluates every heater at the model's temperatures and time, as the
     /// kind of solve begin_solve() last named, and writes the loads.

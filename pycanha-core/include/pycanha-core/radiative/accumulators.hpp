@@ -24,10 +24,12 @@ class SolarAccumImpl;
 // bit-deterministic for a given seed regardless of dispatch shape.
 class VfAccumulator {
   public:
-    // Dense allocates the full num_num_faces x num_faces buffer up front (the
+    // Dense allocates the full num_faces x num_faces buffer up front (the
     // small-model fast path); Tiled bounds GPU memory to tile_rows x
     // num_faces and streams row blocks into host-side sparse storage. Both
-    // produce bit-identical results for the same seed.
+    // produce bit-identical results for the same seed. A Vulkan device that
+    // cannot hold the Dense buffer, or blocks of tile_rows, works in smaller
+    // blocks.
     explicit VfAccumulator(const RadiativeScene& scene,
                            AccumConfig config = {});
     ~VfAccumulator();

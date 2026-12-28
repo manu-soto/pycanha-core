@@ -318,8 +318,8 @@ TEST_CASE("The network shape counts each coupled pair once",
     auto& network = model->network();
     network.synchronize_structure();
     const auto shape = pycanha::solvers::detail::network_shape(
-        network.conductive_matrices().sparse_dd,
-        network.radiative_matrices().sparse_dd);
+        network.conductive_matrices().sparse_dd(),
+        network.radiative_matrices().sparse_dd());
     REQUIRE(shape.nodes == 9);
     REQUIRE(shape.mean_couplings == Catch::Approx(26.0 / 9.0));
     REQUIRE(shape.fill == Catch::Approx(35.0 / 81.0));

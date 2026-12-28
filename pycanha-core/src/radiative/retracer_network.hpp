@@ -1,18 +1,24 @@
 #pragma once
 
 // The CPU side of RadiativeRetracer: reducing a face-level exchange result to
-// node couplings in the model's internal node order, writing them into the
-// model's radiative coupling slots, and the load of the couplings that have
-// no slot. Kept apart from the retracer so it can be tested without a GPU.
+// node couplings in the model's internal node order, making the slots for
+// them in the model and writing them there, the load of the couplings that
+// have no slot, and whether the model still fits what the retracer built on
+// it. Kept apart from the retracer so it can be tested without a GPU.
 
+#include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/radiative/results.hpp"
+#include "pycanha-core/tmm/networkmerge.hpp"
 
 namespace pycanha {
 class CouplingMatrices;
+class Table;
+class ThermalMathematicalModel;
 }  // namespace pycanha
 
 namespace pycanha::radiative::detail {
@@ -61,11 +67,54 @@ struct SplitResult {
 [[nodiscard]] SplitResult split_into_slots(const SparseMatrix& trace,
                                            CouplingMatrices& matrices);
 
+// Inserts the couplings of `couplings` (upper triangle by internal node index)
+// that the model does not store yet, as couplings of the retracer; those it
+// stores stay as they are.
+void insert_new_pairs(ThermalMathematicalModel& tmm,
+                      const SparseMatrix& couplings);
+
+// Makes the model ready for traces with the pairs of `pattern` (from
+// pattern_union()): treats the couplings of the user or a file on those pairs
+// as `options` says, and inserts the pairs the model lacks, with the values of
+// `pattern`. The couplings of the retracer that the model already had keep
+// their value until a trace is written with split_into_slots(). The blocks are
+// left compressed.
+ExistingCouplingReport prepare_couplings(
+    ThermalMathematicalModel& tmm, const SparseMatrix& pattern,
+    const ExistingCouplingOptions& options);
+
 // The load [W] of the overflow couplings at the temperatures `t` [K], with
 // the Stefan-Boltzmann constant `sigma` of the model:
 // load_i = sigma * sum_j R_ij (T_j^4 - T_i^4). `load` is resized to t.size()
 // and overwritten.
 void overflow_load(const SparseMatrix& overflow, std::span<const double> t,
                    double sigma, std::vector<double>& load);
+
+// What the retracer's initialize() relied on in the model: its nodes, which
+// radiative couplings it stores, its parameters and tables, and the values
+// of the tables it reads. The conductive couplings are not part of it.
+class ModelFit {
+  public:
+    ModelFit() = default;
+    // `tables` are tables of `tmm`'s parameters.
+    ModelFit(const ThermalMathematicalModel& tmm,
+             std::span<const Table* const> tables);
+
+    // What changed in `tmm` since, for a message, or empty when nothing did.
+    [[nodiscard]] std::string_view changed(
+        const ThermalMathematicalModel& tmm) const noexcept;
+
+  private:
+    // The number of the last change of a table's data, where it is kept and
+    // as it was.
+    struct TableData {
+        const std::uint64_t* now;
+        std::uint64_t before;
+    };
+    std::uint64_t _nodes = 0;
+    std::uint64_t _radiative = 0;
+    std::uint64_t _parameters = 0;
+    std::vector<TableData> _tables;
+};
 
 }  // namespace pycanha::radiative::detail

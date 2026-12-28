@@ -30,6 +30,7 @@
 
 namespace {
 
+using pycanha::CouplingBlock;
 using pycanha::CouplingMatrices;
 using pycanha::CouplingMerge;
 using pycanha::Couplings;
@@ -195,7 +196,7 @@ TEST_CASE("Couplings not stored yet are read, found and counted",
     const CouplingMatrices& before =
         std::as_const(couplings).get_coupling_matrices();
     // Waiting, not stored...
-    REQUIRE(before.sparse_dd.nonZeros() == 0);
+    REQUIRE(before.sources(CouplingBlock::dd).pending_count() == 1);
     REQUIRE(before.get_num_total_couplings() == 3);
     REQUIRE(couplings.get_coupling_value(20, 10) == 1.5);
     REQUIRE(couplings.get_coupling_value(first_boundary, 30) == 2.5);
@@ -208,15 +209,16 @@ TEST_CASE("Couplings not stored yet are read, found and counted",
     REQUIRE(before.get_sparse_dd().nonZeros() == 1);
     // ...and stored by the accessor that hands the blocks out.
     const CouplingMatrices& after = couplings.get_coupling_matrices();
-    REQUIRE(after.sparse_dd.nonZeros() == 1);
-    REQUIRE(after.sparse_db.nonZeros() == 1);
-    REQUIRE(after.sparse_bb.nonZeros() == 1);
+    REQUIRE(after.sources(CouplingBlock::dd).pending_count() == 0);
+    REQUIRE(after.sparse_dd().nonZeros() == 1);
+    REQUIRE(after.sparse_db().nonZeros() == 1);
+    REQUIRE(after.sparse_bb().nonZeros() == 1);
     REQUIRE(after.get_idxs_and_coupling_value_from_coupling_idx(1) == entry);
 
     // A value set before storing is the one stored.
     couplings.add_coupling(40, 50, 1.0);
     couplings.set_coupling_value(50, 40, 4.0);
-    REQUIRE(couplings.get_coupling_matrices().sparse_dd.coeff(3, 4) == 4.0);
+    REQUIRE(couplings.get_coupling_matrices().sparse_dd().coeff(3, 4) == 4.0);
 }
 
 TEST_CASE("Overwrite warnings read the same for stored and pending couplings",

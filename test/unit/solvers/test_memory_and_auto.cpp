@@ -94,7 +94,7 @@ TEST_CASE("A two-level PARDISO estimate is exact and initialize() reuses it",
     solver.set("pardiso.level", std::string("TWO_LEVEL"));
     const SolverMemory estimate = solver.estimate_memory();
     REQUIRE((estimate.exact && estimate.factors > 0 && estimate.output == 0));
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 
     solver.initialize();
     solver.solve();

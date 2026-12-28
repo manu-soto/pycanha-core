@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <utility>
 
 #include "pycanha-core/globals.hpp"
@@ -283,36 +282,6 @@ void Node::set_type(char type) {
     }
 }
 
-std::string Node::get_literal_C() const {
-    if (auto parent_nodes = _parent_pointer.lock()) {
-        return parent_nodes->get_literal_C(_node_num, _submodel);
-    } else if (_local_storage_ptr != nullptr) {
-        return _local_storage_ptr->literal_C;
-    } else {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                           "The node is an invalid container. "
-                           "Create a new one to have a valid node again.");
-        return {};
-    }
-}
-
-void Node::set_literal_C(const std::string& str) {
-    if (auto parent_nodes = _parent_pointer.lock()) {
-        if (!(parent_nodes->set_literal_C(_node_num, str, _submodel))) {
-            _parent_pointer.reset();
-            SPDLOG_LOGGER_WARN(
-                pycanha::get_logger(),
-                "Cannot set attribute. Probably the node was deleted from TNs. "
-                "The node is now an invalid container.");
-        }
-    } else if (_local_storage_ptr != nullptr) {
-        _local_storage_ptr->literal_C = str;
-    } else {
-        SPDLOG_LOGGER_WARN(pycanha::get_logger(),
-                           "The node is an invalid container. "
-                           "Create a new one to have a valid node again.");
-    }
-}
 // TODO: Put in the macro?
 
 void Node::set_node_num(NodeNum node_num) { _node_num = node_num; }

@@ -1,18 +1,22 @@
 #include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/jacobian_propagation.hpp"
+#include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/thermaldata/dense_matrix_time_series.hpp"
 #include "pycanha-core/thermaldata/dense_time_series.hpp"
@@ -257,7 +261,7 @@ TEST_CASE("JacobianPropagation needs a derivative parameter",
     pycanha::solvers::sensitivity::JacobianPropagation solver(model);
     solver.set_simulation_time(0.0, end_time, time_step, output_stride);
     REQUIRE_THROWS_AS(solver.initialize(), std::invalid_argument);
-    REQUIRE_FALSE(solver.initialized());
+    REQUIRE_FALSE(solver.is_initialized());
 }
 
 TEST_CASE(
@@ -273,7 +277,7 @@ TEST_CASE(
     pycanha::solvers::sensitivity::JacobianPropagation solver(model);
     solver.set_simulation_time(0.0, end_time, time_step, output_stride);
     solver.initialize();
-    REQUIRE(solver.initialized());
+    REQUIRE(solver.is_initialized());
     const auto& warnings = solver.report().warnings;
     REQUIRE(std::ranges::any_of(warnings, [](const std::string& warning) {
         return warning.contains("C1") && warning.contains("AVERAGE_RATE");
@@ -294,4 +298,131 @@ TEST_CASE("JacobianPropagation takes a parameter read with temperatures",
     REQUIRE_NOTHROW(solver.initialize());
     REQUIRE(solver.derivative_parameter_names().size() == 2);
     REQUIRE(solver.derivative_parameter_names().at(0) == "k");
+}
+
+namespace {
+
+using pycanha::solvers::ModelChangedError;
+using pycanha::solvers::sensitivity::JacobianPropagation;
+
+// The example's load as the parameter formula QI1 = k: k equals the load, so
+// the temperatures stay those of the example while their derivatives with
+// respect to k gain the load's share.
+void add_load_formula(pycanha::ThermalMathematicalModel& model) {
+    model.formulas().add_formula("QI1", "k");
+}
+
+void set_example_time(JacobianPropagation& solver) {
+    solver.set_simulation_time(0.0, end_time, time_step, output_stride);
+}
+
+// The message of the ModelChangedError solve() throws, empty when it throws
+// none.
+std::string model_change_message(JacobianPropagation& solver) {
+    try {
+        solver.solve();
+    } catch (const ModelChangedError& error) {
+        return error.what();
+    }
+    return {};
+}
+
+enum class Callback : std::uint8_t { SOLVER_LOOP, TIME_CHANGE, AFTER_TIMESTEP };
+
+std::string_view name_of(Callback callback) {
+    switch (callback) {
+        case Callback::SOLVER_LOOP:
+            return "solver loop";
+        case Callback::TIME_CHANGE:
+            return "time change";
+        case Callback::AFTER_TIMESTEP:
+            break;
+    }
+    return "after time step";
+}
+
+// The last derivative with respect to k of the solve of `model`.
+double last_dk(const pycanha::ThermalMathematicalModel& model) {
+    const auto& jacobian = model.thermal_data()
+                               .models()
+                               .get_model("jacobian_propagation")
+                               .jacobian();
+    return jacobian.at(jacobian.num_timesteps() - 1)(0, 0);
+}
+
+}  // namespace
+
+TEST_CASE("JacobianPropagation refuses formulas edited after initialize()",
+          "[solver][transient][jacobian][model_changed]") {
+    const bool remove = GENERATE(false, true);
+    INFO((remove ? "a formula removed" : "a formula added"));
+    auto model = make_python_example_model();
+    JacobianPropagation solver(model);
+    set_example_time(solver);
+    solver.initialize();
+    if (remove) {
+        REQUIRE(model->formulas().remove_formula("C1"));
+    } else {
+        add_load_formula(*model);
+    }
+
+    const std::string message = model_change_message(solver);
+    REQUIRE(message.contains("the formulas changed after initialize()"));
+    REQUIRE(message.contains("call initialize() again"));
+}
+
+TEST_CASE("JacobianPropagation refuses formulas a callback edits",
+          "[solver][transient][jacobian][model_changed]") {
+    const auto callback = GENERATE(Callback::SOLVER_LOOP, Callback::TIME_CHANGE,
+                                   Callback::AFTER_TIMESTEP);
+    INFO(name_of(callback));
+    auto model = make_python_example_model();
+    JacobianPropagation solver(model);
+    set_example_time(solver);
+    solver.initialize();
+    bool added = false;
+    const auto edit = [&model, &added] {
+        if (!added) {
+            added = true;
+            add_load_formula(*model);
+        }
+    };
+    if (callback == Callback::SOLVER_LOOP) {
+        model->python_extern_callback_solver_loop = edit;
+    } else if (callback == Callback::TIME_CHANGE) {
+        model->python_extern_callback_transient_time_change = edit;
+    } else {
+        model->python_extern_callback_transient_after_timestep = edit;
+    }
+    model->python_callbacks_active = true;
+
+    const std::string message = model_change_message(solver);
+    REQUIRE(added);
+    REQUIRE(message.contains("the formulas changed in the " +
+                             std::string(name_of(callback)) + " callback"));
+}
+
+TEST_CASE("JacobianPropagation reads the edited formulas at initialize()",
+          "[solver][transient][jacobian][model_changed]") {
+    auto edited = make_python_example_model();
+    JacobianPropagation edited_solver(edited);
+    set_example_time(edited_solver);
+    edited_solver.initialize();
+    add_load_formula(*edited);
+    REQUIRE_THROWS_AS(edited_solver.solve(), ModelChangedError);
+    edited_solver.initialize();
+    REQUIRE_NOTHROW(edited_solver.solve());
+
+    // The same as a model that had the formula before its first initialize().
+    auto added_first = make_python_example_model();
+    add_load_formula(*added_first);
+    JacobianPropagation added_first_solver(added_first);
+    set_example_time(added_first_solver);
+    added_first_solver.initialize();
+    added_first_solver.solve();
+    REQUIRE(last_dk(*edited) == Catch::Approx(last_dk(*added_first)));
+    // The load's share is in it: without it the last sample is the
+    // example's.
+    REQUIRE(std::abs(last_dk(*edited) - expected_dk_samples.back().at(1)) >
+            comparison_tolerance);
 }

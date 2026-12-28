@@ -103,7 +103,8 @@ struct TraceSettings {
 // accumulate as integers (integer adds are associative, unlike float adds),
 // so Dense and Tiled results are bit-identical for the same seed.
 enum class AccumLayout : std::uint8_t {
-    Dense,  // one Nf x Nf buffer — the small-model fast path
+    Dense,  // one Nf x Nf buffer — the small-model fast path; in blocks, as
+            // Tiled, when the device cannot hold it in one buffer (Vulkan)
     Tiled,  // tile_rows x Nf blocks streamed + CPU-sparsified — the big path
 };
 

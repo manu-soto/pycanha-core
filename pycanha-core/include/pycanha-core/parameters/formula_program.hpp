@@ -4,6 +4,7 @@
 #include <symengine/lambda_double.h>
 #include <symengine/symbol.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -278,6 +279,13 @@ struct ThreadCost {
 
 // Formulas compiled into runs, in execution order. The operations of a run
 // are stored once and end with a STORE to the formula's target.
+//
+// A finished program can be edited, so that a change of the formulas does not
+// compile them all again: a formula can be silenced (it writes its value to a
+// scratch value of its own instead of its target; a callable is no longer
+// called), and formulas can be appended after all the others, each in a run
+// of its shape that is evaluated one formula at a time in the order they were
+// appended. Neither edit changes what the other formulas write.
 class FormulaProgram {
   public:
     void reserve(std::size_t formulas, std::size_t inputs, std::size_t slots);
@@ -320,6 +328,27 @@ class FormulaProgram {
     // Invalidates views taken before.
     void reserve_workers(std::size_t workers);
 
+    // The number of formulas compiled, silenced ones included: the position
+    // the next appended formula takes.
+    [[nodiscard]] std::size_t size() const noexcept { return _targets.size(); }
+    // Stops the formula at `position` from writing its target: from now on it
+    // writes to a scratch value of its own, and a callable is not called.
+    // Views taken before stay valid.
+    void silence(std::size_t position);
+    // Appends a formula that evaluates `lowered` after every formula of the
+    // program (see open_run and add_formula). `shape` identifies the
+    // operations: formulas of one shape appended one after another share a
+    // run. Invalidates views taken before.
+    void append_formula(const void* shape, const LoweredExpression& lowered,
+                        std::uint32_t input_count,
+                        std::span<const TableView> tables, FormulaRef formula,
+                        double* target, std::span<const double* const> inputs,
+                        std::span<const double> slots);
+    // Appends a callable formula after every formula of the program.
+    // Invalidates views taken before.
+    void append_callable(CallableFormula& callable, FormulaRef formula,
+                         double* target);
+
     [[nodiscard]] ProgramView view();
     [[nodiscard]] std::span<const ProgramRun> runs() const noexcept {
         return _runs;
@@ -331,13 +360,13 @@ class FormulaProgram {
     [[nodiscard]] GroupPlan& plan(std::size_t first_run) {
         return _plans[first_run];
     }
-    // How many formulas were compiled.
-    [[nodiscard]] std::size_t formula_count() const noexcept {
-        return _formulas.size();
-    }
-    // The formula compiled at `position` and the value it wrote.
+    // The formula compiled at `position`, the value it wrote and where it
+    // writes (a scratch value once it is silenced).
     [[nodiscard]] FormulaRef formula_at(std::size_t position) const {
         return _formulas[position];
+    }
+    [[nodiscard]] double* target_at(std::size_t position) const {
+        return _targets[position];
     }
     [[nodiscard]] double value_at(std::size_t position) const {
         return *_targets[position];
@@ -356,6 +385,12 @@ class FormulaProgram {
     [[nodiscard]] Op fold_slot(Op op,
                                std::span<const std::optional<double>> shared,
                                std::span<const std::int64_t> stored_index);
+    // Before the first appended formula: the runs that follow are evaluated
+    // after all the others.
+    void begin_appending();
+    // Grows the stack, scratch and columns to what the runs need now,
+    // keeping their contents and the plans of the runs.
+    void fit_buffers();
 
     std::vector<Op> _ops;
     std::vector<double> _numbers;
@@ -389,6 +424,19 @@ class FormulaProgram {
     std::vector<double> _columns;
     std::size_t _depth{1U};
     std::size_t _widest{0U};
+    // Whether the run opened last is closed (see close_run): its `blocks`
+    // is set once, when the next run opens or the program is finished.
+    bool _last_closed{false};
+    // The first run of appended formulas, once there is one.
+    std::optional<std::size_t> _first_appended;
+    // The shape of the run of appended formulas opened last.
+    const void* _appended_shape{nullptr};
+    // Where silenced formulas write: one value each, at a fixed address, in
+    // blocks allocated as they are needed (none until a formula is
+    // silenced, so an unedited program allocates nothing for them).
+    static constexpr std::size_t silenced_block = 256U;
+    std::vector<std::unique_ptr<std::array<double, silenced_block>>> _silenced;
+    std::size_t _silenced_count{0U};
 };
 
 }  // namespace detail

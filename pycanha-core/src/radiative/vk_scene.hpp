@@ -171,13 +171,9 @@ class SceneImpl {
     [[nodiscard]] ChunkPool& row_chunks() const noexcept { return _row_chunks; }
 
     // Buffer helpers shared with the accumulator implementations.
-    // `alignment`: the placement the buffer's device address needs beyond the
-    // driver's requirement and the 16-byte floor (acceleration-structure
-    // scratch: DeviceImpl::scratch_alignment).
     [[nodiscard]] GpuBuffer create_buffer(VkDeviceSize size,
                                           VkBufferUsageFlags usage,
-                                          BufferMemory memory,
-                                          VkDeviceSize alignment = 0);
+                                          BufferMemory memory);
     void destroy_buffer(GpuBuffer& buffer) noexcept;
     // Zeroes a DeviceLocal buffer on the device. The accumulators are not
     // mapped, so clearing them is a transfer command, not a memset.
@@ -211,6 +207,11 @@ class SceneImpl {
     };
 
     [[nodiscard]] VkDeviceAddress buffer_address(const GpuBuffer& buffer) const;
+    // Scratch memory for acceleration-structure builds of up to `size` bytes,
+    // and the address in it that a build uses.
+    [[nodiscard]] GpuBuffer create_scratch(VkDeviceSize size);
+    [[nodiscard]] VkDeviceAddress scratch_address(
+        const GpuBuffer& scratch) const;
     // Records commands into a one-shot command buffer, submits on the
     // compute queue and waits for completion.
     template <class Record>

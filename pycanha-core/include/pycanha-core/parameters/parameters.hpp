@@ -143,10 +143,11 @@ class Parameters {
     void add_table(std::string name, LookupTable1D lookup_table,
                    std::string evaluated_at = {});
     // A generator writes a table with its origin (anything but user, which
-    // throws std::invalid_argument). A user table of the same name stays and
-    // the call logs a WARN; a generated table of the same name, of any
-    // origin, has its data and origin replaced, with a WARN when the origin
-    // differs. Every write is a structural change.
+    // throws std::invalid_argument). Origins rank user over file over
+    // generated: a table of the same name whose origin ranks higher stays
+    // and the call logs a WARN; one whose origin ranks the same or lower has
+    // its data and origin replaced, with a WARN when the origin differs.
+    // Every write is a structural change.
     TableGeneration add_generated_table(Origin origin, std::string name,
                                         LookupTable1D lookup_table,
                                         std::string evaluated_at = {});

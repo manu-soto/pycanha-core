@@ -28,10 +28,11 @@ namespace pycanha::utils {
 // loop inline, which is what lets a test pin the worker count and show the
 // result does not depend on it.
 //
-// An exception thrown by `body` on a worker reaches the caller, as it would
-// from the inline loop: no index is handed out after it, the workers finish
-// the items they hold, and the first exception is rethrown once they have
-// joined. (Left on a worker thread, it would end the whole process.)
+// An exception thrown by `body` reaches the caller, the same one whatever the
+// worker count: no index is handed out after a failure, the workers finish the
+// items they hold, and the exception of the lowest failing index is rethrown
+// once they have joined. Indices are handed out in order, so that index was
+// always reached.
 template <typename Body>
 void parallel_for_index(std::size_t count, unsigned threads, const Body& body) {
     if (count == 0) {
@@ -46,21 +47,23 @@ void parallel_for_index(std::size_t count, unsigned threads, const Body& body) {
     std::atomic<std::size_t> next{0};
     std::mutex error_mutex;
     std::exception_ptr error;
+    std::size_t error_index = count;
     {
         std::vector<std::jthread> workers;
         workers.reserve(threads);
         for (unsigned worker = 0; worker < threads; ++worker) {
             workers.emplace_back([&] {
-                try {
-                    for (std::size_t index = next.fetch_add(1); index < count;
-                         index = next.fetch_add(1)) {
+                for (std::size_t index = next.fetch_add(1); index < count;
+                     index = next.fetch_add(1)) {
+                    try {
                         body(index);
-                    }
-                } catch (...) {
-                    next.store(count);
-                    const std::scoped_lock lock(error_mutex);
-                    if (!error) {
-                        error = std::current_exception();
+                    } catch (...) {
+                        next.store(count);
+                        const std::scoped_lock lock(error_mutex);
+                        if (index < error_index) {
+                            error_index = index;
+                            error = std::current_exception();
+                        }
                     }
                 }
             });

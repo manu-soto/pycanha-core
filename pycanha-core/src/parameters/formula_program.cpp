@@ -16,6 +16,7 @@
 #include <symengine/visitor.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -1424,6 +1425,7 @@ void FormulaProgram::open_run(const LoweredExpression& lowered,
     }
     _ops.push_back(make_op(OpCode::STORE));
     _runs.push_back(run);
+    _last_closed = false;
     _depth = std::max<std::size_t>(_depth, lowered.stack_depth);
 }
 
@@ -1461,9 +1463,10 @@ void FormulaProgram::add_callable(CallableFormula& callable, FormulaRef formula,
 }
 
 void FormulaProgram::close_run() {
-    if (_runs.empty() || _runs.back().callables) {
+    if (_runs.empty() || _runs.back().callables || _last_closed) {
         return;
     }
+    _last_closed = true;
     auto& run = _runs.back();
     // Independent formulas read no formula target: nothing to check.
     if (!_independent.has_value() || (_runs.size() <= *_independent)) {
@@ -1555,14 +1558,84 @@ void FormulaProgram::finish() {
     _columns.assign((_depth + 1U) * block_formulas, 0.0);
 }
 
+void FormulaProgram::fit_buffers() {
+    _stack.resize(std::max(_stack.size(), _depth + 1U), 0.0);
+    _scratch.resize(std::max(_scratch.size(), scratch_stride()), 0.0);
+    _plans.resize(_runs.size(), GroupPlan{});
+    _columns.resize(std::max(_columns.size(), (_depth + 1U) * block_formulas),
+                    0.0);
+}
+
 void FormulaProgram::end_independent() { _independent = _runs.size(); }
 
 void FormulaProgram::reserve_workers(std::size_t workers) {
     const std::size_t columns = (_depth + 1U) * block_formulas;
-    if (_columns.size() < workers * columns) {
+    if ((_columns.size() < workers * columns) ||
+        (_scratch.size() < workers * scratch_stride())) {
         _columns.resize(workers * columns, 0.0);
         _scratch.resize(workers * scratch_stride(), 0.0);
     }
+}
+
+void FormulaProgram::silence(std::size_t position) {
+    if (_silenced_count % silenced_block == 0U) {
+        _silenced.push_back(
+            std::make_unique<std::array<double, silenced_block>>());
+    }
+    double& scratch = _silenced.back()->at(_silenced_count % silenced_block);
+    ++_silenced_count;
+    _targets.at(position) = &scratch;
+    // The run holding the position: the last one that starts at or before
+    // it.
+    const auto after = std::ranges::upper_bound(
+        _runs, position, {},
+        [](const ProgramRun& run) { return std::size_t{run.first}; });
+    const auto& run = *std::prev(after);
+    if (run.callables) {
+        _callables.at(run.callable_begin + (position - run.first)) = nullptr;
+    }
+}
+
+void FormulaProgram::begin_appending() {
+    if (_first_appended.has_value()) {
+        return;
+    }
+    close_run();
+    // Every run so far may be independent: the appended ones are not.
+    if (!_independent.has_value()) {
+        _independent = _runs.size();
+    }
+    _first_appended = _runs.size();
+}
+
+void FormulaProgram::append_formula(const void* shape,
+                                    const LoweredExpression& lowered,
+                                    std::uint32_t input_count,
+                                    std::span<const TableView> tables,
+                                    FormulaRef formula, double* target,
+                                    std::span<const double* const> inputs,
+                                    std::span<const double> slots) {
+    begin_appending();
+    const bool joins =
+        (_runs.size() > _first_appended.value_or(_runs.size())) &&
+        !_runs.back().callables && (_appended_shape == shape);
+    if (!joins) {
+        // Every number stays the formula's own, so any later formula of the
+        // shape can join the run.
+        const std::vector<std::optional<double>> own(slots.size());
+        open_run(lowered, input_count, own, tables);
+        _appended_shape = shape;
+    }
+    add_formula(formula, target, inputs, slots);
+    fit_buffers();
+}
+
+void FormulaProgram::append_callable(CallableFormula& callable,
+                                     FormulaRef formula, double* target) {
+    begin_appending();
+    add_callable(callable, formula, target);
+    _appended_shape = nullptr;
+    fit_buffers();
 }
 
 std::size_t FormulaProgram::scratch_stride() const noexcept {

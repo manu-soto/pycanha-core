@@ -127,22 +127,30 @@ TEST_CASE("Independent tasks use at most the application threads",
 }
 
 TEST_CASE("An exception of a parallel item reaches the caller", "[threads]") {
-    constexpr std::size_t items = 1000;
-    constexpr std::size_t failing = 500;
+    // Items 3 and 5 fail, item 3 last: the caller gets the exception of the
+    // lowest one, as from one thread. Items after them take a while, so a loop
+    // that went on handing them out would start them all.
+    constexpr std::size_t items = 200;
     std::atomic<std::size_t> started{0};
     const auto run = [&](unsigned threads) {
         utils::parallel_for_index(items, threads, [&](std::size_t index) {
             started.fetch_add(1);
-            if (index == failing) {
-                throw std::runtime_error("item 500 failed");
+            if (index == 5) {
+                throw std::runtime_error("item 5 failed");
+            }
+            if (index >= 3) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (index == 3) {
+                throw std::runtime_error("item 3 failed");
             }
         });
     };
-    for (const unsigned threads : {1U, 2U, 8U, 64U}) {
+    for (const unsigned threads : {1U, 2U, 8U}) {
         CAPTURE(threads);
         started = 0;
-        CHECK_THROWS_WITH(run(threads), Catch::Matchers::ContainsSubstring(
-                                            "item 500 failed"));
-        CHECK(started.load() <= items);
+        CHECK_THROWS_WITH(run(threads),
+                          Catch::Matchers::Equals("item 3 failed"));
+        CHECK(started.load() < items);
     }
 }

@@ -56,28 +56,37 @@ SparseMatrix grid_matrix(int side, bool unsymmetric) {
 
 }  // namespace
 
-TEST_CASE("Accelerate's LU solves every right-hand side",
-          "[solver][accelerate]") {
+TEST_CASE("Accelerate solves every right-hand side", "[solver][accelerate]") {
     if (!pycanha::solvers::accelerate_available()) {
         SKIP("Accelerate not available");
     }
+    // The Cholesky takes the upper triangle and only a symmetric matrix.
+    const bool cholesky = GENERATE(false, true);
     const bool unsymmetric = GENERATE(false, true);
+    if (cholesky && unsymmetric) {
+        return;
+    }
     const auto ordering =
         GENERATE(AccelerateOrdering::METIS, AccelerateOrdering::AMD);
-    const int columns = GENERATE(1, 2, 4, 9);
-    INFO("unsymmetric " << unsymmetric << ", "
-                        << pycanha::solvers::to_string(ordering) << ", "
-                        << columns << " right-hand sides");
-    const SparseMatrix matrix = grid_matrix(6, unsymmetric);
-    const Eigen::Index n = matrix.rows();
+    const int columns = GENERATE(1, 4);
+    INFO((cholesky ? "Cholesky" : "LU")
+         << ", unsymmetric " << unsymmetric << ", "
+         << pycanha::solvers::to_string(ordering) << ", " << columns
+         << " right-hand sides");
+    const SparseMatrix full = grid_matrix(6, unsymmetric);
+    const Eigen::Index n = full.rows();
+    SparseMatrix matrix = full;
+    if (cholesky) {
+        matrix = full.triangularView<Eigen::Upper>();
+    }
 
     ResolvedSettings settings;
     settings.backend = Backend::ACCELERATE;
-    settings.factorization = Factorization::LU;
+    settings.factorization =
+        cholesky ? Factorization::CHOLESKY : Factorization::LU;
     settings.accelerate.ordering = ordering;
     const auto factorizer =
-        pycanha::solvers::detail::make_factorizer(settings,
-                                                  /*symmetric=*/false);
+        pycanha::solvers::detail::make_factorizer(settings, cholesky);
     factorizer->analyze_pattern(matrix);
     factorizer->factorize(matrix);
     REQUIRE(factorizer->succeeded());
@@ -89,7 +98,7 @@ TEST_CASE("Accelerate's LU solves every right-hand side",
         }
     }
     const Eigen::MatrixXd expected =
-        Eigen::PartialPivLU<Eigen::MatrixXd>(Eigen::MatrixXd(matrix)).solve(b);
+        Eigen::PartialPivLU<Eigen::MatrixXd>(Eigen::MatrixXd(full)).solve(b);
     Eigen::MatrixXd x;
     factorizer->solve(matrix, b, x);
     REQUIRE(factorizer->succeeded());

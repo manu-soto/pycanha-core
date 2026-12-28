@@ -627,7 +627,7 @@ TEST_CASE("sorted bulk couplings are appended as given", "[couplings][bulk]") {
     REQUIRE(report.accepted == input.values.size());
     REQUIRE(report.merged == 0U);
     const auto& matrices = couplings.get_coupling_matrices();
-    REQUIRE(matrices.sparse_dd.isCompressed());
+    REQUIRE(matrices.sparse_dd().isCompressed());
     REQUIRE(matrices.get_num_total_couplings() == to_idx(input.values.size()));
     REQUIRE(couplings.get_coupling_value(500, 501) == 500.0);
     REQUIRE(couplings.get_coupling_value(510, 500) == 0.5);

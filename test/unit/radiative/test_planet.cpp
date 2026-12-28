@@ -25,6 +25,7 @@
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/radiative/settings.hpp"
+#include "radiative/sunlit_area.hpp"
 #include "scene_fixtures.hpp"
 
 namespace rad = pycanha::radiative;
@@ -197,4 +198,19 @@ TEST_CASE("radiative planet: sunlight keeps its cosine beside a planet",
                                     .margin(1e-3 * irradiance));
     REQUIRE(result.direct(2) == Catch::Approx(irradiance * std::sin(elevation))
                                     .margin(1e-3 * irradiance));
+}
+
+TEST_CASE("radiative planet: a planet left among the sunlit faces is noticed",
+          "[radiative][solar]") {
+    using rad::detail::is_coarse;
+    using rad::detail::sunlit_area;
+    // Two unit faces and one of the size of the Earth's surface, with the
+    // units of a deposit that 5000 rays per face leave for each total area.
+    const std::vector<double> areas{1.0, 1.0, 5.1e14};
+    const std::vector<std::uint32_t> without_planet{0, 1};
+    const std::vector<std::uint32_t> with_planet{0, 1, 2};
+    REQUIRE(sunlit_area(areas, without_planet).total == 2.0);
+    REQUIRE(sunlit_area(areas, with_planet).smallest == 1.0);
+    REQUIRE_FALSE(is_coarse(sunlit_area(areas, without_planet), 0x1p44));
+    REQUIRE(is_coarse(sunlit_area(areas, with_planet), 1.0));
 }

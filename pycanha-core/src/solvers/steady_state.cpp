@@ -70,6 +70,7 @@ void SteadyState::initialize() {
             return;
         }
     }
+    compile_formulas();
     _network->allocate();
     if (const auto hint = _network->hint(_resolved)) {
         warn(*hint);
@@ -220,9 +221,14 @@ void SteadyState::solve() {
     SPDLOG_LOGGER_INFO(get_logger(), "{} solving...", name());
 
     const FormulaExecutionGuard formula_execution(*this);
-    // No callback runs before the first linear solve: the retracer provides
-    // the starting couplings and internal load here.
+    // No callback runs before the first linear solve. The retracer provides
+    // the starting couplings and internal load here, and the formulas give
+    // their values for the parameters, the time and the temperatures as they
+    // are now: the values stored may be older (a parameter changed after the
+    // last solve), and a first solve on them could change nothing and pass
+    // for converged.
     begin_retracer();
+    apply_formulas();
     begin_relaxation();
     if (_audit.steady_singular()) {
         // The pattern alone makes the matrix singular: no factorization

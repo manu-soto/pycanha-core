@@ -142,6 +142,34 @@ constexpr auto instance_input_usage =
     static_cast<VkBufferUsageFlags>(
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
 
+// Records the build of one acceleration structure and makes it visible to what
+// reads it next: the build of the top level, or the rays of a kernel. Waiting
+// for the submission to finish does not do that by itself.
+void record_build(VkCommandBuffer cmd,
+                  const VkAccelerationStructureBuildGeometryInfoKHR& build,
+                  std::uint32_t primitive_count) {
+    const VkAccelerationStructureBuildRangeInfoKHR range{
+        .primitiveCount = primitive_count,
+        .primitiveOffset = 0,
+        .firstVertex = 0,
+        .transformOffset = 0};
+    const std::array<const VkAccelerationStructureBuildRangeInfoKHR*, 1>
+        ranges = {&range};
+    vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, ranges.data());
+    const VkMemoryBarrier barrier{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+        .dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR};
+    constexpr auto reader_stages =
+        static_cast<VkPipelineStageFlags>(
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) |
+        static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                         reader_stages, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
 void check(VkResult result, const char* what) {
     if (result != VK_SUCCESS) {
         throw std::runtime_error(
@@ -229,8 +257,7 @@ void validate_material_properties(const MaterialTable& materials) {
 }  // namespace
 
 GpuBuffer SceneImpl::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
-                                   BufferMemory memory,
-                                   VkDeviceSize alignment) {
+                                   BufferMemory memory) {
     GpuBuffer out;
     out.size = size;
     const VkBufferCreateInfo buffer_info{
@@ -262,10 +289,9 @@ GpuBuffer SceneImpl::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage,
     // neighbors (emitter lists, per-face tables) would otherwise leave
     // follow-up allocations on such offsets.
     constexpr VkDeviceSize min_alignment = 16;
-    check(vmaCreateBufferWithAlignment(
-              _device.allocator, &buffer_info, &alloc_info,
-              std::max(min_alignment, alignment), &out.buffer, &out.allocation,
-              &result_info),
+    check(vmaCreateBufferWithAlignment(_device.allocator, &buffer_info,
+                                       &alloc_info, min_alignment, &out.buffer,
+                                       &out.allocation, &result_info),
           "buffer allocation");
     out.mapped = result_info.pMappedData;
     _allocated_bytes += size;
@@ -297,6 +323,20 @@ VkDeviceAddress SceneImpl::buffer_address(const GpuBuffer& buffer) const {
         .pNext = nullptr,
         .buffer = buffer.buffer};
     return vkGetBufferDeviceAddress(_device.device, &info);
+}
+
+GpuBuffer SceneImpl::create_scratch(VkDeviceSize size) {
+    // The rule is on the address, and the allocator only aligns offsets
+    // inside its memory blocks. So the buffer is longer by the alignment, and
+    // the build starts at the first address in it that is aligned. At any
+    // other address some devices build a wrong structure without an error.
+    return create_buffer(size + _device.scratch_alignment, scratch_usage,
+                         BufferMemory::DeviceLocal);
+}
+
+VkDeviceAddress SceneImpl::scratch_address(const GpuBuffer& scratch) const {
+    const VkDeviceSize alignment = _device.scratch_alignment;
+    return (buffer_address(scratch) + alignment - 1) / alignment * alignment;
 }
 
 template <class Record>
@@ -759,9 +799,7 @@ void SceneImpl::build_blas(const std::vector<ScenePart>& parts) {
         gpu.blas_storage =
             create_buffer(sizes.accelerationStructureSize, accel_storage_usage,
                           BufferMemory::DeviceLocal);
-        GpuBuffer scratch =
-            create_buffer(sizes.buildScratchSize, scratch_usage,
-                          BufferMemory::DeviceLocal, _device.scratch_alignment);
+        GpuBuffer scratch = create_scratch(sizes.buildScratchSize);
 
         VkAccelerationStructureCreateInfoKHR create{};
         create.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -773,16 +811,9 @@ void SceneImpl::build_blas(const std::vector<ScenePart>& parts) {
               "BLAS creation");
 
         build.dstAccelerationStructure = gpu.blas;
-        build.scratchData.deviceAddress = buffer_address(scratch);
-        const VkAccelerationStructureBuildRangeInfoKHR range{
-            .primitiveCount = gpu.num_triangles,
-            .primitiveOffset = 0,
-            .firstVertex = 0,
-            .transformOffset = 0};
-        const std::array<const VkAccelerationStructureBuildRangeInfoKHR*, 1>
-            ranges = {&range};
-        submit_once([&build, &ranges](VkCommandBuffer cmd) {
-            vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, ranges.data());
+        build.scratchData.deviceAddress = scratch_address(scratch);
+        submit_once([&build, &gpu](VkCommandBuffer cmd) {
+            record_build(cmd, build, gpu.num_triangles);
         });
         destroy_buffer(scratch);
 
@@ -864,11 +895,8 @@ void SceneImpl::build_tlas_first() {
                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                           VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                       BufferMemory::DeviceLocal);
-    _tlas_scratch =
-        create_buffer(std::max(sizes.buildScratchSize, sizes.updateScratchSize),
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                      BufferMemory::DeviceLocal, _device.scratch_alignment);
+    _tlas_scratch = create_scratch(
+        std::max(sizes.buildScratchSize, sizes.updateScratchSize));
 
     VkAccelerationStructureCreateInfoKHR create{};
     create.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
@@ -901,18 +929,9 @@ void SceneImpl::rebuild_tlas() {
     build.dstAccelerationStructure = _tlas;
     build.geometryCount = 1;
     build.pGeometries = &geometry;
-    build.scratchData.deviceAddress = buffer_address(_tlas_scratch);
-
-    const VkAccelerationStructureBuildRangeInfoKHR range{
-        .primitiveCount = static_cast<std::uint32_t>(_parts.size()),
-        .primitiveOffset = 0,
-        .firstVertex = 0,
-        .transformOffset = 0};
-    const std::array<const VkAccelerationStructureBuildRangeInfoKHR*, 1>
-        ranges = {&range};
-    submit_once([&build, &ranges](VkCommandBuffer cmd) {
-        vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, ranges.data());
-    });
+    build.scratchData.deviceAddress = scratch_address(_tlas_scratch);
+    submit_once([&build, count = static_cast<std::uint32_t>(_parts.size())](
+                    VkCommandBuffer cmd) { record_build(cmd, build, count); });
 }
 
 void SceneImpl::set_part_transform(

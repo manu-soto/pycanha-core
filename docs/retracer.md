@@ -30,41 +30,107 @@ paint->set_emissivity_ir_table("eps_paint");   // "" removes it
 ## Construction
 
 ```cpp
-RadiativeRetracer(Device& device, const gmm::GeometryModel& gmm,
+RadiativeRetracer(Device& device,
+                  const std::shared_ptr<const gmm::GeometryModel>& gmm,
                   std::shared_ptr<ThermalMathematicalModel> tmm,
-                  NodeNum space_node,
-                  TraceSettings trace = {}, AccumConfig accum = {},
-                  std::set<PatternState> pattern_states = {LOW, MID, HIGH},
-                  RetraceThreshold retrace_dT = 0.0, bool write_back = true,
-                  std::optional<double> retrace_d_emissivity = 0.0,
-                  RetraceMethod method = RetraceMethod::TRACE);
+                  NodeNum space_node, RetracerOptions options = {});
 ```
 
 | Argument | Meaning |
 |---|---|
 | `device` | The GPU device that traces. It must outlive the retracer. |
-| `gmm` | Read once, at construction, into the retracer's own scene. Later changes to the geometry are not seen: build a new retracer. |
-| `tmm` | The thermal model whose radiative couplings the retracer owns. |
+| `gmm` | Read once, at construction, into the retracer's own scene. Later changes to the geometry are not seen: make a new retracer. |
+| `tmm` | The thermal model whose radiative couplings the retracer writes. |
 | `space_node` | The node that receives the couplings to space. It must be in the model when `initialize()` runs. |
+| `options` | The knobs below. They are fixed once the retracer is made; `options()` returns them. |
+
+| `RetracerOptions` | Meaning |
+|---|---|
 | `trace` | Rays per face, seed and the other trace settings. The seed is fixed, so two runs of the same model give the same couplings. |
 | `accum` | Accumulator layout (`AccumLayout::Dense` by default, or `Tiled` with its `tile_rows`) and sparse threshold, as for any exchange trace. |
-| `pattern_states` | Optical states traced by `initialize()` to find which node pairs need a coupling (see below). |
-| `retrace_dT` | Temperature change [K] above which a checked node may trigger a new trace: one value for every checked node, or a `std::map<NodeNum, double>` checked on the listed nodes only. `0` lets any change through. Must not be negative. |
-| `write_back` | Whether the couplings that had no place in the model are inserted into it after the solve. |
-| `retrace_d_emissivity` | Change of the IR emissivity of a face since the last trace, relative to its value then, above which a node that passed `retrace_dT` triggers a new trace: `0.01` traces again when an emissivity moved by 1 %. Below an emissivity of 0.01 the change is taken relative to 0.01, so an emissivity at or near 0 does not trace on every move. `0` traces again on any change of an emissivity. `std::nullopt` turns the emissivity test off: every node owning an active face is checked on its temperature alone. Must not be negative. |
-| `method` | How the couplings follow the emissivities: `RetraceMethod::TRACE` traces the geometry again, `RetraceMethod::GEBHART` traces once and recomputes the couplings without tracing (see [Recomputing instead of tracing](#recomputing-instead-of-tracing)). |
+| `pattern_states` | Optical states (`LOW`, `MID` and `HIGH` by default) traced by `initialize()` to find which node pairs need a coupling (see below). |
+| `retrace_dT` | Temperature change [K] above which a checked node may trigger a new trace, 0 by default: one value for every checked node, or a `std::map<NodeNum, double>` checked on the listed nodes only. `0` lets any change through. Must not be negative. |
+| `write_back` | Whether the couplings that had no place in the model are inserted into it after the solve (`true` by default). |
+| `existing.values` | What `initialize()` does with the radiative couplings that you or a file already gave: `keep` (default), `replace_zero` or `replace_all`. See the next section. |
+| `retrace_d_emissivity` | Change of the IR emissivity of a face since the last trace, relative to its value then, above which a node that passed `retrace_dT` triggers a new trace: `0.01` traces again when an emissivity moved by 1 %. Below an emissivity of 0.01 the change is taken relative to 0.01, so an emissivity at or near 0 does not trace on every move. `0` traces again on any change of an emissivity. `std::nullopt` turns the emissivity test off: every node owning an active face is checked on its temperature alone. `0` by default. Must not be negative. |
+| `method` | How the couplings follow the emissivities: `RetraceMethod::TRACE` (default) traces the geometry again, `RetraceMethod::GEBHART` traces once and recomputes the couplings without tracing (see [Recomputing instead of tracing](#recomputing-instead-of-tracing)). |
 
-A face takes the optical properties of its material, with the IR emissivity read from the table at the temperature of the face's node. An active face without a node is taken at 273.15 K and its couplings are dropped (one WARN). An active face without a material is a black body (one WARN per item). Only the IR band is traced: solar loads are not touched.
+A face takes the optical properties of its material, with the IR emissivity read from the table at the temperature of the face's node. The node of an active face must be in the thermal model. An active face without a node is taken at 273.15 K and its couplings are dropped (one WARN). An inactive face only absorbs the rays that hit it, and its node need not be in the model. An active face without a material is a black body (one WARN per item). Only the IR band is traced: solar loads are not touched.
 
 ## What it owns
 
-`initialize()` writes **every** radiative coupling of the model: the value of the trace at the current temperatures, or 0 where the trace has none. A radiative coupling that is not produced by the geometry, for example to a node without faces, is therefore set to 0. A coupling that must exist besides the traced ones has to be a formula or a callback: at each callback the solver calls the retracer first, then the formulas, then the user callbacks, so a formula on a coupling the retracer also writes wins.
+Every stored coupling records who made it: you, a file, or a computation (`Origin`). The retracer owns the radiative couplings that a trace made. `initialize()` writes all of them: the value of the trace at the current temperatures, or 0 where the trace has none, for example a coupling of an earlier geometry. Those zeros stay stored.
+
+**Couplings that you or a file gave are kept**, and the value traced for them is dropped, in `initialize()`, in every trace of a solve and when couplings are written back after it. So a coupling the geometry does not produce, for example to a node without faces, can be added like any other:
 
 ```cpp
-tmm->formulas().add_formula("GR(1,50)", 0.1);   // kept at 0.1 during the solve
+tmm->add_radiative_coupling(1, 50, 0.1);   // stays at 0.1
+```
+
+`existing.values` changes this for the couplings that the traces also find, each time `initialize()` runs. It is the option of the conduction builder (`TmmBuildOptions::existing`), with the same values:
+
+| `existing.values` | Your value or the file's is 0 | It is not 0 | Your formula or the file's on the coupling |
+|---|---|---|---|
+| `keep` | stays | stays | stays |
+| `replace_zero` | the traced value replaces it | stays | stays |
+| `replace_all` | the traced value replaces it | the traced value replaces it | is deleted, also from a coupling the retracer already owned |
+
+```cpp
+rad::RetracerOptions options;
+options.existing.values = ExistingValues::replace_zero;   // fill the zeros of a file
+```
+
+A replaced coupling belongs to the retracer from then on. Couplings of yours or a file's that no trace finds are never touched. `statistics().existing` counts the values kept (`user_values_kept`, `file_values_kept`), the values replaced and the formulas deleted, and `initialize()` logs them in its line: at WARN when `replace_all` replaced or deleted something, else at INFO.
+
+A formula or a callback can write any radiative coupling during a solve: at each callback the solver calls the retracer first, then the formulas, then the user callbacks, so a formula on a coupling the retracer also writes wins.
+
+```cpp
+tmm->formulas().add_formula("GR(1,2)", 0.1);   // 0.1 during the solve
 ```
 
 Conductive couplings, loads and capacities are not touched.
+
+## Radiative couplings that do not change
+
+When no emissivity depends on temperature, trace once and solve without a retracer. There are two ways.
+
+**A retracer that is never attached to a solver.** `initialize()` makes one trace and writes the couplings, those to space included. They stay in the model:
+
+```cpp
+rad::RadiativeRetracer once(device, gmm, tmm, /*space_node=*/1000, options);
+once.initialize();
+```
+
+**A trace of your own**, when you need the results per face or more control over the trace. Reduce it to nodes and add the couplings **as computed ones**, with `Origin::radiative`:
+
+```cpp
+rad::RadiativeScene scene(device, gmm->mesh_parts(), gmm->material_table());
+rad::ExchangeAccumulator accumulator(scene, rad::Band::IR, {});
+scene.accumulate_exchange(accumulator, trace);
+const rad::ExchangeResult faces = accumulator.result();
+
+const auto& numbers = gmm->mesh().node_numbers;
+const std::vector<NodeNum> face_nodes(numbers.begin(), numbers.end());
+const std::vector<NodeNum> nodes = rad::aggregate_nodes(face_nodes);
+const auto exchange = rad::aggregate_matrix(faces.factors, face_nodes);
+
+std::vector<NodeNum> n1, n2;
+std::vector<double> values;
+for (Index row = 0; row < exchange.matrix.outerSize(); ++row) {
+    for (rad::SparseMatrix::InnerIterator it(exchange.matrix, row); it; ++it) {
+        n1.push_back(nodes[row]);
+        n2.push_back(nodes[it.col()]);
+        values.push_back(it.value());
+    }
+}
+tmm->radiative_couplings().add_couplings(n1, n2, values,
+                                         CouplingMerge::OVERWRITE,
+                                         Origin::radiative);
+```
+
+- Without the last argument the couplings count as yours, and no later trace or retracer replaces them, not even after the geometry changed.
+- `add_couplings` writes only the couplings it is given. One that an earlier trace found and this one does not keeps its old value; a retracer sets it to 0.
+- This call of `aggregate_matrix` leaves out the couplings to space. Its second form takes a node per column, so that the space column can be given the space node.
 
 ## Life cycle
 
@@ -77,12 +143,12 @@ namespace rad = pycanha::radiative;
 
 rad::Device device = rad::Device::create();
 
-rad::TraceSettings trace;
-trace.rays_per_face = 2'000;
-trace.seed = 1;
+rad::RetracerOptions options;
+options.trace.rays_per_face = 2'000;
+options.trace.seed = 1;
 
 auto retracer = std::make_shared<rad::RadiativeRetracer>(
-    device, *gmm, tmm, /*space_node=*/1000, trace);
+    device, gmm, tmm, /*space_node=*/1000, options);
 retracer->initialize();           // before the solver's initialize()
 
 pycanha::solvers::steady::SteadyState solver(tmm);
@@ -95,8 +161,11 @@ const auto& report = solver.report();   // report.retraces, report.overflow_coup
 
 The same retracer works with `transient::CrankNicolson`. `JacobianPropagation` refuses a retracer (its sensitivities do not include couplings that change with temperature), and so does a solver with `fixed_couplings = true`.
 
-- `initialize()` checks the model and the tables, traces at the pattern states and at the current temperatures, inserts the node pairs it found and writes every coupling. It must run before the solver's `initialize()`, since it can add couplings to the model.
-- A solve throws when the model's nodes, couplings or tables changed since `initialize()`: call `initialize()` again, then the solver's `initialize()`.
+- `initialize()` checks the model and the tables, traces at the pattern states and at the current temperatures, inserts the node pairs it found and writes the couplings it owns. It must run before the solver's `initialize()`, since it can add couplings to the model.
+- `is_initialized()` says whether a solve can start without another `initialize()`. It becomes false when nodes are added, removed or retyped, when radiative couplings are added or removed, when a parameter or a table is added, removed or resized, and when the values of an emissivity table the geometry uses change (`set_table_values`, `set_table_x`). New temperatures and coupling values, formulas and conductive couplings do not matter to it.
+- The solver's `is_initialized()` includes the attached retracer: it is true only when `solve()` can run. When it is false because of the retracer, `solve()` throws (`ModelChangedError` for a change of the model): call the retracer's `initialize()`, then the solver's when the solver needs it too.
+- Building the thermal model again from the geometry keeps both initialised when the nodes and couplings stay the same (another thickness or material), as for any solver.
+- The geometry is read when the retracer is made. A later change of shape, position or optical properties is not seen, and nothing reports it, also not after building the thermal model from the geometry again: make a new retracer.
 - A solve that wrote couplings back (see below) leaves both the retracer and the solver uninitialised: initialise both again before the next solve.
 - `statistics()` returns a `RetracerStatistics`: traces made, couplings of the pattern, checked nodes, faces without a node, the overflow of the last trace, the totals to space, to inactive faces and lost, and the time spent retracing.
 
@@ -238,7 +307,7 @@ All appear in `to_string()` (the relaxation line only when ω went below 1) and 
 ## Restrictions
 
 - IR only: solar optical properties and solar loads are not recomputed.
-- Editing a table's values (`set_table_values`, `set_table_x`) during or between solves triggers a retrace; replacing a table is a change of the model's structure, which needs `initialize()` again.
+- An edit of a table's values (`set_table_values`, `set_table_x`) in a callback during a solve triggers a retrace, and the next solve needs `initialize()` first, as after an edit between solves or a change of the model's structure.
 - The geometry is read at construction.
-- With `AccumLayout::Tiled`, needed above roughly 16 000 faces where the dense layout passes 2 GB, each retrace is much slower than the first trace.
+- When the trace works in blocks of faces, each retrace is much slower than the first trace. `AccumLayout::Tiled` always does, and `Dense` does when its table (8 bytes per pair of faces) does not fit in one buffer of the device: above about 16 000 faces for a limit of 2 GiB and 23 000 for one of 4 GiB.
 - A GPU with ray-tracing support is required (`radiative::is_available()`).

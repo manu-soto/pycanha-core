@@ -4,9 +4,7 @@
 #include <manifold/manifold.h>
 
 #include <array>
-#include <cmath>
 #include <cstdint>
-#include <numbers>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -22,6 +20,7 @@
 #include "pycanha-core/gmm/primitives/sphere.hpp"
 #include "pycanha-core/gmm/primitives/triangular_prism.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
+#include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
 
 namespace pycanha::gmm::cutting {
 namespace {
@@ -41,11 +40,6 @@ namespace {
     const Eigen::Matrix3d& rotation, const Point3D& translation) {
     return {to_manifold_rotation(rotation),
             manifold::vec3(translation.x(), translation.y(), translation.z())};
-}
-
-[[nodiscard]] bool spans_full_turn(double start_angle, double end_angle) {
-    return std::abs((end_angle - start_angle) - (2.0 * std::numbers::pi)) <=
-           1.0e-6;
 }
 
 [[nodiscard]] Eigen::Matrix3d frame_from_axis_and_reference(const Point3D& p1,
@@ -68,10 +62,6 @@ namespace {
 }
 
 [[nodiscard]] manifold::Manifold build_cylinder(const Cylinder& cylinder) {
-    if (!spans_full_turn(cylinder.start_angle(), cylinder.end_angle())) {
-        throw std::logic_error("Cylinder cutters must be closed solids");
-    }
-
     const double height = (cylinder.p2() - cylinder.p1()).norm();
     const Eigen::Matrix3d rotation = frame_from_axis_and_reference(
         cylinder.p1(), cylinder.p2(), cylinder.p3());
@@ -83,10 +73,6 @@ namespace {
 }
 
 [[nodiscard]] manifold::Manifold build_cone(const Cone& cone) {
-    if (!spans_full_turn(cone.start_angle(), cone.end_angle())) {
-        throw std::logic_error("Cone cutters must be closed solids");
-    }
-
     const double height = (cone.p2() - cone.p1()).norm();
     const Eigen::Matrix3d rotation =
         frame_from_axis_and_reference(cone.p1(), cone.p2(), cone.p3());
@@ -97,24 +83,12 @@ namespace {
 }
 
 [[nodiscard]] manifold::Manifold build_sphere(const Sphere& sphere) {
-    if (!spans_full_turn(sphere.start_angle(), sphere.end_angle()) ||
-        (std::abs(sphere.base_truncation() + sphere.radius()) > 1.0e-6) ||
-        (std::abs(sphere.apex_truncation() - sphere.radius()) > 1.0e-6)) {
-        throw std::logic_error("Sphere cutters must be closed solids");
-    }
-
     return manifold::Manifold::Sphere(sphere.radius(), 96)
         .Translate(to_manifold_vec(sphere.p1()));
 }
 
 [[nodiscard]] manifold::Manifold build_triangular_prism(
     const TriangularPrism& prism) {
-    if (!prism.is_valid()) {
-        throw std::logic_error(
-            "TriangularPrism cutters must enclose a volume: the base must be a "
-            "real triangle and the extrusion must leave its plane");
-    }
-
     // Vertices 0-2 are the base, 3-5 the extruded copy in the same order.
     const Vector3D extrusion = prism.height();
     const std::array<Point3D, 6> corners{prism.p1(),
@@ -165,6 +139,10 @@ namespace {
 
 manifold::Manifold build_cutter(
     const Primitive& cutter, const CoordinateTransformation& world_transform) {
+    // A cut group refuses an open cutter, but the primitive can change after.
+    if (!is_closed_solid(cutter)) {
+        throw std::logic_error("A cutter must be a closed solid");
+    }
     const Primitive world_cutter = ops::transform(cutter, world_transform);
     return std::visit(
         [](const auto& concrete_cutter) -> manifold::Manifold {

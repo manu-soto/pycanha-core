@@ -52,20 +52,33 @@ TEST_CASE("Compiling formulas of an unchanged model does no work",
     REQUIRE(model.nodes().get_qi(2) == Catch::Approx(10.0));
 }
 
-TEST_CASE("Adding a formula makes the compiled formulas stale",
+TEST_CASE("Adding a formula edits the compiled formulas",
           "[formulas][staleness]") {
     StalenessModel model(2);
     model.formulas.add_formula("QI2", "2 * T1");
     model.formulas.compile_formulas();
 
     model.formulas.add_formula("QI1", "1.0");
-    REQUIRE_FALSE(model.formulas.is_validation_current());
-    REQUIRE_FALSE(model.formulas.is_compiled_current());
+    REQUIRE(model.formulas.is_validation_current());
+    REQUIRE(model.formulas.is_compiled_current());
+    model.formulas.apply_formulas();
+    REQUIRE(model.nodes().get_qi(1) == Catch::Approx(1.0));
+    REQUIRE(model.nodes().get_qi(2) == Catch::Approx(600.0));
+}
 
+TEST_CASE("Moving a formula makes the compiled formulas stale",
+          "[formulas][staleness]") {
+    StalenessModel model(2);
+    model.formulas.add_formula("QI2", "2 * T1");
+    model.formulas.add_formula("QI1", "1.0");
+    model.formulas.compile_formulas();
+
+    REQUIRE(model.formulas.move_formula_to_end("QI2"));
+    REQUIRE_FALSE(model.formulas.is_compiled_current());
     // Applying compiles again first.
     model.formulas.apply_formulas();
     REQUIRE(model.formulas.is_compiled_current());
-    REQUIRE(model.nodes().get_qi(1) == Catch::Approx(1.0));
+    REQUIRE(model.nodes().get_qi(2) == Catch::Approx(600.0));
 }
 
 TEST_CASE("Adding nodes makes compiled formulas stale until applied again",

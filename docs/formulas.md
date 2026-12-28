@@ -17,7 +17,7 @@ Formulas are stored by target. `find(target)` and `contains(target)` look one up
 
 ## Evaluation order
 
-Formulas run in insertion order, so a formula may read what an earlier one set. During a solve the model applies all formulas at every callback, after updating `time` and the tables evaluated at a parameter, and before the C and Python user callbacks. A removed formula leaves the order of the others unchanged; a formula added again goes to the end.
+Formulas run in insertion order, so a formula may read what an earlier one set. During a solve the model applies all formulas at every callback, after updating `time` and the tables evaluated at a parameter, and before the C and Python user callbacks. A steady-state solve also applies them once before its first linear solve, so it starts from the parameters as they are, and a transient applies them before its first step. A value written by hand on something a formula writes is therefore replaced when the next solve starts. A removed formula leaves the order of the others unchanged; a formula added again goes to the end.
 
 Two switches turn parts of this off, independently and at any time:
 
@@ -192,8 +192,6 @@ A formula added one at a time is always a `user` formula, also when it is a copy
 - an expression that is refused is skipped (`failed`, with the message), and a formula already on the target stays.
 
 One WARN per call sums up the collisions and failures, with the first few targets; DEBUG lists each one. A generator that writes its formulas again first removes all of its own with `remove_formulas(origin)`, so formulas it no longer produces are gone. `add_formula` still throws on a target that has a formula: remove it first.
-
-A value written by hand (`set_C`, a coupling value) on the target of a generated formula is overwritten by that formula's next apply. A solve says so when it starts: one WARN, also in the report's `warnings`, counts the targets whose value changed since their values were last recorded and names the first few. To keep such a value, remove the formula or replace it with a user formula. `record_generated_targets()` and `generated_targets_changed()` do the bookkeeping: a solve checks when it starts and records when it ends, and a generator records once it has written the targets of its formulas. Nothing is checked for a formula added since the last record, while the formulas are not `active`, or once an `apply_formulas()` ran after the record.
 
 A removed formula of a template leaves a hole that costs one byte until more than half of the formulas stored with it are removed; the next compile then packs them. Adding a formula back on that target makes a new formula at the end of the list.
 

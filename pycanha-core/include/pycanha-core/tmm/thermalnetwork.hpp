@@ -11,6 +11,7 @@
 
 namespace pycanha {
 
+class Formulas;
 class Node;
 class Nodes;
 class ConductiveCouplings;
@@ -74,6 +75,12 @@ class ThermalNetwork {
     [[nodiscard]] Nodes& nodes() noexcept;
     [[nodiscard]] const Nodes& nodes() const noexcept;
 
+    /// The coupling matrices. The writable access sizes every block to the
+    /// current nodes first (see synchronize_structure); the read-only one
+    /// returns them as they are, so its blocks miss the rows and columns of
+    /// nodes appended at the end of their block since the last writable
+    /// access. Coupling values, counts and structure versions are the same
+    /// either way.
     [[nodiscard]] CouplingMatrices& conductive_matrices() noexcept;
     [[nodiscard]] const CouplingMatrices& conductive_matrices() const noexcept;
     [[nodiscard]] CouplingMatrices& radiative_matrices() noexcept;
@@ -140,6 +147,10 @@ class ThermalNetwork {
     // couplings attached to the copied nodes, and the Stefan-Boltzmann
     // constant.
     [[nodiscard]] std::shared_ptr<ThermalNetwork> copy() const;
+
+    // Tells the couplings which formulas belong to the model, see
+    // Couplings::link_formulas.
+    void link_formulas(const std::weak_ptr<Formulas>& formulas) noexcept;
 
     std::shared_ptr<Nodes> _nodes;
     std::shared_ptr<ConductiveCouplings> _conductive_couplings;

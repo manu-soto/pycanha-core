@@ -137,17 +137,17 @@ SparseTimeSeries::SparseMatrixType build_full_coupling_matrix(
     using StorageIndex = SparseMatrix::StorageIndex;
     using Triplet = Eigen::Triplet<double, StorageIndex>;
 
-    const Index nd = matrices.sparse_dd.rows();
+    const Index nd = matrices.sparse_dd().rows();
     const Index total_nodes =
-        matrices.sparse_db.rows() + matrices.sparse_db.cols();
+        matrices.sparse_db().rows() + matrices.sparse_db().cols();
 
     std::vector<Triplet> triplets;
-    triplets.reserve(to_sizet((matrices.sparse_dd.nonZeros() * 2) +
-                              (matrices.sparse_db.nonZeros() * 2) +
-                              (matrices.sparse_bb.nonZeros() * 2)));
+    triplets.reserve(to_sizet((matrices.sparse_dd().nonZeros() * 2) +
+                              (matrices.sparse_db().nonZeros() * 2) +
+                              (matrices.sparse_bb().nonZeros() * 2)));
 
-    for (Index row = 0; row < matrices.sparse_dd.outerSize(); ++row) {
-        for (SparseMatrix::InnerIterator it(matrices.sparse_dd, row); it;
+    for (Index row = 0; row < matrices.sparse_dd().outerSize(); ++row) {
+        for (SparseMatrix::InnerIterator it(matrices.sparse_dd(), row); it;
              ++it) {
             triplets.emplace_back(static_cast<StorageIndex>(it.row()),
                                   static_cast<StorageIndex>(it.col()),
@@ -160,8 +160,8 @@ SparseTimeSeries::SparseMatrixType build_full_coupling_matrix(
         }
     }
 
-    for (Index row = 0; row < matrices.sparse_db.outerSize(); ++row) {
-        for (SparseMatrix::InnerIterator it(matrices.sparse_db, row); it;
+    for (Index row = 0; row < matrices.sparse_db().outerSize(); ++row) {
+        for (SparseMatrix::InnerIterator it(matrices.sparse_db(), row); it;
              ++it) {
             const Index boundary_col = nd + it.col();
             triplets.emplace_back(static_cast<StorageIndex>(it.row()),
@@ -173,8 +173,8 @@ SparseTimeSeries::SparseMatrixType build_full_coupling_matrix(
         }
     }
 
-    for (Index row = 0; row < matrices.sparse_bb.outerSize(); ++row) {
-        for (SparseMatrix::InnerIterator it(matrices.sparse_bb, row); it;
+    for (Index row = 0; row < matrices.sparse_bb().outerSize(); ++row) {
+        for (SparseMatrix::InnerIterator it(matrices.sparse_bb(), row); it;
              ++it) {
             const Index mapped_row = nd + it.row();
             const Index mapped_col = nd + it.col();
@@ -203,8 +203,8 @@ std::int64_t full_coupling_bytes(const CouplingMatrices& matrices,
     constexpr auto entry_bytes =
         static_cast<std::int64_t>(sizeof(double) + sizeof(int));
     const auto stored = static_cast<std::int64_t>(
-        matrices.sparse_dd.nonZeros() + matrices.sparse_db.nonZeros() +
-        matrices.sparse_bb.nonZeros());
+        matrices.sparse_dd().nonZeros() + matrices.sparse_db().nonZeros() +
+        matrices.sparse_bb().nonZeros());
     return (2 * stored * entry_bytes) +
            ((static_cast<std::int64_t>(total_nodes) + 1) *
             static_cast<std::int64_t>(sizeof(int))) +
@@ -316,6 +316,7 @@ void CrankNicolson::initialize() {
     } else {
         prepare(/*log_warnings=*/true);
     }
+    compile_formulas();
     if (_network) {
         _network->allocate();
         if (const auto hint = _network->hint(_resolved)) {

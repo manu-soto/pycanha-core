@@ -54,6 +54,8 @@ class FakeRetracer : public Retracer {
     // accepts_convergence() refuses its first `refusals` calls.
     int refusals = 0;
     bool changes_structure = false;
+    // What is_initialized() answers.
+    bool ready = true;
     std::vector<double> load;
     SparseMatrix overflow_couplings;
     RetracerCounters reported{
@@ -64,6 +66,9 @@ class FakeRetracer : public Retracer {
     int written_node_2 = 0;
     double written_value = 0.0;
 
+    [[nodiscard]] bool is_initialized() const noexcept override {
+        return ready;
+    }
     void begin_solve() override { calls += 'B'; }
     void update() override {
         calls += 'U';
@@ -324,7 +329,7 @@ TEST_CASE("A structural write-back deinitializes the solver",
     transient.set_retracer(retracer);
     transient.initialize();
     transient.solve();
-    REQUIRE_FALSE(transient.initialized());
+    REQUIRE_FALSE(transient.is_initialized());
     REQUIRE_THROWS_AS(transient.solve(), std::invalid_argument);
 
     auto steady_ptr = make_steady(model);
@@ -332,7 +337,33 @@ TEST_CASE("A structural write-back deinitializes the solver",
     steady.set_retracer(retracer);
     steady.initialize();
     steady.solve();
-    REQUIRE_FALSE(steady.initialized());
+    REQUIRE_FALSE(steady.is_initialized());
+}
+
+TEST_CASE("A solver is not initialized while its retracer is not",
+          "[solver][retracer]") {
+    const auto model = models::make_small_radiative_model();
+    const auto retracer = std::make_shared<FakeRetracer>();
+    const auto steady = make_steady(model);
+    steady->set_retracer(retracer);
+    retracer->ready = false;
+    steady->initialize();
+    REQUIRE_FALSE(steady->is_initialized());
+    retracer->ready = true;
+    REQUIRE(steady->is_initialized());
+    // Its own reasons come first: the retracer cannot make up for them.
+    steady->deinitialize();
+    REQUIRE_FALSE(steady->is_initialized());
+
+    CrankNicolson transient(model);
+    set_transient(transient);
+    transient.set_retracer(retracer);
+    transient.initialize();
+    REQUIRE(transient.is_initialized());
+    retracer->ready = false;
+    REQUIRE_FALSE(transient.is_initialized());
+    transient.set_retracer(nullptr);
+    REQUIRE(transient.is_initialized());
 }
 
 TEST_CASE("The radiative coupling output includes the overflow",

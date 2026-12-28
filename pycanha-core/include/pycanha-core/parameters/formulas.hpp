@@ -20,10 +20,17 @@
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/tmm/modelstatus.hpp"
+#include "pycanha-core/tmm/nodesources.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
 namespace pycanha {
+
+namespace detail {
+class CouplingClaim;
+class NetworkMerge;
+}  // namespace detail
 
 class DerivativeParameterRegistry {
   public:
@@ -102,8 +109,12 @@ struct GenerationReport {
     // Added in place of a generated formula (of any origin) on the same
     // target, which was removed.
     std::size_t replaced{0U};
-    // Not added because the target already had a user formula, which stays.
-    std::size_t kept_user{0U};
+    // Not added because the target already had a formula whose origin ranks
+    // above this one (user over file over generated), which stays.
+    std::size_t kept_formula{0U};
+    // Not added because the target is a coupling whose value was made by an
+    // origin that ranks above this one, which stays.
+    std::size_t kept_value{0U};
     // Not added because the expression was refused or reads an entity that
     // does not exist. A formula already on the target stays.
     std::vector<FailedFormula> failed;
@@ -254,11 +265,15 @@ class Formulas {
     bool remove_formula(std::string_view entity) noexcept;
 
     // Adds the formulas a generator writes, in order, with their origin
-    // (anything but user, which throws std::invalid_argument). On a target
-    // that already has a formula:
-    // - a user formula stays and the generated one is dropped;
-    // - a generated formula, of any origin, is removed and the new one is
-    //   added at the end of the list.
+    // (anything but user, which throws std::invalid_argument). Origins rank
+    // user over file over generated, and a formula never goes over something
+    // of a higher rank:
+    // - a formula already on the target whose origin ranks higher stays, and
+    //   the new one is dropped;
+    // - on a coupling whose value was made by an origin that ranks higher
+    //   (a user or a file value), the new one is dropped;
+    // - otherwise a formula already on the target is removed and the new one
+    //   is added at the end of the list.
     // A formula that is refused is skipped and reported. One WARN per call
     // sums up the collisions and failures.
     GenerationReport add_generated_formulas(
@@ -298,14 +313,23 @@ class Formulas {
     // their own value pointers and numbers. Formulas that read no formula
     // target, and whose target no earlier formula reads, run first, grouped
     // by shape; the rest keep insertion order. That gives the same results
-    // as insertion order. Validates first when needed, and does nothing
-    // while the compiled state is current, so a solve on an unchanged model
-    // compiles nothing. Call it ahead of a solve to pay the compile cost
-    // earlier.
+    // as insertion order. Validates first when needed. A solver's
+    // initialize() calls it; a solve never compiles.
+    //
+    // Once compiled, adding or removing a formula edits the program instead
+    // of making it stale: a removed formula writes to a scratch value of its
+    // own from then on, and an added one runs after all the others. The
+    // values are those of a full compile. Compiling again lays the formulas
+    // out anew; it does nothing while the program is current and unedited.
+    // A change that cannot be an edit makes the program stale: moving a
+    // formula, adding or removing a parameter, changing the network's
+    // structure, or adding a formula whose target or inputs do not exist.
     void compile_formulas();
     // Publishes the tables evaluated at a parameter, then, while `active`,
-    // compiles if anything changed since the last compile and runs the
-    // program.
+    // runs the program. Outside a solve it compiles first when the program
+    // is stale; inside one (see lock_parameters_for_execution) a stale
+    // program throws solvers::ModelChangedError, since a solve never
+    // compiles.
     void apply_formulas();
     // Builds the derivatives of every shape that reads only parameters, so
     // that a shape without derivatives is reported now.
@@ -319,6 +343,8 @@ class Formulas {
     // with respect to a selected parameter it reads.
     [[nodiscard]] FormulaDerivatives compile_derivatives(
         std::span<const std::string> parameters);
+    // A solve locks the parameters' structure while it runs, and formulas
+    // are not compiled until it unlocks them.
     void lock_parameters_for_execution();
     void unlock_parameters() noexcept;
     // Current while nothing the formulas point into changed since the last
@@ -328,12 +354,21 @@ class Formulas {
     // can change freely.
     [[nodiscard]] bool is_validation_current() const noexcept;
     [[nodiscard]] bool is_compiled_current() const noexcept;
+    // Changes whenever a formula is added, removed (by remove_formula,
+    // remove_formulas, or a value of a higher rank written on its target)
+    // or moved, and when the node numbers it uses are rewritten. Compiling
+    // and evaluating the formulas leave it unchanged, as do new values. A
+    // solver that reads the formulas in its initialize() compares it to
+    // know they are still those.
+    [[nodiscard]] std::uint64_t structure_version() const noexcept {
+        return _formulas_version;
+    }
 
     // The formulas in insertion order. Each is built when the iteration
     // reaches it; nothing is kept.
     [[nodiscard]] Range formulas() const { return Range(*this); }
     [[nodiscard]] std::size_t size() const noexcept {
-        return _positions.size();
+        return _positions.size() - _tombstones;
     }
 
     // Built on each call by one pass over the formulas.
@@ -347,23 +382,36 @@ class Formulas {
     [[nodiscard]] std::pair<std::size_t, std::optional<Entity>>
     temperature_formulas_on(std::span<const EntityType> types) const;
 
-    // A value written by hand on the target of a generated formula (any
-    // origin but user) is overwritten by that formula's next apply.
-    // record_generated_targets() keeps the value every such target holds;
-    // generated_targets_changed() counts the targets whose value differs
-    // from the kept one and lists the first `limit` of them. It finds
-    // nothing while the formulas are not `active`, once they were applied
-    // after the values were kept, and for a formula added since: a
-    // generator calls record_generated_targets() once it has written the
-    // targets of its formulas, and a solve checks when it starts and
-    // records when it ends.
-    void record_generated_targets();
-    [[nodiscard]] std::pair<std::size_t, std::vector<Entity>>
-    generated_targets_changed(std::size_t limit) const;
-
   private:
     // Renumbering nodes (flattening a model) rewrites the formulas' keys.
     friend class ThermalMathematicalModel;
+    // A value written outside a solve removes a formula of a lower rank on
+    // its coupling or node quantity.
+    friend class Couplings;
+    friend class Nodes;
+    // A generator's rebuild removes the formulas that lose what they use.
+    friend class detail::CouplingClaim;
+    friend class detail::NetworkMerge;
+
+    // Whether a value that an origin of rank `writer` writes on a coupling
+    // of type `type` may meet a formula it removes. Reads counters only.
+    [[nodiscard]] bool watches_writes(EntityType type,
+                                      OriginRank writer) const noexcept;
+    // What a value write found on its target.
+    enum class Release : std::uint8_t {
+        // No formula.
+        none,
+        // A formula of a lower rank, now removed.
+        removed,
+        // A formula of the writer's rank or above, which stays.
+        kept,
+    };
+    // Removes the formula of type `type` at the nodes with these keys (a
+    // coupling's two, or a node quantity's one and Entity::invalid_node) when
+    // its origin ranks below `writer`; a formula of the writer's rank or
+    // above stays.
+    Release remove_formula_below(EntityType type, NodeNum key_1, NodeNum key_2,
+                                 OriginRank writer);
 
     // Why the formulas cannot follow `renumbering`: a formula reads or writes
     // a node that does not exist, whose key a renumbered node would take.
@@ -371,15 +419,6 @@ class Formulas {
         const detail::NodeRenumbering& renumbering) const;
     // Gives every node key of the formulas its new key.
     void renumber_nodes(const detail::NodeRenumbering& renumbering);
-    // The counters a validation or compile was done against.
-    struct Stamp {
-        std::uint64_t formulas{0U};
-        std::uint64_t parameters{0U};
-        StructureVersions network;
-
-        [[nodiscard]] bool operator==(const Stamp&) const = default;
-    };
-
     // A target as the index stores it (node keys); the network is the
     // collection's.
     struct TargetKey {
@@ -404,11 +443,11 @@ class Formulas {
         std::vector<NodeNum> nodes;
         std::vector<double> numbers;
         std::vector<std::uint8_t> alive;
+        // Per formula, its position in the compiled program; meaningful
+        // while the program is current.
+        std::vector<std::uint32_t> positions;
         std::size_t live{0U};
         Origin origin{Origin::user};
-        // Generated formulas only: per formula, the value its target held at
-        // the last record_generated_targets(), NaN before the first.
-        std::vector<double> left;
 
         [[nodiscard]] std::size_t node_count() const noexcept;
         [[nodiscard]] std::size_t number_count() const noexcept;
@@ -433,10 +472,30 @@ class Formulas {
     struct PreparedTemplate;
     class Collisions;
 
+    // The live formulas on the couplings of one kind that a value may
+    // remove: those of a generator and those of a file.
+    struct RankCounts {
+        std::size_t generated{0U};
+        std::size_t file{0U};
+    };
+    [[nodiscard]] static EntityType target_type(const Batch& batch) noexcept;
+    // The counter of formulas of `origin` on targets of `type` (couplings
+    // or node quantities); nullptr when `origin` is the user.
+    [[nodiscard]] std::size_t* rank_count(EntityType type,
+                                          Origin origin) noexcept;
+    // Whether a formula of `origin` must not go on `target`: the formula
+    // there or the value of its coupling ranks higher (see
+    // add_generated_formulas). Counts and notes what stays.
+    [[nodiscard]] bool outranked(const Entity& target, Origin origin,
+                                 GenerationReport& report,
+                                 Collisions& collisions);
+
     [[nodiscard]] Entity resolve_entity(std::string_view entity) const;
     [[nodiscard]] std::optional<Entity> try_resolve_entity(
         std::string_view entity) const;
-    [[nodiscard]] Stamp current_stamp() const noexcept;
+    // The status of what the formulas point into: the parameters and the
+    // network, as ThermalMathematicalModel::status() gives them.
+    [[nodiscard]] ModelStatus current_status() const noexcept;
     [[nodiscard]] static TargetKey key_of(const Entity& entity) noexcept;
     [[nodiscard]] Entity target_of(detail::FormulaRef formula) const;
     [[nodiscard]] Entity target_of(const Batch& batch,
@@ -476,7 +535,8 @@ class Formulas {
     read_formula(const Entity& entity, const std::string& expression);
     void insert_user(const std::shared_ptr<const detail::FormulaShape>& shape,
                      const Entity& target, const detail::ShapeValues& values);
-    // Adds a generated formula to `batch`, under the collision rules.
+    // Adds a generated formula to `batch` in place of any formula on its
+    // target, once outranked() has let it through.
     void insert_generated(std::uint32_t batch, const Entity& target,
                           std::span<const NodeNum> nodes,
                           std::span<const double> numbers,
@@ -489,6 +549,41 @@ class Formulas {
     [[nodiscard]] std::optional<std::string> problem(
         detail::FormulaRef formula) const;
     void settle_network_storage();
+    using PositionMap =
+        std::unordered_map<TargetKey, detail::FormulaRef, TargetKey::Hash>;
+    // The entry of the live formula on `key`, or end(): a value write
+    // leaves the entry of the formula it removes as a tombstone until the
+    // next compact().
+    [[nodiscard]] PositionMap::iterator find_live(const TargetKey& key);
+    [[nodiscard]] PositionMap::const_iterator find_live(
+        const TargetKey& key) const;
+    [[nodiscard]] bool has_live(const TargetKey& key) const {
+        return find_live(key) != _positions.end();
+    }
+    // Enters `formula` as the formula of `key`, over a tombstone if there is
+    // one.
+    void place(const TargetKey& key, detail::FormulaRef formula);
+    // Whether a change of the formulas made now can edit the compiled
+    // program: it is current and not running.
+    [[nodiscard]] bool program_editable() const noexcept;
+    // After an edit: the compiled and validated states follow the formula
+    // list as it now is.
+    void keep_program_current() noexcept;
+    // Sets or clears the formula mark (see formula_mark) of the value at
+    // `value`, the target of a formula of type `type`.
+    void mark_target(EntityType type, const double* value, bool marked);
+    // The marks no longer tell where the formulas are: a formula was added
+    // without its mark, or these formulas are new on the network.
+    void forget_all_marks() noexcept;
+    // Appends the formula just added to the compiled program; false, and
+    // nothing appended, when it cannot run (see problem()).
+    [[nodiscard]] bool edit_append(detail::FormulaRef formula);
+    // Warns, once per full compile, that `formula` and every formula added
+    // after it run slower than compiled ones until the next compile. Out of
+    // line: only the first append after a compile logs.
+    void warn_first_append(detail::FormulaRef formula);
+    // Silences in the program the formulas removed since it last ran.
+    void silence_removed();
     void compact();
     void pack(std::uint32_t batch, std::vector<std::uint32_t>& moved);
     [[nodiscard]] detail::FormulaPointers collect_pointers(
@@ -552,9 +647,24 @@ class Formulas {
     // next compile, where the order drops it (see compact()).
     std::vector<detail::FormulaRef> _order;
     std::size_t _removed{0U};
-    // Target -> formula.
-    std::unordered_map<TargetKey, detail::FormulaRef, TargetKey::Hash>
-        _positions;
+    // Live formulas on the conductive and on the radiative couplings (see
+    // rank_count).
+    RankCounts _conductive_formulas;
+    RankCounts _radiative_formulas;
+    // Live formulas on each node quantity, shared with the nodes of the
+    // model (see Nodes::link_formulas).
+    std::shared_ptr<NodeFormulaCounts> _node_counts{
+        std::make_shared<NodeFormulaCounts>()};
+    // Target -> formula. A value write leaves the entry of the formula it
+    // removed in place, pointing at that dead formula (a tombstone), until
+    // the next compact(): erasing the entry would cost more than the rest
+    // of the write.
+    PositionMap _positions;
+    std::size_t _tombstones{0U};
+    // The keys of the tombstones, so that compact() erases those entries
+    // without walking the whole map. A key whose entry took a new formula
+    // since is skipped there.
+    std::vector<TargetKey> _tombstone_keys;
     // The batch new formulas of a shape and origin go to.
     std::unordered_map<BatchKey, std::uint32_t, BatchKey::Hash> _open;
     // Shapes by key, while a batch uses them.
@@ -562,12 +672,25 @@ class Formulas {
         _shapes;
     // Bumped by every add, removal and move.
     std::uint64_t _formulas_version{0U};
-    std::optional<Stamp> _validated;
-    std::optional<Stamp> _compiled;
-    // Whether the values in Batch::left are what the targets held after the
-    // last write by a formula: false once the formulas are applied again.
-    bool _left_current{true};
+    // The status when the formulas were last validated and compiled.
+    std::optional<ModelStatus> _validated;
+    std::optional<ModelStatus> _compiled;
     detail::FormulaProgram _program;
+    // The program was edited since it was compiled.
+    bool _edited{false};
+    // A formula was appended to the program since its last full compile,
+    // and the warning about it was given (see warn_first_append).
+    bool _append_warned{false};
+    // Formulas removed from a current program since it last ran, which
+    // still write their targets there until silence_removed().
+    std::vector<detail::FormulaRef> _removed_since_run;
+    // The program is running: a change now cannot edit it.
+    bool _running{false};
+    // A solve runs (the parameters are locked for it): nothing compiles.
+    bool _executing{false};
+    // These formulas completed the marks of the network since they were
+    // last forgotten, so an add that is not an edit must forget them.
+    bool _marks_set{false};
     // Reused by every run_group call.
     std::vector<detail::BlockTask> _block_tasks;
     std::vector<const detail::ProgramRun*> _evaluated_watches;
