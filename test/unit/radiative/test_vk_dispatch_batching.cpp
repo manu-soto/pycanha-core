@@ -79,8 +79,8 @@ struct Traced {
 };
 
 [[nodiscard]] Traced trace_all(rad::RadiativeScene& scene) {
-    // 2000 rays per face is one ray chunk per batch of 1000 emitters but two
-    // in a single launch over all 2500, so the chunking differs as well.
+    // The rays a face sends in one submission depend on the number of emitters
+    // and on the time, so they are divided differently in the two as well.
     rad::TraceSettings settings;
     settings.rays_per_face = 2'000;
     settings.seed = 20261004;

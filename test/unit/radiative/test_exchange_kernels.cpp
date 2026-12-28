@@ -1,6 +1,7 @@
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +19,7 @@ namespace rad = pycanha::radiative;
 using radiative_fixtures::csr_bit_identical;
 using radiative_fixtures::csr_value;
 using radiative_fixtures::gray_row;
+using radiative_fixtures::make_box_enclosure;
 using radiative_fixtures::make_materials;
 using radiative_fixtures::make_mirror_bench;
 using radiative_fixtures::make_parallel_plates;
@@ -339,4 +341,34 @@ TEST_CASE("radiative exchange: update_materials swaps properties in place",
     REQUIRE_THROWS_AS(
         scene.update_materials(make_materials(two_rows, remapped)),
         std::invalid_argument);
+}
+
+TEST_CASE("radiative exchange: a low-emittance closed box keeps its energy",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // Emittance 0.05 on both sides: a ray from inside bounces ~20 times on
+    // average before it is absorbed, and 0.95^64 = 3.7 % of the energy is
+    // still in flight after 64 bounces. With the default trace settings none
+    // of it may be lost.
+    const auto model = make_box_enclosure();
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.05F)};
+    const std::array<int, 6> pair_rows{0, 0, 0, 0, 0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;  // the defaults, max_bounces included
+    settings.rays_per_face = 20'000;
+    settings.seed = 17;
+    // Every face emits: the outer sides' rays escape at once, the inner
+    // sides' bounce inside the box.
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings);
+    const rad::ExchangeResult result = acc.result();
+
+    REQUIRE(acc.conservation_error() == 0);
+    REQUIRE(std::abs(result.stats.lost_energy_fraction) < 1e-4);
 }

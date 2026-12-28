@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -28,17 +29,13 @@
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #include "pycanha-core/utils/logger.hpp"
+#include "submission_size.hpp"
 #include "vk_accum.hpp"
 #include "vk_device.hpp"
 
 namespace pycanha::radiative::detail {
 
 namespace {
-
-// Keep single GPU submissions well under the ~2 s Windows watchdog (TDR)
-// limit by bounding the rays per dispatch. TODO(radiative): replace the
-// fixed bound with timestamp-based calibration targeting ~0.25 s chunks.
-constexpr std::uint64_t max_rays_per_chunk_total = 1U << 22U;
 
 constexpr std::uint32_t workgroup_size_x = 64;
 // Bindings 0-9 are the shared scene tables; 10-12 are the per-kernel
@@ -1235,17 +1232,17 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .sun_dir = kernel.sun_dir,
         .pad = 0.0F};
 
-    const std::uint64_t rays_per_chunk =
-        std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());
+    SubmissionSize size(settings.max_bounces, emitters.size());
     std::uint64_t done = 0;
     while (done < settings.rays_per_face) {
         const std::uint64_t chunk =
-            std::min(rays_per_chunk, settings.rays_per_face - done);
+            std::min(size.rays_per_emitter(), settings.rays_per_face - done);
         push.rays_this_chunk = static_cast<std::uint32_t>(chunk);
         push.ray_index_offset = static_cast<std::uint32_t>(done);
         const auto groups_x = static_cast<std::uint32_t>(
             (chunk + workgroup_size_x - 1) / workgroup_size_x);
 
+        const auto start = std::chrono::steady_clock::now();
         submit_once([this, &kernel, &push, groups_x](VkCommandBuffer cmd) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                               kernel.pipeline);
@@ -1271,6 +1268,9 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                                  &barrier, 0, nullptr, 0, nullptr);
         });
+        const std::chrono::duration<double> elapsed =
+            std::chrono::steady_clock::now() - start;
+        size.took(chunk, elapsed.count());
         done += chunk;
     }
 }
