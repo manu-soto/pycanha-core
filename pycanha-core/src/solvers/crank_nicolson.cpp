@@ -483,17 +483,25 @@ void CrankNicolson::compute_output_schedule() {
         wait_n_dtimes = 0;
         return;
     }
+    const bool only_ends = _resolved.output_interval <= 0.0;
+    wait_n_dtimes = std::max(
+        static_cast<int>(
+            std::ceil((_resolved.output_interval - eps_time) / time_step)),
+        1);
+
     const double whole_steps = std::round(total_sim_time / time_step);
     if (std::abs(total_sim_time - (whole_steps * time_step)) <= eps_time) {
         num_time_steps = std::max(static_cast<int>(whole_steps), 1);
         _full_steps = num_time_steps;
         _end_step = time_step;
     } else {
-        // Full steps while at least two remain, then the rest (between one
-        // and two steps, or less than one for a short run) in one step, or
-        // in two equal ones when it is longer than a step: ESATAN's end.
-        _full_steps = std::max(
-            static_cast<int>(std::floor(total_sim_time / time_step)) - 1, 0);
+        // Full steps while at least two remain, then the rest in one step,
+        // or in two equal ones when it is longer than a step: ESATAN's end.
+        // An output at the last whole step is kept: the rest starts there.
+        const int whole =
+            static_cast<int>(std::floor(total_sim_time / time_step));
+        const bool output_at_whole = !only_ends && whole % wait_n_dtimes == 0;
+        _full_steps = output_at_whole ? whole : std::max(whole - 1, 0);
         const double rest =
             total_sim_time - (static_cast<double>(_full_steps) * time_step);
         const int end_steps = rest > (time_step + eps_time) ? 2 : 1;
@@ -501,12 +509,8 @@ void CrankNicolson::compute_output_schedule() {
         num_time_steps = _full_steps + end_steps;
     }
 
-    if (_resolved.output_interval <= 0.0) {
+    if (only_ends) {
         wait_n_dtimes = num_time_steps;
-    } else {
-        wait_n_dtimes = static_cast<int>(
-            std::ceil((_resolved.output_interval - eps_time) / time_step));
-        wait_n_dtimes = std::max(wait_n_dtimes, 1);
     }
 
     // Outputs along the full steps (output_due()), and the first and last.

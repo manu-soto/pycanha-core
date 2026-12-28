@@ -53,10 +53,11 @@ namespace pycanha::solvers::transient {
  * without ever settling.
  *
  * The run ends at end_time. When end_time - start_time is not a whole number
- * of time steps, the steps keep time_step while at least two of them remain,
- * and the rest is taken in one step, or in two equal steps when it is longer
- * than time_step, as ESATAN does. Outputs come every output_interval along
- * the full steps, and at the end.
+ * of time steps, the steps keep time_step while at least two of them remain
+ * after the last output before the end, and the rest is taken in one step, or
+ * in two equal steps when it is longer than time_step, as ESATAN does. With
+ * end_time equal to start_time the run is one step of time_step. Outputs come
+ * every output_interval, rounded up to whole steps, and at the end.
  *
  * With time_step_mode = ADAPTIVE the length of each step follows an estimate
  * of its local error, by step doubling: the step is solved whole, then again
