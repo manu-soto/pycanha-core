@@ -36,6 +36,14 @@ namespace pycanha::solvers::transient {
  * iterations do not converge within max_iterations keeps its last iteration
  * and the run goes on: the first such step logs a WARN, the end of the run
  * one summary WARN, and report() lists them.
+ *
+ * A node without capacity (C = 0 at the start of the step, an arithmetic
+ * node) is in balance at the end of every step, as in ESATAN's SLCRNC: with
+ * either capacity_scheme its row leaves out the heat flow at the start of the
+ * step, so its net heat flow at the end of the step is capacity_delta (2/dt)
+ * times its change over the step. The trapezoidal rule of the diffusive nodes
+ * would instead make it alternate around its balance (R(T(n+1)) = -R(T(n)))
+ * without ever settling.
  */
 class CrankNicolson : public Solver {
   public:
@@ -117,6 +125,9 @@ class CrankNicolson : public Solver {
     // The capacities and the temperatures at the start of the step.
     VectorXd _capacities_n0;
     VectorXd _t_n0;
+    // 1 for a node with capacity at the start of the step, 0 for an
+    // arithmetic node: the weight of its heat flow at the start of the step.
+    VectorXd _start_rate_weight;
     // From store_heat_flux_at_n0() to the end of the step's iterations: with
     // capacity_scheme = AVERAGE_CAPACITY the diagonal then holds the mean
     // capacity.

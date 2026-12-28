@@ -347,8 +347,10 @@ void JacobianPropagation::build_mq() {
 }
 
 void JacobianPropagation::build_mc() {
+    // A node without capacity (capacity_delta = 0) has no rate of change.
     const VectorXd initial_temperature_derivative =
-        _capacities_inverse.asDiagonal() * (-_kt_q_n0);
+        (_capacities.array() > 0.0)
+            .select(-_capacities_inverse.array() * _kt_q_n0.array(), 0.0);
     _m_c = initial_temperature_derivative.asDiagonal() * _d_capacity_matrix;
 }
 
@@ -408,6 +410,13 @@ void JacobianPropagation::solve() {
         _network->multiply(_mt, _mb);
         _mb = (2.0 * (_capacity_diagonal.asDiagonal() * _mt)) - _mb;
         _mb += _m_c + _m_k + _m_q;
+        // An arithmetic node's row leaves out the start of the step (K Mt and
+        // the parameter terms), as its temperature row does.
+        for (Index row = 0; row < nd; ++row) {
+            if (_start_rate_weight(row) == 0.0) {
+                _mb.row(row) = _capacity_diagonal(row) * _mt.row(row);
+            }
+        }
 
         time += _resolved.time_step;
         tmm.time = time;
