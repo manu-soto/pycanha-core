@@ -80,6 +80,11 @@ struct ResolvedTarget {
 // numbers are filled and the face count and primitive range are stamped.
 [[nodiscard]] TriMeshD mesh_target(const ResolvedTarget& target);
 
+// mesh_target of every target, in the order of `targets`. The cut ones run
+// across the application threads; the result does not depend on how many.
+[[nodiscard]] std::vector<TriMeshD> mesh_targets(
+    std::span<const ResolvedTarget> targets);
+
 // Concatenates `pieces`, placing piece i's faces at face_offsets[i]. The
 // result reports one past the highest face id it reaches, so a mesh holding a
 // SUBSET of a model's faces -- a ScenePart, whose face ids stay global --

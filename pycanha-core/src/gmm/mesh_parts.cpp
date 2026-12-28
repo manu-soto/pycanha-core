@@ -107,15 +107,17 @@ std::vector<radiative::ScenePart> GeometryModel::mesh_parts(
     // faces.
     const auto targets =
         detail::collect_targets(*_root, _root->transform(), frame_breaks);
+    auto pieces = detail::mesh_targets(targets);
 
     pycanha::MeshIndex face_offset = 0;
-    for (const auto& target : targets) {
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        const auto& target = targets[index];
         PartBuild& part = parts[target.part];
         part.encountered = true;
         part.transform = target.part_to_root;
         report_cross_part_cutters(target);
 
-        part.pieces.push_back(detail::mesh_target(target));
+        part.pieces.push_back(std::move(pieces[index]));
         part.face_offsets.push_back(face_offset);
         face_offset += part.pieces.back().nf();
     }

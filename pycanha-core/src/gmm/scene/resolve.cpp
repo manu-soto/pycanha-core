@@ -253,8 +253,7 @@ TriMeshD concatenate_in_order(std::span<const TriMeshD> pieces) {
     return concatenate_at(pieces, face_offsets);
 }
 
-TriMeshD resolve_subtree(const Geometry& root) {
-    const auto targets = collect_targets(root, root.transform());
+std::vector<TriMeshD> mesh_targets(std::span<const ResolvedTarget> targets) {
     std::vector<TriMeshD> pieces(targets.size());
 
     // An uncut item only moves its cached mesh into place, and filling that
@@ -277,8 +276,12 @@ TriMeshD resolve_subtree(const Geometry& root) {
                                   pieces[cut_targets[index]] =
                                       mesh_target(targets[cut_targets[index]]);
                               });
+    return pieces;
+}
 
-    return concatenate_in_order(pieces);
+TriMeshD resolve_subtree(const Geometry& root) {
+    return concatenate_in_order(
+        mesh_targets(collect_targets(root, root.transform())));
 }
 
 }  // namespace pycanha::gmm::detail
