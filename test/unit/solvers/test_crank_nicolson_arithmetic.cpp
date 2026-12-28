@@ -1,3 +1,4 @@
+#include <Eigen/Core>
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -169,7 +170,9 @@ TEST_CASE("CrankNicolson keeps a node without capacity in balance",
 
 TEST_CASE("JacobianPropagation follows the balance of a node without capacity",
           "[solver][transient][jacobian]") {
-    // dT/dk against a central difference of two CrankNicolson runs.
+    // dT/dk against a central difference of two CrankNicolson runs; without
+    // capacity_delta the node has no capacity at all.
+    const double capacity_delta = GENERATE(1.0e-7, 0.0);
     constexpr double h = 1.0e-4;
     const StepTemperatures plus =
         crank_nicolson_run(outer_conductance + h, CapacityScheme::AVERAGE_RATE);
@@ -178,7 +181,9 @@ TEST_CASE("JacobianPropagation follows the balance of a node without capacity",
 
     auto model = make_model(outer_conductance, /*with_parameter=*/true);
     pycanha::solvers::sensitivity::JacobianPropagation solver(model);
-    solver.set_settings(tight_settings());
+    pycanha::solvers::Settings settings = tight_settings();
+    settings.capacity_delta = capacity_delta;
+    solver.set_settings(settings);
     solver.set_simulation_time(0.0, end_time, time_step, time_step);
     solver.initialize();
     solver.solve();

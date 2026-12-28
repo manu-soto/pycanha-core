@@ -1,3 +1,4 @@
+#include <Eigen/Core>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -16,8 +17,9 @@
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 
 // A transient whose length is not a whole number of time steps ends at
-// end_time, as ESATAN's does: full steps while at least two remain, then the
-// rest in one step, or in two equal ones when it is longer than a step.
+// end_time, as ESATAN's does: full steps while at least two remain after the
+// last output, then the rest in one step, or in two equal ones when it is
+// longer than a step.
 
 namespace {
 
@@ -94,21 +96,44 @@ TEST_CASE("CrankNicolson ends at end_time between two whole steps",
     settings.capacity_scheme = scheme;
     solver.set_settings(settings);
     // 25 s in steps of 10 s: 10 s, then the 15 s left in two steps of 7.5 s.
-    solver.set_simulation_time(0.0, 25.0, time_step, time_step);
+    solver.set_simulation_time(0.0, 25.0, time_step, 0.0);
     solver.initialize();
     solver.solve();
 
     const pycanha::DenseTimeSeries& table = solver.output_model().T();
     const std::vector<double> times = output_times(table);
-    REQUIRE(times.size() == 3);
+    REQUIRE(times.size() == 2);
     REQUIRE(times.at(0) == Catch::Approx(0.0));
-    REQUIRE(times.at(1) == Catch::Approx(10.0));
-    REQUIRE(times.at(2) == 25.0);
+    REQUIRE(times.at(1) == 25.0);
     const double at_10 = step(start_temperature, time_step);
     const double at_25 = step(step(at_10, 7.5), 7.5);
-    REQUIRE(table.values()(1, 0) == Catch::Approx(at_10).margin(1.0e-6));
-    REQUIRE(table.values()(2, 0) == Catch::Approx(at_25).margin(1.0e-6));
+    REQUIRE(table.values()(1, 0) == Catch::Approx(at_25).margin(1.0e-6));
     REQUIRE(model->time == 25.0);
+}
+
+TEST_CASE("CrankNicolson keeps the outputs before a shortened end",
+          "[solver][transient]") {
+    auto model = make_model(conductance, /*with_parameter=*/false);
+    pycanha::solvers::transient::CrankNicolson solver(model);
+    solver.set_settings(tight_settings(/*fixed_couplings=*/false));
+    // The output at 40 s is a whole step: the 5 s left are one step.
+    solver.set_simulation_time(0.0, 45.0, time_step, 20.0);
+    solver.initialize();
+    solver.solve();
+
+    const pycanha::DenseTimeSeries& table = solver.output_model().T();
+    const std::vector<double> times = output_times(table);
+    REQUIRE(times.size() == 4);
+    REQUIRE(times.at(1) == Catch::Approx(20.0));
+    REQUIRE(times.at(2) == Catch::Approx(40.0));
+    REQUIRE(times.at(3) == 45.0);
+    double at_40 = start_temperature;
+    for (int index = 0; index < 4; ++index) {
+        at_40 = step(at_40, time_step);
+    }
+    REQUIRE(table.values()(2, 0) == Catch::Approx(at_40).margin(1.0e-6));
+    REQUIRE(table.values()(3, 0) ==
+            Catch::Approx(step(at_40, 5.0)).margin(1.0e-6));
 }
 
 TEST_CASE("CrankNicolson takes a run shorter than a step in one step",
@@ -135,7 +160,7 @@ TEST_CASE("JacobianPropagation ends at end_time between two whole steps",
         auto model = make_model(coupling, /*with_parameter=*/false);
         pycanha::solvers::transient::CrankNicolson solver(model);
         solver.set_settings(tight_settings(/*fixed_couplings=*/false));
-        solver.set_simulation_time(0.0, 25.0, time_step, time_step);
+        solver.set_simulation_time(0.0, 25.0, time_step, 0.0);
         solver.initialize();
         solver.solve();
         const pycanha::DenseTimeSeries& table = solver.output_model().T();
@@ -149,7 +174,7 @@ TEST_CASE("JacobianPropagation ends at end_time between two whole steps",
     auto model = make_model(conductance, /*with_parameter=*/true);
     pycanha::solvers::sensitivity::JacobianPropagation solver(model);
     solver.set_settings(tight_settings(/*fixed_couplings=*/false));
-    solver.set_simulation_time(0.0, 25.0, time_step, time_step);
+    solver.set_simulation_time(0.0, 25.0, time_step, 0.0);
     solver.initialize();
     solver.solve();
     const pycanha::DenseMatrixTimeSeries& jacobian =
@@ -159,5 +184,5 @@ TEST_CASE("JacobianPropagation ends at end_time between two whole steps",
     REQUIRE(jacobian.at(last)(0, 0) ==
             Catch::Approx(central).epsilon(1.0e-5).margin(1.0e-7));
     const std::vector<double> times = output_times(solver.output_model().T());
-    REQUIRE(times.size() == 3);
+    REQUIRE(times.size() == 2);
 }
