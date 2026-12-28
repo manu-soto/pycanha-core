@@ -362,20 +362,72 @@ std::int64_t CrankNicolson::output_bytes() const {
 
 void CrankNicolson::compute_output_schedule() {
     const double total_sim_time = _resolved.end_time - _resolved.start_time;
-    num_time_steps = static_cast<int>(
-        std::ceil((total_sim_time - eps_time) / _resolved.time_step));
-    num_time_steps = std::max(num_time_steps, 1);
+    const double time_step = _resolved.time_step;
+    const bool only_ends = _resolved.output_interval <= 0.0;
+    wait_n_dtimes = std::max(
+        static_cast<int>(
+            std::ceil((_resolved.output_interval - eps_time) / time_step)),
+        1);
 
-    if (_resolved.output_interval <= 0.0) {
-        wait_n_dtimes = num_time_steps;
+    const double whole_steps = std::round(total_sim_time / time_step);
+    if (std::abs(total_sim_time - (whole_steps * time_step)) <= eps_time) {
+        num_time_steps = std::max(static_cast<int>(whole_steps), 1);
+        _full_steps = num_time_steps;
+        _end_step = time_step;
     } else {
-        wait_n_dtimes = static_cast<int>(std::ceil(
-            (_resolved.output_interval - eps_time) / _resolved.time_step));
-        wait_n_dtimes = std::max(wait_n_dtimes, 1);
+        // Full steps while at least two remain, then the rest in one step,
+        // or in two equal ones when it is longer than a step: ESATAN's end.
+        // An output at the last whole step is kept: the rest starts there.
+        const int whole =
+            static_cast<int>(std::floor(total_sim_time / time_step));
+        const bool output_at_whole = !only_ends && whole % wait_n_dtimes == 0;
+        _full_steps = output_at_whole ? whole : std::max(whole - 1, 0);
+        const double rest =
+            total_sim_time - (static_cast<double>(_full_steps) * time_step);
+        const int end_steps = rest > (time_step + eps_time) ? 2 : 1;
+        _end_step = rest / static_cast<double>(end_steps);
+        num_time_steps = _full_steps + end_steps;
     }
 
-    num_outputs = ((num_time_steps - 1) / wait_n_dtimes) + 2;
+    if (only_ends) {
+        wait_n_dtimes = num_time_steps;
+    }
+
+    // Outputs along the full steps (output_due()), and the first and last.
+    num_outputs =
+        (std::min(_full_steps, num_time_steps - 1) / wait_n_dtimes) + 2;
     num_outputs = std::max(num_outputs, 2);
+}
+
+double CrankNicolson::step_length(int iter) const noexcept {
+    return iter < _full_steps ? _resolved.time_step : _end_step;
+}
+
+bool CrankNicolson::output_due() const noexcept {
+    // The last step always ends at an output; the others when they close an
+    // output interval along the full steps.
+    return (time_iter == num_time_steps - 1) ||
+           ((time_iter < _full_steps) &&
+            (((time_iter + 1) % wait_n_dtimes) == 0));
+}
+
+void CrankNicolson::begin_step() {
+    const double step = step_length(time_iter);
+    if (step != _step) {
+        // 2C/dt changes with the step: a network with fixed_couplings reads
+        // its couplings and diagonal again at the next linearize().
+        _network->begin_solve();
+    }
+    _step = step;
+}
+
+void CrankNicolson::advance_time() {
+    if (time_iter == num_time_steps - 1 && _full_steps < num_time_steps) {
+        time = _resolved.end_time;  // the shortened end, without round-off
+    } else {
+        time += _step;
+    }
+    tmm.time = time;
 }
 
 void CrankNicolson::create_output_model() {
@@ -462,7 +514,7 @@ void CrankNicolson::outputs_first_last() {
 
 void CrankNicolson::outputs() {
     PYCANHA_PROFILE_SCOPE("Outputs");
-    if (((time_iter + 1) % wait_n_dtimes) == 0) {
+    if (output_due()) {
         ++idata_out;
         save_output_data();
     }
@@ -482,6 +534,7 @@ void CrankNicolson::restart_solve() {
 
     time_iter = -1;
     idata_out = 0;
+    _step = step_length(0);
 
     SPDLOG_LOGGER_DEBUG(pycanha::get_logger(), "(Re)starting solve...");
 }
@@ -505,13 +558,13 @@ void CrankNicolson::solve() {
     outputs_first_last();
 
     for (time_iter = 0; time_iter < num_time_steps; ++time_iter) {
+        begin_step();
         callback_solver_loop();
         build_conductance_matrix();
         build_heat_flux();
         store_heat_flux_at_n0();
 
-        time += _resolved.time_step;
-        tmm.time = time;
+        advance_time();
         callback_transient_time_change();
 
         int iterations = 0;
@@ -575,10 +628,9 @@ void CrankNicolson::build_capacities() {
     if (_inside_step &&
         _resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
         // (C^n + C)/2 on the change T - T^n.
-        _capacity_diagonal =
-            (_capacities + _capacities_n0) / _resolved.time_step;
+        _capacity_diagonal = (_capacities + _capacities_n0) / _step;
     } else {
-        _capacity_diagonal = (2.0 / _resolved.time_step) * _capacities;
+        _capacity_diagonal = (2.0 / _step) * _capacities;
     }
 }
 
@@ -622,7 +674,7 @@ void CrankNicolson::build_rhs() {
     // 2C/dt (T - T^n) = C (f^n / C^n) + f: the rates of change at both ends,
     // thesis eq. 4.24. A node without capacity at the start of the step
     // keeps f^n, as when C is constant.
-    _rhs = Qd + (2.0 / _resolved.time_step) * _capacities.cwiseProduct(_t_n0);
+    _rhs = Qd + (2.0 / _step) * _capacities.cwiseProduct(_t_n0);
     _rhs.array() +=
         (_capacities_n0.array() > 0.0)
             .select(_capacities.array() / _capacities_n0.array(), 1.0) *
