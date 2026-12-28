@@ -74,7 +74,6 @@ using pycanha::test_retracer::converging;
 using pycanha::test_retracer::eps_high;
 using pycanha::test_retracer::eps_low;
 using pycanha::test_retracer::few_ray_options;
-using pycanha::test_retracer::few_rays;
 using pycanha::test_retracer::Geometry;
 using pycanha::test_retracer::make_lone_plate;
 using pycanha::test_retracer::make_tmm;
@@ -96,7 +95,7 @@ void rewrite_paint_table(pycanha::ThermalMathematicalModel* model) {
 
 // The values of a paint table of three points with its flat stretch raised,
 // and a solver-loop callback that writes them.
-const std::vector<double> raised_paint{0.6, 0.6, eps_high};
+constexpr std::array<double, 3> raised_paint{0.6, 0.6, eps_high};
 
 void raise_paint_table(pycanha::ThermalMathematicalModel* model) {
     model->parameters().set_table_values("eps_paint", raised_paint);

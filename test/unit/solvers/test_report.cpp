@@ -7,9 +7,7 @@
 #include <vector>
 
 #include "pycanha-core/config.hpp"
-#include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
-#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"

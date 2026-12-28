@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "cut_samples.hpp"
-#include "engine_detail.hpp"
 #include "pycanha-core/conduction/model_parts.hpp"
 #include "pycanha-core/conduction/network_part.hpp"
 #include "pycanha-core/conduction/options.hpp"

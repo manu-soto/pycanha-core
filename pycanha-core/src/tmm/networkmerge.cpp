@@ -855,7 +855,7 @@ class NetworkMerge {
     }
 
     void check_removed_couplings_of(Couplings& couplings, const char* kind) {
-        CouplingMatrices& matrices = couplings._matrices;
+        const CouplingMatrices& matrices = couplings._matrices;
         const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
         const std::array<std::pair<Index, Index>, 3> offsets{
             {{0, 0}, {0, diff_count}, {diff_count, diff_count}}};
@@ -1295,7 +1295,7 @@ class NetworkMerge {
 
     template <typename Entries>
     void write_block(int block_id, const Entries& entries, BlockTally& tally) {
-        CouplingMatrices& matrices = _conductive->_matrices;
+        const CouplingMatrices& matrices = _conductive->_matrices;
         SpMat& block = matrices.block(block_id);
         CouplingSources& sources = matrices.sources_of(block_id);
         const std::span<double> values(

@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "pycanha-core/conduction/options.hpp"
-#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/materials/bulk_material.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
@@ -17,7 +16,6 @@
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
-#include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/networkmerge.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
