@@ -16,8 +16,12 @@ struct TraceSettings {
     std::uint32_t seed = 0;
     // MCRT ray-kill energy cutoff (exchange kernels).
     float energy_threshold = 1e-4F;
-    // Hard safety bound on the bounce loop.
-    std::uint32_t max_bounces = 64;
+    // Hard safety bound on the bounce loop. The energy a ray still carries at
+    // the bound is dropped (a closed enclosure of emittance 0.05 keeps
+    // 0.95^64 = 3.7 % of it after 64 bounces), so the bound must not be
+    // reached before Russian roulette below energy_threshold ends the path.
+    // This one is enough for closed enclosures of emittance 0.001 and above.
+    std::uint32_t max_bounces = 10'000;
     // Emit along the face normal instead of the cosine-weighted hemisphere
     // (the legacy `_Nodes` debugging mode; vf/exchange kernels only).
     bool normal_emission = false;
