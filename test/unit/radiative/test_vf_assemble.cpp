@@ -743,8 +743,7 @@ TEST_CASE("radiative assemble: small faces do not hide a singular closure",
     rows[3].push(6, 0.0, 1e-8);
     rows[5].push(6, 0.0, 1e-8);
     const std::vector<double> targets{1.0, 2.0, 3.0, 1e-8, 4.0, 1e-8, 1e-8};
-    REQUIRE_THROWS_AS(detail::project_onto_closure(rows, targets, 7),
-                      std::runtime_error);
+    REQUIRE(detail::project_onto_closure(rows, targets, 7).regularized);
 }
 
 TEST_CASE("radiative assemble: least squares is layout and thread invariant",

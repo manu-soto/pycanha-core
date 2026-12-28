@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -228,7 +229,7 @@ TEST_CASE("builder: a specific-heat table makes capacities formulas",
     REQUIRE(model.tmm().nodes().get_C(7) == Catch::Approx(1000.0));
 }
 
-TEST_CASE("builder: a capacity set by hand on a tabled node is named",
+TEST_CASE("builder: a capacity set by hand on a tabled node stays",
           "[conduction][builder][tables]") {
     SolvableModel solvable;
     ThermalModel& model = solvable.model;
@@ -239,15 +240,14 @@ TEST_CASE("builder: a capacity set by hand on a tabled node is named",
     options.initial_temperature = 300.0;
     static_cast<void>(model.build_tmm_from_gmm(options));
     model.tmm().nodes().set_type(1, pycanha::BOUNDARY_NODE);
-    // Its formula overwrites it: the solve says so.
+    // The user's value takes the place of the builder's formula.
+    const std::size_t formulas = model.formulas().size();
     model.tmm().nodes().set_C(2, 5.0);
+    REQUIRE(model.formulas().size() == formulas - 1U);
     pycanha::solvers::steady::SteadyState solver(solvable.tmm);
     solver.initialize();
     solver.solve();
-    const auto& warnings = solver.report().warnings;
-    REQUIRE(std::ranges::any_of(warnings, [](const std::string& warning) {
-        return warning.contains("C2") && warning.contains("by hand");
-    }));
+    REQUIRE(model.tmm().nodes().get_C(2) == 5.0);
 }
 
 TEST_CASE("builder: through the two sides each layer is at its own node",
