@@ -764,7 +764,7 @@ class NetworkMerge {
         }
         // Without a node added or removed, _match holds the final indices.
         _conductive->synchronize_structure();
-        CouplingMatrices& matrices = _conductive->_matrices;
+        const CouplingMatrices& matrices = _conductive->_matrices;
         std::size_t visited = 0U;
         std::size_t met = 0U;
         const auto stores = [&](int block_id, const auto& entries) {
@@ -854,7 +854,8 @@ class NetworkMerge {
         }
     }
 
-    void check_removed_couplings_of(Couplings& couplings, const char* kind) {
+    void check_removed_couplings_of(const Couplings& couplings,
+                                    const char* kind) {
         const CouplingMatrices& matrices = couplings._matrices;
         const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
         const std::array<std::pair<Index, Index>, 3> offsets{

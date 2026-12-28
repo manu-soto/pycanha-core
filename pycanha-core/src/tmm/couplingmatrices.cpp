@@ -686,7 +686,7 @@ void CouplingMatrices::Appender::finish() noexcept {
 }
 
 CouplingMatrices::BlockAppenders::BlockAppenders(
-    CouplingMatrices& matrices, const std::array<Index, 3>& counts) {
+    const CouplingMatrices& matrices, const std::array<Index, 3>& counts) {
     for (std::size_t block_id = 0; block_id < counts.size(); ++block_id) {
         if (counts.at(block_id) > 0) {
             _appenders.at(block_id).emplace(

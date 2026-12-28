@@ -489,7 +489,7 @@ class CouplingMatrices {
     // One appender per block that receives entries.
     class BlockAppenders {
       public:
-        BlockAppenders(CouplingMatrices& matrices,
+        BlockAppenders(const CouplingMatrices& matrices,
                        const std::array<Index, 3>& counts);
         void push(const Resolved& resolved, double value, Origin origin);
         void finish() noexcept;
