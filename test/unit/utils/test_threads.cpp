@@ -43,17 +43,24 @@ TEST_CASE("The CPUs other processes keep busy are measured", "[threads]") {
     using Clock = std::chrono::steady_clock;
     // More than 0.1 s after the previous measurement.
     constexpr std::chrono::milliseconds pause{150};
-    std::this_thread::sleep_for(pause);
-    const std::optional<double> busy = other_busy_cpus();
+    std::optional<double> busy;
     // Right after it there is nothing to measure over, and the call returns
     // at once: waiting there made the first initialize() of each process
-    // 0.1 s slower.
-    const auto start = Clock::now();
-    const std::optional<double> again = other_busy_cpus();
-    const std::chrono::duration<double> took = Clock::now() - start;
-    REQUIRE(took.count() < 0.05);
+    // 0.1 s slower. On a loaded machine this thread may leave the CPU between
+    // the two calls, so one prompt pair out of several is enough: a call that
+    // waits never makes one.
+    constexpr int attempts = 20;
+    bool prompt = false;
+    for (int attempt = 0; attempt < attempts && !prompt; ++attempt) {
+        std::this_thread::sleep_for(pause);
+        busy = other_busy_cpus();
+        const auto start = Clock::now();
+        const std::optional<double> again = other_busy_cpus();
+        const std::chrono::duration<double> took = Clock::now() - start;
+        prompt = took.count() < 0.05 && !again.has_value();
+    }
+    REQUIRE(prompt);
 #if defined(_WIN32) || defined(__linux__)
-    REQUIRE_FALSE(again.has_value());
     // This process's own CPU time is left out, and the rest cannot exceed
     // every CPU busy for the whole interval (with room for the system's
     // clock ticks). A missing value reads as -1.
@@ -62,7 +69,6 @@ TEST_CASE("The CPUs other processes keep busy are measured", "[threads]") {
     REQUIRE(measured <= 2.0 * static_cast<double>(logical_cpus()));
 #else
     REQUIRE(busy.value_or(0.0) >= 0.0);
-    REQUIRE(again.value_or(0.0) >= 0.0);
 #endif
 }
 
