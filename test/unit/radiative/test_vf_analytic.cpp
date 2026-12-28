@@ -333,10 +333,10 @@ TEST_CASE("radiative vf: close plates do not depend on the scene extent",
     CHECK(both[1].self_hits == 0.0);
 }
 
-// The push must stay large enough for the float32 rounding at the emission
-// point, which grows with the distance from the origin, so that no ray hits
-// the plate it leaves. A push one float step long gives a 1.6 % self-hit
-// fraction 1 km away, hundreds of hits at this ray count.
+// No ray may hit the plate it leaves, near the origin or far from it, where
+// the float32 rounding at the emission point grows. A push one float step long
+// gives a 1.6 % self-hit fraction 1 km away, hundreds of hits at this ray
+// count, unless the rays that meet their own triangle are traced again.
 TEST_CASE("radiative vf: no self hits near or far from the origin",
           "[radiative][gpu][vf]") {
     if (!rad::is_available()) {
@@ -359,5 +359,43 @@ TEST_CASE("radiative vf: no self hits near or far from the origin",
         INFO("tilted plates " << distances.at(index) << " m from the origin");
         CHECK(traces.at(index).self_hits == 0.0);
         CHECK(traces.at(index).vf > 0.0);
+    }
+}
+
+// A plate one micrometre above another must stop every ray it emits, however
+// the plates lie. The push off the surface skips whatever is nearer than it:
+// 16 float steps (2 um near 1 m, 13 um near 7 m) put every ray of these
+// plates beyond the plate they face. The push that lets them see it is close
+// to the rounding error, so the ray that starts below its own triangle, and
+// meets it, has to be recognised: no plate may count itself.
+TEST_CASE("radiative vf: a layer a micrometre away stops every ray",
+          "[radiative][gpu][vf]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // Near the origin and 6 m from it, each with aligned and tilted plates.
+    constexpr std::uint32_t pairs = 4;
+    pycanha::gmm::GeometryModel model("close");
+    for (std::uint32_t index = 0; index < pairs; ++index) {
+        const bool away = index >= 2;
+        const bool tilted = index % 2 == 1;
+        const double base = away ? 6.0 : 0.0;
+        // Out of each other's way: a metre of x between the pairs.
+        const pycanha::Point3D corner{base + (tilted ? 2.0 : 0.0), base, base};
+        const Eigen::Matrix3d axes =
+            tilted ? tilted_axes() : Eigen::Matrix3d::Identity().eval();
+        add_square_plates(model, "pair_" + std::to_string(index), 0.7,
+                          away ? 8.0e-6 : 1.0e-6, corner, axes);
+    }
+
+    rad::Device device = rad::Device::create();
+    const std::vector<PlatesTrace> traces =
+        trace_plate_pairs(device, model, pairs, 20'000);
+    for (std::size_t index = 0; index < traces.size(); ++index) {
+        INFO("pair " << index);
+        // Only the rays along the gap leave between the plates: 1e-5 of them.
+        CHECK(traces.at(index).vf > 0.999);
+        CHECK(traces.at(index).self_hits == 0.0);
     }
 }

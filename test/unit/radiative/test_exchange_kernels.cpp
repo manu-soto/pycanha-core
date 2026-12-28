@@ -1,11 +1,19 @@
+#include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
+#include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/primitives/rectangle.hpp"
+#include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
 #include "pycanha-core/radiative/materials.hpp"
@@ -23,6 +31,12 @@ using radiative_fixtures::make_mirror_bench;
 using radiative_fixtures::make_parallel_plates;
 
 namespace {
+
+// A rotation that leaves no coordinate constant across a rotated plane.
+Eigen::Matrix3d tilted_axes() {
+    return Eigen::AngleAxisd(0.7, Eigen::Vector3d(1.0, 2.0, 3.0).normalized())
+        .toRotationMatrix();
+}
 
 // Accumulates the reference's two batches into a tiled accumulator and
 // requires bit-identical factors plus an exact energy balance.
@@ -339,4 +353,117 @@ TEST_CASE("radiative exchange: update_materials swaps properties in place",
     REQUIRE_THROWS_AS(
         scene.update_materials(make_materials(two_rows, remapped)),
         std::invalid_argument);
+}
+
+TEST_CASE("radiative exchange: layers a micrometre apart keep their bounces",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // Two tilted plates 1 um apart, emittance 0.1: a ray from between them
+    // bounces about ten times and nothing passes to their outer sides. A push
+    // off the surface longer than the gap starts it beyond the other plate.
+    using pycanha::Point3D;
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    const Eigen::Matrix3d axes = tilted_axes();
+    const Point3D x = axes.col(0);
+    const Point3D y = axes.col(1);
+    const Point3D up = 1.0e-6 * axes.col(2);
+    pycanha::gmm::GeometryModel model("close_plates");
+    model.add(std::make_shared<GeometryItem>(
+        "a", Rectangle(Point3D::Zero(), x, y), ThermalMesh{}));
+    model.add(std::make_shared<GeometryItem>("b", Rectangle(up, up + y, up + x),
+                                             ThermalMesh{}));
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.1F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model.mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 20'000;
+    settings.seed = 23;
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings, std::vector<std::uint32_t>{0});
+    const rad::ExchangeResult result = acc.result();
+    // Between infinite plates the ray is absorbed by the plate it reaches
+    // first with share a / (1 - (1 - a)^2) = 1 / (2 - a), else by its own.
+    const double own = csr_value(result.factors, 0, 0) / 0.1;
+    const double facing = csr_value(result.factors, 0, 2) / 0.1;
+    CHECK(facing == Catch::Approx(1.0 / 1.9).margin(0.01));
+    CHECK(own == Catch::Approx(0.9 / 1.9).margin(0.01));
+    CHECK(csr_value(result.factors, 0, 1) < 1.0e-5);
+    CHECK(csr_value(result.factors, 0, 3) < 1.0e-5);
+    CHECK(csr_value(result.factors, 0, 4) / 0.1 < 1.0e-3);  // to space
+}
+
+TEST_CASE("radiative exchange: no bounce leaves a closed box",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A closed, tilted unit box with emittance 0.1. A ray that starts below
+    // the wall it leaves is outside the box: it meets that wall from behind
+    // and gives it the energy of all its later bounces, so the outer sides
+    // count how often that goes unnoticed. (A few rays may slip out along an
+    // edge.) Centred on the origin, the box has the smallest coordinates, and
+    // push, against the length of the rays, which their rounding grows with.
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    const Eigen::Matrix3d tilt = tilted_axes();
+    pycanha::gmm::GeometryModel model("tilted_box");
+    const std::vector<double> thirds{0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0};
+    for (int wall = 0; wall < 6; ++wall) {
+        // The wall half a unit behind its normal, which points into the box.
+        const pycanha::Point3D normal =
+            (wall < 3 ? 1.0 : -1.0) * pycanha::Point3D::Unit(wall % 3);
+        const pycanha::Point3D along = pycanha::Point3D::Unit((wall + 1) % 3);
+        const pycanha::Point3D across = normal.cross(along);
+        const pycanha::Point3D corner = -0.5 * (normal + along + across);
+        model.add(std::make_shared<GeometryItem>(
+            "wall_" + std::to_string(wall),
+            Rectangle(tilt * corner, tilt * (corner + along),
+                      tilt * (corner + across)),
+            ThermalMesh(thirds, thirds)));
+    }
+    constexpr std::uint32_t cells = 54;
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.1F)};
+    const std::vector<int> pair_rows(cells, 0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model.mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 10'000;
+    settings.seed = 29;
+    std::vector<std::uint32_t> emitters;
+    emitters.reserve(cells);
+    for (std::uint32_t cell = 0; cell < cells; ++cell) {
+        emitters.push_back(2 * cell);
+    }
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings, emitters);
+    const rad::ExchangeResult result = acc.result();
+
+    // Each pair of faces is stored once, in the row of the lower one, so the
+    // outer sides (odd, which emit nothing here) show up as rows too.
+    const Eigen::Index space = 2 * static_cast<Eigen::Index>(cells);
+    double outside = 0.0;
+    double total = 0.0;
+    for (Eigen::Index row = 0; row < result.factors.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(result.factors, row); entry;
+             ++entry) {
+            total += entry.value();
+            if (row % 2 == 1 || entry.col() % 2 == 1 || entry.col() == space) {
+                outside += entry.value();
+            }
+        }
+    }
+    CHECK(total > 0.0);
+    CHECK(outside < 1e-4 * total);
 }
