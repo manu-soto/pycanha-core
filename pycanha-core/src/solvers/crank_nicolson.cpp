@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -791,10 +792,11 @@ CrankNicolson::Stop CrankNicolson::next_stop(double proposal) const {
                                          _resolved.output_interval);
     }
     const double farthest = std::min(output, time + proposal);
-    double reach = farthest;
-    for (const TimedTable& table : _timed_tables) {
-        reach = table.straight_until(time, reach, eps_time);
-    }
+    const double reach =
+        std::accumulate(_timed_tables.begin(), _timed_tables.end(), farthest,
+                        [this](double before, const TimedTable& table) {
+                            return table.straight_until(time, before, eps_time);
+                        });
     if (reach < farthest) {
         return {.time = reach, .output = false};
     }
