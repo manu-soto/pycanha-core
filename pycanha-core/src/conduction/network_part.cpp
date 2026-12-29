@@ -1160,7 +1160,8 @@ double PartBuilder::trimmed_link(const FacePairLink& link) {
             std::pair{link.face_pair_a, link.face_pair_b}, 0.0);
         if (is_new) {
             found->second = far_field_cut_shape(
-                primitive, mesh(), link, [this](const Point3D& point) {
+                primitive, mesh(), *_options, link,
+                [this](const Point3D& point) {
                     return _cut->kept(_to_root->apply(point));
                 });
         }
