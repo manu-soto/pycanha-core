@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <utility>
@@ -15,6 +16,7 @@
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/couplings.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 
@@ -211,6 +213,74 @@ Index OneWayCouplings::get_num_diffusive_couplings() const {
                  matrices.get_num_diff_bound_couplings();
     }
     return count;
+}
+
+std::vector<OneWayCouplings::Flow> OneWayCouplings::flows() {
+    std::vector<Flow> found;
+    if (get_num_couplings() == 0) {
+        return found;
+    }
+    compress();
+    const std::vector<NodeKey> keys = _nodes->node_keys();
+    const Index diff_count = _nodes->get_num_diff_nodes();
+    const auto read = [&](const SparseRowMatrix& block, Index row_offset,
+                          Index col_offset, bool from_lower) {
+        for (Index outer = 0; outer < block.outerSize(); ++outer) {
+            for (SparseRowMatrix::InnerIterator it(block, outer); it; ++it) {
+                const Index row = outer + row_offset;
+                const Index col = it.col() + col_offset;
+                const bool row_lower =
+                    keys[to_sizet(row)] < keys[to_sizet(col)];
+                const bool row_up = row_lower == from_lower;
+                found.push_back({.upstream = row_up ? row : col,
+                                 .downstream = row_up ? col : row,
+                                 .value = it.value()});
+            }
+        }
+    };
+    for (const bool from_lower : {true, false}) {
+        const auto& stored =
+            (from_lower ? _from_lower : _from_higher).get_coupling_matrices();
+        read(stored.sparse_dd(), 0, 0, from_lower);
+        read(stored.sparse_db(), 0, diff_count, from_lower);
+        read(stored.sparse_bb(), diff_count, diff_count, from_lower);
+    }
+    return found;
+}
+
+void OneWayCouplings::store_again(std::span<const Flow> flows,
+                                  std::span<const NodeKey> keys) {
+    const std::vector<NodeKey> now = _nodes->node_keys();
+    // Each block of nodes is sorted by key, and no key is in both.
+    const std::span<const NodeKey> all(now);
+    const auto diffusive = all.first(to_sizet(_nodes->get_num_diff_nodes()));
+    const auto boundary = all.subspan(diffusive.size());
+    const auto index_of = [&](NodeKey key) {
+        const auto found = std::ranges::lower_bound(diffusive, key);
+        if (found != diffusive.end() && *found == key) {
+            return to_idx(std::distance(diffusive.begin(), found));
+        }
+        return to_idx(diffusive.size()) +
+               to_idx(std::distance(boundary.begin(),
+                                    std::ranges::lower_bound(boundary, key)));
+    };
+    _from_lower.remove_all();
+    _from_higher.remove_all();
+    for (const Flow& flow : flows) {
+        const NodeKey upstream = keys[to_sizet(flow.upstream)];
+        const NodeKey downstream = keys[to_sizet(flow.downstream)];
+        auto& stored = (upstream < downstream ? _from_lower : _from_higher)
+                           .get_coupling_matrices();
+        const Index from = index_of(upstream);
+        const Index into = index_of(downstream);
+        // The value as it is: a formula may have written one that adding
+        // refuses, negative or not a number.
+        stored.add_ovw_coupling_from_node_idxs(from, into, 0.0);
+        double* value = stored.get_conductor_value_ref_from_idx(from, into);
+        if (value != nullptr) {
+            *value = flow.value;
+        }
+    }
 }
 
 std::uint64_t OneWayCouplings::structure_version() const noexcept {

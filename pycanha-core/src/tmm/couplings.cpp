@@ -608,6 +608,18 @@ void Couplings::remap_both_blocks(std::span<const Index> diff_old_to_new,
     _synced_version = _nodes->structure_version();
 }
 
+void Couplings::remove_all() {
+    synchronize_structure();
+    const Index diff_count = to_idx(_nodes->_diff_node_keys.size());
+    const Index bound_count = to_idx(_nodes->_bound_node_keys.size());
+    const std::vector<Index> no_diffusive(to_sizet(diff_count), Index{-1});
+    const std::vector<Index> no_boundary(to_sizet(bound_count), Index{-1});
+    _matrices.remap_block(0, no_diffusive, {}, diff_count, diff_count);
+    _matrices.remap_block(1, no_diffusive, {}, diff_count, bound_count);
+    _matrices.remap_block(2, no_boundary, {}, bound_count, bound_count);
+    _matrices.note_structure_change();
+}
+
 void Couplings::reorder_nodes(std::span<const Index> old_to_new,
                               Index old_diff_count) {
     _matrices.reorder(old_to_new, old_diff_count,

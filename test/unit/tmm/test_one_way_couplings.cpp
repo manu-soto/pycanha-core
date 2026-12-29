@@ -17,6 +17,7 @@
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
@@ -154,6 +155,54 @@ TEST_CASE("One-way couplings follow node changes and bump their version",
     model->network().remove_node(10);
     REQUIRE_FALSE(one_way.coupling_exists(20, 10));
     REQUIRE(one_way.get_num_couplings() == 2);
+}
+
+TEST_CASE("One-way couplings keep their direction in another numbering",
+          "[tmm][one_way]") {
+    ThermalMathematicalModel model("renumbered");
+    const auto first = model.add_submodel("first");
+    const auto second = model.add_submodel("second");
+    const auto add = [&model](int number, double temperature, bool boundary,
+                              pycanha::SubmodelId submodel) {
+        Node node(number);
+        node.set_T(temperature);
+        if (boundary) {
+            node.set_type(pycanha::BOUNDARY_NODE);
+        }
+        model.add_node(node, submodel);
+    };
+    add(5, 300.0, false, first);
+    add(7, 320.0, true, first);
+    add(3, 350.0, false, second);
+    add(4, 360.0, false, second);
+
+    // first:5 -> second:3 both ways, first:7 -> second:4, second:3 -> 4.
+    const std::vector<pycanha::SubmodelId> both{first, second};
+    const auto mapping = model.flatten(both, std::vector<NodeNum>{10, 20});
+    model.add_one_way_coupling(15, 23, 2.0);
+    model.add_one_way_coupling(23, 15, 5.0);
+    model.add_one_way_coupling(17, 24, 3.0);
+    model.add_one_way_coupling(23, 24, 1.0);
+    // A formula may write a value that adding refuses.
+    *model.one_way_couplings().get_coupling_value_ref(23, 24) = -4.0;
+    model.unflatten(mapping);
+
+    // The nodes of `second` now come before those of `first`.
+    model.flatten(both, std::vector<NodeNum>{100, 0});
+    auto& one_way = model.one_way_couplings();
+    REQUIRE(one_way.get_num_couplings() == 4);
+    REQUIRE(one_way.get_coupling_value(105, 3) == 2.0);
+    REQUIRE(one_way.get_coupling_value(3, 105) == 5.0);
+    REQUIRE(one_way.get_coupling_value(107, 4) == 3.0);
+    REQUIRE_FALSE(one_way.coupling_exists(4, 107));
+    REQUIRE(one_way.get_coupling_value(3, 4) == -4.0);
+
+    // Into nodes 3, 4 and 105, from them and from the boundary node.
+    const auto matrices = one_way.solver_matrices();
+    REQUIRE(stored(matrices.domain, 0, 2) == 2.0);
+    REQUIRE(stored(matrices.domain, 2, 0) == 5.0);
+    REQUIRE(stored(matrices.domain, 1, 0) == -4.0);
+    REQUIRE(stored(matrices.boundary, 1, 0) == 3.0);
 }
 
 TEST_CASE("The solver matrices hold the couplings into diffusive nodes",
