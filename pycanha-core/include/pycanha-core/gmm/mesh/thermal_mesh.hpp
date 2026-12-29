@@ -215,6 +215,14 @@ class ThermalMesh {
     /// outside the face-pair grid.
     void set_face_optical(MeshIndex face_pair, unsigned side,
                           std::shared_ptr<OpticalMaterial> optical);
+    /// Give each face side that has an optical material of its own
+    /// @p renewed(that material) in its place.
+    template <typename Renewed>
+    void renew_face_opticals(const Renewed& renewed) {
+        for (auto& [face, optical] : _face_opticals) {
+            optical = renewed(optical);
+        }
+    }
     /// How many face sides have an optical material of their own.
     [[nodiscard]] std::size_t num_face_opticals() const noexcept {
         return _face_opticals.size();
