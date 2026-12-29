@@ -7,6 +7,7 @@
 #include <symengine/symengine_rcp.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
@@ -809,6 +810,32 @@ struct SymbolRole {
     return inputs;
 }
 
+// The names that SymEngine's parser reads as constants.
+constexpr std::array<std::string_view, 13> parser_constants = {
+    "e",  "E",   "EulerGamma", "Catalan", "GoldenRatio", "pi",   "I",
+    "oo", "inf", "zoo",        "nan",     "True",        "False"};
+
+// Those of them that name a parameter, which the formula means then.
+template <typename IsParameter>
+[[nodiscard]] std::vector<std::string> constants_that_are(
+    const IsParameter& is_parameter) {
+    std::vector<std::string> names;
+    for (const auto constant : parser_constants) {
+        if (is_parameter(constant)) {
+            names.emplace_back(constant);
+        }
+    }
+    return names;
+}
+
+[[nodiscard]] bool equal_ignoring_case(std::string_view first,
+                                       std::string_view second) {
+    return std::ranges::equal(first, second, [](char one, char other) {
+        return std::tolower(static_cast<unsigned char>(one)) ==
+               std::tolower(static_cast<unsigned char>(other));
+    });
+}
+
 [[nodiscard]] FormulaKind kind_of(const FormulaShape& shape) {
     if (!shape.entities.empty()) {
         return FormulaKind::Entities;
@@ -822,13 +849,19 @@ struct SymbolRole {
 }  // namespace
 
 ParsedExpression parse_expression(const std::string& expression,
-                                  std::string_view display) {
+                                  std::string_view display,
+                                  std::span<const std::string> symbols) {
     const auto normalized =
         preprocess_expression(preprocess_formula_symbols(expression));
 
+    std::map<const std::string, const ExpressionNode> own;
+    for (const auto& name : symbols) {
+        own.emplace(name, SymEngine::symbol(name));
+    }
+
     ParsedExpression parsed;
     try {
-        parsed.tree = SymEngine::parse(normalized);
+        parsed.tree = SymEngine::parse(normalized, /*convert_xor=*/true, own);
     } catch (const std::exception& exception) {
         throw std::invalid_argument(
             "Formula could not parse '" +
@@ -893,7 +926,12 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
                                                 const Parameters* parameters,
                                                 ThermalNetwork* network,
                                                 std::string_view display) {
-    const auto parsed = parse_expression(text.expression, display);
+    const auto parsed = parse_expression(
+        text.expression, display,
+        constants_that_are([parameters](std::string_view name) {
+            return (parameters != nullptr) &&
+                   parameters->contains(std::string(name));
+        }));
     auto shape = std::make_shared<FormulaShape>();
     const auto inputs = input_symbols(text, parsed);
     for (const auto& symbol : inputs) {
@@ -938,7 +976,14 @@ const ShapeDerivatives& shape_derivatives(const FormulaShape& shape) {
     }
     // Parsed again: derivatives are rarely needed, so nothing is kept for
     // them until they are.
-    const auto parsed = parse_expression(shape.text.expression);
+    const auto parsed = parse_expression(
+        shape.text.expression, {},
+        constants_that_are([&shape](std::string_view constant) {
+            return std::ranges::any_of(
+                shape.parameter_names, [constant](const std::string& name) {
+                    return equal_ignoring_case(name, constant);
+                });
+        }));
     const auto inputs = input_symbols(shape.text, parsed);
     auto derivatives = std::make_shared<ShapeDerivatives>();
     derivatives->lowered.resize(inputs.size());
