@@ -11,6 +11,7 @@
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
@@ -251,6 +252,21 @@ TEST_CASE("Results that are held do not change with the next solve",
     const auto* output = &solver.output_model();
     solver.solve();
     REQUIRE(&solver.output_model() == output);
+}
+
+TEST_CASE("A refused solve leaves the last results", "[solver][transient]") {
+    using pycanha::DataModelAttribute;
+    auto model = make_probe_model();
+    ProbeSolver solver(model);
+    configure(solver, "refused", {DataModelAttribute::T});
+    solver.initialize();
+    solver.solve();
+    const Eigen::MatrixXd temperatures = solver.output_model().T().values();
+
+    model->add_conductive_coupling(20, 99, 1.0);
+    REQUIRE_THROWS_AS(solver.solve(), pycanha::solvers::ModelChangedError);
+    REQUIRE((solver.output_model().T().values().array() == temperatures.array())
+                .all());
 }
 
 TEST_CASE("Two solvers with one output name keep their own results",

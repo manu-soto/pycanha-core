@@ -719,6 +719,9 @@ bool PeriodicState::run_phase(const Phase& phase,
         if (phase.runner != nullptr) {
             phase.runner->solve();
         } else {
+            // One solve() is one set of results: whoever took them before
+            // it reads the last period, not the first.
+            _continues_output = period > 0;
             CrankNicolson::solve();
         }
         const PeriodFigures figures =

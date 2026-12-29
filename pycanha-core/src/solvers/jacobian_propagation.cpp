@@ -385,6 +385,7 @@ void JacobianPropagation::solve() {
     SPDLOG_LOGGER_INFO(get_logger(), "{} solving...", name());
 
     const FormulaExecutionGuard formula_execution(*this);
+    start_output();
 
     const auto count = to_idx(_derivative_parameter_names.size());
     auto& jacobian =

@@ -563,8 +563,20 @@ void CrankNicolson::advance_time() {
 }
 
 void CrankNicolson::create_output_model() {
+    // Results that somebody holds, or that are stored under an earlier
+    // output_name, are left as they are.
+    auto& models = tmm.thermal_data().models();
+    const auto& output_name = _resolved.output_name;
+    const bool stored =
+        _output != nullptr && models.find_model(output_name) == _output;
+    if (_output == nullptr || _output.use_count() != (stored ? 2 : 1)) {
+        _output = std::make_shared<DataModel>();
+    }
+    DataModel& model = *_output;
+    // This also frees the last results before the new ones take memory.
+    model = build_output_labels(tmm.nodes());
+
     const auto& attributes = _resolved.output_attributes;
-    DataModel model = build_output_labels(tmm.nodes());
     for (const auto attribute : dense_attributes) {
         if (attributes.contains(attribute)) {
             model.get_dense_attribute(attribute).resize(num_outputs, N);
@@ -579,19 +591,27 @@ void CrankNicolson::create_output_model() {
             .reserve(to_sizet(num_outputs));
     }
 
-    // Results that somebody holds, or that are stored under an earlier
-    // output_name, are left as they are.
-    auto& models = tmm.thermal_data().models();
-    const auto& output_name = _resolved.output_name;
-    const bool stored =
-        _output != nullptr && models.find_model(output_name) == _output;
-    if (_output != nullptr && _output.use_count() == (stored ? 2 : 1)) {
-        *_output = std::move(model);
-    } else {
-        _output = std::make_shared<DataModel>(std::move(model));
-    }
     models.add_model(output_name, _output);
     _output_used = false;
+}
+
+void CrankNicolson::start_output() {
+    if (_output_used && !_continues_output) {
+        create_output_model();
+    } else {
+        for (const auto attribute :
+             {DataModelAttribute::KL, DataModelAttribute::KR}) {
+            // The couplings of each output time are appended.
+            if (_resolved.output_attributes.contains(attribute)) {
+                auto& couplings = _output->get_sparse_attribute(attribute);
+                couplings = SparseTimeSeries();
+                couplings.reserve(to_sizet(num_outputs));
+            }
+        }
+        // Another solver may have taken the name since initialize().
+        tmm.thermal_data().models().add_model(_resolved.output_name, _output);
+    }
+    _output_used = true;
 }
 
 void CrankNicolson::save_output_data() {
@@ -682,14 +702,6 @@ void CrankNicolson::restart_solve() {
     idata_out = 0;
     _step = step_length(0);
 
-    if (_output_used) {
-        create_output_model();
-    } else {
-        // Another solver may have taken the name since initialize().
-        tmm.thermal_data().models().add_model(_resolved.output_name, _output);
-    }
-    _output_used = true;
-
     SPDLOG_LOGGER_DEBUG(pycanha::get_logger(), "(Re)starting solve...");
 }
 
@@ -708,6 +720,7 @@ void CrankNicolson::solve() {
     const FormulaExecutionGuard formula_execution(*this);
     begin_retracer();
     begin_relaxation();
+    start_output();
 
     callback_transient_time_change();
     callback_solver_loop();

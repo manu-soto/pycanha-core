@@ -166,6 +166,8 @@ class CrankNicolson : public Solver {
     void advance_time();
     // Empty results for a solve, also stored in the thermal data.
     void create_output_model();
+    // At the start of a solve, once nothing refuses it: results of its own.
+    void start_output();
     // At initialize(): warns, naming one, when capacities are formulas of
     // the node temperatures and capacity_scheme = AVERAGE_RATE, which does
     // not keep their energy.
@@ -301,6 +303,9 @@ class CrankNicolson : public Solver {
     std::shared_ptr<DataModel> _output;
     // Whether a solve has written to _output.
     bool _output_used = false;
+    // The next solve() writes over the results of the last one, held or not:
+    // both are periods of one periodic solve.
+    bool _continues_output = false;
     bool _symmetric = false;
     VectorXd _rhs;
 
