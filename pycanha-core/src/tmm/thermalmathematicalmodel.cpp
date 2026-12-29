@@ -22,6 +22,7 @@
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/solvers/callback_registry.hpp"
 #include "pycanha-core/solvers/solver_registry.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
@@ -910,6 +911,21 @@ double ThermalMathematicalModel::flow_radiative(
     SubmodelId submodel_2) {
     return network().flow_radiative(node_nums_1, node_nums_2, submodel_1,
                                     submodel_2);
+}
+
+bool ThermalMathematicalModel::runs_callbacks() const {
+    if (!callbacks_active || c_callbacks_active || !python_callbacks_active) {
+        return callbacks_active && c_callbacks_active;
+    }
+    // A ThermalModel always gives the calls of its registry, which may have
+    // nothing to run.
+    const std::array calls{&python_extern_callback_solver_loop,
+                           &python_extern_callback_transient_time_change,
+                           &python_extern_callback_transient_after_timestep};
+    return std::ranges::any_of(calls, [](const std::function<void()>* call) {
+        const auto* registered = call->target<CallbackRegistry::Call>();
+        return registered == nullptr || registered->runs();
+    });
 }
 
 void ThermalMathematicalModel::callback_solver_loop() {

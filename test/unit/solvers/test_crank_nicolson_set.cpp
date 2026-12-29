@@ -190,6 +190,19 @@ void shade_after_100_s(pycanha::ThermalMathematicalModel* model) {
     }
 }
 
+// Halves it at the start of the first step only.
+void shade_at_the_start(pycanha::ThermalMathematicalModel* model) {
+    model->radiative_couplings().set_coupling_value(
+        1, 8, model->time > 0.0 ? 0.002 : 0.001);
+}
+
+// Halves it between 110 s and 180 s only, between two outputs.
+void shade_between_outputs(pycanha::ThermalMathematicalModel* model) {
+    const bool shaded = model->time > 110.0 && model->time < 180.0;
+    model->radiative_couplings().set_coupling_value(1, 8,
+                                                    shaded ? 0.001 : 0.002);
+}
+
 // The plate of case `index` with the exchange of nodes 1 and 8 doubled.
 Model plate_case_other_radiation(int index) {
     Model model = plate_case(index);
@@ -315,8 +328,10 @@ TEST_CASE("CrankNicolsonSet shares equal radiative couplings only",
 
 TEST_CASE("CrankNicolsonSet stops when a shared radiative coupling changes",
           "[solver][crank_nicolson_set]") {
+    const auto callback = GENERATE(&shade_after_100_s, &shade_between_outputs,
+                                   &shade_at_the_start);
     std::vector<Model> cases{plate_case(0), plate_case(1)};
-    cases[1]->c_extern_callback_solver_loop = &shade_after_100_s;
+    cases[1]->c_extern_callback_solver_loop = callback;
     cases[1]->c_callbacks_active = true;
     CrankNicolsonSet set(cases);
     set.set_settings(settings_for(Storage::SPARSE));
