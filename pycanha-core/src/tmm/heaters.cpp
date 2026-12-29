@@ -996,6 +996,36 @@ void Heaters::restore_step_start() noexcept {
     }
 }
 
+class Heaters::State {
+  public:
+    std::vector<Entry> entries;
+};
+
+std::shared_ptr<const Heaters::State> Heaters::state() const {
+    auto kept = std::make_shared<State>();
+    kept->entries.reserve(_entries.size());
+    for (const auto& entry : _entries) {
+        kept->entries.push_back(*entry);
+    }
+    return kept;
+}
+
+void Heaters::restore(const State& state) {
+    for (const Entry& kept : state.entries) {
+        Entry* entry = find(kept.name);
+        if (entry == nullptr || entry->is_pid != kept.is_pid) {
+            continue;
+        }
+        // The state alone: a definition may have changed since.
+        Entry restored = kept;
+        restored.thermostat = std::move(entry->thermostat);
+        restored.pid = std::move(entry->pid);
+        *entry = std::move(restored);
+    }
+    // The indexes copied with the state may be older than the model.
+    _resolved_nodes = unresolved;
+}
+
 void Heaters::end_step(const ThermalMathematicalModel& tmm) {
     const double time = tmm.time;
     for (const auto& entry : _entries) {

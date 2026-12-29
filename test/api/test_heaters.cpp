@@ -17,7 +17,9 @@
 #include "pycanha-core/solvers/solver_registry.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/heaters.hpp"
+#include "pycanha-core/tmm/modelstate.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
@@ -586,6 +588,70 @@ TEST_CASE("A step taken again starts from the heaters' switches at its start",
         REQUIRE(temperature(tm, 1) > 279.0);
         REQUIRE(temperature(tm, 1) < 286.0);
     }
+}
+
+TEST_CASE("A restored model solves again as the first time",
+          "[api][heaters][modelstate]") {
+    // An on/off thermostat with a memory between 280 and 285 K, a controller
+    // with an integral, a load and a coupling that follow the time and a
+    // temperature, and a load that a callback leaves behind.
+    ThermalModel tm("restored");
+    plate_and_sink(tm, 282.0);
+    add_diffusive(tm, 3, 282.0, 200.0);
+    tm.tmm().add_conductive_coupling(1, 3, 0.5);
+    tm.heaters().define("switch", thermostat({1}, {1}, 280.0, 285.0, 40.0));
+    PidHeater controller;
+    controller.nodes.sensors = {3};
+    controller.nodes.loads = {3};
+    controller.set_point = 290.0;
+    controller.proportional_gain = 0.5;
+    controller.integral_gain = 0.01;
+    tm.heaters().define("controller", controller);
+    tm.tmm().formulas().add_formula("GL(1,2)", "1.0 + 0.001 * T1");
+    tm.tmm().formulas().add_formula("QS1", "0.001 * time");
+    tm.tmm().formulas().apply_formulas();
+    tm.callbacks().after_timestep = [](pycanha::CallbackContext& ctx) {
+        auto& nodes = ctx.tmm().nodes();
+        nodes.set_qr(3, 0.01 + nodes.get_qr(3));
+    };
+
+    const auto values = [&tm] {
+        auto& nodes = tm.tmm().nodes();
+        const HeaterStatus status = tm.heaters().status("switch");
+        return std::vector<double>{
+            tm.tmm().time,
+            nodes.get_T(1),
+            nodes.get_T(3),
+            nodes.get_qs(1),
+            nodes.get_qi(1),
+            nodes.get_qi(3),
+            nodes.get_qr(3),
+            tm.tmm().conductive_couplings().get_coupling_value(1, 2),
+            status.time_on,
+            static_cast<double>(status.switch_ons),
+            tm.heaters().status("controller").integral};
+    };
+    const std::vector<double> found = values();
+    const pycanha::ModelState state(tm.tmm());
+    solve_transient(tm, 133.0, 1.0);
+    const std::vector<double> first = values();
+    REQUIRE(first != found);
+
+    // The temperatures alone do not take the model back.
+    tm.tmm().nodes().set_T(1, 282.0);
+    tm.tmm().nodes().set_T(3, 282.0);
+    solve_transient(tm, 133.0, 1.0);
+    REQUIRE(values() != first);
+
+    state.restore(tm.tmm());
+    REQUIRE(values() == found);
+    solve_transient(tm, 133.0, 1.0);
+    REQUIRE(values() == first);
+
+    tm.tmm().add_conductive_coupling(3, 2, 1.0);
+    REQUIRE_THROWS_AS(state.restore(tm.tmm()), std::invalid_argument);
+    ThermalModel other("other");
+    REQUIRE_THROWS_AS(state.restore(other.tmm()), std::invalid_argument);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
