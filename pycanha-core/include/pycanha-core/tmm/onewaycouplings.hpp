@@ -64,6 +64,10 @@ class OneWayMatrices {
  * conductive and radiative couplings. A value pointer
  * (get_coupling_value_ref) stays valid as theirs do, until
  * structure_version() changes.
+ *
+ * As for the other couplings, a value written outside a solve removes the
+ * formula of a file or a generator on its coupling. The couplings keep no
+ * record of who made them.
  */
 class OneWayCouplings {
     friend class ThermalNetwork;
@@ -117,6 +121,17 @@ class OneWayCouplings {
     /// couplings move for a new node order, see
     /// CouplingMatrices::structure_version.
     [[nodiscard]] std::uint64_t structure_version() const noexcept;
+
+    /// Between them, which a solver calls once per solve, a write changes
+    /// values only (see CouplingMatrices::enter_solve).
+    void enter_solve() noexcept {
+        _from_lower.get_coupling_matrices().enter_solve();
+        _from_higher.get_coupling_matrices().enter_solve();
+    }
+    void leave_solve() noexcept {
+        _from_lower.get_coupling_matrices().leave_solve();
+        _from_higher.get_coupling_matrices().leave_solve();
+    }
 
     /// Sizes the storage to the current nodes and puts it in compressed
     /// form, see CouplingMatrices::compress.

@@ -407,7 +407,8 @@ class Formulas {
         kept,
     };
     // Removes the formula of type `type` at the nodes with these keys (a
-    // coupling's two, or a node quantity's one and Entity::invalid_node) when
+    // coupling's two, those of a one-way coupling upstream first, or a node
+    // quantity's one and Entity::invalid_node) when
     // its origin ranks below `writer`; a formula of the writer's rank or
     // above stays.
     Release remove_formula_below(EntityType type, NodeNum key_1, NodeNum key_2,
@@ -647,10 +648,11 @@ class Formulas {
     // next compile, where the order drops it (see compact()).
     std::vector<detail::FormulaRef> _order;
     std::size_t _removed{0U};
-    // Live formulas on the conductive and on the radiative couplings (see
-    // rank_count).
+    // Live formulas on the conductive, the radiative and the one-way
+    // couplings (see rank_count).
     RankCounts _conductive_formulas;
     RankCounts _radiative_formulas;
+    RankCounts _one_way_formulas;
     // Live formulas on each node quantity, shared with the nodes of the
     // model (see Nodes::link_formulas).
     std::shared_ptr<NodeFormulaCounts> _node_counts{

@@ -192,7 +192,8 @@ enum class TargetMark : std::uint8_t { NONE, CONDUCTIVE, RADIATIVE, NODE };
         case EntityType::gr:
             return TargetMark::RADIATIVE;
         case EntityType::gf:
-            // A value written on a one-way coupling removes no formula.
+            // Every value written on a one-way coupling looks its formula
+            // up, when there is a formula on any: they are few.
             return TargetMark::NONE;
         default:
             return TargetMark::NODE;
@@ -1325,6 +1326,8 @@ std::size_t* Formulas::rank_count(EntityType type, Origin origin) noexcept {
         counts = &_conductive_formulas;
     } else if (type == EntityType::gr) {
         counts = &_radiative_formulas;
+    } else if (type == EntityType::gf) {
+        counts = &_one_way_formulas;
     } else if (const auto quantity = node_quantity_of(type);
                quantity.has_value() && _node_counts != nullptr) {
         node_counts = _node_counts->of(*quantity);
@@ -1381,16 +1384,21 @@ bool Formulas::outranked(const Entity& target, Origin origin,
 
 bool Formulas::watches_writes(EntityType type,
                               OriginRank writer) const noexcept {
-    if ((type != EntityType::gl) && (type != EntityType::gr)) {
+    const RankCounts* counts = nullptr;
+    if (type == EntityType::gl) {
+        counts = &_conductive_formulas;
+    } else if (type == EntityType::gr) {
+        counts = &_radiative_formulas;
+    } else if (type == EntityType::gf) {
+        counts = &_one_way_formulas;
+    } else {
         return false;
     }
-    const RankCounts& counts =
-        type == EntityType::gl ? _conductive_formulas : _radiative_formulas;
     switch (writer) {
         case OriginRank::user:
-            return (counts.generated + counts.file) > 0U;
+            return (counts->generated + counts->file) > 0U;
         case OriginRank::file:
-            return counts.generated > 0U;
+            return counts->generated > 0U;
         case OriginRank::generated:
             break;
     }
@@ -1400,8 +1408,8 @@ bool Formulas::watches_writes(EntityType type,
 Formulas::Release Formulas::remove_formula_below(EntityType type, NodeNum key_1,
                                                  NodeNum key_2,
                                                  OriginRank writer) {
-    // A coupling target holds the smaller key first; a node quantity's has
-    // one key.
+    // A coupling target holds the smaller key first, a one-way coupling's the
+    // upstream node's; a node quantity's has one key.
     const bool coupling = (type == EntityType::gl) || (type == EntityType::gr);
     const auto position =
         find_live(TargetKey{.node_1 = coupling ? std::min(key_1, key_2) : key_1,
