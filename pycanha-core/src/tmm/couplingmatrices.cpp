@@ -91,6 +91,20 @@ CouplingMatrices::BlockStorage CouplingMatrices::value_storage(
         .values = std::span<double>(matrix.valuePtr(), stored)};
 }
 
+void CouplingMatrices::give_up(Origin maker, Origin next) {
+    for (std::size_t block_id = 0; block_id < _sources.size(); ++block_id) {
+        const std::span<double> values =
+            value_storage(static_cast<CouplingBlock>(block_id)).values;
+        const std::span<Origin> origins(_sources.at(block_id)._origins);
+        for (std::size_t entry = 0; entry < values.size(); ++entry) {
+            if (detail::origin_in(origins[entry]) == maker) {
+                values[entry] = 0.0;
+                origins[entry] = detail::with_mark_of(next, origins[entry]);
+            }
+        }
+    }
+}
+
 const Eigen::SparseMatrix<double, Eigen::RowMajor>*
 CouplingMatrices::return_sparse_dd() {
     compress_block(0);

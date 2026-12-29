@@ -100,6 +100,7 @@ std::shared_ptr<ThermalNetwork> ThermalNetwork::copy() const {
     copy_matrices(_one_way_couplings->_from_higher,
                   network->_one_way_couplings->_from_higher);
     network->_stefan_boltzmann = _stefan_boltzmann;
+    network->_traced_aside = _traced_aside;
     return network;
 }
 

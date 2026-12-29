@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <memory>
 #include <numbers>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -483,6 +485,42 @@ TEST_CASE("A blanket keeps its effective emittance under a retracer",
         REQUIRE(holds(tmm, 1, 2, emittance, Origin::conduction_builder));
         REQUIRE(retracer->statistics().overflow_couplings == 1);
         REQUIRE(solver->is_initialized());
+    }
+
+    // The derivatives have both paths too.
+    const Eigen::MatrixXd heat = Eigen::MatrixXd::Identity(3, 3);
+    const Eigen::MatrixXd response = solver->linear_response(heat);
+    const Eigen::MatrixXd expected = reference.linear_response(heat);
+    CAPTURE(response, expected);
+    REQUIRE((response - expected).cwiseAbs().maxCoeff() <
+            1e-4 * expected.cwiseAbs().maxCoeff());
+
+    // Only the retracer adds the reflected path: a solve without it says so.
+    REQUIRE(tmm->network().traced_aside() == 1U);
+    const auto names_retracer = [](const std::string& warning) {
+        return warning.contains("RadiativeRetracer");
+    };
+    REQUIRE(std::ranges::none_of(solver->report().warnings, names_retracer));
+    SteadyState alone(tmm);
+    alone.set_settings(converging(200, tolerance));
+    alone.initialize();
+    alone.solve();
+    REQUIRE(std::ranges::any_of(alone.report().warnings, names_retracer));
+
+    // A formula of the user gives the whole coupling.
+    tmm->formulas().add_formula("GR(1,2)", 0.1);
+    by_hand->radiative_couplings().set_coupling_value(1, 2, 0.1);
+    solver->initialize();
+    solver->solve();
+    REQUIRE(solver->converged());
+    REQUIRE(retracer->statistics().overflow_couplings == 0);
+    REQUIRE(tmm->network().traced_aside() == 0U);
+    reference.solve();
+    for (const int node : {1, 2, 3}) {
+        REQUIRE(tmm->nodes().get_T(node) ==
+                Catch::Approx(by_hand->nodes().get_T(node))
+                    .epsilon(0.0)
+                    .margin(10.0 * tolerance));
     }
 }
 

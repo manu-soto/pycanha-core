@@ -161,6 +161,10 @@ class SteadyState : public Solver {
     // converged temperatures.
     void evaluate_tangent(detail::FormulaTangent& tangent,
                           detail::HeaterTangent& heaters) const;
+    // The couplings the retracer carries beside the stored ones (upper
+    // triangle by internal node index), or null without any.
+    [[nodiscard]] const Eigen::SparseMatrix<double, Eigen::RowMajor>*
+    retracer_overflow() const;
     // Solves the tangent, with the parts of the formulas and the heaters,
     // for every column of `rhs`; a zero column gives a zero column without a
     // solve. `what` names the solve in the error message.

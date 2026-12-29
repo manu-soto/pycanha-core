@@ -204,9 +204,29 @@ TEST_CASE("A trace joins the couplings of the network builder",
         REQUIRE(split.overflow.coeff(i8, i9) == 2.0);
         REQUIRE(split.overflow_total == Catch::Approx(2.5));
         REQUIRE(split.trace_total == Catch::Approx(2.75));
+        REQUIRE(split.aside == 2U);
         // The overflow has no pair the model lacks.
         REQUIRE_FALSE(rad::detail::insert_new_pairs(*model, split.overflow));
     }
+
+    // What stands for the whole coupling takes no other path.
+    const auto alone = rad::detail::split_into_slots(
+        trace, matrices,
+        [i1, i2](Index row, Index col) { return row == i1 && col == i2; });
+    REQUIRE(couplings.get_coupling_value(1, 2) == 0.03);
+    REQUIRE(alone.aside == 1U);
+    REQUIRE(alone.overflow.nonZeros() == 1);
+    REQUIRE(alone.overflow.coeff(i8, i9) == 2.0);
+
+    // The builder makes them no longer: they are the trace's.
+    matrices.give_up(pycanha::Origin::conduction_builder,
+                     pycanha::Origin::radiative);
+    REQUIRE(couplings.get_coupling_value(1, 8) == 0.0);
+    REQUIRE(couplings.source(1, 2) == pycanha::Origin::radiative);
+    const auto whole = rad::detail::split_into_slots(trace, matrices);
+    REQUIRE(whole.overflow.nonZeros() == 0);
+    REQUIRE(couplings.get_coupling_value(1, 2) == 0.5);
+    REQUIRE(couplings.get_coupling_value(8, 9) == 2.0);
 }
 
 TEST_CASE("The union of trace patterns", "[radiative][retracer]") {

@@ -4,6 +4,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/LU>
+#include <Eigen/Sparse>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/report.hpp"
+#include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
@@ -51,6 +53,50 @@ namespace {
                                    .one_way = &one_way,
                                    .stefan_boltzmann = stefan_boltzmann},
                                   td, tb, qd);
+}
+
+using SparseRowMatrix = Eigen::SparseMatrix<double, Eigen::RowMajor>;
+
+// The couplings of `overflow` (upper triangle by internal node index) between
+// a diffusive node (rows) and a boundary one (columns).
+[[nodiscard]] SparseRowMatrix overflow_boundary(const SparseRowMatrix& overflow,
+                                                Index nd, Index nb) {
+    std::vector<Eigen::Triplet<double>> entries;
+    for (Index row = 0; row < nd; ++row) {
+        for (SparseRowMatrix::InnerIterator it(overflow, row); it; ++it) {
+            if (it.col() >= nd) {
+                entries.emplace_back(it.row(), it.col() - nd, it.value());
+            }
+        }
+    }
+    SparseRowMatrix boundary(nd, nb);
+    boundary.setFromTriplets(entries.begin(), entries.end());
+    return boundary;
+}
+
+// d(load)/dT of the diffusive nodes, at temperatures td, for the load
+// sigma G (Tj^4 - Ti^4) of each of those couplings.
+[[nodiscard]] SparseRowMatrix overflow_tangent(
+    const SparseRowMatrix& overflow, const Eigen::Ref<const VectorXd>& td,
+    double sigma) {
+    const Index nd = td.size();
+    const VectorXd slope = (4.0 * sigma) * td.array().cube();
+    std::vector<Eigen::Triplet<double>> entries;
+    for (Index row = 0; row < nd; ++row) {
+        for (SparseRowMatrix::InnerIterator it(overflow, row); it; ++it) {
+            entries.emplace_back(it.row(), it.row(), -it.value() * slope(row));
+            if (it.col() < nd) {
+                const double other = it.value() * slope(it.col());
+                entries.emplace_back(it.row(), it.col(), other);
+                entries.emplace_back(it.col(), it.col(), -other);
+                entries.emplace_back(it.col(), it.row(),
+                                     it.value() * slope(row));
+            }
+        }
+    }
+    SparseRowMatrix tangent(nd, nd);
+    tangent.setFromTriplets(entries.begin(), entries.end());
+    return tangent;
 }
 
 }  // namespace
@@ -414,6 +460,14 @@ void SteadyState::record_balance() {
             : 0.0;
 }
 
+const Eigen::SparseMatrix<double, Eigen::RowMajor>*
+SteadyState::retracer_overflow() const {
+    if (_retracer == nullptr || _retracer->overflow().nonZeros() == 0) {
+        return nullptr;
+    }
+    return &_retracer->overflow();
+}
+
 void SteadyState::factorize_tangent() {
     if (!_initialized) {
         throw std::logic_error(std::string(name()) +
@@ -473,12 +527,19 @@ Eigen::MatrixXd SteadyState::jacobian() {
 
 void SteadyState::evaluate_tangent(detail::FormulaTangent& tangent,
                                    detail::HeaterTangent& heaters) const {
+    // With what the retracer adds beside the stored couplings.
+    detail::SparseRows radiative_boundary;
+    if (const auto* overflow = retracer_overflow(); overflow != nullptr) {
+        radiative_boundary = KRdb;
+        radiative_boundary += overflow_boundary(*overflow, nd, nb);
+    }
     tangent.evaluate(
         {.domain = Td,
          .boundary = Tb,
          .sigma = tnw.stefan_boltzmann(),
          .conductive_boundary = &KLdb,
-         .radiative_boundary = &KRdb,
+         .radiative_boundary =
+             radiative_boundary.size() > 0 ? &radiative_boundary : &KRdb,
          .one_way_boundary = has_one_way() ? &_one_way.boundary : nullptr});
     if (const auto& left_out = tangent.left_out(); left_out.count > 0U) {
         SPDLOG_LOGGER_WARN(get_logger(),
@@ -500,6 +561,10 @@ Eigen::MatrixXd SteadyState::solve_tangent(
     detail::SparseRows follow = tangent.heat_temperatures();
     if (!heaters.empty()) {
         follow += heaters.heat_temperatures();
+    }
+    if (const auto* overflow = retracer_overflow(); overflow != nullptr) {
+        // Its load follows the temperatures too.
+        follow += overflow_tangent(*overflow, Td, tnw.stefan_boltzmann());
     }
     const bool follows = follow.nonZeros() > 0;
     const detail::MatrixProduct multiply = [&follow, follows](

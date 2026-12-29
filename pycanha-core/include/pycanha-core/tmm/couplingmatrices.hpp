@@ -105,6 +105,10 @@ class CouplingMatrices {
     /// Compresses the block first (see compress()).
     [[nodiscard]] BlockStorage value_storage(CouplingBlock block);
 
+    /// Sets to 0 every coupling that `maker` made and leaves it to the
+    /// generator `next`. The couplings stay stored: no structure changes.
+    void give_up(Origin maker, Origin next);
+
     /// For a generator that rewrites every value of a block through
     /// value_storage(), row by row: keeps the couplings that another made.
     ///
