@@ -135,9 +135,13 @@ struct HeaterStatus {
     bool on = false;
     /// The power [W] over all its load nodes.
     double power = 0.0;
-    /// Transient: switch-ons counted at the ends of time steps.
+    /// Transient: switch-ons counted at the ends of time steps, and at the
+    /// middle of an adaptive one, which is solved in two halves.
     int switch_ons = 0;
     /// Transient: the time [s] of the steps that ended with the heater on.
+    /// Adaptive steps are uneven, so each half counts by its trapezoid, as
+    /// the solver integrates the power: whole when the heater was on at both
+    /// ends, half when it switched.
     double time_on = 0.0;
     /// Transient: time_on over the length of the same steps, those since the
     /// heater was defined or last reset (a PeriodicState resets it at the
@@ -282,6 +286,11 @@ class Heaters {
     /// Evaluates every heater at the model's temperatures and time, as the
     /// kind of solve begin_solve() last named, and writes the loads.
     void update(ThermalMathematicalModel& tmm);
+    /// The steps of this solve are uneven: end_step() counts the time on by
+    /// the trapezoidal rule until the next begin_solve() (see
+    /// HeaterStatus::time_on). Called once the heaters are evaluated at the
+    /// start of the first step.
+    void begin_uneven_steps() noexcept;
     /// Adds the time step that ends at the model time to the totals.
     void end_step(const ThermalMathematicalModel& tmm);
     /// How the loads follow the temperatures around the last evaluation, one
@@ -296,7 +305,7 @@ class Heaters {
     /// For a solver that takes a time step again (an adaptive step that
     /// rejects an attempt): keep the state of the heaters at the start of the
     /// step, and go back to it, so every attempt starts from the same on/off
-    /// switches.
+    /// switches, PID terms and totals.
     void keep_step_start() noexcept;
     void restore_step_start() noexcept;
 
@@ -314,6 +323,7 @@ class Heaters {
     class Evaluation;
     std::vector<std::unique_ptr<Entry>> _entries;
     bool _steady = false;
+    bool _uneven_steps = false;
     bool _continue = false;
     // The node and coupling structure the indexes were resolved for.
     std::uint64_t _resolved_nodes = std::numeric_limits<std::uint64_t>::max();

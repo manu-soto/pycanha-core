@@ -754,6 +754,7 @@ bool CrankNicolson::adapts_step() const noexcept {
 void CrankNicolson::solve_adaptive() {
     _next_output = 1;
     _min_step_warned = false;
+    tmm.heaters().begin_uneven_steps();
     double proposal = std::clamp(_resolved.time_step, _resolved.min_time_step,
                                  _resolved.max_time_step);
     for (time_iter = 0; time < _resolved.end_time - eps_time; ++time_iter) {
@@ -875,6 +876,9 @@ CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start,
     set_step_length(end - middle);
     callback_solver_loop();
     begin_step();
+    // What the heaters did in the first half: the callback evaluated them at
+    // its end. A rejection takes it back.
+    tmm.heaters().end_step(tmm);
     const StepIterations second = iterate_to(end);
     count(second);
     attempt.converged = second.converged;
@@ -900,7 +904,8 @@ void CrankNicolson::keep_step_start() {
     _kept_kt_q_n0 = _kt_q_n0;
     _kept_capacities_n0 = _capacities_n0;
     _kept_start_rate_weight = _start_rate_weight;
-    // The heaters' switches too: every attempt starts from the same ones.
+    // The heaters' switches, terms and totals too: every attempt starts from
+    // the same ones.
     tmm.heaters().keep_step_start();
 }
 
