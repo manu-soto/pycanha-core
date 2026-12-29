@@ -361,7 +361,10 @@ struct Heaters::Entry {
 
     // The state between evaluations.
     bool evaluated{false};
+    // The switch, and whether a transient has moved it: a steady state does
+    // not, and leaves it as it was.
     bool switch_on{false};
+    bool switch_started{false};
     bool damping_started{false};
     bool on_at_step_end{false};
     // Whether it is on where the step starts, for steps counted by both ends.
@@ -390,6 +393,7 @@ struct Heaters::Entry {
     struct StepStart {
         bool evaluated{false};
         bool switch_on{false};
+        bool switch_started{false};
         bool on_at_step_end{false};
         bool on_at_step_start{false};
         double last_step_end{nan_value};
@@ -407,6 +411,7 @@ struct Heaters::Entry {
     void keep_step_start() noexcept {
         step_start = {.evaluated = evaluated,
                       .switch_on = switch_on,
+                      .switch_started = switch_started,
                       .on_at_step_end = on_at_step_end,
                       .on_at_step_start = on_at_step_start,
                       .last_step_end = last_step_end,
@@ -422,6 +427,7 @@ struct Heaters::Entry {
     void restore_step_start() noexcept {
         evaluated = step_start.evaluated;
         switch_on = step_start.switch_on;
+        switch_started = step_start.switch_started;
         on_at_step_end = step_start.on_at_step_end;
         on_at_step_start = step_start.on_at_step_start;
         last_step_end = step_start.last_step_end;
@@ -724,8 +730,9 @@ class Heaters::Evaluation {
             return proportional_fraction(measured, heater.on_temperature,
                                          heater.off_temperature);
         }
-        if (!entry.evaluated) {
+        if (!entry.switch_started) {
             entry.switch_on = heater.initially_on;
+            entry.switch_started = true;
         }
         if (measured <= heater.on_temperature) {
             entry.switch_on = true;
