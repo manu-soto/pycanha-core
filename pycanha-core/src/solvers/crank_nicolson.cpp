@@ -402,6 +402,7 @@ void CrankNicolson::prepare(bool log_warnings) {
     _capacities = VectorXd::Zero(nd);
     _capacities_inverse = VectorXd::Zero(nd);
     _capacity_diagonal = VectorXd::Zero(nd);
+    size_reuse_conductances();
     _radiation_linear_term = VectorXd::Zero(nd);
     _kt_q_n0 = VectorXd::Zero(nd);
     _a_times_t = VectorXd::Zero(nd);
@@ -1228,6 +1229,7 @@ void CrankNicolson::solve_step() {
 
     // The network holds -K + 2C/dt, with a positive diagonal.
     discard_drifted_factors(*_network);
+    discard_weakened_factors(*_network);
     const auto start = Clock::now();
     detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
     if (!outcome.succeeded && _resolved.reuse_factors) {

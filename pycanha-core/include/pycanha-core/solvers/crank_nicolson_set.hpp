@@ -10,6 +10,7 @@
 
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/solvers/solver.hpp"
 
 namespace pycanha {
 class DataModel;
@@ -82,8 +83,9 @@ struct CrankNicolsonSetReport {
  * right-hand sides of every case still iterating at once (one multiple
  * right-hand-side solve). A solve stops at a relative residual of
  * reuse_tolerance, as an iteration on earlier factors does with
- * reuse_factors; a step is accepted when an iteration changes no
- * temperature by more than the tolerance.
+ * reuse_factors, and lower for a case with a conductive or one-way coupling,
+ * or a heat capacity, below half of what the factors hold; a step is accepted
+ * when an iteration changes no temperature by more than the tolerance.
  *
  * The factors are computed from the matrix of one case: the first case at
  * the start of the run and whenever the step length changes, otherwise the
@@ -211,7 +213,9 @@ class CrankNicolsonSet {
     /// Krylov steps at most in one linear solve.
     static constexpr int max_inner_steps = 20;
     /// A solve that takes more Krylov steps than this renews the factors at
-    /// the matrix of its case before the next iteration.
+    /// the matrix of its case before the next iteration. One asked for a
+    /// lower residual than reuse_tolerance may take more, in the same
+    /// proportion as its decades.
     static constexpr int refactor_inner_steps = 8;
 
   private:
@@ -248,6 +252,8 @@ class CrankNicolsonSet {
     // all resolve to Cholesky.
     Settings _settings;
     std::unique_ptr<detail::SharedFactors> _factors;
+    // What held the nodes of the case they were computed from.
+    detail::FactoredConductances _factored;
     // The radiative part of every case, when they share it; null otherwise.
     std::unique_ptr<detail::SharedRadiation> _radiation;
     // Its products on the GPU of the shared factors, when they are there.

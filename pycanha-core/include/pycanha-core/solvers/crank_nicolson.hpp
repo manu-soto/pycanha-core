@@ -140,6 +140,9 @@ class CrankNicolson : public Solver {
 
     void prepare(bool log_warnings) override;
     [[nodiscard]] SolverMemory memory_now() const override;
+    [[nodiscard]] const VectorXd& capacity_per_step() const noexcept override {
+        return _capacity_diagonal;
+    }
     // Whether the matrix is used after the solve of a step (its products).
     [[nodiscard]] virtual bool keeps_matrix_after_solve() const noexcept {
         return false;

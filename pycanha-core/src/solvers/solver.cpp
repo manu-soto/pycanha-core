@@ -282,6 +282,7 @@ void Solver::initialize_common(bool log_warnings) {
     // A new network has no factors yet.
     _reuse_cubes.resize(_resolved.reuse_factors ? nd : 0);
     _reuse_has_cubes = false;
+    size_reuse_conductances();
     _reuse_iterated = false;
     _reuse_previous_change = 0.0;
 
@@ -513,11 +514,11 @@ void Solver::report_table_ranges() {
 }
 
 std::int64_t Solver::common_bytes() const noexcept {
-    std::int64_t bytes = detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
-                         detail::bytes_of(Q) +
-                         detail::bytes_of(_relaxation_previous) +
-                         detail::bytes_of(_relaxation_difference) +
-                         detail::bytes_of(_reuse_cubes);
+    std::int64_t bytes =
+        detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
+        detail::bytes_of(Q) + detail::bytes_of(_relaxation_previous) +
+        detail::bytes_of(_relaxation_difference) +
+        detail::bytes_of(_reuse_cubes) + _reuse_conductances.bytes();
     if (has_one_way()) {
         // The matrices and a pointer to the stored value of each entry.
         const auto entries = static_cast<std::int64_t>(
@@ -941,6 +942,123 @@ void Solver::discard_drifted_factors(detail::LinearizedNetwork& network) {
     }
 }
 
+void Solver::discard_weakened_factors(detail::LinearizedNetwork& network) {
+    if (_resolved.reuse_factors &&
+        weakest_conductance(_reuse_conductances) < reuse_weakening) {
+        network.discard_factors();
+        _reuse_has_cubes = false;
+    }
+}
+
+std::int64_t detail::FactoredConductances::bytes() const noexcept {
+    std::int64_t bytes = bytes_of(capacities);
+    for (const Part& part : couplings) {
+        bytes += bytes_of(part.starts) + bytes_of(part.columns) +
+                 bytes_of(part.values);
+    }
+    return bytes;
+}
+
+namespace {
+
+// The stored entries of a compressed matrix.
+struct Entries {
+    explicit Entries(const SpMatRow& matrix) {
+        if (matrix.nonZeros() == 0) {
+            return;
+        }
+        starts = {matrix.outerIndexPtr(), to_sizet(matrix.outerSize()) + 1};
+        columns = {matrix.innerIndexPtr(), to_sizet(matrix.nonZeros())};
+        values = {matrix.valuePtr(), columns.size()};
+    }
+
+    // Where row `row` begins, and the one before it ends.
+    [[nodiscard]] std::size_t begin(std::size_t row) const {
+        return row < starts.size() ? to_sizet(starts[row]) : 0;
+    }
+
+    std::span<const int> starts;
+    std::span<const int> columns;
+    std::span<const double> values;
+};
+
+}  // namespace
+
+const VectorXd& Solver::capacity_per_step() const noexcept {
+    static const VectorXd none;
+    return none;
+}
+
+std::array<const SpMatRow*, 4> Solver::coupling_matrices() const noexcept {
+    return {&KLdd, &KLdb, &_one_way.domain, &_one_way.boundary};
+}
+
+void Solver::size_reuse_conductances() {
+    _reuse_conductances = {};
+    if (_resolved.reuse_factors) {
+        keep_conductances(_reuse_conductances);
+    }
+}
+
+void Solver::keep_conductances(detail::FactoredConductances& kept) const {
+    // Far below the rounding of the node it leads to.
+    constexpr double rounding = 1.0e-15;
+    kept.capacities = capacity_per_step();
+    double largest =
+        kept.capacities.size() > 0 ? kept.capacities.maxCoeff() : 0.0;
+    const auto matrices = coupling_matrices();
+    for (std::size_t k = 0; k < matrices.size(); ++k) {
+        const Entries entries(*matrices.at(k));
+        auto& part = kept.couplings.at(k);
+        part.starts.assign(entries.starts.begin(), entries.starts.end());
+        part.columns.assign(entries.columns.begin(), entries.columns.end());
+        part.values.assign(entries.values.begin(), entries.values.end());
+        for (const double value : entries.values) {
+            largest = std::max(largest, value);
+        }
+    }
+    kept.negligible = rounding * largest;
+}
+
+double Solver::weakest_conductance(
+    const detail::FactoredConductances& kept) const {
+    double weakest = 1.0;
+    // Without a division: most conductances are what they were.
+    const auto compare = [&weakest, &kept](double value, double factored) {
+        if (value < weakest * factored && factored > kept.negligible) {
+            weakest = std::max(value / factored, 0.0);
+        }
+    };
+    const auto matrices = coupling_matrices();
+    for (std::size_t k = 0; k < matrices.size(); ++k) {
+        // The factors may be of a model with other couplings between the
+        // same nodes: each entry against the one of its row and column.
+        const Entries entries(*matrices.at(k));
+        const auto& part = kept.couplings.at(k);
+        for (std::size_t row = 0; row + 1 < part.starts.size(); ++row) {
+            std::size_t entry = entries.begin(row);
+            const std::size_t end = entries.begin(row + 1);
+            for (auto at = to_sizet(part.starts[row]);
+                 at < to_sizet(part.starts[row + 1]); ++at) {
+                while (entry < end &&
+                       entries.columns[entry] < part.columns[at]) {
+                    ++entry;
+                }
+                const bool found =
+                    entry < end && entries.columns[entry] == part.columns[at];
+                compare(found ? entries.values[entry] : 0.0, part.values[at]);
+            }
+        }
+    }
+    const VectorXd& capacities = capacity_per_step();
+    if (capacities.size() == kept.capacities.size()) {
+        for (Index node = 0; node < capacities.size(); ++node) {
+            compare(capacities(node), kept.capacities(node));
+        }
+    }
+    return weakest;
+}
+
 void Solver::record_reuse_solve(bool factorized, bool iterated) {
     if (!_resolved.reuse_factors) {
         return;
@@ -949,6 +1067,7 @@ void Solver::record_reuse_solve(bool factorized, bool iterated) {
     if (factorized) {
         _reuse_cubes = Td.array().cube();
         _reuse_has_cubes = true;
+        keep_conductances(_reuse_conductances);
     }
 }
 
