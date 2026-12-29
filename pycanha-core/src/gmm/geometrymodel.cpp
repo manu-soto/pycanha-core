@@ -27,6 +27,7 @@
 #include "pycanha-core/gmm/materials/optical_material.hpp"
 #include "pycanha-core/gmm/mesh/mesh_options.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/non_geometric_node.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
@@ -563,12 +564,12 @@ void GeometryModel::notify_content_changed() noexcept {
 }
 
 void GeometryModel::rebuild_mesh() const {
-    _cached_mesh = _root->mesh().cast<float>();
+    detail::renew_mesh(_cached_mesh, _root->mesh().cast<float>());
     _mesh_dirty = false;
     _faces_of_node_dirty = true;
 }
 
-const TriMeshF& GeometryModel::mesh() const {
+std::shared_ptr<const TriMeshF> GeometryModel::mesh_ptr() const {
     if (_mesh_dirty) {
         rebuild_mesh();
     }
@@ -597,7 +598,7 @@ void GeometryModel::rebuild_faces_of_node() const {
         rebuild_mesh();
     }
     _cached_faces_of_node.clear();
-    const auto& node_numbers = _cached_mesh.node_numbers;
+    const auto& node_numbers = _cached_mesh->node_numbers;
     for (Eigen::Index face = 0; face < node_numbers.rows(); ++face) {
         const NodeNum node_num = node_numbers(face);
         if (node_num != NO_NODE) {

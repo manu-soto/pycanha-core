@@ -1,3 +1,4 @@
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
 #include <numbers>
@@ -94,6 +95,40 @@ TEST_CASE("GeometryModel builds a world mesh with primitive provenance",
 
     REQUIRE(model.get("panel")->name() == "panel");
     REQUIRE(model.get("tube")->name() == "tube");
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("A mesh that is held stays as it is after an edit", "[gmm][model]") {
+    const auto lift = CoordinateTransformation::from_translation({0.0, 0.0, 5});
+    const auto panel = make_panel();
+    const auto group = std::make_shared<GeometryGroup>(
+        "group", std::vector<std::shared_ptr<Geometry>>{panel});
+    const auto cut = std::make_shared<GeometryGroupCutted>(
+        "cut", std::vector<std::shared_ptr<Geometry>>{group},
+        std::vector<std::shared_ptr<GeometryItem>>{make_tube()});
+    GeometryModel model("demo");
+    model.add(cut);
+
+    const auto world = model.mesh_ptr();
+    const std::array held{panel->mesh_ptr(), group->mesh_ptr(),
+                          cut->mesh_ptr()};
+    REQUIRE(world == model.mesh_ptr());
+
+    panel->set_transform(lift);
+    REQUIRE(model.mesh_ptr() != world);
+    // A cut sets its faces slightly off the plane.
+    REQUIRE(model.mesh().vertices.col(2).minCoeff() > 4.9F);
+    REQUIRE(world->vertices.col(2).maxCoeff() < 0.1F);
+    REQUIRE(panel->mesh().vertices.col(2).minCoeff() > 4.9);
+    REQUIRE(group->mesh().vertices.col(2).minCoeff() > 4.9);
+    REQUIRE(cut->mesh().vertices.col(2).minCoeff() > 4.9);
+    for (const auto& mesh : held) {
+        REQUIRE(mesh->vertices.col(2).maxCoeff() < 0.1);
+    }
+
+    // A mesh nobody holds is written over: the reference stays good.
+    const auto* mesh = &group->mesh();
+    REQUIRE(&group->mesh() == mesh);
 }
 
 TEST_CASE("GeometryGroupCutted reduces a target's area in the world mesh",
