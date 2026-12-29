@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
@@ -46,7 +47,8 @@ std::vector<std::span<double>> coupling_values(
 }  // namespace
 
 ModelState::ModelState(ThermalMathematicalModel& model)
-    : _time(model.time),
+    : _parameters(model.parameters().values()),
+      _time(model.time),
       _heaters(model.heaters().state()),
       _network(&model.network()) {
     std::ranges::transform(node_values(model.nodes()), _nodes.begin(),
@@ -84,6 +86,7 @@ void ModelState::restore(ThermalMathematicalModel& model) const {
     for (std::size_t i = 0; i < couplings.size(); ++i) {
         std::ranges::copy(_couplings.at(i), couplings.at(i).begin());
     }
+    model.parameters().restore_values(_parameters);
     model.time = _time;
     model.heaters().restore(*_heaters);
 }

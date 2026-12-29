@@ -553,6 +553,29 @@ void Parameters::set_parameter(const std::string& name, ThermalValue value) {
     invalidate_data_cache();
 }
 
+std::vector<Parameters::ThermalValue> Parameters::values() const {
+    std::vector<ThermalValue> values;
+    values.reserve(_slots.size());
+    std::ranges::transform(_slots, std::back_inserter(values),
+                           &ParameterSlot::value);
+    return values;
+}
+
+void Parameters::restore_values(std::span<const ThermalValue> values) {
+    // A slot is never used again, so its position names the parameter.
+    const std::size_t count = std::min(values.size(), _slots.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        ParameterSlot& slot = _slots[i];
+        const ThermalValue& value = values[i];
+        if (slot.active && slot.value.index() == value.index() &&
+            slot.value != value) {
+            slot.value = value;
+            note_change(slot);
+        }
+    }
+    invalidate_data_cache();
+}
+
 void Parameters::set_internal_parameter(const std::string& name,
                                         ThermalValue value) {
     auto* slot = find_slot(name);

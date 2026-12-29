@@ -109,6 +109,13 @@ class Parameters {
     void set_parameter(const std::string& name, ThermalValue value);
     void set_internal_parameter(const std::string& name, ThermalValue value);
 
+    /// The value of every parameter, the internal ones (the time, the
+    /// published tables) included, for restore_values().
+    [[nodiscard]] std::vector<ThermalValue> values() const;
+    /// Puts back what values() gave. Safe while the structure is locked: a
+    /// parameter added since keeps its value, one removed stays removed.
+    void restore_values(std::span<const ThermalValue> values);
+
     void print_parameter(const std::string& name) const;
 
     [[nodiscard]] std::optional<Index> get_idx(const std::string& name) const;
