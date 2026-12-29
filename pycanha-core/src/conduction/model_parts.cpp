@@ -13,11 +13,14 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "cut_samples.hpp"
 #include "engine_detail.hpp"
 #include "far_field.hpp"
+#include "joined_items.hpp"
 #include "pycanha-core/conduction/cell_far_field.hpp"
 #include "pycanha-core/conduction/links.hpp"
 #include "pycanha-core/conduction/network_part.hpp"
@@ -42,6 +45,7 @@ namespace pycanha::conduction {
 
 namespace {
 
+using detail::EdgePiece;
 using detail::report_diagnostic;
 
 [[nodiscard]] bool follows_tables(const TmmBuildOptions& options) noexcept {
@@ -554,7 +558,7 @@ struct Layer {
     bool mixed = false;
 };
 
-// One cell along a joined edge: its span on the stretch and its conducting
+// One cell along a joined edge: its pieces of the stretch and its conducting
 // layers. A cell with one node (on both sides, or conducting on one side
 // only) is one layer, its sheets summed. A cell whose two sides carry
 // different nodes is two, side 1 then side 2, each joined on its own: to the
@@ -563,17 +567,24 @@ struct Layer {
 // with its own thickness, the one-layer cell with all of its own in each
 // conductor).
 struct JoinedCell {
-    double low = 0.0;
-    double high = 0.0;
-    /// The half-conductance to its whole piece of the edge per unit k t.
+    /// What it has of the stretch, in order: its whole piece of the edge, or
+    /// what the cuts of its item leave of it.
+    std::vector<EdgePiece> pieces;
+    /// The half-conductance to all of them per unit k t.
     double factor = 0.0;
-    /// A flat cell (EdgeCell::flat): its corners in the root frame, and where
-    /// its piece of the edge starts (corners[3]) and ends (corners[2]) on the
-    /// stretch, for the far field to part of it.
-    bool flat = false;
-    std::array<Point3D, 4> corners{};
+    /// Which points of the root frame the cuts keep, when they take part of
+    /// the cell; else null.
+    const PointFilter* kept = nullptr;
+    /// For the far field to part of its edge: where the edge starts and ends
+    /// on the stretch, and the corners of a flat cell (EdgeCell::flat) in the
+    /// root frame, its edge from corners[3] to corners[2]. A curved cell has
+    /// its far field, as the cuts leave it, to pieces of the edge: fractions
+    /// from its start to its end.
     double edge_start = 0.0;
     double edge_end = 0.0;
+    bool flat = false;
+    std::array<Point3D, 4> corners{};
+    std::function<double(std::span<const EdgePiece>)> curved = nullptr;
     std::array<Layer, 2> layers{};
     bool split = false;
     /// Which way side 1 turns about the stretch: the sign of (into the cell
@@ -677,13 +688,13 @@ void add_sheet(Layer& layer, const Sheet& sheet) {
     }
     const double first = stretch.along(edge.ends[0]);
     const double second = stretch.along(edge.ends[1]);
-    JoinedCell cell{.low = std::min(first, second),
-                    .high = std::max(first, second),
-                    .factor = edge.factor,
-                    .flat = edge.flat,
-                    .corners = edge.corners,
-                    .edge_start = stretch.along(edge.corners[3]),
-                    .edge_end = stretch.along(edge.corners[2])};
+    JoinedCell cell{
+        .pieces = {{std::min(first, second), std::max(first, second)}},
+        .factor = edge.factor,
+        .edge_start = edge.flat ? stretch.along(edge.corners[3]) : first,
+        .edge_end = edge.flat ? stretch.along(edge.corners[2]) : second,
+        .flat = edge.flat,
+        .corners = edge.corners};
     cell.split =
         below.has_value() && above.has_value() && below->node != above->node;
     for (std::size_t side = 0; side < 2U; ++side) {
@@ -721,11 +732,78 @@ void add_sheet(Layer& layer, const Sheet& sheet) {
     return cells;
 }
 
-// The cells of `item` along the stretch: those of every grid edge whose points
-// all lie on its line.
+// An item an interface names: where it is, and what the cuts leave of its face
+// pairs (empty when it is not cut).
+struct JoinedItem {
+    const gmm::detail::ResolvedTarget* target = nullptr;
+    const CutFacePairs* cut = nullptr;
+};
+
+// Takes from a cell what the cuts of its item take: the pieces of its edge
+// and its half-conductance to what is left of them. Returns false when nothing
+// is left to join.
+[[nodiscard]] bool trim(JoinedCell& cell, const EdgeCell& edge,
+                        const JoinedItem& joined, unsigned direction,
+                        bool at_end, const Stretch& stretch) {
+    const CutFacePairs& cut = *joined.cut;
+    if (cut.fraction.empty()) {
+        return true;
+    }
+    const double left =
+        cut.fraction.at(static_cast<std::size_t>(edge.face_pair));
+    if (left <= detail::removed_fraction) {
+        return false;
+    }
+    if (left >= 1.0 - detail::removed_fraction) {
+        return true;
+    }
+    const gmm::GeometryItem& item = joined.target->item;
+    const detail::KeptEdge kept = detail::kept_edge(
+        item.primitive(), item.thermal_mesh(), direction, at_end,
+        edge.face_pair, [&](const Point3D& point) {
+            return cut.kept(joined.target->to_root.apply(point));
+        });
+    const double first = stretch.along(edge.ends[0]);
+    const double second = stretch.along(edge.ends[1]);
+    cell.pieces.clear();
+    for (const EdgePiece& piece : kept.pieces) {
+        const double low = first + (piece[0] * (second - first));
+        const double high = first + (piece[1] * (second - first));
+        cell.pieces.push_back({std::min(low, high), std::max(low, high)});
+    }
+    std::ranges::sort(cell.pieces);
+    cell.factor = kept.factor;
+    cell.kept = &cut.kept;
+    return cell.factor > 0.0;
+}
+
+// The far field of a curved cell, as the cuts of its item leave it, to pieces
+// of its edge.
+[[nodiscard]] std::function<double(std::span<const EdgePiece>)>
+curved_far_field(const JoinedCell& cell, MeshIndex face_pair,
+                 const JoinedItem& joined, unsigned direction, bool at_end) {
+    return [target = joined.target, in_root = cell.kept, direction, at_end,
+            face_pair](std::span<const EdgePiece> pieces) {
+        PointFilter kept;
+        if (in_root != nullptr) {
+            kept = [target, in_root](const Point3D& point) {
+                return (*in_root)(target->to_root.apply(point));
+            };
+        }
+        const gmm::GeometryItem& item = target->item;
+        return detail::edge_far_field(item.primitive(), item.thermal_mesh(),
+                                      direction, at_end, face_pair, pieces,
+                                      kept);
+    };
+}
+
+// The cells of an item along the stretch: those of every grid edge whose
+// points all lie on its line, as the item's cuts leave them.
 [[nodiscard]] std::vector<JoinedCell> joined_cells(
-    const gmm::GeometryItem& item, const gmm::CoordinateTransformation& to_root,
-    const Stretch& stretch, const TmmBuildOptions& options) {
+    const JoinedItem& joined, const Stretch& stretch,
+    const TmmBuildOptions& options) {
+    const gmm::GeometryItem& item = joined.target->item;
+    const gmm::CoordinateTransformation& to_root = joined.target->to_root;
     std::vector<JoinedCell> cells;
     for (const unsigned direction : {1U, 2U}) {
         for (const bool at_end : {false, true}) {
@@ -733,9 +811,15 @@ void add_sheet(Layer& layer, const Sheet& sheet) {
                  cells_on_stretch(item, to_root, direction, at_end, stretch)) {
                 std::optional<JoinedCell> cell =
                     joined_cell(item, to_root, edge, stretch, options);
-                if (cell.has_value()) {
-                    cells.push_back(std::move(*cell));
+                if (!cell.has_value() ||
+                    !trim(*cell, edge, joined, direction, at_end, stretch)) {
+                    continue;
                 }
+                if (!cell->flat) {
+                    cell->curved = curved_far_field(*cell, edge.face_pair,
+                                                    joined, direction, at_end);
+                }
+                cells.push_back(std::move(*cell));
             }
         }
     }
@@ -761,47 +845,60 @@ void law_term(const Half& half, std::size_t term, BulkLaw& law) {
     }
 }
 
-enum class Overlap : std::uint8_t { NONE, PARTIAL, WHOLE };
-
-// How two cells share the stretch: not at all, over part of an edge of one of
-// them, or over the whole edge of both; and where.
-struct Shared {
-    Overlap kind = Overlap::NONE;
-    double low = 0.0;
-    double high = 0.0;
-};
-
-[[nodiscard]] Shared overlap(const JoinedCell& cell_a, const JoinedCell& cell_b,
-                             const Stretch& stretch) {
-    const double tolerance = stretch.tolerance();
-    const double low = std::max({cell_a.low, cell_b.low, 0.0});
-    const double high = std::min({cell_a.high, cell_b.high, stretch.length});
-    if (high - low <= tolerance) {
-        return {};
+// The pieces of the stretch that two cells share.
+[[nodiscard]] std::vector<EdgePiece> shared_pieces(const JoinedCell& cell_a,
+                                                   const JoinedCell& cell_b,
+                                                   const Stretch& stretch) {
+    std::vector<EdgePiece> shared;
+    for (const EdgePiece& piece_a : cell_a.pieces) {
+        for (const EdgePiece& piece_b : cell_b.pieces) {
+            const double low = std::max({piece_a[0], piece_b[0], 0.0});
+            const double high =
+                std::min({piece_a[1], piece_b[1], stretch.length});
+            if (high - low > stretch.tolerance()) {
+                shared.push_back({low, high});
+            }
+        }
     }
-    const bool whole = std::abs(low - cell_a.low) <= tolerance &&
-                       std::abs(high - cell_a.high) <= tolerance &&
-                       std::abs(low - cell_b.low) <= tolerance &&
-                       std::abs(high - cell_b.high) <= tolerance;
-    return {.kind = whole ? Overlap::WHOLE : Overlap::PARTIAL,
-            .low = low,
-            .high = high};
+    return shared;
 }
 
-// A flat cell's far field to the part [low, high] of the stretch of its piece
-// of edge (ESATAN's way across an interface whose meshes do not match); 0
-// when it is not flat.
-[[nodiscard]] double partial_factor(const JoinedCell& cell, double low,
-                                    double high) {
+// Whether what a cell shares is all it has of the stretch.
+[[nodiscard]] bool shares_all(const JoinedCell& cell,
+                              const std::vector<EdgePiece>& shared,
+                              const Stretch& stretch) {
+    return std::ranges::equal(
+        cell.pieces, shared, [&](const EdgePiece& own, const EdgePiece& part) {
+            return std::abs(own[0] - part[0]) <= stretch.tolerance() &&
+                   std::abs(own[1] - part[1]) <= stretch.tolerance();
+        });
+}
+
+// A cell's far field, or that of what the cuts leave of it, to part of its
+// edge (ESATAN's way across an interface whose meshes do not match).
+[[nodiscard]] double partial_factor(const JoinedCell& cell,
+                                    const std::vector<EdgePiece>& shared) {
     const double span = cell.edge_end - cell.edge_start;
-    if (!cell.flat || std::abs(span) <= 0.0) {
+    if (std::abs(span) <= 0.0) {
         return 0.0;
     }
-    const double first = std::clamp((low - cell.edge_start) / span, 0.0, 1.0);
-    const double second = std::clamp((high - cell.edge_start) / span, 0.0, 1.0);
-    const double from = std::min(first, second);
-    const double to = std::max(first, second);
-    return to > from ? cell_far_field(cell.corners, from, to) : 0.0;
+    std::vector<EdgePiece> pieces;
+    for (const EdgePiece& piece : shared) {
+        const double first =
+            std::clamp((piece[0] - cell.edge_start) / span, 0.0, 1.0);
+        const double second =
+            std::clamp((piece[1] - cell.edge_start) / span, 0.0, 1.0);
+        if (first != second) {
+            pieces.push_back(
+                {std::min(first, second), std::max(first, second)});
+        }
+    }
+    if (!cell.flat) {
+        return cell.curved(pieces);
+    }
+    return detail::far_field_to_pieces(
+        cell.corners, pieces,
+        cell.kept != nullptr ? *cell.kept : PointFilter{});
 }
 
 // The conductor joining two layers, their halves in series: a formula when
@@ -893,13 +990,22 @@ void join_pair(const JoinedCell& cell_a, double factor_a,
     }
 }
 
-// Joins two flat cells over the part of their edges they share, each with
-// its far field to that part; counts the pair as refused when either is not
-// flat.
-void join_partly(const JoinedCell& cell_a, const JoinedCell& cell_b,
-                 const Shared& shared, PartAssembler& part, JointCount& count) {
-    const double factor_a = partial_factor(cell_a, shared.low, shared.high);
-    const double factor_b = partial_factor(cell_b, shared.low, shared.high);
+// Joins two cells over what they share of the stretch, each with its far field
+// to it. Two whole cells whose edges differ take it on the same grid; a cell
+// that shares all a cut leaves of its edge takes the one it came with. Counts
+// the pair as refused when a cell has none to what it shares.
+void join_cells(const JoinedCell& cell_a, const JoinedCell& cell_b,
+                const std::vector<EdgePiece>& shared, const Stretch& stretch,
+                PartAssembler& part, JointCount& count) {
+    const bool all_a = shares_all(cell_a, shared, stretch);
+    const bool all_b = shares_all(cell_b, shared, stretch);
+    const bool cut = cell_a.kept != nullptr || cell_b.kept != nullptr;
+    const double factor_a = all_a && (all_b || cut)
+                                ? cell_a.factor
+                                : partial_factor(cell_a, shared);
+    const double factor_b = all_b && (all_a || cut)
+                                ? cell_b.factor
+                                : partial_factor(cell_b, shared);
     if (factor_a > 0.0 && factor_b > 0.0) {
         join_pair(cell_a, factor_a, cell_b, factor_b, part, count);
         return;
@@ -909,14 +1015,15 @@ void join_partly(const JoinedCell& cell_a, const JoinedCell& cell_b,
 
 // Whether a cell has a stretch of its own on [0, length].
 [[nodiscard]] bool on_stretch(const JoinedCell& cell, const Stretch& stretch) {
-    const double tolerance = stretch.tolerance();
-    return std::min(cell.high, stretch.length) - std::max(cell.low, 0.0) >
-           tolerance;
+    return std::ranges::any_of(cell.pieces, [&](const EdgePiece& piece) {
+        return std::min(piece[1], stretch.length) - std::max(piece[0], 0.0) >
+               stretch.tolerance();
+    });
 }
 
 // What the pairs of cells of the two sides came to, joining those that share
-// a whole edge. `alone` counts the cells on the stretch that share no part of
-// it with a cell of the other side.
+// some of the stretch. `alone` counts the cells on the stretch that share no
+// part of it with a cell of the other side.
 [[nodiscard]] JointCount join_overlapping(const std::vector<JoinedCell>& side_a,
                                           const std::vector<JoinedCell>& side_b,
                                           const Stretch& stretch,
@@ -927,18 +1034,14 @@ void join_partly(const JoinedCell& cell_a, const JoinedCell& cell_b,
     for (const JoinedCell& cell_a : side_a) {
         bool a_met = false;
         for (std::size_t k = 0; k < side_b.size(); ++k) {
-            const Shared shared = overlap(cell_a, side_b[k], stretch);
-            if (shared.kind == Overlap::NONE) {
+            const std::vector<EdgePiece> shared =
+                shared_pieces(cell_a, side_b[k], stretch);
+            if (shared.empty()) {
                 continue;
             }
             a_met = true;
             b_met[k] = true;
-            if (shared.kind == Overlap::WHOLE) {
-                join_pair(cell_a, cell_a.factor, side_b[k], side_b[k].factor,
-                          part, count);
-                continue;
-            }
-            join_partly(cell_a, side_b[k], shared, part, count);
+            join_cells(cell_a, side_b[k], shared, stretch, part, count);
         }
         alone += !a_met && on_stretch(cell_a, stretch) ? 1U : 0U;
     }
@@ -985,8 +1088,8 @@ void report_joint(const gmm::EdgeInterface& joint,
                           joint.name,
                           name + ": " + std::to_string(count.partial) +
                               " pairs of cells share part of an edge only and "
-                              "are not joined: a curved cell has no far field "
-                              "to part of its edge here");
+                              "are not joined: one of them has no far field to "
+                              "that part");
     }
     report_unjoined(joint, side_a, side_b, count, alone, report);
     if (count.unmatched_faces > 0U) {
@@ -1005,14 +1108,12 @@ void report_joint(const gmm::EdgeInterface& joint,
     }
 }
 
-using TargetsByName =
-    std::unordered_map<std::string, const gmm::detail::ResolvedTarget*>;
+using TargetsByName = std::unordered_map<std::string, JoinedItem>;
 
 // The two items an interface names, or a diagnostic for the one missing.
-[[nodiscard]] std::optional<std::pair<const gmm::detail::ResolvedTarget*,
-                                      const gmm::detail::ResolvedTarget*>>
-joint_targets(const gmm::EdgeInterface& joint, const TargetsByName& targets,
-              TmmBuildReport& report) {
+[[nodiscard]] std::optional<std::pair<JoinedItem, JoinedItem>> joint_targets(
+    const gmm::EdgeInterface& joint, const TargetsByName& targets,
+    TmmBuildReport& report) {
     const auto first = targets.find(joint.first);
     const auto second = targets.find(joint.second);
     if (first != targets.end() && second != targets.end()) {
@@ -1036,8 +1137,8 @@ joint_targets(const gmm::EdgeInterface& joint, const TargetsByName& targets,
         return part.finish(std::move(report));
     }
     const auto& [first, second] = *items;
-    const Point3D start = first->to_root.apply(joint.start);
-    const Point3D end = first->to_root.apply(joint.end);
+    const Point3D start = first.target->to_root.apply(joint.start);
+    const Point3D end = first.target->to_root.apply(joint.end);
     const double length = (end - start).norm();
     if (length <= LENGTH_TOL) {
         report_diagnostic(
@@ -1049,15 +1150,26 @@ joint_targets(const gmm::EdgeInterface& joint, const TargetsByName& targets,
     const Stretch stretch{
         .start = start, .direction = (end - start) / length, .length = length};
     const std::vector<JoinedCell> side_a =
-        joined_cells(first->item, first->to_root, stretch, options);
+        joined_cells(first, stretch, options);
     const std::vector<JoinedCell> side_b =
-        joined_cells(second->item, second->to_root, stretch, options);
+        joined_cells(second, stretch, options);
     std::size_t alone = 0;
     const JointCount count =
         join_overlapping(side_a, side_b, stretch, part, alone);
     report.interface_conductors = count.joined;
     report_joint(joint, side_a, side_b, count, alone, report);
     return part.finish(std::move(report));
+}
+
+// The names of the items the model's edge interfaces join.
+[[nodiscard]] std::unordered_set<std::string> joined_names(
+    const gmm::GeometryModel& gmm) {
+    std::unordered_set<std::string> names;
+    for (const gmm::EdgeInterface& joint : gmm.edge_interfaces()) {
+        names.insert(joint.first);
+        names.insert(joint.second);
+    }
+    return names;
 }
 
 }  // namespace
@@ -1134,6 +1246,25 @@ NetworkPart lumped_solid_part(const gmm::LumpedSolid& solid,
 
 std::vector<NetworkPart> model_parts(const gmm::GeometryModel& gmm,
                                      const TmmBuildOptions& options) {
+    if (gmm.edge_interfaces().empty()) {
+        return detail::model_parts(gmm, options, {}, {});
+    }
+    const gmm::GeometryGroup& root = *gmm.root_group();
+    const auto targets = gmm::detail::collect_targets(root, root.transform());
+    const std::unordered_set<std::string> joined = joined_names(gmm);
+    const std::vector<CutFacePairs> cuts = detail::cut_survivals(
+        targets, options, [&](const gmm::detail::ResolvedTarget& target) {
+            return joined.contains(target.item.get().name());
+        });
+    return detail::model_parts(gmm, options, targets, cuts);
+}
+
+namespace detail {
+
+std::vector<NetworkPart> model_parts(
+    const gmm::GeometryModel& gmm, const TmmBuildOptions& options,
+    std::span<const gmm::detail::ResolvedTarget> targets,
+    std::span<const CutFacePairs> cuts) {
     std::vector<NetworkPart> parts;
     parts.reserve(gmm.non_geometric_nodes().size() +
                   gmm.lumped_solids().size() + gmm.edge_interfaces().size());
@@ -1149,12 +1280,10 @@ std::vector<NetworkPart> model_parts(const gmm::GeometryModel& gmm,
                                    options);
                            });
     if (!gmm.edge_interfaces().empty()) {
-        const auto resolved =
-            gmm::detail::collect_targets(root, root.transform());
-        std::unordered_map<std::string, const gmm::detail::ResolvedTarget*>
-            by_name;
-        for (const auto& target : resolved) {
-            by_name.emplace(target.item.get().name(), &target);
+        TargetsByName by_name;
+        for (std::size_t k = 0; k < targets.size(); ++k) {
+            by_name.emplace(targets[k].item.get().name(),
+                            JoinedItem{.target = &targets[k], .cut = &cuts[k]});
         }
         std::ranges::transform(
             gmm.edge_interfaces(), std::back_inserter(parts),
@@ -1164,5 +1293,7 @@ std::vector<NetworkPart> model_parts(const gmm::GeometryModel& gmm,
     }
     return parts;
 }
+
+}  // namespace detail
 
 }  // namespace pycanha::conduction

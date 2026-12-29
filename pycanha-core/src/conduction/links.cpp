@@ -785,6 +785,10 @@ struct LinkCells {
     return half > 0.0 ? angular_extent / half : 0.0;
 }
 
+// How near a face pair's edge, as a fraction of the face pair, it is asked
+// whether a cut keeps it.
+constexpr double edge_margin = 1e-4;
+
 // One edge of a face-pair grid: the cuts it runs along, the index of the
 // face pairs that border it across, and the fixed parameter it lies at.
 struct GridEdge {
@@ -881,12 +885,118 @@ struct GridEdge {
                     .corners = corners};
 }
 
+// Where along an edge `kept` changes, between two fractions it tells apart.
+[[nodiscard]] double turning_point(const std::function<bool(double)>& kept,
+                                   double low, double high) {
+    const bool below = kept(low);
+    for (int halving = 0; halving < 50; ++halving) {
+        const double middle = midpoint(low, high);
+        (kept(middle) == below ? low : high) = middle;
+    }
+    return midpoint(low, high);
+}
+
+// The fractions of the grid that bound a face pair, in each direction.
+[[nodiscard]] std::array<std::array<double, 2>, 2> cell_limits(
+    const gmm::ThermalMesh& thermal_mesh, MeshIndex face_pair) {
+    const std::span<const double> dir1_cuts = thermal_mesh.get_dir1_mesh();
+    const std::span<const double> dir2_cuts = thermal_mesh.get_dir2_mesh();
+    const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
+    const std::size_t dir1_idx =
+        static_cast<std::size_t>(face_pair) % dir1_face_pairs;
+    const std::size_t dir2_idx =
+        static_cast<std::size_t>(face_pair) / dir1_face_pairs;
+    return {{{dir1_cuts[dir1_idx], dir1_cuts[dir1_idx + 1U]},
+             {dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]}}};
+}
+
+// A face pair as a surface with the edge `direction`, `at_end` at across = 1.
+[[nodiscard]] CellSurface cell_facing(const gmm::Primitive& primitive,
+                                      const std::array<double, 2>& dir1,
+                                      const std::array<double, 2>& dir2,
+                                      unsigned direction, bool at_end) {
+    return [&primitive, dir1, dir2, around = direction == 1U, at_end](
+               double along, double across) -> Point3D {
+        const double depth = at_end ? across : 1.0 - across;
+        const double share1 = around ? depth : along;
+        const double share2 = around ? along : depth;
+        return gmm::cutting::point_at_fractions(
+            primitive, {dir1[0] + (share1 * (dir1[1] - dir1[0])),
+                        dir2[0] + (share2 * (dir2[1] - dir2[0]))});
+    };
+}
+
+// The pieces of an edge that `kept` keeps, by its fractions.
+[[nodiscard]] std::vector<detail::EdgePiece> kept_pieces(
+    const std::function<bool(double)>& kept) {
+    // How finely the edge is looked at: a notch narrower than this may pass.
+    constexpr std::size_t samples = 64;
+    std::vector<detail::EdgePiece> pieces;
+    double last = edge_margin;
+    bool inside = kept(last);
+    double start = 0.0;
+    for (std::size_t sample = 0; sample <= samples; ++sample) {
+        const double here = sample < samples
+                                ? (static_cast<double>(sample) + 0.5) / samples
+                                : 1.0 - edge_margin;
+        if (kept(here) != inside) {
+            const double turn = turning_point(kept, last, here);
+            if (inside) {
+                pieces.push_back({start, turn});
+            }
+            start = turn;
+            inside = !inside;
+        }
+        last = here;
+    }
+    if (inside) {
+        pieces.push_back({start, 1.0});
+    }
+    return pieces;
+}
+
 }  // namespace
 
 namespace detail {
 
 double sector_edge_conductance(double beta, double angle) {
     return sector_far_field_conductance(beta, angle);
+}
+
+double edge_far_field(const gmm::Primitive& primitive,
+                      const gmm::ThermalMesh& thermal_mesh, unsigned direction,
+                      bool at_end, MeshIndex face_pair,
+                      std::span<const EdgePiece> pieces,
+                      const PointFilter& kept) {
+    const auto [dir1, dir2] = cell_limits(thermal_mesh, face_pair);
+    const std::optional<MeridianProfile> profile = profile_of(primitive);
+    if (flat_cells(primitive) || !profile.has_value()) {
+        return far_field_to_pieces(
+            cell_facing(primitive, dir1, dir2, direction, at_end), pieces,
+            kept);
+    }
+    std::size_t side = at_end ? 2U : 0U;
+    if (direction == 1U) {
+        side = at_end ? 1U : 3U;
+    }
+    return far_field_to_pieces(
+        surface_facing(primitive, *profile, dir1, dir2, side), pieces, kept);
+}
+
+KeptEdge kept_edge(const gmm::Primitive& primitive,
+                   const gmm::ThermalMesh& thermal_mesh, unsigned direction,
+                   bool at_end, MeshIndex face_pair, const PointFilter& kept) {
+    const auto [dir1, dir2] = cell_limits(thermal_mesh, face_pair);
+    const CellSurface cell =
+        cell_facing(primitive, dir1, dir2, direction, at_end);
+    // The edge is asked about just inside the face pair: a cutter that only
+    // touches it takes nothing.
+    KeptEdge edge{.pieces = kept_pieces([&](double along) {
+                      return kept(cell(along, 1.0 - edge_margin));
+                  })};
+    edge.factor = edge_far_field(primitive, thermal_mesh, direction, at_end,
+                                 face_pair, edge.pieces, kept);
+    return edge;
 }
 
 }  // namespace detail
