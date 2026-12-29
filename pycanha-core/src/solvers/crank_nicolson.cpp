@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -766,10 +768,7 @@ void CrankNicolson::solve_adaptive() {
     _next_output = 1;
     _takes_whole_steps = follows_temperatures();
     _past_time = time;
-    _timed_tables =
-        tmm.formulas().timed_tables(_resolved.start_time, _resolved.end_time);
-    tmm.heaters().append_timed_tables(_resolved.start_time, _resolved.end_time,
-                                      _timed_tables);
+    find_step_tables();
     _min_step_warned = false;
     tmm.heaters().begin_uneven_steps();
     double proposal = std::clamp(_resolved.time_step, _resolved.min_time_step,
@@ -793,6 +792,46 @@ void CrankNicolson::solve_adaptive() {
     }
 }
 
+void CrankNicolson::find_step_tables() {
+    std::vector<TimedTable> tables =
+        tmm.formulas().timed_tables(_resolved.start_time, _resolved.end_time);
+    tmm.heaters().append_timed_tables(_resolved.start_time, _resolved.end_time,
+                                      tables);
+    // A callback of the user may read any load, or any table.
+    const bool loads_known = !tmm.runs_callbacks();
+    _step_tables.clear();
+    _step_tables.reserve(tables.size());
+    for (TimedTable& table : tables) {
+        // Several formulas may load one node.
+        std::map<Index, double> loads;
+        for (const TimedTable::Load& load : table.loads()) {
+            const auto index = tmm.nodes().get_idx_from_node_num(
+                node_key::number(load.node), node_key::submodel(load.node));
+            if (loads_known && index.has_value() && *index < nd) {
+                loads[*index] += load.factor;
+            }
+        }
+        _step_tables.push_back(
+            {.table = std::move(table), .loads = {loads.begin(), loads.end()}});
+    }
+}
+
+double CrankNicolson::most_left_out(const StepTable& step_table) const {
+    if (step_table.loads.empty()) {
+        return 0.0;
+    }
+    // Heat on a node without capacity goes to others: only the estimate can
+    // tell what it does to them.
+    double least = std::numeric_limits<double>::infinity();
+    for (const auto& [node, factor] : step_table.loads) {
+        const double capacity = Cd[node];
+        if (capacity > 0.0) {
+            least = std::min(least, capacity / std::abs(factor));
+        }
+    }
+    return _resolved.step_tolerance * least;
+}
+
 CrankNicolson::Stop CrankNicolson::next_stop(double proposal) const {
     double output = _resolved.end_time;
     if (_next_output < num_outputs - 1) {
@@ -801,8 +840,9 @@ CrankNicolson::Stop CrankNicolson::next_stop(double proposal) const {
     }
     const double farthest = std::min(output, time + proposal);
     double reach = farthest;
-    for (const TimedTable& table : _timed_tables) {
-        reach = table.straight_until(time, reach, eps_time);
+    for (const StepTable& step_table : _step_tables) {
+        reach = step_table.table.straight_until(time, reach, eps_time,
+                                                most_left_out(step_table));
     }
     if (reach < farthest) {
         return {.time = reach, .output = false};
@@ -919,7 +959,7 @@ CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start, double end,
     _past_time = middle;
     attempt.converged = converged && first.converged && second.converged;
     if (attempt.converged && nd > 0) {
-        attempt.error = estimate_step_error();
+        attempt.error = estimate_step_error(start, end);
         if (!std::isfinite(attempt.error)) {
             // It says nothing about the next length either.
             attempt.converged = false;
@@ -962,12 +1002,23 @@ bool CrankNicolson::follows_temperatures() const {
 // one. What is left is one linear system for e:
 //   (C / s - K) e = f0 - fm + (C / s) (T - 2 Tm + T0).
 // A capacity that changes over the step enters as in build_rhs().
-double CrankNicolson::estimate_step_error() {
+//
+// That is the error of a load that its values at T0, Tm and T tell. A table
+// may do more between them: with H the heat [J] that its integral has beyond
+// Simpson's rule on the three, which is what the error above makes of them,
+// the halves lack (C / s - K)^-1 H / s, so H / s leaves the right-hand side of
+// e / 3.
+double CrankNicolson::estimate_step_error(double start, double end) {
     PYCANHA_PROFILE_SCOPE("Step error");
     if (_takes_whole_steps) {
-        _step_error = _t_whole - Td;
+        _rhs.setZero(nd);
     } else {
-        solve_step_error();
+        build_step_error_rhs();
+    }
+    add_unseen_heat(start, end);
+    solve_step_error();
+    if (_takes_whole_steps) {
+        _step_error += _t_whole - Td;
     }
     constexpr double richardson = 3.0;
     return detail::largest_magnitude(
@@ -975,7 +1026,7 @@ double CrankNicolson::estimate_step_error() {
            richardson;
 }
 
-void CrankNicolson::solve_step_error() {
+void CrankNicolson::build_step_error_rhs() {
     const auto start_rates = _kept_start_rate_weight.array();
     const auto middle_rates = _start_rate_weight.array();
     if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
@@ -997,6 +1048,9 @@ void CrankNicolson::solve_step_error() {
                                         _capacities_n0.array(),
                                     0.0);
     }
+}
+
+void CrankNicolson::solve_step_error() {
     _step_error.setZero(nd);
     if (_rhs.isZero(0.0)) {
         return;
@@ -1023,6 +1077,18 @@ void CrankNicolson::solve_step_error() {
         for (int pass = 1; pass < passes; ++pass) {
             _rhs = right + 0.5 * _capacity_diagonal.cwiseProduct(_step_error);
             solve_system(_step_error);
+        }
+    }
+}
+
+void CrankNicolson::add_unseen_heat(double start, double end) {
+    for (const StepTable& step_table : _step_tables) {
+        if (step_table.loads.empty()) {
+            continue;
+        }
+        const double unseen = step_table.table.unseen(start, end);
+        for (const auto& [node, factor] : step_table.loads) {
+            _rhs[node] -= 3.0 * factor * unseen / _step;
         }
     }
 }

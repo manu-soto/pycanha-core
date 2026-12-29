@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/solvers/settings.hpp"
@@ -89,7 +90,12 @@ namespace pycanha::solvers::transient {
  * same holds for the tables of time that the formulas and the thermostats
  * read, taken once per solve: a pulse shorter than a step would leave no trace
  * in the estimate, so a step ends at the last point of each table up to which
- * a straight line follows it within a hundredth of its range. What a callback
+ * a straight line follows it within a hundredth of its range. A table that
+ * only heat loads follow, none of them read by a formula, in a model without
+ * callbacks of the user may go farther, while the heat that the line leaves
+ * out changes no node with capacity by more than step_tolerance; and the
+ * estimate has the heat of all of them that the start, the middle and the end
+ * of the step do not show. What a callback
  * or a callable formula does to the model at a time of its own is not known
  * here: with a pulse in one, set max_time_step to less than its length.
  * Outputs come at start_time + k output_interval and at the end. The
@@ -263,6 +269,19 @@ class CrankNicolson : public Solver {
         bool output = false;
     };
     [[nodiscard]] Stop next_stop(double proposal) const;
+    // A table of time that the model reads, and the heat [W] per unit of it on
+    // the nodes of the domain, by their indices, when only loads follow it.
+    struct StepTable {
+        TimedTable table;
+        std::vector<std::pair<Index, double>> loads;
+    };
+    void find_step_tables();
+    // The most that a straight line may leave out of the integral of the
+    // table: what changes a node with capacity by step_tolerance.
+    [[nodiscard]] double most_left_out(const StepTable& step_table) const;
+    // Takes from the right-hand side of estimate_step_error() the heat of the
+    // tables that the step from `start` to `end` did not see.
+    void add_unseen_heat(double start, double end);
     // Sets the length of the halves of the next step from `proposal` for the
     // stop at `stop`, and whether the step ends there.
     void choose_step(double proposal, double stop);
@@ -291,9 +310,12 @@ class CrankNicolson : public Solver {
     [[nodiscard]] StepIterations iterate_whole(double start, double end);
     // The local error [K] of the two halves just solved, the largest over
     // the nodes with capacity: a third of their difference from the same
-    // step taken whole.
-    [[nodiscard]] double estimate_step_error();
-    // Sets _step_error, that difference, without the step taken whole.
+    // step taken whole, and the heat that neither of them saw.
+    [[nodiscard]] double estimate_step_error(double start, double end);
+    // Sets the right-hand side of the linear system of that difference, for a
+    // step that is not taken whole.
+    void build_step_error_rhs();
+    // Sets _step_error from the right-hand side.
     void solve_step_error();
     // Sets the temperatures the next iterate_step() iterates from: those at
     // `from`, the start of a half that ends at `to`, plus the change that
@@ -399,7 +421,7 @@ class CrankNicolson : public Solver {
     VectorXd _t_ahead;
     bool _looks_ahead = false;
     int _next_output = 1;
-    std::vector<TimedTable> _timed_tables;
+    std::vector<StepTable> _step_tables;
     double _proposal = 0.0;
     bool _lands = false;
     bool _min_step_warned = false;

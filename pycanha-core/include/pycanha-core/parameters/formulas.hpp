@@ -378,8 +378,11 @@ class Formulas {
     // The tables of time between `start` and `end`, for a solver that
     // chooses its steps: those evaluated at `time`, whoever reads them, and,
     // while the formulas are active, those a formula calls with a line in
-    // time (table(time), table(2*time - 100)). What a callable formula reads
-    // is not known. Parses the formulas that call a table again.
+    // time (table(time), table(2*time - 100)). A table keeps the loads that
+    // follow it when only formulas of heat loads read it, each as a number of
+    // times its value, and no formula reads those loads. What a callable
+    // formula reads is not known: with one no table keeps its loads. Parses
+    // the formulas that call a table again.
     [[nodiscard]] std::vector<TimedTable> timed_tables(double start,
                                                        double end) const;
 
