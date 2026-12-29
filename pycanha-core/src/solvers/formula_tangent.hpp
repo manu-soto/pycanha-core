@@ -84,6 +84,14 @@ class FormulaTangent {
     [[nodiscard]] const Eigen::MatrixXd& capacity_parameters() const noexcept {
         return _capacity_parameters;
     }
+    /// The derivatives of the boundary temperatures that formulas set:
+    /// boundary nodes x parameters, and x diffusive temperatures.
+    [[nodiscard]] const Eigen::MatrixXd& boundary_parameters() const noexcept {
+        return _boundary_parameters;
+    }
+    [[nodiscard]] const SparseRows& boundary_temperatures() const noexcept {
+        return _boundary_temperatures;
+    }
     /// df/dT through the formulas: diffusive nodes x diffusive temperatures.
     [[nodiscard]] const SparseRows& heat_temperatures() const noexcept {
         return _heat_temperatures;
@@ -140,7 +148,6 @@ class FormulaTangent {
     FormulaDerivatives _derivatives;
     const Nodes* _nodes{nullptr};
     Index _nd{0};
-    Index _nb{0};
     std::vector<Target> _targets;
     std::vector<Input> _inputs;
     bool _follows_temperatures{false};
@@ -165,6 +172,7 @@ class FormulaTangent {
     std::vector<Eigen::Triplet<double>> _heat_entries;
     std::vector<Eigen::Triplet<double>> _capacity_entries;
     std::vector<Eigen::Triplet<double>> _boundary_entries;
+    SparseRows _boundary_temperatures;
     SparseRows _heat_temperatures;
     SparseRows _capacity_temperatures;
 };
