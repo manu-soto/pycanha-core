@@ -82,6 +82,20 @@ class DenseFactors {
     [[nodiscard]] virtual std::int64_t bytes(Index size) const noexcept = 0;
     // "LAPACK dgetrf"
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
+    // Whether the last factorize() failed on a matrix with NaN or infinity.
+    [[nodiscard]] virtual bool refused_not_finite() const noexcept {
+        return false;
+    }
+    // Why the last factorize() failed.
+    [[nodiscard]] std::string error_message() const {
+        if (refused_not_finite()) {
+            return std::format("{} was given a matrix with NaN or infinity",
+                               name());
+        }
+        return std::format(
+            "{} found a pivot below {} of the largest diagonal entry", name(),
+            singular_pivot);
+    }
 };
 
 class EigenLu final : public DenseFactors {
@@ -92,6 +106,11 @@ class EigenLu final : public DenseFactors {
         _lu = std::make_unique<Eigen::PartialPivLU<DenseMatrix>>(size);
     }
     bool factorize(DenseMatrix& matrix, bool /*keep_matrix*/) override {
+        // The search of a pivot among NaNs gives no row.
+        _not_finite = !matrix.allFinite();
+        if (_not_finite) {
+            return false;
+        }
         _lu->compute(matrix);
         return !has_tiny_pivot(
             largest_diagonal(matrix),
@@ -102,6 +121,9 @@ class EigenLu final : public DenseFactors {
     }
     void solve(const DenseMatrix& b, DenseMatrix& x) const override {
         x = _lu->solve(b);
+    }
+    [[nodiscard]] bool refused_not_finite() const noexcept override {
+        return _not_finite;
     }
     // The factors and two permutations of int indices.
     [[nodiscard]] std::int64_t bytes(Index size) const noexcept override {
@@ -114,6 +136,7 @@ class EigenLu final : public DenseFactors {
 
   private:
     std::unique_ptr<Eigen::PartialPivLU<DenseMatrix>> _lu;
+    bool _not_finite = false;
 };
 
 class EigenLlt final : public DenseFactors {
@@ -407,9 +430,7 @@ class DenseNetwork final : public LinearizedNetwork {
     // The only failure is a singular matrix.
     [[nodiscard]] bool zero_pivot() const noexcept override { return true; }
     [[nodiscard]] std::string error_message() const override {
-        return std::format(
-            "{} found a pivot below {} of the largest diagonal entry",
-            _factors->name(), singular_pivot);
+        return _factors->error_message();
     }
 
     [[nodiscard]] std::int64_t factor_bytes() const noexcept override {
@@ -544,9 +565,7 @@ class DenseSharedFactors final : public SharedFactors {
     }
 
     [[nodiscard]] std::string error_message() const override {
-        return std::format(
-            "{} found a pivot below {} of the largest diagonal entry",
-            _factors->name(), singular_pivot);
+        return _factors->error_message();
     }
 
     [[nodiscard]] std::int64_t bytes() const noexcept override {

@@ -74,6 +74,8 @@ class SetMember final : public transient::CrankNicolson {
         int steps = 0;
         bool done = true;
         bool converged = true;
+        // False when the residual is not: the change is then NaN.
+        bool finite = true;
 
         void allocate(Index size, int max_steps) {
             basis.resize(size, max_steps + 1);
@@ -94,8 +96,9 @@ class SetMember final : public transient::CrankNicolson {
             rotated.setZero();
             rotated(0) = beta;
             target = relative_tolerance * beta;
-            done = !(beta > 0.0);
-            converged = done;
+            finite = std::isfinite(beta);
+            done = !finite || beta == 0.0;
+            converged = beta == 0.0;
             if (!done) {
                 basis.col(0) = residual / beta;
             }
@@ -130,12 +133,17 @@ class SetMember final : public transient::CrankNicolson {
             rotated(j) = cosines(j) * rotated(j);
             steps = j + 1;
             // A zero `next` is the exact solution in the space built so far.
-            converged = std::abs(rotated(j + 1)) <= target || !(next > 0.0);
-            done = converged;
+            finite = std::isfinite(next);
+            converged = std::abs(rotated(j + 1)) <= target || next == 0.0;
+            done = converged || !finite;
         }
 
         // The solution of the steps taken: Z y, with H y = g.
         void solution(Eigen::VectorXd& change) const {
+            if (!finite) {
+                change.setConstant(basis.rows(), std::nan(""));
+                return;
+            }
             change.setZero(basis.rows());
             if (steps == 0) {
                 return;
@@ -916,9 +924,17 @@ void CrankNicolsonSet::iterate_together() {
         member(active[k]).linearize_set_iteration();
     });
     if (_refactor) {
-        const bool asked_active =
-            std::ranges::find(active, _refactor_at) != active.end();
-        refactorize(asked_active ? _refactor_at : active.front());
+        // The factors of a case that is not finite would spoil the others.
+        const auto finite = [this](std::size_t index) {
+            return member(index).residual().allFinite();
+        };
+        auto chosen = std::ranges::find(active, _refactor_at);
+        if (chosen == active.end() || !finite(*chosen)) {
+            chosen = std::ranges::find_if(active, finite);
+        }
+        if (chosen != active.end()) {
+            refactorize(*chosen);
+        }
     }
     const auto start = Clock::now();
     solve_together(active);
@@ -1009,7 +1025,7 @@ void CrankNicolsonSet::finish_iterations(
     bool failed = false;
     for (const std::size_t index : active) {
         const auto& space = member(index).krylov;
-        if (!space.converged) {
+        if (!space.converged && space.finite) {
             failed = true;
             ++_report.inner_failures;
         }

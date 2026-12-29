@@ -370,6 +370,12 @@ class Solver {
 
     [[nodiscard]] bool temperature_convergence_check();
 
+    /// Once the changes dTd and max_dT of an iteration are known: whether a
+    /// node has lost its temperature (NaN) for good and the others have
+    /// converged, so that more iterations would give nothing. The iteration
+    /// has not converged.
+    [[nodiscard]] bool only_lost_nodes_change();
+
     /// Starts the relaxation of a solve(): call after
     /// refresh_live_settings().
     void begin_relaxation();
@@ -488,6 +494,9 @@ class Solver {
     bool _reuse_has_cubes = false;
     bool _reuse_iterated = false;
     double _reuse_previous_change = 0.0;
+
+    // The iterations in a row whose largest change was not finite.
+    int _lost_iterations = 0;
 };
 
 }  // namespace pycanha::solvers

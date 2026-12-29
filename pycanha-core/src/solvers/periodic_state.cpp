@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "largest_change.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
@@ -129,10 +130,6 @@ double orbital_swing(const Eigen::Ref<const Eigen::VectorXd>& values) {
         Eigen::VectorXd::LinSpaced(last + 1, values(0), values(last));
     const Eigen::VectorXd periodic = values - drift;
     return periodic.maxCoeff() - periodic.minCoeff();
-}
-
-double largest_magnitude(const Eigen::VectorXd& values) {
-    return values.size() > 0 ? values.cwiseAbs().maxCoeff() : 0.0;
 }
 
 // The largest change of a node load between two periods' ends, divided by
@@ -662,7 +659,8 @@ PeriodicState::PeriodFigures PeriodicState::measure_period(
     PeriodFigures figures;
     const VectorXd change = Td - start_state;
     if (nd > 0) {
-        figures.change = change.cwiseAbs().maxCoeff(&figures.change_index);
+        figures.change =
+            detail::largest_magnitude(change, &figures.change_index);
     }
 
     const VectorXd loads_after = diffusive_loads();
@@ -671,8 +669,9 @@ PeriodicState::PeriodFigures PeriodicState::measure_period(
     loads_before = loads_after;
 
     figures.corrected = newton_picard_correction(change, correction);
-    figures.predicted =
-        figures.corrected ? largest_magnitude(correction) : not_a_number;
+    figures.predicted = figures.corrected
+                            ? detail::largest_magnitude(correction)
+                            : not_a_number;
     return figures;
 }
 

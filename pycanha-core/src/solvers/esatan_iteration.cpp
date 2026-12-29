@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "largest_change.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
@@ -375,7 +376,7 @@ double EsatanIteration::iterate(int k, Eigen::Ref<Vector> t, const ConstRef& tb,
         extrapolate(t);
     }
     change = t - _current;
-    return _nd > 0 ? change.cwiseAbs().maxCoeff() : 0.0;
+    return detail::largest_magnitude(change);
 }
 
 std::int64_t EsatanIteration::bytes() const noexcept {
