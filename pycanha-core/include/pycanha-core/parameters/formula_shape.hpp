@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -179,6 +180,29 @@ struct FormulaShape {
 // std::runtime_error, naming the shape and the input, when it has none.
 [[nodiscard]] const LoweredExpression& require_derivative(
     const FormulaShape& shape, std::size_t input);
+
+// A table call of a shape whose argument is a line in the model time,
+// rate * time + offset. Both are expressions of the shape's numbers and of
+// other parameters.
+struct TimedCall {
+    std::string table;
+    SymEngine::RCP<const SymEngine::Basic> rate;
+    SymEngine::RCP<const SymEngine::Basic> offset;
+    // Whether they hold a number of the shape, which differs between its
+    // formulas.
+    bool own_numbers{false};
+    // The parameters that the shape reads, `time` apart, with their symbols.
+    std::vector<std::pair<SymEngine::RCP<const SymEngine::Symbol>, std::string>>
+        parameters;
+};
+// The arguments of a table mean count one by one. Parses the shape again.
+[[nodiscard]] std::vector<TimedCall> timed_calls(const FormulaShape& shape);
+
+// The rate and the offset of `call` in one formula of `shape`, or nothing
+// when they have no number.
+[[nodiscard]] std::optional<std::pair<double, double>> line_in_time(
+    const FormulaShape& shape, const TimedCall& call,
+    std::span<const double> numbers, const Parameters& parameters);
 
 // The expression of one formula of `shape`. Negative numbers are put in
 // parentheses; a node of a submodel is written with the name `names` gives

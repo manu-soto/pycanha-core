@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
 
 namespace pycanha {
 
@@ -299,6 +300,12 @@ class Heaters {
     /// switches.
     void keep_step_start() noexcept;
     void restore_step_start() noexcept;
+
+    /// For a solver that chooses its time steps: appends the tables of time
+    /// that give a thermostat its power between `start` and `end`. Call it
+    /// after begin_solve().
+    void append_timed_tables(double start, double end,
+                             std::vector<TimedTable>& tables) const;
 
     /// What the heaters remember: their switches, the terms of the
     /// controllers, their last loads and their totals.

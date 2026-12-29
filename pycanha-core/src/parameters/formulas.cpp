@@ -17,6 +17,7 @@
 #include <numeric>
 #include <optional>
 #include <ratio>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,7 @@
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
@@ -1686,6 +1688,58 @@ FormulaDependencies Formulas::dependencies() const {
         }
     }
     return dependencies;
+}
+
+std::vector<TimedTable> Formulas::timed_tables(double start, double end) const {
+    std::vector<TimedTable> tables;
+    if (_parameters == nullptr) {
+        return tables;
+    }
+    // Each line in time of a table once: many formulas may read it.
+    std::set<std::tuple<std::string, double, double>> done;
+    const auto add = [&](const std::string& name,
+                         const TimedTable::Reading& reading) {
+        const Table* table = _parameters->find_table(name);
+        if (table == nullptr ||
+            !done.emplace(name, reading.rate, reading.offset).second) {
+            return;
+        }
+        TimedTable timed(table->lookup_table(), reading, start, end);
+        if (!timed.constant()) {
+            tables.push_back(std::move(timed));
+        }
+    };
+    for (const std::string& name : _parameters->table_names()) {
+        if (_parameters->table(name).evaluated_at() == "time") {
+            add(name, {});
+        }
+    }
+    if (active) {
+        for (const Batch& batch : _batches) {
+            if (batch.shape == nullptr || batch.live == 0U) {
+                continue;
+            }
+            for (const auto& call : detail::timed_calls(*batch.shape)) {
+                for (std::size_t instance = 0U; instance < batch.alive.size();
+                     ++instance) {
+                    if (batch.alive[instance] == 0U) {
+                        continue;
+                    }
+                    const auto line = detail::line_in_time(
+                        *batch.shape, call, batch.numbers_of(instance),
+                        *_parameters);
+                    if (line.has_value()) {
+                        add(call.table,
+                            {.rate = line->first, .offset = line->second});
+                    }
+                    if (!call.own_numbers) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return tables;
 }
 
 std::pair<std::size_t, std::optional<Entity>> Formulas::temperature_formulas_on(

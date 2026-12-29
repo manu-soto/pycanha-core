@@ -233,6 +233,9 @@ constexpr double smallest_cut = 0.2;
 constexpr double largest_cut = 0.9;
 constexpr double largest_growth = 2.0;
 constexpr double kept_growth = 1.2;
+// A step shorter than this share of the length proposed for it, to end at a
+// stop, does not change the proposal.
+constexpr double least_share = 0.1;
 // The cut of a step whose iterations did not converge.
 constexpr double nonconverged_cut = 0.5;
 
@@ -753,21 +756,25 @@ bool CrankNicolson::adapts_step() const noexcept {
 
 void CrankNicolson::solve_adaptive() {
     _next_output = 1;
+    _timed_tables =
+        tmm.formulas().timed_tables(_resolved.start_time, _resolved.end_time);
+    tmm.heaters().append_timed_tables(_resolved.start_time, _resolved.end_time,
+                                      _timed_tables);
     _min_step_warned = false;
     double proposal = std::clamp(_resolved.time_step, _resolved.min_time_step,
                                  _resolved.max_time_step);
     for (time_iter = 0; time < _resolved.end_time - eps_time; ++time_iter) {
         _iteration = 0;
-        const double stop = next_stop();
-        choose_step(proposal, stop);
+        const Stop stop = next_stop(proposal);
+        choose_step(proposal, stop.time);
         callback_solver_loop();
         begin_step();
 
-        proposal = take_adaptive_step(stop);
+        proposal = take_adaptive_step(stop.time);
         _inside_step = false;
 
         callback_after_step();
-        if (_lands) {
+        if (_lands && stop.output) {
             ++idata_out;
             save_output_data();
             ++_next_output;
@@ -775,12 +782,21 @@ void CrankNicolson::solve_adaptive() {
     }
 }
 
-double CrankNicolson::next_stop() const noexcept {
+CrankNicolson::Stop CrankNicolson::next_stop(double proposal) const {
+    double output = _resolved.end_time;
     if (_next_output < num_outputs - 1) {
-        return _resolved.start_time +
-               (static_cast<double>(_next_output) * _resolved.output_interval);
+        output = _resolved.start_time + (static_cast<double>(_next_output) *
+                                         _resolved.output_interval);
     }
-    return _resolved.end_time;
+    const double farthest = std::min(output, time + proposal);
+    double reach = farthest;
+    for (const TimedTable& table : _timed_tables) {
+        reach = table.straight_until(time, reach, eps_time);
+    }
+    if (reach < farthest) {
+        return {.time = reach, .output = false};
+    }
+    return {.time = output, .output = true};
 }
 
 void CrankNicolson::choose_step(double proposal, double stop) {
@@ -937,8 +953,11 @@ double CrankNicolson::next_step_proposal(double length, double error,
     double next = length * factor;
     if (!no_growth && _proposal > length) {
         // A step shortened to end at a stop says nothing against the length
-        // proposed before.
-        next = std::max(next, std::min(_proposal, length * raw));
+        // proposed before, and the estimate of a much shorter one is
+        // round-off.
+        const bool tells = length >= least_share * _proposal;
+        next = std::max(next,
+                        tells ? std::min(_proposal, length * raw) : _proposal);
     }
     return std::clamp(next, _resolved.min_time_step, _resolved.max_time_step);
 }
