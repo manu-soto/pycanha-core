@@ -14,7 +14,9 @@
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
+#include "pycanha-core/thermaldata/data_model_store.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 
@@ -213,6 +215,97 @@ TEST_CASE("CrankNicolson writes empty and dense loads", "[solver][transient]") {
     REQUIRE(solar.values()(1, 0) == Catch::Approx(2.0));
     REQUIRE(solar.values()(1, 1) == 0.0);
     REQUIRE(internal.values()(1, 1) == Catch::Approx(3.0));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("Results that are held do not change with the next solve",
+          "[solver][transient]") {
+    using pycanha::DataModelAttribute;
+    auto model = make_probe_model();
+    ProbeSolver solver(model);
+    REQUIRE_THROWS_AS(solver.output_model(), std::out_of_range);
+    configure(solver, "held", {DataModelAttribute::T, DataModelAttribute::KL});
+    solver.initialize();
+    solver.solve();
+
+    const auto first = solver.output_model_ptr();
+    const Eigen::MatrixXd temperatures = first->T().values();
+    REQUIRE(first->conductive_couplings().num_timesteps() == 3);
+
+    // Without and with a new initialize(), from another state.
+    for (const bool initialize : {false, true}) {
+        REQUIRE(model->nodes().set_T(10, 400.0));
+        if (initialize) {
+            solver.initialize();
+        }
+        solver.solve();
+        REQUIRE(solver.output_model_ptr() != first);
+        REQUIRE(solver.output_model().T().values()(0, 0) == 400.0);
+        REQUIRE((first->T().values().array() == temperatures.array()).all());
+        REQUIRE(solver.output_model().conductive_couplings().num_timesteps() ==
+                3);
+    }
+    REQUIRE(model->thermal_data().models().size() == 1);
+
+    // Nobody holds the last results: the next solve uses their memory.
+    const auto* output = &solver.output_model();
+    solver.solve();
+    REQUIRE(&solver.output_model() == output);
+}
+
+TEST_CASE("Two solvers with one output name keep their own results",
+          "[solver][transient]") {
+    using pycanha::DataModelAttribute;
+    auto model = make_probe_model();
+    ProbeSolver short_run(model);
+    ProbeSolver long_run(model);
+    configure(short_run, "shared_name", {DataModelAttribute::T});
+    configure(long_run, "shared_name", {DataModelAttribute::T});
+    long_run.set_simulation_time(0.0, 10.0, 1.0, 1.0);
+    short_run.initialize();
+    long_run.initialize();
+
+    const auto& models = model->thermal_data().models();
+    short_run.solve();
+    REQUIRE(short_run.output_model().T().num_timesteps() == 3);
+    REQUIRE(models.find_model("shared_name") == short_run.output_model_ptr());
+    const Eigen::MatrixXd temperatures = short_run.output_model().T().values();
+
+    // The name stands for the results of the last solve.
+    long_run.solve();
+    REQUIRE(long_run.output_model().T().num_timesteps() == 11);
+    REQUIRE(models.find_model("shared_name") == long_run.output_model_ptr());
+    REQUIRE(
+        (short_run.output_model().T().values().array() == temperatures.array())
+            .all());
+}
+
+TEST_CASE("Results stored under an earlier name stay", "[solver][transient]") {
+    using pycanha::DataModelAttribute;
+    auto model = make_probe_model();
+    ProbeSolver solver(model);
+    configure(solver, "one", {DataModelAttribute::T});
+    solver.initialize();
+    solver.solve();
+    auto& models = model->thermal_data().models();
+    const Eigen::MatrixXd temperatures = models.get_model("one").T().values();
+
+    solver.deinitialize();
+    configure(solver, "two", {DataModelAttribute::T});
+    solver.initialize();
+    solver.solve();
+    REQUIRE(
+        (models.get_model("one").T().values().array() == temperatures.array())
+            .all());
+    REQUIRE(models.find_model("two") == solver.output_model_ptr());
+
+    // A copy of the store has results of its own.
+    const pycanha::DataModelStore copied(models);
+    REQUIRE(copied.size() == 2);
+    REQUIRE(copied.find_model("two") != models.find_model("two"));
+    models.get_model("two").T().set_row(0, 0.0, Eigen::VectorXd::Zero(3));
+    REQUIRE(copied.get_model("two").T().values()(0, 0) != 0.0);
+    REQUIRE(copied.find_model("three") == nullptr);
 }
 
 TEST_CASE("A periodic table repeats a load over a transient",

@@ -265,8 +265,6 @@ class PeriodicState : public CrankNicolson {
                                                VectorXd& loads_before,
                                                VectorXd& correction);
     void record_period(const PeriodFigures& figures);
-    // Writes the start of a period after the first into the model.
-    void restart_period(const VectorXd& start_state, bool settling);
 
     // Periods of one transient: the reported ones (runner null: this
     // solver's) or the settling ones.

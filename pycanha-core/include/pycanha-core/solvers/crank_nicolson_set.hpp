@@ -204,6 +204,9 @@ class CrankNicolsonSet {
     /// The output model of case `index`, in its own thermal data.
     [[nodiscard]] DataModel& output_model(std::size_t index);
     [[nodiscard]] const DataModel& output_model(std::size_t index) const;
+    /// The same as a pointer; see CrankNicolson::output_model_ptr().
+    [[nodiscard]] std::shared_ptr<DataModel> output_model_ptr(
+        std::size_t index) const;
 
     /// Krylov steps at most in one linear solve.
     static constexpr int max_inner_steps = 20;

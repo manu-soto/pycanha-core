@@ -299,12 +299,20 @@ void CrankNicolson::set_simulation_time(double start_time, double end_time,
     set_settings(replacement);
 }
 
-DataModel& CrankNicolson::output_model() {
-    return tmm.thermal_data().models().get_model(_resolved.output_name);
-}
+// A const solver gives its results to read only.
+// NOLINTNEXTLINE(readability-make-member-function-const)
+DataModel& CrankNicolson::output_model() { return *output_model_ptr(); }
 
 const DataModel& CrankNicolson::output_model() const {
-    return tmm.thermal_data().models().get_model(_resolved.output_name);
+    return *output_model_ptr();
+}
+
+std::shared_ptr<DataModel> CrankNicolson::output_model_ptr() const {
+    if (_output == nullptr) {
+        throw std::out_of_range(std::string(name()) +
+                                " has no results before initialize().");
+    }
+    return _output;
 }
 
 void CrankNicolson::initialize() {
@@ -571,8 +579,19 @@ void CrankNicolson::create_output_model() {
             .reserve(to_sizet(num_outputs));
     }
 
-    tmm.thermal_data().models().add_model(_resolved.output_name,
-                                          std::move(model));
+    // Results that somebody holds, or that are stored under an earlier
+    // output_name, are left as they are.
+    auto& models = tmm.thermal_data().models();
+    const auto& output_name = _resolved.output_name;
+    const bool stored =
+        _output != nullptr && models.find_model(output_name) == _output;
+    if (_output != nullptr && _output.use_count() == (stored ? 2 : 1)) {
+        *_output = std::move(model);
+    } else {
+        _output = std::make_shared<DataModel>(std::move(model));
+    }
+    models.add_model(output_name, _output);
+    _output_used = false;
 }
 
 void CrankNicolson::save_output_data() {
@@ -662,6 +681,14 @@ void CrankNicolson::restart_solve() {
     _iteration = 0;
     idata_out = 0;
     _step = step_length(0);
+
+    if (_output_used) {
+        create_output_model();
+    } else {
+        // Another solver may have taken the name since initialize().
+        tmm.thermal_data().models().add_model(_resolved.output_name, _output);
+    }
+    _output_used = true;
 
     SPDLOG_LOGGER_DEBUG(pycanha::get_logger(), "(Re)starting solve...");
 }
