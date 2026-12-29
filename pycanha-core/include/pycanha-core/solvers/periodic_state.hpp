@@ -173,6 +173,11 @@ struct PeriodicReport {
  *   solve() is called: a start from temperatures alone, with loads that are
  *   not those of a period's end, takes one period more.
  *
+ * The model's native heaters go on from each period to the next, as such
+ * logic does: the integral of a PidHeater starts from zero in the first
+ * period alone. Their totals (switch-ons, time on, duty cycle) are those of
+ * the last period.
+ *
  * The nodes of each start (also the first) whose capacity is negligible for
  * the time step, those without capacity among them (capacity_delta gives
  * them a tiny one), are brought to their heat balance with the other nodes

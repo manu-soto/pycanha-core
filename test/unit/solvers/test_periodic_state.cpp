@@ -25,6 +25,7 @@
 #include "pycanha-core/thermaldata/data_model_store.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
@@ -558,6 +559,118 @@ TEST_CASE(
     REQUIRE(
         (diffusive_temperatures(tm.tmm()) - reference).cwiseAbs().maxCoeff() <
         3.0e-3);
+}
+
+namespace {
+
+// A node with a load that repeats every 1000 s and a native
+// proportional-integral controller; a second heater is always on.
+std::shared_ptr<ThermalMathematicalModel> make_controlled_model() {
+    auto model = std::make_shared<ThermalMathematicalModel>("controlled");
+    pycanha::Node node(1);
+    node.set_T(290.0);
+    node.set_C(500.0);
+    model->add_node(node);
+    pycanha::Node sink(2);
+    sink.set_type(pycanha::BOUNDARY_NODE);
+    sink.set_T(200.0);
+    model->add_node(sink);
+    model->add_conductive_coupling(1, 2, 1.0);
+    Eigen::VectorXd x(5);
+    Eigen::VectorXd y(5);
+    x << 0.0, 300.0, 500.0, 800.0, 1000.0;
+    y << 0.0, 0.0, 20.0, 0.0, 0.0;
+    model->parameters().add_table(
+        "sun",
+        pycanha::LookupTable1D(x, y, pycanha::InterpolationMethod::Linear,
+                               pycanha::ExtrapolationMethod::Periodic));
+    model->formulas().add_formula("QS1", "sun(time)");
+    pycanha::PidHeater controller;
+    controller.nodes.sensors = {1};
+    controller.nodes.loads = {1};
+    controller.set_point = 300.0;
+    controller.proportional_gain = 2.0;
+    controller.integral_gain = 0.01;
+    model->heaters().define("controller", controller);
+    pycanha::ThermostatHeater always;
+    always.nodes = controller.nodes;
+    always.on_temperature = 1000.0;
+    always.off_temperature = 1001.0;
+    always.power = 1.0;
+    model->heaters().define("always", always);
+    return model;
+}
+
+pycanha::solvers::Settings controlled_settings() {
+    pycanha::solvers::Settings settings;
+    settings.tolerance = 1.0e-9;
+    settings.max_iterations = 50;
+    return settings;
+}
+
+}  // namespace
+
+TEST_CASE("PeriodicState goes on with the integral of a native controller",
+          "[solver][transient][periodic][heaters]") {
+    // Period 60 of one continuous transient.
+    CrankNicolson plain(make_controlled_model());
+    plain.set_settings(controlled_settings());
+    plain.set_simulation_time(0.0, 60000.0, 5.0, 5.0);
+    plain.initialize();
+    plain.solve();
+    const auto& history = plain.output_model().T().values();
+    const Eigen::VectorXd expected = history.col(0).tail(201);
+    REQUIRE((expected - history.col(0).segment(history.rows() - 401, 201))
+                .cwiseAbs()
+                .maxCoeff() < 1.0e-8);
+    // The controller holds the mean at its set point.
+    REQUIRE(std::abs(expected.mean() - 300.0) < 0.05);
+
+    const auto method =
+        GENERATE(PeriodicMethod::PICARD, PeriodicMethod::NEWTON_PICARD,
+                 PeriodicMethod::NEWTON_PICARD_ANDERSON);
+    const double settling_step = GENERATE(0.0, 50.0);
+    CAPTURE(pycanha::solvers::transient::to_string(method), settling_step);
+    const auto model = make_controlled_model();
+    PeriodicState solver(model);
+    solver.set_settings(controlled_settings());
+    solver.set_simulation_time(0.0, 1000.0, 5.0, 5.0);
+    PeriodicSettings periodic = periodic_settings(method, 1.0e-6, 200);
+    periodic.settling_time_step = settling_step;
+    solver.set_periodic_settings(periodic);
+    solver.initialize();
+    solver.solve();
+    INFO(solver.periodic_report().to_string());
+    REQUIRE(solver.converged());
+    const Eigen::VectorXd got = solver.output_model().T().values().col(0);
+    REQUIRE((got - expected).cwiseAbs().maxCoeff() < 1.0e-4);
+
+    // The totals are those of one period.
+    const pycanha::HeaterStatus always = model->heaters().status("always");
+    REQUIRE(std::abs(always.time_on - 1000.0) < 1.0e-9);
+    REQUIRE(std::abs(always.duty_cycle - 1.0) < 1.0e-12);
+}
+
+TEST_CASE("A transient after a PeriodicState starts its controllers again",
+          "[solver][transient][periodic][heaters]") {
+    const auto fresh = make_controlled_model();
+    const auto used = make_controlled_model();
+    PeriodicState periodic(used);
+    periodic.set_settings(controlled_settings());
+    periodic.set_simulation_time(0.0, 1000.0, 5.0, 5.0);
+    periodic.initialize();
+    periodic.solve();
+    used->nodes().set_T(1, 290.0);
+    std::vector<double> ends;
+    for (const auto& model : {fresh, used}) {
+        CrankNicolson solver(model);
+        solver.set_settings(controlled_settings());
+        solver.set_simulation_time(0.0, 1000.0, 5.0, 1000.0);
+        solver.initialize();
+        solver.solve();
+        ends.push_back(model->nodes().get_T(1));
+    }
+    REQUIRE(std::abs(ends[0] - ends[1]) < 1.0e-9);
 }
 
 TEST_CASE("PeriodicState refuses a period that is not whole time steps",
