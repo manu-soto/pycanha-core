@@ -34,7 +34,7 @@ class GeometryItem final : public Geometry {
 
     [[nodiscard]] std::span<const std::shared_ptr<Geometry>> children()
         const noexcept override;
-    [[nodiscard]] const TriMeshD& mesh() const override;
+    [[nodiscard]] std::shared_ptr<const TriMeshD> mesh_ptr() const override;
     void create_mesh() override;
 
   protected:
@@ -47,7 +47,7 @@ class GeometryItem final : public Geometry {
     Primitive _primitive;
     ThermalMesh _thermal_mesh;
     std::optional<MeshOptions> _mesh_options_override;
-    mutable std::optional<TriMeshD> _cached_mesh;
+    mutable std::shared_ptr<TriMeshD> _cached_mesh;  // null: to be built
 };
 
 }  // namespace pycanha::gmm

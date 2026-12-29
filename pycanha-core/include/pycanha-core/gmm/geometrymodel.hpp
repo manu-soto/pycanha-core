@@ -88,7 +88,9 @@ class GeometryModel {
 
     // Mesh access. mesh() returns the float32 world mesh (built from the root
     // group's float64 mesh via cast). create_mesh() forces a full rebuild.
-    [[nodiscard]] const TriMeshF& mesh() const;
+    [[nodiscard]] const TriMeshF& mesh() const { return *mesh_ptr(); }
+    // The same mesh, shared; see Geometry::mesh_ptr().
+    [[nodiscard]] std::shared_ptr<const TriMeshF> mesh_ptr() const;
     void create_mesh();
     void invalidate_mesh() noexcept;
 
@@ -201,7 +203,7 @@ class GeometryModel {
     std::map<std::string, LookupTable1D> _temperature_tables;
 
     mutable bool _mesh_dirty = true;
-    mutable TriMeshF _cached_mesh;
+    mutable std::shared_ptr<TriMeshF> _cached_mesh;
     mutable bool _faces_of_node_dirty = true;
     mutable std::unordered_map<NodeNum, std::vector<FaceId>>
         _cached_faces_of_node;
