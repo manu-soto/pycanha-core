@@ -6,16 +6,21 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
+#include "far_field.hpp"
 #include "pycanha-core/conduction/surface_far_field.hpp"
 #include "pycanha-core/globals.hpp"
 
 namespace pycanha::conduction {
 
 namespace {
+
+using detail::EdgePiece;
 
 // One triangle of the grid: its nodes, its area and its stiffness, the lower
 // triangle by rows.
@@ -31,6 +36,8 @@ constexpr double same_point = 1e-12;
 // The nodes that take the flow: those at this share of the peak of the field a
 // unit heat generation makes, each the same part of it.
 constexpr double far_share = 0.995;
+
+constexpr std::array<EdgePiece, 1> whole_edge{{{0.0, 1.0}}};
 
 // The cell's grid: `along` fractions of the segment's edge (and of the opposite
 // one), `rings` rows from the opposite edge (row 0) to the segment's edge (row
@@ -54,16 +61,18 @@ struct Grid {
     }
 };
 
-[[nodiscard]] std::vector<double> along_fractions(std::size_t divisions,
-                                                  double from, double to) {
+[[nodiscard]] std::vector<double> along_fractions(
+    std::size_t divisions, std::span<const EdgePiece> pieces) {
     std::vector<double> along;
-    along.reserve(divisions + 3U);
+    along.reserve(divisions + 1U + (2U * pieces.size()));
     for (std::size_t i = 0; i <= divisions; ++i) {
         along.push_back(static_cast<double>(i) /
                         static_cast<double>(divisions));
     }
-    along.push_back(from);
-    along.push_back(to);
+    for (const EdgePiece& piece : pieces) {
+        along.push_back(piece[0]);
+        along.push_back(piece[1]);
+    }
     std::ranges::sort(along);
     const auto repeated = std::ranges::unique(
         along, [](double a, double b) { return std::abs(a - b) <= 1e-9; });
@@ -115,9 +124,9 @@ void number_nodes(Grid& grid) {
 }
 
 [[nodiscard]] Grid make_grid(const CellSurface& surface, std::size_t divisions,
-                             double from, double to) {
+                             std::span<const EdgePiece> pieces) {
     Grid grid;
-    grid.along = along_fractions(divisions, from, to);
+    grid.along = along_fractions(divisions, pieces);
     grid.rings = divisions;
     grid.places.reserve((grid.rings + 1U) * grid.columns());
     for (std::size_t ring = 0; ring <= grid.rings; ++ring) {
@@ -310,13 +319,63 @@ struct Places {
     double area = 0.0;
 };
 
+// Whether each node is held: those of the pieces of the edge, and of a cut
+// edge only the ones `edge_kept`, when it is given, leaves in place.
+[[nodiscard]] std::vector<bool> held_nodes(const Grid& grid,
+                                           std::span<const EdgePiece> pieces,
+                                           const PointFilter& edge_kept) {
+    std::vector<bool> held(static_cast<std::size_t>(grid.nodes), false);
+    for (std::size_t column = 0; column < grid.columns(); ++column) {
+        const double u = grid.along[column];
+        const std::size_t point = grid.at(grid.rings, column);
+        const bool on_piece =
+            std::ranges::any_of(pieces, [u](const EdgePiece& piece) {
+                return u >= piece[0] - 1e-12 && u <= piece[1] + 1e-12;
+            });
+        if (on_piece && (!edge_kept || edge_kept(grid.places[point]))) {
+            held[grid.node_at(point)] = true;
+        }
+    }
+    return held;
+}
+
+// The triangles that heat can leave by a held node. A cut may part a cell, and
+// a part that touches none of the pieces has no steady field.
+[[nodiscard]] std::vector<Triangle> drained_triangles(
+    std::vector<Triangle> triangles, const std::vector<bool>& held) {
+    // The nodes of one part are joined to one of them.
+    std::vector<std::size_t> joined(held.size());
+    std::iota(joined.begin(), joined.end(), std::size_t{0});
+    const auto part_of = [&joined](std::size_t node) {
+        while (joined[node] != node) {
+            joined[node] = joined[joined[node]];
+            node = joined[node];
+        }
+        return node;
+    };
+    for (const Triangle& triangle : triangles) {
+        const std::size_t part = part_of(triangle.node[0]);
+        joined[part_of(triangle.node[1])] = part;
+        joined[part_of(triangle.node[2])] = part;
+    }
+    std::vector<bool> drained(held.size(), false);
+    for (std::size_t node = 0; node < held.size(); ++node) {
+        if (held[node]) {
+            drained[part_of(node)] = true;
+        }
+    }
+    std::erase_if(triangles, [&](const Triangle& triangle) {
+        return !drained[part_of(triangle.node[0])];
+    });
+    return triangles;
+}
+
 // The free nodes numbered in the grid's order, the collapsed ones last: a
 // node of a whole side touches every ring, and last it lengthens one row
 // only.
 [[nodiscard]] Places place_nodes(const Grid& grid,
                                  const std::vector<Triangle>& triangles,
-                                 double from, double to,
-                                 const PointFilter& kept) {
+                                 const std::vector<bool>& held) {
     Places places;
     places.row.assign(static_cast<std::size_t>(grid.nodes), outside_row);
     places.share.assign(static_cast<std::size_t>(grid.nodes), 0.0);
@@ -328,13 +387,8 @@ struct Places {
         }
         places.area += triangle.area;
     }
-    for (std::size_t column = 0; column < grid.columns(); ++column) {
-        const double u = grid.along[column];
-        const std::size_t point = grid.at(grid.rings, column);
-        const std::size_t node = grid.node_at(point);
-        // Of a cut edge, only the nodes the cut leaves in place.
-        if (u >= from - 1e-12 && u <= to + 1e-12 && used[node] &&
-            (!kept || kept(grid.places[point]))) {
+    for (std::size_t node = 0; node < held.size(); ++node) {
+        if (held[node] && used[node]) {
             places.row[node] = held_row;
             places.held = true;
         }
@@ -426,15 +480,20 @@ struct Places {
     return peak > 0.0 ? sum / static_cast<double>(count) : 0.0;
 }
 
-[[nodiscard]] double solve_far_field(const CellSurface& surface, double from,
-                                     double to, const PointFilter& kept,
+[[nodiscard]] double solve_far_field(const CellSurface& surface,
+                                     std::span<const EdgePiece> pieces,
+                                     const PointFilter& edge_kept,
+                                     const PointFilter& kept,
                                      std::size_t divisions) {
-    const bool on_edge = from >= 0.0 && from < to && to <= 1.0;
+    const bool on_edge =
+        std::ranges::all_of(pieces, [](const EdgePiece& piece) {
+            return piece[0] >= 0.0 && piece[0] < piece[1] && piece[1] <= 1.0;
+        });
     if (!on_edge || divisions == 0U) {
         throw std::invalid_argument(
             "cell_far_field: needs 0 <= from < to <= 1 and divisions > 0");
     }
-    const Grid grid = make_grid(surface, divisions, from, to);
+    const Grid grid = make_grid(surface, divisions, pieces);
     const std::size_t edge = grid.at(grid.rings, 0);
     const bool no_edge = std::ranges::all_of(
         std::span(grid.places).subspan(edge), [&](const Point3D& place) {
@@ -443,8 +502,12 @@ struct Places {
     if (no_edge || !std::isfinite(grid.size)) {
         return 0.0;
     }
-    const std::vector<Triangle> triangles = kept_triangles(grid, kept);
-    const Places places = place_nodes(grid, triangles, from, to, kept);
+    const std::vector<bool> held = held_nodes(grid, pieces, edge_kept);
+    std::vector<Triangle> triangles = kept_triangles(grid, kept);
+    if (kept) {
+        triangles = drained_triangles(std::move(triangles), held);
+    }
+    const Places places = place_nodes(grid, triangles, held);
     if (places.free == 0U || !places.held) {
         return 0.0;  // nothing of the cell, or of the segment, survives
     }
@@ -483,24 +546,49 @@ struct Places {
 
 }  // namespace
 
+namespace detail {
+
+double far_field_to_pieces(const CellSurface& surface,
+                           std::span<const EdgePiece> pieces,
+                           const PointFilter& kept) {
+    if (pieces.empty()) {
+        return 0.0;
+    }
+    return solve_far_field(
+        surface, pieces, {}, kept,
+        kept ? CUT_FAR_FIELD_DIVISIONS : CELL_FAR_FIELD_DIVISIONS);
+}
+
+double far_field_to_pieces(const std::array<Point3D, 4>& corners,
+                           std::span<const EdgePiece> pieces,
+                           const PointFilter& kept) {
+    return far_field_to_pieces(bilinear(corners), pieces, kept);
+}
+
+}  // namespace detail
+
 double cell_far_field(const std::array<Point3D, 4>& corners, double from,
                       double to, std::size_t divisions) {
-    return solve_far_field(bilinear(corners), from, to, {}, divisions);
+    return solve_far_field(bilinear(corners),
+                           std::array<EdgePiece, 1>{{{from, to}}}, {}, {},
+                           divisions);
 }
 
 double cell_far_field(const std::array<Point3D, 4>& corners, double from,
                       double to, const PointFilter& kept,
                       std::size_t divisions) {
-    return solve_far_field(bilinear(corners), from, to, kept, divisions);
+    return solve_far_field(bilinear(corners),
+                           std::array<EdgePiece, 1>{{{from, to}}}, kept, kept,
+                           divisions);
 }
 
 double surface_far_field(const CellSurface& surface, std::size_t divisions) {
-    return solve_far_field(surface, 0.0, 1.0, {}, divisions);
+    return solve_far_field(surface, whole_edge, {}, {}, divisions);
 }
 
 double surface_far_field(const CellSurface& surface, const PointFilter& kept,
                          std::size_t divisions) {
-    return solve_far_field(surface, 0.0, 1.0, kept, divisions);
+    return solve_far_field(surface, whole_edge, kept, kept, divisions);
 }
 
 }  // namespace pycanha::conduction

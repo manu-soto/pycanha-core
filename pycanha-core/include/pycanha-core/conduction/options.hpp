@@ -140,9 +140,8 @@ enum class DiagnosticCode : std::uint8_t {
     /// formula: a user formula on the target, which stays, or a formula the
     /// collection refused. They keep their value at initial_temperature.
     TableFormulaSkipped,
-    /// Pairs of cells of an edge interface that share part of an edge only,
-    /// one of them curved: they are not joined, since a curved cell has no
-    /// far field to part of its edge here. Two flat cells are joined.
+    /// Pairs of cells of an edge interface that share part of an edge only
+    /// and are not joined: one of them has no far field to that part.
     PartialEdgeInterface,
     /// An edge interface, or some of its cells, joined nothing: it names an
     /// item the model does not hold, no straight edge of an item lies along
