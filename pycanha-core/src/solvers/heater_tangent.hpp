@@ -26,6 +26,7 @@ namespace pycanha::solvers::detail {
  * A heater that holds the temperature it measures (Heaters::slopes()) adds no
  * slope: its power is an unknown and its measured temperature an equation,
  * held_loads() and held_change(), which the caller solves with the network.
+ * PIDs that hold the same temperature are one unknown and one equation.
  *
  * In a transient a PID heater remembers: the class carries the derivatives
  * of its integral and of its last derivative term from step to step
@@ -58,7 +59,7 @@ class HeaterTangent {
         return _heat_parameters;
     }
     /// The loads of the heaters that hold their measured temperature, one
-    /// column each, per unit of their power.
+    /// column per temperature held, per unit of their power.
     [[nodiscard]] const Eigen::MatrixXd& held_loads() const noexcept {
         return _held_loads;
     }
@@ -80,13 +81,19 @@ class HeaterTangent {
     };
 
     void add_slope(const HeaterSlope& slope, const FormulaTangent& formulas);
-    void add_memory(const HeaterSlope& slope, std::size_t position,
-                    const FormulaTangent& formulas,
+    void add_memory(const HeaterSlope& slope, const FormulaTangent& formulas,
                     const Eigen::MatrixXd& change);
+    // The column of _held_loads of a heater that holds a temperature: a
+    // new one unless another PID holds the same.
+    [[nodiscard]] std::size_t held_column(const HeaterSlope& slope) const;
     void add_held(const FormulaTangent& formulas);
 
     std::vector<HeaterSlope> _slopes;
+    // Of each heater of the model, by its position: the slopes come and go
+    // with the heaters that enter and leave their bands.
     std::vector<Memory> _memory;
+    // The first slope of each column of _held_loads.
+    std::vector<std::size_t> _held;
     std::vector<Eigen::Triplet<double>> _entries;
     SparseRows _heat_temperatures;
     Eigen::MatrixXd _heat_parameters;

@@ -164,9 +164,13 @@ struct HeaterSlope {
     /// d(load)/d(own temperature) of the load nodes [W/K], at a fixed drive:
     /// a power read from a table at the temperature of each load node.
     std::vector<Term> own;
+    /// The heater's position in the model's list, the same all along a solve.
+    std::size_t heater = 0;
     /// The heater gives whatever power keeps its measured temperature: a
     /// node at a set point, a PID with an integral gain in a steady state.
-    /// The members below are then of no use.
+    /// Of the members below only `integral` counts then: PIDs that hold the
+    /// same temperature see the same error at each evaluation, so they share
+    /// the power as their integral gains.
     bool holds = false;
 
     /// d(drive)/d(error), the error falling as the measured temperature
