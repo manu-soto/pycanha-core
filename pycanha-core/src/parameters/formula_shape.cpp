@@ -2,9 +2,17 @@
 
 #include <symengine/basic.h>
 #include <symengine/derivative.h>
+#include <symengine/dict.h>
+#include <symengine/eval_double.h>
+#include <symengine/functions.h>
+#include <symengine/integer.h>
 #include <symengine/parser.h>
+#include <symengine/real_double.h>
 #include <symengine/symbol.h>
+#include <symengine/symengine_casts.h>
+#include <symengine/symengine_exception.h>
 #include <symengine/symengine_rcp.h>
+#include <symengine/visitor.h>
 
 #include <algorithm>
 #include <cctype>
@@ -25,6 +33,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -930,6 +939,94 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
     shape->key = text.key();
     shape->text = std::move(text);
     return shape;
+}
+
+std::vector<TimedCall> timed_calls(const FormulaShape& shape) {
+    std::vector<TimedCall> calls;
+    if (shape.lowered.tables.empty() ||
+        std::ranges::find(shape.parameter_names, "time") ==
+            shape.parameter_names.end()) {
+        return calls;
+    }
+    const auto parsed = parse_expression(shape.text.expression);
+    const auto inputs = input_symbols(shape.text, parsed);
+    SymEngine::RCP<const SymEngine::Basic> time;
+    TimedCall call;
+    for (std::size_t input = 0U; input < inputs.size(); ++input) {
+        if (shape.inputs[input].kind != ShapeInput::Kind::Parameter) {
+            continue;
+        }
+        const std::string& name =
+            shape.parameter_names[shape.inputs[input].index];
+        if (name == "time") {
+            time = inputs[input];
+        } else {
+            call.parameters.emplace_back(inputs[input], name);
+        }
+    }
+
+    const SymEngine::RCP<const SymEngine::Basic> zero = SymEngine::integer(0);
+    std::vector<SymEngine::RCP<const SymEngine::Basic>> open{parsed.tree};
+    while (!open.empty()) {
+        const SymEngine::RCP<const SymEngine::Basic> node = open.back();
+        open.pop_back();
+        const auto arguments = node->get_args();
+        open.insert(open.end(), arguments.begin(), arguments.end());
+        if (node->get_type_code() != SymEngine::SYMENGINE_FUNCTIONSYMBOL) {
+            continue;
+        }
+        call.table =
+            SymEngine::down_cast<const SymEngine::FunctionSymbol&>(*node)
+                .get_name();
+        for (const auto& argument : arguments) {
+            const auto symbols = SymEngine::free_symbols(*argument);
+            if (!symbols.contains(time)) {
+                continue;
+            }
+            call.own_numbers = std::ranges::any_of(
+                shape.text.numbers, [&symbols](const std::string& number) {
+                    return symbols.contains(SymEngine::symbol(number));
+                });
+            call.rate = SymEngine::diff(
+                argument,
+                SymEngine::rcp_static_cast<const SymEngine::Symbol>(time));
+            if (!SymEngine::free_symbols(*call.rate).contains(time)) {
+                call.offset = argument->subs({{time, zero}});
+                calls.push_back(call);
+            }
+        }
+    }
+    return calls;
+}
+
+std::optional<std::pair<double, double>> line_in_time(
+    const FormulaShape& shape, const TimedCall& call,
+    std::span<const double> numbers, const Parameters& parameters) {
+    SymEngine::map_basic_basic values;
+    for (std::size_t slot = 0U; slot < numbers.size(); ++slot) {
+        values[SymEngine::symbol(shape.text.numbers[slot])] =
+            SymEngine::real_double(numbers[slot]);
+    }
+    for (const auto& [symbol, name] : call.parameters) {
+        const auto value = parameters.get_parameter_optional(name);
+        if (!value.has_value()) {
+            return std::nullopt;
+        }
+        if (const auto* real = std::get_if<double>(&*value); real != nullptr) {
+            values[symbol] = SymEngine::real_double(*real);
+        } else if (const auto* whole = std::get_if<std::int64_t>(&*value);
+                   whole != nullptr) {
+            values[symbol] =
+                SymEngine::real_double(static_cast<double>(*whole));
+        }
+    }
+    try {
+        return std::pair{SymEngine::eval_double(*call.rate->subs(values)),
+                         SymEngine::eval_double(*call.offset->subs(values))};
+    } catch (const SymEngine::SymEngineException&) {
+        // It reads a node, a coupling or another table.
+        return std::nullopt;
+    }
 }
 
 const ShapeDerivatives& shape_derivatives(const FormulaShape& shape) {
