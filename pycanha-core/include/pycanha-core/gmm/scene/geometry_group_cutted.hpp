@@ -56,6 +56,11 @@ class GeometryGroupCutted final : public Geometry {
     void create_mesh() override;
 
   private:
+    friend class GeometryModel;
+
+    // Drops a target or a cutter, the latter with its sense.
+    void remove_child(const std::shared_ptr<Geometry>& child);
+
     std::vector<std::shared_ptr<Geometry>> _targets;
     std::vector<std::shared_ptr<GeometryItem>> _cutters;
     std::vector<CutSense> _cut_senses;  // one per cutter

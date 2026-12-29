@@ -338,12 +338,12 @@ void GeometryModel::add(const std::shared_ptr<Geometry>& object,
 
     parent->_children.push_back(object);
 
-    // Recursive registration with parent-group tracking.
+    // Recursive registration with parent tracking.
     struct Frame {
         std::shared_ptr<Geometry> node;
-        std::shared_ptr<GeometryGroup> parent_group;
+        std::shared_ptr<Geometry> parent;
     };
-    std::vector<Frame> stack{{.node = object, .parent_group = parent}};
+    std::vector<Frame> stack{{.node = object, .parent = parent}};
     while (!stack.empty()) {
         const Frame frame = stack.back();
         stack.pop_back();
@@ -367,15 +367,13 @@ void GeometryModel::add(const std::shared_ptr<Geometry>& object,
         _name_to_id.emplace(canonicalize(frame.node->_name), id);
         _id_to_name.emplace(raw(id), frame.node->_name);
         _by_id.emplace(raw(id), frame.node);
-        _parent_of.emplace(raw(id), frame.parent_group);
+        _parent_of.emplace(raw(id), frame.parent);
 
-        const auto as_group =
-            std::dynamic_pointer_cast<GeometryGroup>(frame.node);
         const auto child_nodes = frame.node->children();
         static_cast<void>(std::ranges::transform(
             child_nodes, std::back_inserter(stack),
-            [&as_group](const std::shared_ptr<Geometry>& child) {
-                return Frame{.node = child, .parent_group = as_group};
+            [&frame](const std::shared_ptr<Geometry>& child) {
+                return Frame{.node = child, .parent = frame.node};
             }));
     }
 
@@ -425,6 +423,20 @@ void GeometryModel::unregister_node(const std::shared_ptr<Geometry>& node) {
     node->_owning_model = nullptr;
 }
 
+void GeometryModel::detach(const std::shared_ptr<Geometry>& node) {
+    const auto found = _parent_of.find(raw(node->id()));
+    if (found == _parent_of.end()) {
+        return;
+    }
+    if (const auto cut =
+            std::dynamic_pointer_cast<GeometryGroupCutted>(found->second)) {
+        cut->remove_child(node);
+    } else if (const auto group =
+                   std::dynamic_pointer_cast<GeometryGroup>(found->second)) {
+        group->remove_child(node);
+    }
+}
+
 void GeometryModel::remove(const std::string& name) {
     const auto node = find(name);
     if (node == nullptr) {
@@ -440,15 +452,13 @@ void GeometryModel::remove(const std::shared_ptr<Geometry>& object) {
         return;
     }
 
-    const auto parent_it = _parent_of.find(raw(object->id()));
-    if (parent_it != _parent_of.end() && parent_it->second != nullptr) {
-        parent_it->second->remove_child(object);
-    } else {
-        _root->remove_child(object);
-    }
+    // `object` may be an entry of the very list it is taken out of.
+    // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+    const std::shared_ptr<Geometry> removed = object;
+    detach(removed);
 
     std::vector<std::shared_ptr<Geometry>> nodes;
-    collect_subtree(object, nodes);
+    collect_subtree(removed, nodes);
     for (const auto& node : nodes) {
         if (node->owning_model() != nullptr) {
             unregister_node(node);
@@ -512,12 +522,7 @@ void GeometryModel::reparent(const std::string& name,
         ancestor = (it == _parent_of.end()) ? nullptr : it->second;
     }
 
-    const auto parent_it = _parent_of.find(raw(node->id()));
-    if (parent_it != _parent_of.end() && parent_it->second != nullptr) {
-        parent_it->second->remove_child(node);
-    } else {
-        _root->remove_child(node);
-    }
+    detach(node);
     new_parent->_children.push_back(node);
     _parent_of[raw(node->id())] = new_parent;
     mark_structural_change();
