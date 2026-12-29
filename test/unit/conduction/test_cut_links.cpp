@@ -3,6 +3,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -18,11 +19,14 @@
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/materials/bulk_material.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/primitives/cone.hpp"
 #include "pycanha-core/gmm/primitives/cube.hpp"
 #include "pycanha-core/gmm/primitives/cylinder.hpp"
+#include "pycanha-core/gmm/primitives/disc.hpp"
 #include "pycanha-core/gmm/primitives/primitive.hpp"
 #include "pycanha-core/gmm/primitives/quadrilateral.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
+#include "pycanha-core/gmm/primitives/sphere.hpp"
 #include "pycanha-core/gmm/primitives/triangular_prism.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
@@ -44,6 +48,7 @@ namespace {
 
 using pycanha::LookupTable1D;
 using pycanha::NodeNum;
+using pycanha::Point3D;
 using pycanha::ThermalModel;
 using pycanha::conduction::BulkTables;
 using pycanha::conduction::DiagnosticCode;
@@ -448,6 +453,67 @@ TEST_CASE(
     }
     REQUIRE(links.at({1, 5}) ==
             Catch::Approx(thickness * (pi / 2.0) / 0.375).epsilon(2e-3));
+}
+
+TEST_CASE("cut links: a small hole changes little on a ring of few face pairs",
+          "[conduction][cut_links]") {
+    // Two face pairs around are joined along both seams, each seam by the
+    // half of them next to it, cut or not.
+    struct Case {
+        std::string name;
+        pycanha::gmm::Primitive primitive;
+        // Where the first of `cells` face pairs has its middle: radius, height.
+        double radius;
+        double height;
+    };
+    const Point3D origin{0.0, 0.0, 0.0};
+    const Point3D axis{0.0, 0.0, 1.0};
+    const Point3D reference{1.0, 0.0, 0.0};
+    const std::vector<Case> cases{
+        {.name = "cylinder",
+         .primitive = Cylinder(origin, axis, reference, 1.0, 0.0, 2.0 * pi),
+         .radius = 1.0,
+         .height = 0.5},
+        {.name = "cone",
+         .primitive = pycanha::gmm::Cone(origin, axis, reference, 0.6, 1.0, 0.0,
+                                         2.0 * pi),
+         .radius = 0.8,
+         .height = 0.5},
+        {.name = "disc",
+         .primitive = pycanha::gmm::Disc(origin, axis, reference, 0.4, 1.0, 0.0,
+                                         2.0 * pi),
+         .radius = 0.7,
+         .height = 0.0},
+        {.name = "sphere",
+         .primitive = pycanha::gmm::Sphere(origin, axis, reference, 1.0, -0.5,
+                                           0.5, 0.0, 2.0 * pi),
+         .radius = 1.0,
+         .height = 0.0}};
+    for (const Case& ring : cases) {
+        for (const int cells : {2, 3}) {
+            for (const bool closed : {true, false}) {
+                CAPTURE(ring.name, cells, closed);
+                TmmBuildOptions options;
+                options.close_full_revolution = closed;
+                ThermalModel whole("whole");
+                whole.gmm().add(std::make_shared<GeometryItem>(
+                    "ring", ring.primitive, grid(cells, 1, 1)));
+                static_cast<void>(whole.build_tmm_from_gmm(options));
+                ThermalModel holed("holed");
+                const double angle = pi / cells;
+                holed.gmm().add(
+                    cut_item("ring", ring.primitive, grid(cells, 1, 1),
+                             Cube({ring.radius * std::cos(angle),
+                                   ring.radius * std::sin(angle), ring.height},
+                                  {0.05, 0.05, 0.05}),
+                             CutSense::KeepOutside));
+                REQUIRE(holed.build_tmm_from_gmm(options).face_pairs_cut == 1U);
+                REQUIRE(
+                    couplings(holed).at({1, 2}) ==
+                    Catch::Approx(couplings(whole).at({1, 2})).epsilon(0.02));
+            }
+        }
+    }
 }
 
 TEST_CASE("cut links: the discrete shared-edge path",
