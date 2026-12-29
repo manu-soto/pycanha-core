@@ -219,7 +219,9 @@ TEST_CASE("New default mesh options reach the items already meshed",
     // Out of the model it is meshed as it was on its own.
     model.remove("late");
     REQUIRE(triangles(*late) == coarse);
+}
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("Edits made in place to the parts of an object are taken",
           "[gmm][geometrymodel]") {
     GeometryModel model("scene");

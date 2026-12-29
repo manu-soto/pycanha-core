@@ -15,6 +15,7 @@
 #include <symengine/visitor.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
@@ -818,6 +819,11 @@ struct SymbolRole {
     return inputs;
 }
 
+// The names that SymEngine's parser reads as constants.
+constexpr std::array<std::string_view, 13> parser_constants = {
+    "e",  "E",   "EulerGamma", "Catalan", "GoldenRatio", "pi",   "I",
+    "oo", "inf", "zoo",        "nan",     "True",        "False"};
+
 [[nodiscard]] FormulaKind kind_of(const FormulaShape& shape) {
     if (!shape.entities.empty()) {
         return FormulaKind::Entities;
@@ -831,13 +837,19 @@ struct SymbolRole {
 }  // namespace
 
 ParsedExpression parse_expression(const std::string& expression,
-                                  std::string_view display) {
+                                  std::string_view display,
+                                  std::span<const std::string> symbols) {
     const auto normalized =
         preprocess_expression(preprocess_formula_symbols(expression));
 
+    std::map<const std::string, const ExpressionNode> own;
+    for (const auto& name : symbols) {
+        own.emplace(name, SymEngine::symbol(name));
+    }
+
     ParsedExpression parsed;
     try {
-        parsed.tree = SymEngine::parse(normalized);
+        parsed.tree = SymEngine::parse(normalized, /*convert_xor=*/true, own);
     } catch (const std::exception& exception) {
         throw std::invalid_argument(
             "Formula could not parse '" +
@@ -854,11 +866,40 @@ Entity EntityPattern::resolve(ThermalNetwork& network,
                              node_2.node(nodes));
 }
 
+void ShapeText::find_symbols(const Parameters& parameters) {
+    symbols.clear();
+    const std::string_view text = expression;
+    std::size_t position = 0U;
+    while (position < text.size()) {
+        if (is_digit(text[position])) {
+            position = scan_number(text, position);
+            continue;
+        }
+        if (!starts_identifier(text[position])) {
+            ++position;
+            continue;
+        }
+        const auto end = scan_identifier(text, position);
+        const auto name = text.substr(position, end - position);
+        position = end;
+        if ((std::ranges::find(parser_constants, name) !=
+             parser_constants.end()) &&
+            (std::ranges::find(symbols, name) == symbols.end()) &&
+            parameters.contains(std::string(name))) {
+            symbols.emplace_back(name);
+        }
+    }
+}
+
 std::string ShapeText::key() const {
     std::string result = entity_text(target);
     result += '=';
     std::ranges::copy_if(print, std::back_inserter(result),
                          [](char ch) { return !is_blank(ch); });
+    for (const auto& name : symbols) {
+        result += '|';
+        result += name;
+    }
     return result;
 }
 
@@ -869,7 +910,11 @@ TemplatedFormula templatize(const Entity& target, std::string_view expression,
     while (true) {
         Templatizer reader(expression, parameters, network, prefix);
         if (reader.run(target)) {
-            return reader.take();
+            auto formula = reader.take();
+            if (parameters != nullptr) {
+                formula.text.find_symbols(*parameters);
+            }
+            return formula;
         }
         prefix.insert(0U, "_");
     }
@@ -902,7 +947,8 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
                                                 const Parameters* parameters,
                                                 ThermalNetwork* network,
                                                 std::string_view display) {
-    const auto parsed = parse_expression(text.expression, display);
+    const auto parsed =
+        parse_expression(text.expression, display, text.symbols);
     auto shape = std::make_shared<FormulaShape>();
     const auto inputs = input_symbols(text, parsed);
     for (const auto& symbol : inputs) {
@@ -1035,7 +1081,8 @@ const ShapeDerivatives& shape_derivatives(const FormulaShape& shape) {
     }
     // Parsed again: derivatives are rarely needed, so nothing is kept for
     // them until they are.
-    const auto parsed = parse_expression(shape.text.expression);
+    const auto parsed =
+        parse_expression(shape.text.expression, {}, shape.text.symbols);
     const auto inputs = input_symbols(shape.text, parsed);
     auto derivatives = std::make_shared<ShapeDerivatives>();
     derivatives->lowered.resize(inputs.size());
