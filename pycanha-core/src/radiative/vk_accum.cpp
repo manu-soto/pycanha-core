@@ -440,6 +440,7 @@ void ExchangeAccumImpl::reset() {
         std::vector<std::uint64_t>().swap(row);
     }
     std::ranges::fill(_rays_per_row, 0);
+    _optics.clear();
     _fp_scale = 0.0;
     _rays_per_face = 0;
     _total_rays = 0;
@@ -498,6 +499,7 @@ float ExchangeAccumImpl::prepare_batch(std::uint64_t rays_per_face) {
             "fixed-point accumulation range; reset the accumulator or use "
             "fewer rays");
     }
+    _optics.take(_scene.materials(), _band);
     return static_cast<float>(_fp_scale);
 }
 
@@ -534,7 +536,7 @@ auto ExchangeAccumImpl::with_escape_cells(const Use& use) const {
 
 ExchangeResult ExchangeAccumImpl::build_result() const {
     const std::vector<double> emissivity =
-        band_emissivity(_scene.materials(), _band);
+        _optics.emissivity(_scene.materials(), _band);
     ExchangeResult result =
         assemble_exchange(ExchangeInputs{.cells = cells(),
                                          .areas = _scene.face_areas(),
@@ -734,6 +736,7 @@ void NodeExchangeAccumImpl::reset() {
         std::vector<std::uint64_t>().swap(row);
     }
     _emitters.clear();
+    _optics.clear();
     _emitted_area = 0.0;
     _fp_scale = 0.0;
     _rays_per_face = 0;
@@ -752,7 +755,6 @@ void NodeExchangeAccumImpl::reset() {
                        ? _face_column[a] < _face_column[b]
                        : a < b;
         });
-        fix_weights();
         _traced.assign(_allocation.size(), 0);
         _rays_per_face = _allocation_ref;
     }
@@ -815,16 +817,18 @@ std::vector<std::uint32_t> NodeExchangeAccumImpl::prepare_emitters(
                     "traced once, with its rays");
             }
         }
-        return emitters;
-    }
-    if (_emitters.empty()) {
+    } else if (_emitters.empty()) {
         _emitters = emitters;
-        fix_weights();
     } else if (emitters != _emitters) {
         throw std::invalid_argument(
             "pycanha::radiative: every batch of a NodeExchangeAccumulator must "
             "trace the emitters of its first (the face pair weights were "
             "fixed by them); reset it or use another accumulator");
+    }
+    const bool first_batch = !_optics.taken();
+    _optics.take(_scene.materials(), _band);
+    if (first_batch) {
+        fix_weights();
     }
     return emitters;
 }
@@ -833,7 +837,7 @@ void NodeExchangeAccumImpl::fix_weights() {
     const std::size_t faces = _face_column.size();
     const std::size_t nodes = _nodes.size();
     const std::vector<double> emissivity =
-        band_emissivity(_scene.materials(), _band);
+        _optics.emissivity(_scene.materials(), _band);
     const std::span<const double> areas = _scene.face_areas();
     _node_scale.assign(nodes, 0.0);
     _node_emissive_area.assign(nodes, 0.0);
