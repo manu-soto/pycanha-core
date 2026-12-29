@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -94,10 +95,10 @@ Run run_transient(const Model& model, const Settings& settings) {
     solver.initialize();
     solver.solve();
     const auto& listed = solver.report().nonconverged;
-    int most = 0;
-    for (const auto& step : listed) {
-        most = std::max(most, step.iterations);
-    }
+    const int most = std::accumulate(
+        listed.begin(), listed.end(), 0, [](int before, const auto& step) {
+            return std::max(before, step.iterations);
+        });
     return {.temperatures = temperatures(solver),
             .converged = solver.converged(),
             .reported_node = listed.empty() ? 0 : listed.front().node,
@@ -145,6 +146,9 @@ TEST_CASE("A steady state with a NaN load does not converge",
     const int lost = GENERATE(1, 2, 3);
     const bool reuse = GENERATE(false, true);
     CAPTURE(lost, reuse);
+    if (reuse && pycanha::solvers::accelerate_available()) {
+        return;  // Accelerate cannot reuse factors.
+    }
     Settings settings = run_settings();
     settings.reuse_factors = reuse;
     const Model model = make_separate_nodes();
@@ -221,7 +225,12 @@ TEST_CASE("A transient with a NaN load loses the nodes it reaches only",
     const int lost = GENERATE(1, 2, 3);
     CAPTURE(lost);
     Settings settings = run_settings();
-    SECTION("reusing factors") { settings.reuse_factors = true; }
+    SECTION("reusing factors") {
+        if (pycanha::solvers::accelerate_available()) {
+            return;  // It cannot reuse them.
+        }
+        settings.reuse_factors = true;
+    }
     SECTION("factorizing each iteration") { settings.reuse_factors = false; }
     SECTION("ESATAN's iteration") {
         settings.iteration_method = IterationMethod::ESATAN;
