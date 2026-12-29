@@ -16,6 +16,7 @@
 // assembly and lives in pair_walk.hpp. What stays here is only what knows
 // that a cell is fixed-point deposited energy.
 
+#include <Eigen/Core>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -49,6 +50,26 @@ using ExchangeCellSource =
 // blackbody (the scene warns about that at build time), so it reads 1.
 [[nodiscard]] std::vector<double> band_emissivity(
     const MaterialTable& materials, Band band);
+
+// The optics an accumulator's rays were traced with. Its deposits are scaled
+// by them when the result is read, whatever the scene has by then.
+class TracedOptics {
+  public:
+    // Before every batch: takes the scene's optics at the first one. Throws
+    // std::invalid_argument when the band's are others at a later one, whose
+    // deposits cannot be added to the ones there.
+    void take(const MaterialTable& materials, Band band);
+    void clear() noexcept { _taken = false; }
+    [[nodiscard]] bool taken() const noexcept { return _taken; }
+    // band_emissivity() of the optics taken; the scene's before a batch.
+    [[nodiscard]] std::vector<double> emissivity(const MaterialTable& scene,
+                                                 Band band) const;
+
+  private:
+    bool _taken = false;
+    Eigen::Matrix<float, Eigen::Dynamic, 3> _rows;  // of the band
+    std::vector<double> _emissivity;
+};
 
 struct ExchangeInputs {
     ExchangeCellSource cells;
