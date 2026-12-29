@@ -461,7 +461,7 @@ std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
         const double reach =
             std::accumulate(tables.begin(), tables.end(), end,
                             [at](double before, const auto& table) {
-                                return table.straight_until(at, before, near);
+                                return table.straight_until(at, before, 1.0e-9);
                             });
         REQUIRE(reach > at);
         if (reach >= end) {
