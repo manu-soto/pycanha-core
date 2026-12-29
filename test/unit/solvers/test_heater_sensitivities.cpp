@@ -185,6 +185,16 @@ std::vector<Case> steady_cases() {
              [](Heaters& heaters) {
                  heaters.define("h", pid({2, 9}, {1}, 285.0));
              }},
+        {.name = "two integral controllers of one temperature",
+         .define =
+             [](Heaters& heaters) {
+                 auto main = pid({1, 2}, {1}, 315.0);
+                 main.integral_gain = 0.05;
+                 heaters.define("main", main);
+                 auto second = pid({2, 1}, {3}, 315.0);
+                 second.integral_gain = 0.03;
+                 heaters.define("second", second);
+             }},
         {.name = "saturated controller",
          .define =
              [](Heaters& heaters) {
@@ -217,6 +227,18 @@ std::vector<Case> transient_cases() {
                  auto boundary = pid({2, 9}, {3}, 285.0);
                  boundary.integral_gain = 0.01;
                  heaters.define("boundary", boundary);
+             }},
+        {.name = "controller beside a thermostat that crosses its band",
+         .define =
+             [](Heaters& heaters) {
+                 auto crossing = thermostat({3}, {3});
+                 crossing.on_temperature = 291.0;
+                 crossing.off_temperature = 300.0;
+                 heaters.define("crossing", crossing);
+                 auto heater = pid({1}, {1}, 305.0);
+                 heater.proportional_gain = 1.5;
+                 heater.integral_gain = 0.02;
+                 heaters.define("h", heater);
              }},
         {.name = "controller that starts saturated",
          .define =
@@ -329,6 +351,32 @@ TEST_CASE("SteadyState derivatives follow the heaters",
         REQUIRE(largest_difference(solver.linear_response(heat),
                                    jacobian.col(1)) < 1e-9);
     }
+}
+
+TEST_CASE("A controller at its limit is a constant load for the derivatives",
+          "[solver][steady][jacobian][heaters]") {
+    // The integral stops growing with the power just inside the limit, of
+    // 5 W or, on a node warmer than its set point, of 0 W.
+    const double set_point = GENERATE(400.0, 200.0);
+    const Model heated = make_model();
+    auto heater = pid({1}, {1}, set_point);
+    heater.proportional_gain = set_point > 300.0 ? 0.01 : 0.0;
+    heater.integral_gain = 0.001;
+    heater.max_power = 5.0;
+    heated->heaters().define("h", heater);
+    const Model constant = make_model();
+    std::vector<Eigen::MatrixXd> jacobians;
+    for (const Model& model : {heated, constant}) {
+        select_parameters(model);
+        SteadyState solver(model);
+        solver.set_settings(tight());
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        jacobians.push_back(solver.jacobian());
+        constant->nodes().set_qi(1, heated->nodes().get_qi(1));
+    }
+    REQUIRE(largest_difference(jacobians[0], jacobians[1]) < 1e-9);
 }
 
 TEST_CASE("SteadyState derivatives leave inactive heaters out",

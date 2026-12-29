@@ -635,6 +635,13 @@ class Heaters::Evaluation {
                 return;
             }
             slope.holds = controller.integral_gain != 0.0;
+            // An integral that no longer grows has reached a limit with the
+            // power just inside it: the heater holds nothing, and its power
+            // is constant.
+            if (slope.holds && !entry.trial_integrates) {
+                return;
+            }
+            slope.integral = controller.integral_gain;
         } else {
             slope.remembers = true;
             slope.integral = free * controller.integral_gain;
@@ -970,14 +977,19 @@ void Heaters::slopes(const ThermalMathematicalModel& tmm,
     if (!active) {
         return;
     }
-    for (const auto& entry : _entries) {
-        if (!entry->evaluated) {
+    for (std::size_t position = 0; position < _entries.size(); ++position) {
+        const Entry& entry = *_entries[position];
+        if (!entry.evaluated) {
             continue;
         }
-        if (entry->is_pid) {
-            Evaluation::pid_slope(*entry, tmm, _steady, out);
+        const std::size_t before = out.size();
+        if (entry.is_pid) {
+            Evaluation::pid_slope(entry, tmm, _steady, out);
         } else {
-            Evaluation::thermostat_slopes(*entry, tmm, _steady, out);
+            Evaluation::thermostat_slopes(entry, tmm, _steady, out);
+        }
+        for (std::size_t i = before; i < out.size(); ++i) {
+            out[i].heater = position;
         }
     }
 }

@@ -541,7 +541,8 @@ Eigen::MatrixXd SteadyState::solve_tangent(
         throw std::runtime_error(
             solve_name +
             ": the power of a heater that holds a temperature does not reach "
-            "its sensors");
+            "its sensors, or a heater at a set point and another one hold the "
+            "same temperature");
     }
     const bool with_parameters = !tangent.parameter_names().empty();
     return free - (heated * response.solve(heaters.held_change(
