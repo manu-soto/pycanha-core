@@ -10,6 +10,7 @@
 
 namespace pycanha::solvers::detail {
 class FormulaTangent;
+class HeaterTangent;
 class LinearizedNetwork;
 }  // namespace pycanha::solvers::detail
 
@@ -84,17 +85,21 @@ class SteadyState : public Solver {
      * them: the tangent includes that (A - df/dT, solved by GMRES on the
      * network's factors), so the derivatives are those of the steady state
      * with temperature-dependent couplings, loads and boundary
-     * temperatures. Capacities, and the temperatures of diffusive nodes (a
-     * start value), do not enter a steady state. A coupling that a callback
-     * sets from the temperatures is taken at its converged value: its own
-     * temperature dependence is not in the tangent.
+     * temperatures. So do the model's native heaters: the load of a
+     * PROPORTIONAL thermostat or of a PID follows its sensors, and one that
+     * holds a temperature (SET_POINT, a PID with an integral gain) gives the
+     * power that keeps it there. Capacities, and the temperatures of
+     * diffusive nodes (a start value), do not enter a steady state. What a
+     * callback sets from the temperatures is taken at its converged value:
+     * its own temperature dependence is not in the tangent.
      *
      * Throws std::logic_error when the solver is not initialized or the last
      * solve() did not converge, std::invalid_argument when no derivative
      * parameter is selected, a selected one is read by no formula, or
      * formulas read each other's targets in a loop, and std::runtime_error
      * when a formula has no derivative with respect to a selected parameter
-     * it reads, or the factorization or the solve fails.
+     * it reads, the power of a heater that holds a temperature does not
+     * reach its sensors, or the factorization or the solve fails.
      */
     [[nodiscard]] Eigen::MatrixXd jacobian();
     /// The parameters of the columns of the last jacobian().
@@ -152,15 +157,16 @@ class SteadyState : public Solver {
     // Linearizes the network at the converged temperatures and factorizes
     // it, once per solve(). Throws as jacobian().
     void factorize_tangent();
-    // Evaluates the formulas' part of the tangent at the converged
-    // temperatures.
-    void evaluate_tangent(detail::FormulaTangent& tangent) const;
-    // Solves the tangent, with the formulas' part of `tangent`, for every
-    // column of `rhs`; a zero column gives a zero column without a solve.
-    // `what` names the solve in the error message.
+    // Evaluates the formulas' and the heaters' parts of the tangent at the
+    // converged temperatures.
+    void evaluate_tangent(detail::FormulaTangent& tangent,
+                          detail::HeaterTangent& heaters) const;
+    // Solves the tangent, with the parts of the formulas and the heaters,
+    // for every column of `rhs`; a zero column gives a zero column without a
+    // solve. `what` names the solve in the error message.
     [[nodiscard]] Eigen::MatrixXd solve_tangent(
         const Eigen::MatrixXd& rhs, const detail::FormulaTangent& tangent,
-        std::string_view what);
+        const detail::HeaterTangent& heaters, std::string_view what);
     void release() noexcept;
 };
 

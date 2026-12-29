@@ -14,9 +14,11 @@
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "corrected_solver.hpp"
 #include "formula_tangent.hpp"
+#include "heater_tangent.hpp"
 #include "linearized_network.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formula.hpp"
@@ -28,6 +30,7 @@
 #include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/thermaldata/dense_matrix_time_series.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
@@ -78,6 +81,7 @@ void JacobianPropagation::initialize() {
 
     _tangent = std::make_unique<detail::FormulaTangent>(
         tmm, _derivative_parameter_names, nd, nb);
+    _heater_tangent = std::make_unique<detail::HeaterTangent>();
     if (const auto& left_out = _tangent->left_out(); left_out.count > 0U) {
         warn(std::to_string(left_out.count) +
              " derivatives of formulas with respect to temperatures are left "
@@ -143,6 +147,27 @@ void JacobianPropagation::evaluate_tangent() {
          .conductive_boundary = &KLdb,
          .radiative_boundary = &KRdb,
          .one_way_boundary = has_one_way() ? &_one_way.boundary : nullptr});
+    _heater_tangent->evaluate(tmm, *_tangent, _mt);
+}
+
+void JacobianPropagation::warn_of_switches() {
+    const auto& heaters = tmm.heaters();
+    if (!heaters.active) {
+        return;
+    }
+    const std::vector<std::string> names = heaters.names();
+    const auto switches = [&heaters](const std::string& heater) {
+        const auto* thermostat = heaters.find_thermostat(heater);
+        return thermostat != nullptr &&
+               thermostat->transient_mode == TransientMode::ON_OFF;
+    };
+    const auto first = std::ranges::find_if(names, switches);
+    if (first != names.end()) {
+        warn(std::format(
+            "the derivatives take the steps where {} ON_OFF thermostats switch "
+            "(one is '{}') as fixed",
+            std::ranges::count_if(names, switches), *first));
+    }
 }
 
 void JacobianPropagation::begin_jacobian_step() {
@@ -159,6 +184,10 @@ void JacobianPropagation::begin_jacobian_step() {
         _mb.noalias() += tangent.heat_temperatures() * _mt;
     }
     _mb += tangent.heat_parameters();
+    if (!_heater_tangent->empty()) {
+        _mb.noalias() += _heater_tangent->heat_temperatures() * _mt;
+        _mb += _heater_tangent->heat_parameters();
+    }
     // dC^n/dp = dC/dT M^n + (dC/dp)^n.
     DenseJacobian capacity_change = tangent.capacity_parameters();
     if (tangent.follows_temperatures()) {
@@ -210,13 +239,20 @@ void JacobianPropagation::finish_jacobian_step() {
         _mb += tangent.heat_parameters();
         _mb -= capacity_factor.asDiagonal() * tangent.capacity_parameters();
     }
+    const bool heated = !_heater_tangent->empty();
+    if (heated) {
+        _mb += _heater_tangent->heat_parameters();
+    }
 
     PYCANHA_PROFILE_SCOPE("Jacobian solve");
     // The tangent A + D + diag(factor) dC/dT - df/dT: the network's matrix
-    // and what the formulas of the temperatures add to it.
-    const bool follows = tangent.follows_temperatures();
+    // and what the formulas of the temperatures and the heaters add to it.
+    const bool follows = tangent.follows_temperatures() || heated;
     if (follows) {
         _uncovered = -tangent.heat_temperatures();
+        if (heated) {
+            _uncovered -= _heater_tangent->heat_temperatures();
+        }
         if (tangent.capacity_temperatures().nonZeros() > 0) {
             _uncovered += SpMatRow(capacity_factor.asDiagonal() *
                                    tangent.capacity_temperatures());
@@ -251,7 +287,7 @@ void JacobianPropagation::finish_jacobian_step() {
         *_network, multiply, _mb, _guess, limits, _mt, solve_name);
     if (!outcome.converged) {
         // Not on these factors: on those of the matrix itself, where only
-        // the formulas are left to iterate on.
+        // the formulas and the heaters are left to iterate on.
         factorize_matrix();
         limits.most_solves = 300;
         outcome = _corrected->solve(*_network, multiply, _mb, _guess, limits,
@@ -262,6 +298,7 @@ void JacobianPropagation::finish_jacobian_step() {
             std::format("{} did not converge (relative residual {:.1e})",
                         solve_name, outcome.residual));
     }
+    _heater_tangent->end_step(tangent, _mt);
     judge_factors(outcome.solves);
 }
 
@@ -393,6 +430,8 @@ void JacobianPropagation::solve() {
     jacobian = DenseMatrixTimeSeries(nd, count);
     jacobian.reserve(to_sizet(num_outputs));
     _mt.setZero();
+    _heater_tangent->begin_solve();
+    warn_of_switches();
     _step_before = 0.0;
     _renew_factors = true;
     // The capacity scheme may change between solves.
