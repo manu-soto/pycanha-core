@@ -148,10 +148,13 @@ struct CutLinkGeometry {
  * @p link comes as intra_primitive_links gives it: from the high side of its
  * first face pair to the low side of the second; its conductance is not read.
  * Returns zero when nothing of one face pair or of the shared edge is kept.
+ * On a full revolution of two face pairs, joined along both seams, each seam
+ * takes the half of each face pair next to it, as the uncut links do.
  */
 [[nodiscard]] double far_field_cut_shape(
     const gmm::Primitive& primitive, const gmm::ThermalMesh& thermal_mesh,
-    const FacePairLink& link, const std::function<bool(const Point3D&)>& kept);
+    const TmmBuildOptions& options, const FacePairLink& link,
+    const std::function<bool(const Point3D&)>& kept);
 
 /**
  * @brief Conductance through the thickness of one face pair of @p pair_area,
