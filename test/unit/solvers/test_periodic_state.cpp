@@ -652,6 +652,7 @@ TEST_CASE("PeriodicState goes on with the integral of a native controller",
     REQUIRE(std::abs(always.duty_cycle - 1.0) < 1.0e-12);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("A transient after a PeriodicState starts its controllers again",
           "[solver][transient][periodic][heaters]") {
     // Also after one that stops between two periods, on a formula of a node
