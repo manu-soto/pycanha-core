@@ -57,7 +57,12 @@ TEST_CASE("The CPUs other processes keep busy are measured", "[threads]") {
         const auto start = Clock::now();
         const std::optional<double> again = other_busy_cpus();
         const std::chrono::duration<double> took = Clock::now() - start;
+#ifdef __APPLE__
+        // The load average there, known at every call.
+        prompt = took.count() < 0.05 && again.has_value();
+#else
         prompt = took.count() < 0.05 && !again.has_value();
+#endif
     }
     REQUIRE(prompt);
 #if defined(_WIN32) || defined(__linux__)
