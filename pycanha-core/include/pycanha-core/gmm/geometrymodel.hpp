@@ -170,6 +170,9 @@ class GeometryModel {
 
   private:
     friend class pycanha::ThermalModel;
+    // What they are given, or lose, when they are part of a model.
+    friend class GeometryGroup;
+    friend class GeometryGroupCutted;
 
     // An independent copy named `new_name`: every object and material is
     // copied, and two items sharing a material share its copy.
@@ -182,6 +185,11 @@ class GeometryModel {
                                 std::vector<std::shared_ptr<Geometry>>& out);
     void register_node(const std::shared_ptr<Geometry>& node);
     void unregister_node(const std::shared_ptr<Geometry>& node);
+    // Registers `object` and its subtree under `parent`, which does not hold
+    // it yet. Throws as add() does, with nothing changed.
+    void adopt(const std::shared_ptr<Geometry>& object,
+               const std::shared_ptr<Geometry>& parent);
+    void adopt(const std::shared_ptr<Geometry>& object, const Geometry& parent);
     // Takes `node` out of the group or cut group that holds it.
     void detach(const std::shared_ptr<Geometry>& node);
     void mark_structural_change() noexcept;
