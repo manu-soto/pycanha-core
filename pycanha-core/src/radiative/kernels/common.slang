@@ -445,14 +445,15 @@ public float max_abs(float3 v) {
 // is the triangle it left started on the wrong side of it, and it is traced
 // again from RAY_PUSH_GROWTH times farther, until it leaves. The test costs
 // one comparison, the second trace only the rays that need it, and the result
-// does not rest on the rounding of one ray-tracing unit.
+// does not rest on the rounding of one ray-tracing unit. (A fixed push of 16
+// steps, a margin of 4 over what an AMD RDNA3 GPU needed, passed every layer
+// nearer than 2 um at 1 m, or 19 um at 10 m.)
 //
-// RAY_PUSH_STEPS: with 2 steps a layer from about 4 steps on is closed (0.5
-// um for coordinates of 1 m, 4 um at 10 m). With 1 step some rays land beyond
-// it when they are traced again.
+// With 2 steps, and 4 for a ray traced again, a layer from about 4 steps on is
+// closed: 0.5 um for coordinates of 1 m, 5 um at 10 m.
 static const float FLOAT_STEP = 1.1920929e-7;
 public static const float RAY_PUSH_STEPS = 2.0;
-static const float RAY_PUSH_GROWTH = 8.0;
+static const float RAY_PUSH_GROWTH = 2.0;
 static const float RAY_PUSH_MAX_STEPS = 1024.0;
 
 // A point of a surface that a ray leaves, on the side `normal` points to.

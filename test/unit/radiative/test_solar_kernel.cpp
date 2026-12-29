@@ -218,6 +218,27 @@ void check_clear_sheet_on_plate() {
           Catch::Approx(solar_constant).margin(layer_margin));
 }
 
+// The sun straight down on a black plate at z = 0 (faces 0/1) under a sheet
+// 1 um above it (faces 2/3).
+[[nodiscard]] rad::SolarResult trace_sheet_on_plate(
+    const std::array<float, 6>& sheet_optics) {
+    const auto model = make_parallel_plates(1.0e-6);
+    const std::array<std::array<float, 6>, 2> rows{gray_row(1.0F),
+                                                   sheet_optics};
+    const std::array<int, 2> pair_rows{0, 1};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    const rad::SolarState sun{.direction = {0.0, 0.0, -1.0},
+                              .irradiance = solar_constant};
+    rad::TraceSettings settings;
+    settings.rays_per_face = 5'000;
+    settings.seed = 29;
+    rad::SolarAccumulator acc(scene);
+    scene.accumulate_solar(sun, acc, settings);
+    return acc.result();
+}
+
 }  // namespace
 
 TEST_CASE("radiative solar: direct flux follows the cosine law",
@@ -1025,4 +1046,25 @@ TEST_CASE("radiative solar tally: a surface that absorbs nothing passes it on",
     const rad::SolarResult traced = trace_once(
         scene, floor_sun(), sun_grid_settings(std::uint64_t{1} << 22U, 0));
     REQUIRE(tallied.total(3) == Catch::Approx(traced.total(3)).margin(3.0));
+}
+
+// The push off the surface skips whatever is nearer than it: 16 float steps
+// (2 um here) started the plate's shadow rays, and the rays that leave the
+// sheet downwards, beyond the other layer.
+TEST_CASE("radiative solar: a sheet a micrometre over a plate shades it",
+          "[radiative][gpu][solar]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const double margin = 1e-3 * solar_constant;
+    // A black sheet takes the whole sun.
+    const rad::SolarResult black = trace_sheet_on_plate(gray_row(1.0F));
+    CHECK(black.total(0) == 0.0);
+    CHECK(black.total.sum() == Catch::Approx(solar_constant).margin(margin));
+    // A clear one passes it on: the plate gets one sun, through the sheet.
+    const rad::SolarResult clear =
+        trace_sheet_on_plate({1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F});
+    CHECK(clear.direct(0) == 0.0);
+    CHECK(clear.total(0) == Catch::Approx(solar_constant).margin(margin));
 }
