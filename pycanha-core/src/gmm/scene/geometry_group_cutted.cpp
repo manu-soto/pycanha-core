@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "pycanha-core/gmm/cutting/cutter.hpp"
+#include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/primitives/cone.hpp"
 #include "pycanha-core/gmm/primitives/cube.hpp"
@@ -107,13 +108,16 @@ void GeometryGroupCutted::cut_with(std::shared_ptr<GeometryItem> cutter,
     if (std::ranges::find(_cutters, cutter) != _cutters.end()) {
         throw std::invalid_argument("GeometryGroupCutted: duplicate cutter");
     }
+    if (_owning_model != nullptr) {
+        _owning_model->adopt(cutter, *this);
+    }
     _all_children.push_back(cutter);
     _cutters.push_back(std::move(cutter));
     _cut_senses.push_back(sense);
     on_geometry_mutated();
 }
 
-void GeometryGroupCutted::remove_child(const std::shared_ptr<Geometry>& child) {
+void GeometryGroupCutted::drop(const std::shared_ptr<Geometry>& child) {
     std::erase(_targets, child);
     if (const auto cutter = std::ranges::find(_cutters, child);
         cutter != _cutters.end()) {

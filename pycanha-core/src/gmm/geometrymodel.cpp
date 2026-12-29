@@ -321,6 +321,12 @@ void GeometryModel::add(const std::shared_ptr<Geometry>& object,
         }
     }
 
+    adopt(object, parent);
+    parent->_children.push_back(object);
+}
+
+void GeometryModel::adopt(const std::shared_ptr<Geometry>& object,
+                          const std::shared_ptr<Geometry>& parent) {
     std::vector<std::shared_ptr<Geometry>> nodes;
     collect_subtree(object, nodes);
 
@@ -343,8 +349,6 @@ void GeometryModel::add(const std::shared_ptr<Geometry>& object,
                                         node->name() + "' already exists");
         }
     }
-
-    parent->_children.push_back(object);
 
     // Recursive registration with parent tracking.
     struct Frame {
@@ -431,6 +435,11 @@ void GeometryModel::unregister_node(const std::shared_ptr<Geometry>& node) {
     node->_owning_model = nullptr;
 }
 
+void GeometryModel::adopt(const std::shared_ptr<Geometry>& object,
+                          const Geometry& parent) {
+    adopt(object, &parent == _root.get() ? _root : _by_id.at(raw(parent.id())));
+}
+
 void GeometryModel::detach(const std::shared_ptr<Geometry>& node) {
     const auto found = _parent_of.find(raw(node->id()));
     if (found == _parent_of.end()) {
@@ -438,10 +447,10 @@ void GeometryModel::detach(const std::shared_ptr<Geometry>& node) {
     }
     if (const auto cut =
             std::dynamic_pointer_cast<GeometryGroupCutted>(found->second)) {
-        cut->remove_child(node);
+        cut->drop(node);
     } else if (const auto group =
                    std::dynamic_pointer_cast<GeometryGroup>(found->second)) {
-        group->remove_child(node);
+        group->drop(node);
     }
 }
 
