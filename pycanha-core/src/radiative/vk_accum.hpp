@@ -165,6 +165,7 @@ class ExchangeAccumImpl {
     GpuBuffer _escape;
     std::vector<std::vector<std::uint64_t>> _escape_host_rows;
     std::vector<std::uint64_t> _rays_per_row;
+    TracedOptics _optics;
     // Power of two chosen on the first batch; 0 = not chosen yet. Kept as
     // double for exact integer arithmetic on the host (f32 in the shader).
     double _fp_scale = 0.0;
@@ -293,6 +294,7 @@ class NodeExchangeAccumImpl {
     SceneImpl& _scene;
     Band _band;
     AccumConfig _config;
+    TracedOptics _optics;
     std::vector<NodeNum> _nodes;              // aggregate_nodes, the row labels
     std::vector<std::uint32_t> _face_column;  // per face: its node's position
     // Per node: the largest A eps of its faces (a face deposits its A eps

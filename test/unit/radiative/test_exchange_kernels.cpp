@@ -340,6 +340,7 @@ TEST_CASE("radiative exchange: inactive faces absorb into the lost bucket",
     REQUIRE(acc.conservation_error() == 0);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("radiative exchange: update_materials swaps properties in place",
           "[radiative][gpu][exchange][scene]") {
     if (!rad::is_available()) {
@@ -375,6 +376,17 @@ TEST_CASE("radiative exchange: update_materials swaps properties in place",
     // Half the absorptivity halves the first-hit deposit; the multi-bounce
     // correction at this view factor is far below the margin.
     REQUIRE(gray_factor == Catch::Approx(0.5 * black_factor).margin(0.02));
+
+    // A result read now is still that of its own trace, and the two optics
+    // do not mix in one accumulator until it is reset.
+    REQUIRE(csr_value(black_acc.result().factors, 0, 2) == black_factor);
+    REQUIRE_THROWS_AS(scene.accumulate_exchange(black_acc, settings, emitters),
+                      std::invalid_argument);
+    REQUIRE(csr_value(black_acc.result().factors, 0, 2) == black_factor);
+    black_acc.reset();
+    scene.accumulate_exchange(black_acc, settings, emitters);
+    REQUIRE(csr_value(black_acc.result().factors, 0, 2) ==
+            csr_value(gray_acc.result().factors, 0, 2));
 
     // The vf kernel never reads materials: bit-identical before and after.
     rad::VfAccumulator vf_after(scene);
