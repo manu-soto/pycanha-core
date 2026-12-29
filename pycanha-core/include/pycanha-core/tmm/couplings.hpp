@@ -49,6 +49,7 @@ class Couplings {
     friend class ConductiveCouplings;
     friend class RadiativeCouplings;
     friend class ThermalNetwork;
+    friend class OneWayCouplings;
     friend class SteadyStateNonSymmetricSolver;
     friend class detail::NetworkMerge;
 
@@ -391,6 +392,9 @@ class Couplings {
         Index node_num_1, Index node_num_2);
 
     std::shared_ptr<Nodes> _nodes;
+    // Leaves the container without couplings.
+    void remove_all();
+
     CouplingMatrices _matrices;
     std::weak_ptr<Formulas> _formulas;
     EntityType _formula_target{};

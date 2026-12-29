@@ -70,6 +70,7 @@ class OneWayMatrices {
  * record of who made them.
  */
 class OneWayCouplings {
+    friend class ThermalMathematicalModel;
     friend class ThermalNetwork;
 
   public:
@@ -149,6 +150,18 @@ class OneWayCouplings {
     }
 
   private:
+    // A stored coupling by the internal indices of its nodes.
+    struct Flow {
+        Index upstream = 0;
+        Index downstream = 0;
+        double value = 0.0;
+    };
+    [[nodiscard]] std::vector<Flow> flows();
+    // Stores `flows` and nothing else, after a renumbering that put the
+    // nodes of one in another order: node i of theirs is now `keys[i]`.
+    void store_again(std::span<const Flow> flows,
+                     std::span<const NodeKey> keys);
+
     // The container of the coupling from `upstream` to `downstream`.
     [[nodiscard]] Couplings& container(Index upstream,
                                        Index downstream) noexcept {
