@@ -249,6 +249,33 @@ namespace {
 
 }  // namespace
 
+TEST_CASE("model copy: the material of a single face is copied too",
+          "[tmm][copy]") {
+    // Two faces a side: side 1 painted but for a taped second face, whose tape
+    // covers side 2.
+    ThermalModel model("sat");
+    const auto paint = std::make_shared<OpticalMaterial>("white", 0.2, 0.9);
+    const auto tape = std::make_shared<OpticalMaterial>("tape", 0.8, 0.3);
+    ThermalMesh mesh({0.0, 0.5, 1.0}, {0.0, 1.0});
+    mesh.set_side1_optical(paint);
+    mesh.set_side2_optical(tape);
+    mesh.set_face_optical(1U, 1U, tape);
+    model.gmm().add(plate("panel", mesh));
+
+    const auto copy = model.copy();
+    const auto& copied = copy->gmm().get_item("panel")->thermal_mesh();
+    REQUIRE(copied.num_face_opticals() == 1U);
+    const auto& taped = copied.get_face_optical(1U, 1U);
+    REQUIRE(taped != tape);
+    REQUIRE(taped == copied.get_side2_optical());
+    REQUIRE(copied.get_face_optical(0U, 1U) == copied.get_side1_optical());
+
+    // Another tape on the original leaves the copy as it was.
+    const double emissivity = taped->emissivity_ir();
+    tape->set_emissivity_ir(0.05);
+    REQUIRE(taped->emissivity_ir() == emissivity);
+}
+
 TEST_CASE("model copy: a thermal model copies its geometry", "[tmm][copy]") {
     // A group "frame" (moved up 2 m) with a panel painted white on both
     // sides, and a plate cut by a cylinder.

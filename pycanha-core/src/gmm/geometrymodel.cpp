@@ -109,6 +109,8 @@ class SceneCopy {
         mesh.set_side2_material(copied(mesh.get_side2_material(), _bulk));
         mesh.set_side1_optical(copied(mesh.get_side1_optical(), _optical));
         mesh.set_side2_optical(copied(mesh.get_side2_optical(), _optical));
+        mesh.renew_face_opticals(
+            [this](const auto& optical) { return copied(optical, _optical); });
         auto item_copy = std::make_shared<GeometryItem>(
             item.name(), item.primitive(), std::move(mesh), item.transform());
         item_copy->set_mesh_options_override(item.mesh_options_override());
