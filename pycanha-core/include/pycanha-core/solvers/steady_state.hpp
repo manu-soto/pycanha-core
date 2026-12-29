@@ -144,6 +144,9 @@ class SteadyState : public Solver {
 
     void assemble_rhs();
     [[nodiscard]] bool factorize_and_solve_step();
+    // Takes the change of the temperatures from the linear solve and returns
+    // the largest of them.
+    [[nodiscard]] double take_change();
     // The cause of a failed factorization the audit finds, or a hint.
     [[nodiscard]] std::string singular_cause_or_hint() const;
     // With radiation, a diffusive node at or below 0 K has no radiative

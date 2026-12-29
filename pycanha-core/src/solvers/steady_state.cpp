@@ -336,15 +336,10 @@ void SteadyState::solve() {
             return;
         }
 
-        if (_resolved.reuse_factors) {
-            dTd = Td_solver;
-        } else {
-            dTd = Td_solver - Td;
-        }
         // Tested on the whole change, whatever the relaxation: a small
         // factor would otherwise pass the tolerance on a loop far from its
         // solution.
-        max_dT = detail::largest_magnitude(dTd);
+        max_dT = take_change();
         const bool within_tolerance = max_dT < _resolved.tolerance;
         const double factor = relaxation_factor(within_tolerance);
         if (factor < 1.0) {
@@ -441,6 +436,15 @@ double SteadyState::relative_residual_now() {
                network_balance(KLdd, KLdb, KRdd, KRdb, _one_way,
                                tnw.stefan_boltzmann(), Td, Tb, Qd))
         .value;
+}
+
+double SteadyState::take_change() {
+    if (_resolved.reuse_factors) {
+        dTd = Td_solver;
+    } else {
+        dTd = Td_solver - Td;
+    }
+    return detail::largest_magnitude(dTd);
 }
 
 bool SteadyState::residual_accepts() {
