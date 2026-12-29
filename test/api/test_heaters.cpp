@@ -1,8 +1,12 @@
 #include <Eigen/Core>
+#include <algorithm>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -588,6 +592,113 @@ TEST_CASE("A step taken again starts from the heaters' switches at its start",
         REQUIRE(status.switch_ons > 3);
         REQUIRE(temperature(tm, 1) > 279.0);
         REQUIRE(temperature(tm, 1) < 286.0);
+    }
+}
+
+TEST_CASE("Adaptive steps count what the heaters did in both halves",
+          "[api][heaters]") {
+    constexpr double end = 400.0;
+    pycanha::solvers::Settings settings;
+    settings.max_iterations = 100;
+    settings.tolerance = 1.0e-9;
+    settings.time_step_mode = pycanha::solvers::TimeStepMode::ADAPTIVE;
+    settings.step_tolerance = GENERATE(1.0e-2, 1.0e-3, 1.0e-4);
+    CAPTURE(*settings.step_tolerance);
+    const auto solve = [&settings](ThermalModel& tm) {
+        auto& solver = tm.solvers().transient().crank_nicolson();
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, end, 1.0, 50.0);
+        solver.initialize();
+        solver.solve();
+        solver.deinitialize();
+    };
+
+    SECTION("the time on, the switch-ons and the duty cycle") {
+        // 100 J/K and 0.5 W/K to 250 K, 60 W on at 290 K and off at 292 K:
+        // the temperature goes from one to the other as an exponential of
+        // 200 s towards 370 K or 250 K, in closed form.
+        ThermalModel tm("adaptive_totals");
+        add_diffusive(tm, 1, 295.0, 100.0);
+        add_boundary(tm, 2, 250.0);
+        tm.tmm().add_conductive_coupling(1, 2, 0.5);
+        tm.heaters().define("h", thermostat({1}, {1}, 290.0, 292.0, 60.0));
+        double time = 0.0;
+        double at = 295.0;
+        bool on = false;
+        double time_on = 0.0;
+        int switch_ons = 0;
+        while (time < end) {
+            const double limit = on ? 370.0 : 250.0;
+            const double target = on ? 292.0 : 290.0;
+            const double length = std::min(
+                200.0 * std::log((at - limit) / (target - limit)), end - time);
+            time_on += on ? length : 0.0;
+            time += length;
+            at = target;
+            on = !on;
+            switch_ons += (on && time < end) ? 1 : 0;
+        }
+        settings.max_time_step = 4.0;
+        solve(tm);
+        const HeaterStatus status = tm.heaters().status("h");
+        CAPTURE(switch_ons, time_on, status.switch_ons, status.time_on);
+        REQUIRE(status.time_on == Catch::Approx(time_on).epsilon(0.03));
+        REQUIRE(std::abs(status.switch_ons - switch_ons) <= 1);
+        REQUIRE(status.duty_cycle ==
+                Catch::Approx(status.time_on / end).margin(1e-12));
+    }
+    SECTION("a heater that is on, or off, from the start") {
+        // 10 W to 250 K through 0.5 W/K stays under 290 K; from 350 K the
+        // plate is still over 290 K after 183 s.
+        ThermalModel tm("adaptive_from_the_start");
+        add_diffusive(tm, 1, 280.0, 100.0);
+        add_boundary(tm, 2, 250.0);
+        tm.tmm().add_conductive_coupling(1, 2, 0.5);
+        tm.heaters().define("h", thermostat({1}, {1}, 290.0, 292.0, 10.0));
+        auto& solver = tm.solvers().transient().crank_nicolson();
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, 100.0, 50.0, 100.0);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(tm.heaters().status("h").time_on ==
+                Catch::Approx(100.0).margin(1e-9));
+        REQUIRE(tm.heaters().status("h").duty_cycle ==
+                Catch::Approx(1.0).margin(1e-12));
+        tm.tmm().nodes().set_T(1, 350.0);
+        solver.solve();
+        solver.deinitialize();
+        REQUIRE(tm.heaters().status("h").time_on ==
+                Catch::Approx(100.0).margin(1e-9));
+        REQUIRE(tm.heaters().status("h").duty_cycle ==
+                Catch::Approx(0.5).margin(1e-12));
+    }
+    SECTION("the integral of a PID") {
+        // From rest at the set point's distance: the integral of the error,
+        // against steps of 0.05 s.
+        PidHeater pid;
+        pid.nodes.sensors = {1};
+        pid.nodes.loads = {1};
+        pid.set_point = 290.0;
+        pid.proportional_gain = 2.0;
+        pid.integral_gain = 0.05;
+        ThermalModel fixed("fixed_pid");
+        plate_and_sink(fixed, 280.0);
+        fixed.heaters().define("pid", pid);
+        solve_transient(fixed, 60.0, 0.05);
+        ThermalModel adaptive("adaptive_pid");
+        plate_and_sink(adaptive, 280.0);
+        adaptive.heaters().define("pid", pid);
+        auto& solver = adaptive.solvers().transient().crank_nicolson();
+        solver.set_settings(settings);
+        solver.set_simulation_time(0.0, 60.0, 1.0, 60.0);
+        solver.initialize();
+        solver.solve();
+        solver.deinitialize();
+        REQUIRE(adaptive.heaters().status("pid").integral ==
+                Catch::Approx(fixed.heaters().status("pid").integral)
+                    .epsilon(5e-3));
+        REQUIRE(temperature(adaptive, 1) ==
+                Catch::Approx(temperature(fixed, 1)).margin(0.05));
     }
 }
 
