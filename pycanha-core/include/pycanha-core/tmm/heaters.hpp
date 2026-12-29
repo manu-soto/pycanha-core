@@ -293,6 +293,15 @@ class Heaters {
     void keep_step_start() noexcept;
     void restore_step_start() noexcept;
 
+    /// What the heaters remember: their switches, the terms of the
+    /// controllers, their last loads and their totals.
+    class State;
+    /// A copy of it, that restore() puts back in the heaters of the same
+    /// names and kinds. The loads written in the nodes are not in it (see
+    /// ModelState).
+    [[nodiscard]] std::shared_ptr<const State> state() const;
+    void restore(const State& state);
+
   private:
     struct Entry;
     class Evaluation;
