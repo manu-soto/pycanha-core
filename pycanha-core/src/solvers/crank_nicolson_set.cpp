@@ -191,6 +191,8 @@ class SetMember final : public transient::CrankNicolson {
         _network->offer_radiation_product(t3, t, product);
     }
 
+    // Throws ModelChangedError when the case cannot be solved.
+    void check_set_solve() const { check_model_unchanged(); }
     // solve() up to its first step.
     void begin_set_solve() {
         restart_solve();
@@ -203,6 +205,7 @@ class SetMember final : public transient::CrankNicolson {
         _formulas = std::make_unique<FormulaExecutionGuard>(*this);
         begin_retracer();
         begin_relaxation();
+        start_output();
 
         callback_transient_time_change();
         callback_solver_loop();
@@ -790,6 +793,10 @@ void CrankNicolsonSet::solve() {
     SPDLOG_LOGGER_INFO(get_logger(), "CrankNicolsonSet solving {} cases...",
                        _members.size());
     try {
+        // All of them first: a refused solve() leaves the last results.
+        for (const auto& case_solver : _members) {
+            case_solver->check_set_solve();
+        }
         for (auto& case_solver : _members) {
             case_solver->begin_set_solve();
         }

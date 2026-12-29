@@ -717,6 +717,38 @@ TEST_CASE("PeriodicState settles on coarse periods and scaled capacities",
     check_reported_period(solver, *model);
 }
 
+TEST_CASE("Results taken before a periodic solve are its last period",
+          "[solver][transient][periodic]") {
+    using pycanha::DataModelAttribute;
+    const auto model = make_orbit_model();
+    PeriodicState solver(model);
+    auto settings = orbit_settings();
+    settings.output_attributes = {DataModelAttribute::T,
+                                  DataModelAttribute::KL};
+    solver.set_settings(settings);
+    solver.set_periodic_settings(
+        periodic_settings(PeriodicMethod::NEWTON_PICARD, 1.0e-6, 60));
+    solver.initialize();
+    const auto results = solver.output_model_ptr();
+    solver.solve();
+    REQUIRE(solver.converged());
+    REQUIRE(solver.periodic_report().periods > 1);
+    REQUIRE(solver.output_model_ptr() == results);
+    const Eigen::MatrixXd temperatures = results->T().values();
+    const auto last = temperatures.rows() - 1;
+    REQUIRE(
+        (temperatures.row(last) - temperatures.row(0)).cwiseAbs().maxCoeff() <
+        0.01);
+    REQUIRE(results->conductive_couplings().num_timesteps() ==
+            results->T().num_timesteps());
+
+    // The next solve() has results of its own.
+    model->nodes().set_qi(first_chain_node, 4.0);
+    solver.solve();
+    REQUIRE(solver.output_model_ptr() != results);
+    REQUIRE((results->T().values().array() == temperatures.array()).all());
+}
+
 TEST_CASE("PeriodicState checks its settings",
           "[solver][transient][periodic]") {
     auto model = make_orbit_model();
