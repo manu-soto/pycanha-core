@@ -6,11 +6,11 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <vector>
 
-#include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/crank_nicolson_set.hpp"
@@ -105,6 +105,7 @@ Run run_transient(const Model& model, const Settings& settings) {
 }
 
 // `spoiled` is the run with node `num` lost, `sound` the one without.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void check_only_one_lost(const Run& spoiled, const Run& sound, NodeNum num) {
     CHECK(sound.converged);
     CHECK_FALSE(spoiled.converged);
@@ -232,7 +233,7 @@ TEST_CASE("A transient with a NaN load loses the nodes it reaches only",
     const Run spoiled = run_transient(model, settings);
     check_only_one_lost(spoiled, sound, lost);
     // The others converge as they do alone, and no iteration follows.
-    CHECK(spoiled.most_iterations < settings.max_iterations.value() / 2);
+    CHECK(spoiled.most_iterations < settings.max_iterations.value_or(0) / 2);
 }
 
 TEST_CASE("Adaptive steps come to an end with a NaN load",

@@ -345,7 +345,7 @@ struct Places {
     std::vector<Triangle> triangles, const std::vector<bool>& held) {
     // The nodes of one part are joined to one of them.
     std::vector<std::size_t> joined(held.size());
-    std::iota(joined.begin(), joined.end(), std::size_t{0});
+    std::ranges::iota(joined, std::size_t{0});
     const auto part_of = [&joined](std::size_t node) {
         while (joined[node] != node) {
             joined[node] = joined[joined[node]];

@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include "pycanha-core/globals.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
 
 namespace pycanha {

@@ -266,6 +266,7 @@ TEST_CASE("A trim leaves face ids and node numbers where they were",
                                                    102, 202, NO_NODE, NO_NODE});
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("The parts of a registered cut group can be taken out of it",
           "[gmm][scene][geometrymodel]") {
     // The plate from x = 1 to 3: what the trim keeps, less the hole.

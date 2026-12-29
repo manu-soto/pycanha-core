@@ -584,7 +584,7 @@ struct JoinedCell {
     double edge_end = 0.0;
     bool flat = false;
     std::array<Point3D, 4> corners{};
-    std::function<double(std::span<const EdgePiece>)> curved;
+    std::function<double(std::span<const EdgePiece>)> curved{};
     std::array<Layer, 2> layers{};
     bool split = false;
     /// Which way side 1 turns about the stretch: the sign of (into the cell
@@ -782,15 +782,14 @@ struct JoinedItem {
 [[nodiscard]] std::function<double(std::span<const EdgePiece>)>
 curved_far_field(const JoinedCell& cell, MeshIndex face_pair,
                  const JoinedItem& joined, unsigned direction, bool at_end) {
-    const gmm::detail::ResolvedTarget* target = joined.target;
-    PointFilter kept;
-    if (cell.kept != nullptr) {
-        kept = [target, in_root = cell.kept](const Point3D& point) {
-            return (*in_root)(target->to_root.apply(point));
-        };
-    }
-    return [target, direction, at_end, face_pair,
-            kept = std::move(kept)](std::span<const EdgePiece> pieces) {
+    return [target = joined.target, in_root = cell.kept, direction, at_end,
+            face_pair](std::span<const EdgePiece> pieces) {
+        PointFilter kept;
+        if (in_root != nullptr) {
+            kept = [target, in_root](const Point3D& point) {
+                return (*in_root)(target->to_root.apply(point));
+            };
+        }
         const gmm::GeometryItem& item = target->item;
         return detail::edge_far_field(item.primitive(), item.thermal_mesh(),
                                       direction, at_end, face_pair, pieces,

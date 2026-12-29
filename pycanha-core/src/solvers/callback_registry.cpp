@@ -1,5 +1,6 @@
 #include "pycanha-core/solvers/callback_registry.hpp"
 
+#include <functional>
 #include <stdexcept>
 
 #include "pycanha-core/solvers/solver.hpp"

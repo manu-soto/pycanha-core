@@ -29,6 +29,7 @@
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/thermaldata/sparse_time_series.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/nodes.hpp"

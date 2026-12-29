@@ -1691,6 +1691,27 @@ FormulaDependencies Formulas::dependencies() const {
     return dependencies;
 }
 
+namespace {
+
+// Which of `alive` are not 0, or the first of them alone.
+template <typename Flags>
+[[nodiscard]] std::vector<std::size_t> alive_instances(const Flags& alive,
+                                                       bool first_only) {
+    std::vector<std::size_t> instances;
+    for (std::size_t instance = 0U; instance < alive.size(); ++instance) {
+        if (alive[instance] == 0U) {
+            continue;
+        }
+        instances.push_back(instance);
+        if (first_only) {
+            break;
+        }
+    }
+    return instances;
+}
+
+}  // namespace
+
 std::vector<TimedTable> Formulas::timed_tables(double start, double end) const {
     std::vector<TimedTable> tables;
     if (_parameters == nullptr) {
@@ -1715,27 +1736,23 @@ std::vector<TimedTable> Formulas::timed_tables(double start, double end) const {
             add(name, {});
         }
     }
-    if (active) {
-        for (const Batch& batch : _batches) {
-            if (batch.shape == nullptr || batch.live == 0U) {
-                continue;
-            }
-            for (const auto& call : detail::timed_calls(*batch.shape)) {
-                for (std::size_t instance = 0U; instance < batch.alive.size();
-                     ++instance) {
-                    if (batch.alive[instance] == 0U) {
-                        continue;
-                    }
-                    const auto line = detail::line_in_time(
-                        *batch.shape, call, batch.numbers_of(instance),
-                        *_parameters);
-                    if (line.has_value()) {
-                        add(call.table,
-                            {.rate = line->first, .offset = line->second});
-                    }
-                    if (!call.own_numbers) {
-                        break;
-                    }
+    if (!active) {
+        return tables;
+    }
+    for (const Batch& batch : _batches) {
+        if (batch.shape == nullptr || batch.live == 0U) {
+            continue;
+        }
+        for (const auto& call : detail::timed_calls(*batch.shape)) {
+            // One stands for all, unless each has numbers of its own there.
+            for (const std::size_t instance :
+                 alive_instances(batch.alive, !call.own_numbers)) {
+                const auto line = detail::line_in_time(
+                    *batch.shape, call, batch.numbers_of(instance),
+                    *_parameters);
+                if (line.has_value()) {
+                    add(call.table,
+                        {.rate = line->first, .offset = line->second});
                 }
             }
         }

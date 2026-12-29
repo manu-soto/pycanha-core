@@ -7,7 +7,6 @@
 #include <numbers>
 #include <optional>
 #include <sstream>
-#include <variant>
 #include <vector>
 
 #include "pycanha-core/gmm/geometrymodel.hpp"
@@ -177,6 +176,7 @@ TEST_CASE("GeometryModel structure version tracks structural changes",
     REQUIRE(model.get_structure_version() == version_before_remove + 1U);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("New default mesh options reach the items already meshed",
           "[gmm][geometrymodel]") {
     using std::numbers::pi;
@@ -221,6 +221,7 @@ TEST_CASE("New default mesh options reach the items already meshed",
     REQUIRE(triangles(*late) == coarse);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("Edits made in place to the parts of an object are taken",
           "[gmm][geometrymodel]") {
     GeometryModel model("scene");

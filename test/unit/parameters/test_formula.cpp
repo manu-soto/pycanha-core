@@ -1,4 +1,5 @@
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstddef>
@@ -244,6 +245,7 @@ TEST_CASE("Parameter-only expressions list their inputs and follow values",
     REQUIRE(formula.get_value() == Catch::Approx(7.0));
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("A parameter goes before a constant of its name",
           "[formulas][parameter]") {
     auto network = make_single_node_network();

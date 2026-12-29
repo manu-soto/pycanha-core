@@ -153,6 +153,7 @@ TEST_CASE("CallbackRegistry time callbacks expose the current time",
     REQUIRE(seen_after_timestep == Catch::Approx(4.5));
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("A model knows whether a solve runs a callback of the user",
           "[solver][callbacks]") {
     pycanha::ThermalModel tm("known_callbacks");

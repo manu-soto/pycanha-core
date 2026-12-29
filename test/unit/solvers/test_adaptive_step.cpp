@@ -365,8 +365,8 @@ TEST_CASE("Adaptive steps do not pass over a pulse of a table of time",
 
 // The ends of the longest steps from `start` to `end` that the tables of time
 // of the model's formulas allow, `end` left out.
-std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
-                                double start, double end) {
+static std::vector<double> table_stops(
+    const pycanha::ThermalMathematicalModel& model, double start, double end) {
     constexpr double near = 1.0e-9;
     std::vector<double> stops;
     const auto tables = model.formulas().timed_tables(start, end);
