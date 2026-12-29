@@ -370,7 +370,6 @@ namespace {
 // of the model's formulas allow, `end` left out.
 std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
                                 double start, double end) {
-    constexpr double near = 1.0e-9;
     std::vector<double> stops;
     const auto tables = model.formulas().timed_tables(start, end);
     double at = start;
@@ -378,7 +377,7 @@ std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
         const double reach =
             std::accumulate(tables.begin(), tables.end(), end,
                             [at](double before, const auto& table) {
-                                return table.straight_until(at, before, near);
+                                return table.straight_until(at, before, 1.0e-9);
                             });
         REQUIRE(reach > at);
         if (reach >= end) {
