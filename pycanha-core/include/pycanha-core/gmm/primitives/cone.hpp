@@ -31,6 +31,8 @@ class Cone {
     [[nodiscard]] Vector3D normal_at_uv(const Point2D& uv) const noexcept;
     [[nodiscard]] double surface_area() const noexcept;
 
+    bool operator==(const Cone&) const = default;
+
   private:
     Point3D _p1;
     Point3D _p2;

@@ -284,6 +284,8 @@ class ThermalMesh {
     [[nodiscard]] NodeNum node_of(MeshIndex i, MeshIndex j,
                                   unsigned side) const;
 
+    bool operator==(const ThermalMesh&) const = default;
+
   private:
     void validate() const;
 

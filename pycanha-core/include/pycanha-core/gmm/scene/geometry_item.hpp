@@ -38,7 +38,9 @@ class GeometryItem final : public Geometry {
     void create_mesh() override;
 
   protected:
-    void invalidate_cache() override;
+    void invalidate_cache() const override;
+    [[nodiscard]] bool parts_edited() const override;
+    void keep_parts() const override;
 
   private:
     [[nodiscard]] MeshOptions effective_options() const;
@@ -48,6 +50,9 @@ class GeometryItem final : public Geometry {
     ThermalMesh _thermal_mesh;
     std::optional<MeshOptions> _mesh_options_override;
     mutable std::optional<TriMeshD> _cached_mesh;
+    mutable Primitive _known_primitive;
+    mutable ThermalMesh _known_thermal_mesh;
+    mutable std::optional<MeshOptions> _known_mesh_options;
 };
 
 }  // namespace pycanha::gmm

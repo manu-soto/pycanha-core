@@ -548,8 +548,16 @@ const MeshOptions& GeometryModel::default_mesh_options() const noexcept {
     return _default_mesh_options;
 }
 
-std::uint64_t GeometryModel::get_structure_version() const noexcept {
+std::uint64_t GeometryModel::get_structure_version() const {
+    notice_edits();
     return _structure_version;
+}
+
+void GeometryModel::notice_edits() const {
+    _root->notice_edits();
+    for (const auto& node : std::views::values(_by_id)) {
+        node->notice_edits();
+    }
 }
 
 void GeometryModel::mark_structural_change() noexcept {
@@ -569,6 +577,7 @@ void GeometryModel::rebuild_mesh() const {
 }
 
 const TriMeshF& GeometryModel::mesh() const {
+    notice_edits();
     if (_mesh_dirty) {
         rebuild_mesh();
     }
@@ -609,6 +618,7 @@ void GeometryModel::rebuild_faces_of_node() const {
 }
 
 std::span<const FaceId> GeometryModel::faces_of_node(NodeNum node_num) const {
+    notice_edits();
     if (_faces_of_node_dirty) {
         rebuild_faces_of_node();
     }
