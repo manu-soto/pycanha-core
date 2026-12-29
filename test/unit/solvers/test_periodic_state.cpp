@@ -17,6 +17,7 @@
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/callback_registry.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/periodic_state.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
@@ -653,13 +654,31 @@ TEST_CASE("PeriodicState goes on with the integral of a native controller",
 
 TEST_CASE("A transient after a PeriodicState starts its controllers again",
           "[solver][transient][periodic][heaters]") {
+    // Also after one that stops between two periods, on a formula of a node
+    // that does not exist, added in the last step of the first.
+    const bool stops = GENERATE(false, true);
     const auto fresh = make_controlled_model();
     const auto used = make_controlled_model();
     PeriodicState periodic(used);
     periodic.set_settings(controlled_settings());
     periodic.set_simulation_time(0.0, 1000.0, 5.0, 5.0);
     periodic.initialize();
-    periodic.solve();
+    if (stops) {
+        used->c_callbacks_active = true;
+        used->c_extern_callback_transient_after_timestep =
+            [](ThermalMathematicalModel* model) {
+                if (model->time > 999.0) {
+                    model->formulas().add_formula("QE77", "1.0");
+                }
+            };
+        REQUIRE_THROWS_AS(periodic.solve(),
+                          pycanha::solvers::ModelChangedError);
+        used->c_callbacks_active = false;
+        REQUIRE(periodic.periodic_report().periods == 1);
+        REQUIRE(used->formulas().remove_formula("QE77"));
+    } else {
+        periodic.solve();
+    }
     used->nodes().set_T(1, 290.0);
     std::vector<double> ends;
     for (const auto& model : {fresh, used}) {

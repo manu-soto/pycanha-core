@@ -1012,6 +1012,8 @@ void PeriodicState::solve() {
                              .max_periods = options.max_periods};
         converged = run_phase(reported, options, total);
     } catch (...) {
+        // A period may have been refused before its heaters started.
+        tmm.heaters().continue_next_solve(false);
         report.solve_time = seconds_since(start);
         throw;
     }

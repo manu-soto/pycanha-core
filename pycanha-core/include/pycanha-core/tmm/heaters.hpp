@@ -217,7 +217,10 @@ class Heaters {
     /// The next begin_solve() of a transient is the next period of the last
     /// one: the PID terms go on from it, whatever the model time it starts
     /// at. The heaters that are new start as in any solve.
-    void continue_next_solve() noexcept { _continue = true; }
+    /// `false` takes that back: what comes next is a transient of its own.
+    void continue_next_solve(bool continues = true) noexcept {
+        _continue = continues;
+    }
     /// Evaluates every heater at the model's temperatures and time, as the
     /// kind of solve begin_solve() last named, and writes the loads.
     void update(ThermalMathematicalModel& tmm);
