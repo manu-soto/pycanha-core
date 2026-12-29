@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -94,10 +95,10 @@ Run run_transient(const Model& model, const Settings& settings) {
     solver.initialize();
     solver.solve();
     const auto& listed = solver.report().nonconverged;
-    int most = 0;
-    for (const auto& step : listed) {
-        most = std::max(most, step.iterations);
-    }
+    const int most = std::accumulate(
+        listed.begin(), listed.end(), 0, [](int before, const auto& step) {
+            return std::max(before, step.iterations);
+        });
     return {.temperatures = temperatures(solver),
             .converged = solver.converged(),
             .reported_node = listed.empty() ? 0 : listed.front().node,
