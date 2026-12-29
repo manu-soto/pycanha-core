@@ -945,6 +945,7 @@ Formulas::PreparedTemplate Formulas::prepare_template(
     static_cast<void>(ensure_network(_network));
     static_cast<void>(ensure_parameters(_parameters));
     auto named = detail::parse_template(shape.target, shape.expression);
+    named.text.find_symbols(*_parameters);
 
     PreparedTemplate prepared;
     std::optional<std::size_t> count;
