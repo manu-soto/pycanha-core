@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "emitter_rows.hpp"
 #include "face_record.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/mesh/ops/compute_areas.hpp"
@@ -1231,7 +1232,7 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
             acc.clear_block_scratch();
             kernel.row_offset = row_offset;
             dispatch_rows(kernel, block, settings);
-            acc.absorb_block(block, row_offset);
+            acc.absorb_block(written_rows(std::move(block)), row_offset);
         }
     }
 
@@ -1291,10 +1292,11 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc,
             dispatch_rows(kernel, block, settings);
             // The block's non-zero cells only, compacted on the device; read
             // back whole when that cannot be done (same result either way).
-            if (!compact_block(acc, block, row_offset, _num_faces)) {
-                acc.absorb_block(block, row_offset);
+            const auto rows = written_rows(std::move(block));
+            if (!compact_block(acc, rows, row_offset, _num_faces)) {
+                acc.absorb_block(rows, row_offset);
             }
-            acc.absorb_escape(block, row_offset);
+            acc.absorb_escape(rows, row_offset);
         }
     }
 
