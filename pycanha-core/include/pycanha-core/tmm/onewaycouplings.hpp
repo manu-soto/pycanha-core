@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Eigen/Sparse>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -124,6 +125,13 @@ class OneWayCouplings {
     /// The couplings into the diffusive nodes in solver order, with their
     /// current values. Compresses the storage first.
     [[nodiscard]] OneWayMatrices solver_matrices();
+
+    /// The storage of the two containers, from the lower and from the higher
+    /// node number: for a copy of every value (see ModelState).
+    [[nodiscard]] std::array<CouplingMatrices*, 2> stored_matrices() noexcept {
+        return {&_from_lower.get_coupling_matrices(),
+                &_from_higher.get_coupling_matrices()};
+    }
 
   private:
     // The container of the coupling from `upstream` to `downstream`.
