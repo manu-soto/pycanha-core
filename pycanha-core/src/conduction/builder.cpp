@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <span>
 #include <stdexcept>
@@ -12,7 +13,7 @@
 #include <vector>
 
 #include "cut_samples.hpp"
-#include "pycanha-core/conduction/model_parts.hpp"
+#include "joined_items.hpp"
 #include "pycanha-core/conduction/network_part.hpp"
 #include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/globals.hpp"
@@ -179,6 +180,40 @@ namespace {
     return survival;
 }
 
+}  // namespace
+
+namespace detail {
+
+std::vector<CutFacePairs> cut_survivals(
+    std::span<const gmm::detail::ResolvedTarget> targets,
+    const TmmBuildOptions& options,
+    const std::function<bool(const gmm::detail::ResolvedTarget&)>& wanted) {
+    std::vector<CutFacePairs> survival(targets.size());
+    std::vector<std::size_t> cut_targets;
+    for (std::size_t target = 0; target < targets.size(); ++target) {
+        const gmm::GeometryItem& item = targets[target].item;
+        if (!targets[target].cutters.empty() &&
+            (!wanted || wanted(targets[target])) &&
+            gmm::FacePairGeometryEvaluator(item.primitive(),
+                                           item.thermal_mesh())
+                .is_supported()) {
+            static_cast<void>(item.mesh());
+            cut_targets.push_back(target);
+        }
+    }
+    utils::parallel_for_index(
+        cut_targets.size(), utils::workers_for(cut_targets.size()),
+        [&](std::size_t entry) {
+            survival[cut_targets[entry]] =
+                cut_survival(targets[cut_targets[entry]], options);
+        });
+    return survival;
+}
+
+}  // namespace detail
+
+namespace {
+
 // The nodes that must be the only ones with their number -- nodes without
 // geometry and volume nodes of lumped solids -- against each other and every
 // node the items create. Throws before anything is written.
@@ -331,28 +366,11 @@ TmmBuildReport build_tmm_from_gmm(ThermalModel& model,
     const auto targets = gmm::detail::collect_targets(root, root.transform());
 
     // Cut items: their fraction of each face pair from their cut
-    // triangulation. The uncut triangulation is an item's cache, which filling
-    // mutates, so those are made here; the cuts then run in parallel.
-    std::vector<CutFacePairs> survival(targets.size());
+    // triangulation.
+    std::vector<CutFacePairs> survival;
     {
         PYCANHA_PROFILE_SCOPE("build_tmm_from_gmm: cuts");
-        std::vector<std::size_t> cut_targets;
-        for (std::size_t target = 0; target < targets.size(); ++target) {
-            const gmm::GeometryItem& item = targets[target].item;
-            if (!targets[target].cutters.empty() &&
-                gmm::FacePairGeometryEvaluator(item.primitive(),
-                                               item.thermal_mesh())
-                    .is_supported()) {
-                static_cast<void>(item.mesh());
-                cut_targets.push_back(target);
-            }
-        }
-        utils::parallel_for_index(
-            cut_targets.size(), utils::workers_for(cut_targets.size()),
-            [&](std::size_t entry) {
-                survival[cut_targets[entry]] =
-                    cut_survival(targets[cut_targets[entry]], options);
-            });
+        survival = detail::cut_survivals(targets, options);
     }
 
     // One network part per item, each from its own definition.
@@ -373,7 +391,8 @@ TmmBuildReport build_tmm_from_gmm(ThermalModel& model,
     {
         PYCANHA_PROFILE_SCOPE("build_tmm_from_gmm: model parts");
         check_own_numbers(model.gmm(), parts);
-        std::vector<NetworkPart> extra = model_parts(model.gmm(), options);
+        std::vector<NetworkPart> extra =
+            detail::model_parts(model.gmm(), options, targets, survival);
         parts.insert(parts.end(), std::make_move_iterator(extra.begin()),
                      std::make_move_iterator(extra.end()));
     }

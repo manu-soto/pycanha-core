@@ -2,9 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
+#include "pycanha-core/conduction/network_part.hpp"
+#include "pycanha-core/conduction/options.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/primitives/primitive.hpp"
 #include "pycanha-core/gmm/scene/resolve.hpp"
@@ -48,6 +51,17 @@ void sample_cut_fractions(const gmm::detail::ResolvedTarget& target,
 /// taken as its exact solid.
 [[nodiscard]] bool kept_by_cuts(const gmm::detail::ResolvedTarget& target,
                                 const Point3D& point);
+
+/**
+ * @brief What the cuts leave of the face pairs of each of @p targets, empty
+ * for one that is not cut, has no faces or is not @p wanted. The cut items'
+ * uncut triangulations, a cache they fill, are made here; the cuts then run
+ * in parallel. The result refers to @p targets (CutFacePairs::kept).
+ */
+[[nodiscard]] std::vector<CutFacePairs> cut_survivals(
+    std::span<const gmm::detail::ResolvedTarget> targets,
+    const TmmBuildOptions& options,
+    const std::function<bool(const gmm::detail::ResolvedTarget&)>& wanted = {});
 
 /// The face pairs a cut leaves in part, by their surviving fraction.
 [[nodiscard]] std::vector<std::uint8_t> partly_cut(

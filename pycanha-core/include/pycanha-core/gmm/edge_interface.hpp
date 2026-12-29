@@ -18,7 +18,9 @@ namespace pycanha::gmm {
  * segments along the stretch overlap gets one conductor, the two cells'
  * halves in series, each from the cell's reference to its edge as the
  * in-plane conductors of the item measure it (see
- * conduction::boundary_edge_cells).
+ * conduction::boundary_edge_cells). Of a cut item only what the cuts leave
+ * is joined: the pieces of the edge both items still have, each half the far
+ * field of what is left of its cell to them.
  */
 struct EdgeInterface {
     std::string name;
