@@ -62,15 +62,18 @@ struct SplitResult {
 
 // Writes every entry of `trace` (upper triangle by internal node index) into
 // its slot of the radiative coupling blocks, and 0 into every slot the trace
-// has no entry for. The blocks must be compressed; their structure is not
-// changed. One merge per row, O(entries + slots).
+// has no entry for. A coupling of the user or a file keeps its value, and the
+// entry is dropped; one of the network builder keeps it too, and the entry,
+// one more path between its nodes, has no slot. The blocks must be
+// compressed; their structure is not changed. One merge per row,
+// O(entries + slots).
 [[nodiscard]] SplitResult split_into_slots(const SparseMatrix& trace,
                                            CouplingMatrices& matrices);
 
 // Inserts the couplings of `couplings` (upper triangle by internal node index)
 // that the model does not store yet, as couplings of the retracer; those it
-// stores stay as they are.
-void insert_new_pairs(ThermalMathematicalModel& tmm,
+// stores stay as they are. Returns whether it inserted any.
+bool insert_new_pairs(ThermalMathematicalModel& tmm,
                       const SparseMatrix& couplings);
 
 // Makes the model ready for traces with the pairs of `pattern` (from
