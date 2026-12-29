@@ -86,6 +86,8 @@ class RadiativeScene {
     // Replace the optical properties WITHOUT rebuilding geometry (BOL/EOL
     // and sensitivity overrides): the new table must keep the same
     // face_material mapping and activity — only the property rows change.
+    // The results of the accumulators traced before keep the optics they were
+    // traced with; one of them needs a reset() to trace the new ones.
     void update_materials(const MaterialTable& materials);
 
     // Total faces (rows/cols of every result matrix).
