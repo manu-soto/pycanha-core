@@ -48,6 +48,8 @@ Expressions accept numbers, parameters, entities, table calls and these operatio
 - `sin`, `cos`, `tan`, `cot`, `sec`, `csc`, their inverses (`asin`, ..., `acsc`), the hyperbolic functions and their inverses;
 - the constants `pi` and `E`.
 
+A parameter goes before a constant of its name: with a parameter `e`, or `E`, a formula that says `E` reads the parameter, and `exp(1)` is still the number. The same holds for the other constants of the parser (`e`, `EulerGamma`, `Catalan`, `GoldenRatio`, `I`, `oo`, `inf`, `zoo`, `nan`, `True`, `False`). A name is looked up when the formula is added, so add the parameter first; a copy of the model reads it the same way.
+
 Every other symbol must be a parameter or an entity of the model, and every other call must call a table (see below), `name(argument)` or `name(from, to)`. An unknown function, a table call with another number of arguments, or a table named without a call is refused when the formula is added.
 
 Expressions are lowered to a short sequence of evaluator operations. Integer powers up to 64 are computed by multiplication and `x**1` costs nothing. Functions without an operation of their own (`gamma`, `erf`, `loggamma`, ...) are evaluated by SymEngine's double evaluator; a table call inside such a function is refused.
