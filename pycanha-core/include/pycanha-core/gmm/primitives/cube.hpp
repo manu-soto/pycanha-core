@@ -26,6 +26,8 @@ class Cube {
     [[nodiscard]] Vector3D normal_at_uv(const Point2D& uv) const noexcept;
     [[nodiscard]] double surface_area() const noexcept;
 
+    bool operator==(const Cube&) const = default;
+
   private:
     Point3D _center;
     Vector3D _extent;

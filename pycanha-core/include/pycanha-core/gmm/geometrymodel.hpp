@@ -79,7 +79,7 @@ class GeometryModel {
     void set_default_mesh_options(MeshOptions mesh_options) noexcept;
     [[nodiscard]] const MeshOptions& default_mesh_options() const noexcept;
 
-    [[nodiscard]] std::uint64_t get_structure_version() const noexcept;
+    [[nodiscard]] std::uint64_t get_structure_version() const;
 
     // Invalidation hook called by registered geometry after a content edit
     // (Option B). Bumps the structure version and marks the mesh / reverse
@@ -178,6 +178,8 @@ class GeometryModel {
     void register_node(const std::shared_ptr<Geometry>& node);
     void unregister_node(const std::shared_ptr<Geometry>& node);
     void mark_structural_change() noexcept;
+    // Takes the edits made in place to the parts of any object.
+    void notice_edits() const;
     void rebuild_mesh() const;
     void rebuild_faces_of_node() const;
 
