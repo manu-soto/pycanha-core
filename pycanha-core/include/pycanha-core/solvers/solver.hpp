@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Eigen/Sparse>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -22,6 +23,25 @@
 
 namespace pycanha::solvers::detail {
 class LinearizedNetwork;
+
+/// What held the nodes in the matrix that some factors were computed from,
+/// apart from radiation.
+struct FactoredConductances {
+    /// A matrix of couplings: its rows' first entries, columns and values.
+    struct Part {
+        std::vector<int> starts;
+        std::vector<int> columns;
+        std::vector<double> values;
+    };
+    /// Conductive and with a boundary node, one-way and with a boundary node.
+    std::array<Part, 4> couplings;
+    /// Heat capacity of each node per half time step (none in a steady state).
+    Eigen::VectorXd capacities;
+    /// A conductance up to this one holds nothing: rounding is larger.
+    double negligible = 0.0;
+
+    [[nodiscard]] std::int64_t bytes() const noexcept;
+};
 }  // namespace pycanha::solvers::detail
 
 namespace pycanha::solvers {
@@ -438,6 +458,24 @@ class Solver {
     /// capacity has moved since their factorization by enough to change its
     /// cube by more than reuse_drift.
     void discard_drifted_factors(detail::LinearizedNetwork& network);
+    /// Before a linear solve: discards the factors when a conductive or
+    /// one-way coupling, or a heat capacity per time step, is below
+    /// reuse_weakening of its value at their factorization. What it held
+    /// (nodes without capacity behind a heat switch that opened) moves far
+    /// less per iteration than it is wrong by, and few watts are missing
+    /// there: both the change and the residual pass for converged.
+    void discard_weakened_factors(detail::LinearizedNetwork& network);
+    /// The conductances of the matrix as it is, for weakest_conductance().
+    void keep_conductances(detail::FactoredConductances& kept) const;
+    /// The smallest ratio of a conductance of this matrix to the one in
+    /// `kept`, at most 1; 0 when it has none there.
+    [[nodiscard]] double weakest_conductance(
+        const detail::FactoredConductances& kept) const;
+    /// Sizes what reuse_factors keeps, for estimate_memory().
+    void size_reuse_conductances();
+    /// The heat capacity of each node per half time step, as the matrix has
+    /// it: empty in a steady state.
+    [[nodiscard]] virtual const VectorXd& capacity_per_step() const noexcept;
     /// After a linear solve at the temperatures Td: `factorized` when it
     /// computed the factors, `iterated` when it iterated on the factors of
     /// an earlier matrix.
@@ -451,6 +489,9 @@ class Solver {
     /// The largest change of a cube T^3 since the factorization, relative to
     /// it, that keeps the factors.
     static constexpr double reuse_drift = 0.15;
+    /// The smallest ratio of a conductance to its value at the factorization
+    /// that keeps the factors.
+    static constexpr double reuse_weakening = 0.5;
     /// The largest ratio of an iteration's change to the previous one that
     /// keeps the factors it iterated on.
     static constexpr double reuse_contraction = 0.25;
@@ -461,6 +502,9 @@ class Solver {
     void report_table_ranges();
     void record_nonconverged(int step, double time, int iterations);
     void record_reuse_error() noexcept;
+    // The matrices of FactoredConductances::couplings.
+    [[nodiscard]] std::array<const SpMatRow*, 4> coupling_matrices()
+        const noexcept;
     [[nodiscard]] SolverMemory estimate_memory_quietly();
     [[nodiscard]] std::string_view auto_reason(std::string_view name) const;
 
@@ -488,9 +532,11 @@ class Solver {
 
     // The refactorization rule of reuse_factors: the cubes of the
     // temperatures at which the factors in use were computed (when
-    // _reuse_has_cubes), how the last solve was made, and the change of the
-    // previous iteration of the loop (0 at its start).
+    // _reuse_has_cubes), what else they were computed with, how the last
+    // solve was made, and the change of the previous iteration of the loop
+    // (0 at its start).
     VectorXd _reuse_cubes;
+    detail::FactoredConductances _reuse_conductances;
     bool _reuse_has_cubes = false;
     bool _reuse_iterated = false;
     double _reuse_previous_change = 0.0;

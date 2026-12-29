@@ -28,6 +28,7 @@
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/solvers/solver.hpp"
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
@@ -268,6 +269,33 @@ class SetMember final : public transient::CrankNicolson {
     [[nodiscard]] SparseMatrix matrix() const {
         return _network->full_matrix();
     }
+    // Starts the linear solve on the shared factors. What a conductance far
+    // below the one in the factors holds is solved for by the last Krylov
+    // steps only, with few watts missing: the residual is asked down to that
+    // conductance's part.
+    void start_krylov(const FactoredConductances& factored) {
+        const double weakest = weakest_conductance(factored);
+        const double tolerance = _resolved.reuse_tolerance;
+        double asked = tolerance;
+        _steps_expected = transient::CrankNicolsonSet::refactor_inner_steps;
+        if (weakest < reuse_weakening) {
+            asked =
+                std::min(tolerance,
+                         std::max(tolerance * std::max(weakest, smallest_part),
+                                  smallest_residual));
+            // Each decade takes about as many steps.
+            _steps_expected *= std::log(asked) / std::log(tolerance);
+        }
+        krylov.start(residual(), asked);
+    }
+    // The Krylov steps the last solve took, for each one it may take on
+    // factors that serve its case well.
+    [[nodiscard]] double krylov_effort() const {
+        return static_cast<double>(krylov.steps) / _steps_expected;
+    }
+    void keep_factored(FactoredConductances& kept) const {
+        keep_conductances(kept);
+    }
     // product = (A + D) direction, for the Krylov space; with
     // `shared_product` = K0 (t3 .* direction) computed by the set, the rest.
     void multiply_direction(const Eigen::VectorXd* shared_product) {
@@ -332,6 +360,12 @@ class SetMember final : public transient::CrankNicolson {
     }
 
   private:
+    // The smallest part of reuse_tolerance start_krylov() asks for, and the
+    // smallest residual: rounding is not far below it.
+    static constexpr double smallest_part = 1.0e-7;
+    static constexpr double smallest_residual = 1.0e-12;
+    double _steps_expected = transient::CrankNicolsonSet::refactor_inner_steps;
+
     const SharedRadiation* _radiation = nullptr;
     std::unique_ptr<FormulaExecutionGuard> _formulas;
     Clock::time_point _solve_start;
@@ -916,6 +950,7 @@ void CrankNicolsonSet::refactorize(std::size_t index) {
             "failed ({})",
             index, _factors->error_message()));
     }
+    source.keep_factored(_factored);
     ++_report.factorizations;
     _report.factorization_time += seconds_since(start);
     _factored_step = source.current_step();
@@ -959,12 +994,9 @@ void CrankNicolsonSet::iterate_together() {
 // Step j of every Krylov space still open takes one application of the
 // shared factors to all their basis vectors v_j at once.
 void CrankNicolsonSet::solve_together(const std::vector<std::size_t>& active) {
-    const double relative = member(0).resolved().reuse_tolerance;
-    run_cases(active.size(), threads(),
-              [this, &active, relative](std::size_t k) {
-                  auto& case_solver = member(active[k]);
-                  case_solver.krylov.start(case_solver.residual(), relative);
-              });
+    run_cases(active.size(), threads(), [this, &active](std::size_t k) {
+        member(active[k]).start_krylov(_factored);
+    });
     Eigen::MatrixXd vectors;
     Eigen::MatrixXd preconditioned;
     std::vector<std::size_t> live = active;
@@ -1036,7 +1068,8 @@ void CrankNicolsonSet::finish_iterations(
     const std::vector<std::size_t>& active,
     std::chrono::steady_clock::time_point start) {
     std::size_t slowest = active.front();
-    int most_steps = -1;
+    int most_steps = 0;
+    double most_effort = -1.0;
     bool failed = false;
     for (const std::size_t index : active) {
         const auto& space = member(index).krylov;
@@ -1044,8 +1077,9 @@ void CrankNicolsonSet::finish_iterations(
             failed = true;
             ++_report.inner_failures;
         }
-        if (space.steps > most_steps) {
-            most_steps = space.steps;
+        most_steps = std::max(most_steps, space.steps);
+        if (member(index).krylov_effort() > most_effort) {
+            most_effort = member(index).krylov_effort();
             slowest = index;
         }
     }
@@ -1056,7 +1090,7 @@ void CrankNicolsonSet::finish_iterations(
         case_solver.end_set_iteration(change, start);
     });
     _report.max_inner_steps = std::max(_report.max_inner_steps, most_steps);
-    if (failed || most_steps > refactor_inner_steps) {
+    if (failed || most_effort > 1.0) {
         _refactor = true;
         _refactor_at = slowest;
     }
