@@ -131,11 +131,11 @@ std::span<const std::shared_ptr<Geometry>> GeometryGroupCutted::children()
     return _all_children;
 }
 
-const TriMeshD& GeometryGroupCutted::mesh() const {
+std::shared_ptr<const TriMeshD> GeometryGroupCutted::mesh_ptr() const {
     // Resolved with this group as the resolution root, so its own cutters and
     // any nested ones apply to the whole target subtree at once. Targets may
     // be any Geometry; only the items inside them produce faces.
-    _walk_result = detail::resolve_subtree(*this);
+    detail::renew_mesh(_walk_result, detail::resolve_subtree(*this));
     return _walk_result;
 }
 

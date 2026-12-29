@@ -3,6 +3,8 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -85,5 +87,20 @@ class TriMesh {
 
 using TriMeshD = TriMesh<double>;
 using TriMeshF = TriMesh<float>;
+
+namespace detail {
+
+// Puts a new mesh in `held`. The old one is written over, unless somebody else
+// shares it: then it stays with them as it is.
+template <class Scalar>
+void renew_mesh(std::shared_ptr<TriMesh<Scalar>>& held, TriMesh<Scalar> mesh) {
+    if (held != nullptr && held.use_count() == 1) {
+        *held = std::move(mesh);
+    } else {
+        held = std::make_shared<TriMesh<Scalar>>(std::move(mesh));
+    }
+}
+
+}  // namespace detail
 
 }  // namespace pycanha::gmm

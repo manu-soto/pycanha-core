@@ -55,11 +55,11 @@ std::span<const std::shared_ptr<Geometry>> GeometryGroup::children()
     return _children;
 }
 
-const TriMeshD& GeometryGroup::mesh() const {
+std::shared_ptr<const TriMeshD> GeometryGroup::mesh_ptr() const {
     // Not a concatenation of the children's own meshes: the subtree is
     // resolved with this group as the resolution root, so a cut group anywhere
     // below it cuts its whole target subtree in one operation.
-    _walk_result = detail::resolve_subtree(*this);
+    detail::renew_mesh(_walk_result, detail::resolve_subtree(*this));
     return _walk_result;
 }
 
