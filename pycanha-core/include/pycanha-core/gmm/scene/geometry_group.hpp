@@ -30,7 +30,7 @@ class GeometryGroup : public Geometry {
 
     [[nodiscard]] std::span<const std::shared_ptr<Geometry>> children()
         const noexcept override;
-    [[nodiscard]] const TriMeshD& mesh() const override;
+    [[nodiscard]] std::shared_ptr<const TriMeshD> mesh_ptr() const override;
     void create_mesh() override;
 
   protected:
@@ -39,7 +39,7 @@ class GeometryGroup : public Geometry {
   private:
     friend class GeometryModel;
 
-    mutable TriMeshD _walk_result;
+    mutable std::shared_ptr<TriMeshD> _walk_result;
 };
 
 }  // namespace pycanha::gmm
