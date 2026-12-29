@@ -1,5 +1,6 @@
 #include "pycanha-core/solvers/callback_registry.hpp"
 
+#include <functional>
 #include <stdexcept>
 
 #include "pycanha-core/solvers/solver.hpp"
@@ -43,41 +44,29 @@ double CallbackContext::time() const noexcept { return _tm->tmm().time; }
 CallbackRegistry::CallbackRegistry(ThermalModel& tm) : _tm(&tm) {
     auto& tmm = tm.tmm();
     tmm.python_callbacks_active = true;
-    tmm.python_extern_callback_solver_loop = [this]() { invoke_solver_loop(); };
-    tmm.python_extern_callback_transient_time_change = [this]() {
-        invoke_time_change();
-    };
-    tmm.python_extern_callback_transient_after_timestep = [this]() {
-        invoke_after_timestep();
-    };
+    tmm.python_extern_callback_solver_loop =
+        Call{.registry = this, .callback = &CallbackRegistry::solver_loop};
+    tmm.python_extern_callback_transient_time_change =
+        Call{.registry = this, .callback = &CallbackRegistry::time_change};
+    tmm.python_extern_callback_transient_after_timestep =
+        Call{.registry = this, .callback = &CallbackRegistry::after_timestep};
 }
 
-void CallbackRegistry::invoke_solver_loop() {
-    if (!active || !solver_loop) {
+void CallbackRegistry::invoke(
+    const std::function<void(CallbackContext&)>& callback) {
+    if (!active || !callback) {
         return;
     }
 
     auto context = make_context();
-    solver_loop(context);
+    callback(context);
 }
 
-void CallbackRegistry::invoke_time_change() {
-    if (!active || !time_change) {
-        return;
-    }
+void CallbackRegistry::invoke_solver_loop() { invoke(solver_loop); }
 
-    auto context = make_context();
-    time_change(context);
-}
+void CallbackRegistry::invoke_time_change() { invoke(time_change); }
 
-void CallbackRegistry::invoke_after_timestep() {
-    if (!active || !after_timestep) {
-        return;
-    }
-
-    auto context = make_context();
-    after_timestep(context);
-}
+void CallbackRegistry::invoke_after_timestep() { invoke(after_timestep); }
 
 CallbackContext CallbackRegistry::make_context() const {
     if (_tm == nullptr) {

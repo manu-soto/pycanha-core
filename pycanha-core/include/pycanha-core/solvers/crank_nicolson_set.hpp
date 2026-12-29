@@ -109,9 +109,9 @@ struct CrankNicolsonSetReport {
  * case, and its products with the vectors of all cases are one sparse x dense
  * product (on several threads with threads > 1). Each case still assembles
  * its conductive part, which formulas and callbacks may change. A callback
- * that changes a shared radiative coupling is found when the cases write
- * their outputs and at the end of the run, and the run then throws
- * std::runtime_error.
+ * that changes a shared radiative coupling is found at the end of the step
+ * where it does, also when it puts the coupling back before the next
+ * output, and the run then throws std::runtime_error.
  *
  * The callbacks of the cases run case by case, in the order of the cases, at
  * each point where CrankNicolson runs them. The work of the cases between
@@ -238,8 +238,9 @@ class CrankNicolsonSet {
     // The shared radiative products K0 (t3 .* T) of `cases` at their next
     // linearisation, offered to their networks.
     void offer_radiation_products(const std::vector<std::size_t>& cases);
-    // Throws when a case's radiative couplings left the shared ones.
-    void check_shared_radiation() const;
+    // Throws when the radiative couplings of a case, or of a case with
+    // callbacks, left the shared ones.
+    void check_shared_radiation(bool with_callbacks_only) const;
     // The report's account of where the shared radiative products run.
     void set_gpu_radiation_report() noexcept;
 

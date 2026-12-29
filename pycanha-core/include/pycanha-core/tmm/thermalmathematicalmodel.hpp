@@ -332,6 +332,9 @@ class ThermalMathematicalModel {
     bool callbacks_active = true;
     bool c_callbacks_active = false;
     bool python_callbacks_active = false;
+    // Whether a solve runs any callback of the user, which may change any
+    // value of the model.
+    [[nodiscard]] bool runs_callbacks() const;
 
     void callback_solver_loop();
     void callback_transient_time_change();

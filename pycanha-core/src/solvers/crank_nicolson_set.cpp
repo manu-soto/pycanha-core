@@ -652,15 +652,24 @@ void CrankNicolsonSet::set_gpu_radiation_report() noexcept {
     _report.gpu_exact_products = _gpu_radiation && _gpu_radiation->exact();
 }
 
-void CrankNicolsonSet::check_shared_radiation() const {
+void CrankNicolsonSet::check_shared_radiation(bool with_callbacks_only) const {
     if (!_radiation) {
         return;
     }
-    for (std::size_t index = 0; index < _members.size(); ++index) {
+    // Written by several threads at once, so no vector<bool>.
+    std::vector<char> changed(_members.size(), 0);
+    run_cases(changed.size(), threads(), [&](std::size_t index) {
+        if (with_callbacks_only && !member(index).model().runs_callbacks()) {
+            return;
+        }
         const auto& radiative =
             member(index).model().network().radiative_matrices();
-        if (!_radiation->matches(radiative.sparse_dd(),
-                                 radiative.sparse_db())) {
+        const bool same =
+            _radiation->matches(radiative.sparse_dd(), radiative.sparse_db());
+        changed[index] = same ? 0 : 1;
+    });
+    for (std::size_t index = 0; index < changed.size(); ++index) {
+        if (changed[index] != 0) {
             throw std::runtime_error(std::format(
                 "CrankNicolsonSet: the radiative couplings of case {} changed "
                 "during the run; the cases share them, so they must stay as "
@@ -813,7 +822,7 @@ void CrankNicolsonSet::solve() {
         _refactor_at = 0;
         _factored_step = 0.0;
         run_steps();
-        check_shared_radiation();
+        check_shared_radiation(/*with_callbacks_only=*/false);
         for (auto& case_solver : _members) {
             case_solver->end_set_solve();
         }
@@ -843,6 +852,10 @@ void CrankNicolsonSet::run_steps() {
         for (auto& case_solver : _members) {
             case_solver->begin_set_step(step);
         }
+        if (step == 0) {
+            // The start of every other step was the end of the one before.
+            check_shared_radiation(/*with_callbacks_only=*/true);
+        }
         offer_radiation_products(every);
         run_cases(every.size(), threads(), [this](std::size_t index) {
             member(index).linearize_set_step();
@@ -860,14 +873,17 @@ void CrankNicolsonSet::run_steps() {
         })) {
             iterate_together();
         }
-        // A callback may have written a radiative coupling: looked at when
-        // the cases write their outputs, and at the end.
+        // A callback may have written a radiative coupling, and may put it
+        // back before the next output: looked at after the last iteration
+        // of each step. Every case, when the cases write their outputs and
+        // at the end.
+        check_shared_radiation(/*with_callbacks_only=*/true);
         const bool output = member(0).at_output();
         for (auto& case_solver : _members) {
             case_solver->end_set_step();
         }
         if (output) {
-            check_shared_radiation();
+            check_shared_radiation(/*with_callbacks_only=*/false);
         }
     }
 }
