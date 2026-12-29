@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <numbers>
 #include <span>
@@ -110,6 +111,17 @@ void GeometryGroupCutted::cut_with(std::shared_ptr<GeometryItem> cutter,
     _cutters.push_back(std::move(cutter));
     _cut_senses.push_back(sense);
     on_geometry_mutated();
+}
+
+void GeometryGroupCutted::remove_child(const std::shared_ptr<Geometry>& child) {
+    std::erase(_targets, child);
+    if (const auto cutter = std::ranges::find(_cutters, child);
+        cutter != _cutters.end()) {
+        _cut_senses.erase(_cut_senses.begin() +
+                          std::distance(_cutters.begin(), cutter));
+        _cutters.erase(cutter);
+    }
+    std::erase(_all_children, child);
 }
 
 std::span<const std::shared_ptr<Geometry>> GeometryGroupCutted::targets()
