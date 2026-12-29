@@ -35,6 +35,8 @@ class CoordinateTransformation {
 
     [[nodiscard]] const Eigen::Matrix3d& linear() const noexcept;
 
+    bool operator==(const CoordinateTransformation&) const = default;
+
   private:
     Vector3D _translation = Vector3D::Zero();
     Eigen::Matrix3d _rotation = Eigen::Matrix3d::Identity();

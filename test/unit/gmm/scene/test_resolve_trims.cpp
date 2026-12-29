@@ -12,6 +12,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/cutting/cutter.hpp"
+#include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/ids.hpp"
 #include "pycanha-core/gmm/mesh/ops/compute_areas.hpp"
 #include "pycanha-core/gmm/mesh/ops/validate.hpp"
@@ -34,6 +35,7 @@ using pycanha::gmm::Geometry;
 using pycanha::gmm::GeometryGroup;
 using pycanha::gmm::GeometryGroupCutted;
 using pycanha::gmm::GeometryItem;
+using pycanha::gmm::GeometryModel;
 using pycanha::gmm::NO_NODE;
 using pycanha::gmm::Rectangle;
 using pycanha::gmm::ThermalMesh;
@@ -262,6 +264,73 @@ TEST_CASE("A trim leaves face ids and node numbers where they were",
                                               mesh.node_numbers.end());
     REQUIRE(nodes == std::vector<pycanha::NodeNum>{NO_NODE, NO_NODE, 101, 201,
                                                    102, 202, NO_NODE, NO_NODE});
+}
+
+TEST_CASE("The parts of a registered cut group can be taken out of it",
+          "[gmm][scene][geometrymodel]") {
+    // The plate from x = 1 to 3: what the trim keeps, less the hole.
+    GeometryModel model("scene");
+    const auto cut =
+        make_cut("cut", {make_plate()},
+                 {make_box("hole", 0.0, 1.0), make_box("trim", 0.0, 3.0)},
+                 {CutSense::KeepOutside, CutSense::KeepInside});
+    model.add(cut);
+    const auto area = [&model] {
+        return mesh_ops::compute_areas(model.mesh()).sum();
+    };
+    REQUIRE(area() == Catch::Approx(2.0).margin(1e-5));
+
+    SECTION("a cutter goes with its sense") {
+        model.remove("hole");
+        CHECK(cut->cutters().size() == 1U);
+        CHECK(cut->children().size() == 2U);
+        CHECK(senses_of(*cut) == Senses{CutSense::KeepInside});
+        CHECK(area() == Catch::Approx(3.0).margin(1e-5));
+        model.remove("trim");
+        CHECK(area() == Catch::Approx(4.0).margin(1e-5));
+    }
+    SECTION("a target leaves nothing") {
+        const auto plate = model.get("plate");
+        model.remove("plate");
+        CHECK(cut->targets().empty());
+        CHECK(model.mesh().nf() == 0U);
+        // It belongs to no model, so another may take it.
+        model.add(plate);
+        CHECK(area() == Catch::Approx(4.0).margin(1e-5));
+    }
+    SECTION("a part given as the group's own list holds it") {
+        model.remove(cut->cutters()[0]);
+        CHECK(senses_of(*cut) == Senses{CutSense::KeepInside});
+        CHECK(model.get("hole") == nullptr);
+        CHECK(model.get("trim") != nullptr);
+        model.remove(cut->targets()[0]);
+        CHECK(cut->targets().empty());
+        CHECK(model.get("plate") == nullptr);
+        model.remove(model.children()[0]);
+        CHECK(model.children().empty());
+        CHECK(model.get("cut") == nullptr);
+        CHECK(model.get("trim") == nullptr);
+    }
+    SECTION("a target moved to the root is there once, and whole") {
+        model.reparent("plate", "");
+        CHECK(cut->targets().empty());
+        CHECK(area() == Catch::Approx(4.0).margin(1e-5));
+        model.remove("plate");
+        CHECK(model.mesh().nf() == 0U);
+    }
+}
+
+TEST_CASE("A cut group is not moved into one of its own targets",
+          "[gmm][scene][geometrymodel]") {
+    GeometryModel model("scene");
+    model.add(make_cut(
+        "cut",
+        {std::make_shared<GeometryGroup>("panel", Targets{make_plate()})},
+        {make_box("hole", 0.0, 1.0)}));
+    REQUIRE_THROWS_AS(model.reparent("cut", "panel"), std::logic_error);
+    REQUIRE(model.children().size() == 1U);
+    REQUIRE(mesh_ops::compute_areas(model.mesh()).sum() ==
+            Catch::Approx(3.0).margin(1e-5));
 }
 
 TEST_CASE("A trim follows the transform of its cutter and of its ancestors",

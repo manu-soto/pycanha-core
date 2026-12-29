@@ -35,6 +35,8 @@ class Color {
     [[nodiscard]] static ColorRGB get_rgb_from_color_palette(
         const std::string& color_name);
 
+    bool operator==(const Color&) const = default;
+
   private:
     ColorRGB _rgb;
 };
