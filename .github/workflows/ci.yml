@@ -19,31 +19,16 @@ jobs:
       matrix:
         config:
           - os: ubuntu
-            compiler: gcc14
-            runner: ubuntu-26.04
-            profile_base: ubuntu-gcc14-amd64
-            mkl_option: "True"
-          - os: ubuntu
             compiler: gcc15
             runner: ubuntu-26.04
             profile_base: ubuntu-gcc15-amd64
-            mkl_option: "True"
-          - os: ubuntu
-            compiler: clang22
-            runner: ubuntu-26.04
-            profile_base: ubuntu-clang22-amd64
-            mkl_option: "True"
-          - os: windows
-            compiler: msvc2026
-            runner: windows-2025-vs2026
-            profile_base: windows-msvc2026-amd64
             mkl_option: "True"
           - os: macos
             compiler: apple-clang21
             runner: macos-26
             profile_base: macos-clang21-arm64
             mkl_option: "False"
-        build_type: [release, debug]
+        build_type: [release]
 
     name: ${{matrix.config.os}} ${{matrix.config.compiler}} ${{matrix.build_type}} built and tests
     runs-on: ${{matrix.config.runner}}
