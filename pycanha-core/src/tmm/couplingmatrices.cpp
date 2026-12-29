@@ -91,6 +91,20 @@ CouplingMatrices::BlockStorage CouplingMatrices::value_storage(
         .values = std::span<double>(matrix.valuePtr(), stored)};
 }
 
+void CouplingMatrices::give_up(Origin maker, Origin next) {
+    for (std::size_t block_id = 0; block_id < _sources.size(); ++block_id) {
+        const std::span<double> values =
+            value_storage(static_cast<CouplingBlock>(block_id)).values;
+        const std::span<Origin> origins(_sources.at(block_id)._origins);
+        for (std::size_t entry = 0; entry < values.size(); ++entry) {
+            if (detail::origin_in(origins[entry]) == maker) {
+                values[entry] = 0.0;
+                origins[entry] = detail::with_mark_of(next, origins[entry]);
+            }
+        }
+    }
+}
+
 const Eigen::SparseMatrix<double, Eigen::RowMajor>*
 CouplingMatrices::return_sparse_dd() {
     compress_block(0);
@@ -835,19 +849,13 @@ CouplingMatrices::RowGuard::RowGuard(const BlockStorage& storage,
     : _sources(&sources),
       _generator(generator),
       _outer(storage.outer),
+      _inner(storage.inner),
       _values(storage.values),
       _next(find_protected(0U)),
       _next_row(find_row(0)) {}
 
 std::size_t CouplingMatrices::RowGuard::find_protected(std::size_t from) const {
-    const auto origins = _sources->laid_out();
-    std::size_t position = _sources->find_other(_generator, from);
-    while (position < origins.size() &&
-           CouplingSources::may_overwrite(
-               _generator, detail::origin_in(origins[position]))) {
-        position = _sources->find_other(_generator, position + 1U);
-    }
-    return position;
+    return _sources->find_other(_generator, from);
 }
 
 Index CouplingMatrices::RowGuard::find_row(Index from) const {
@@ -875,14 +883,20 @@ void CouplingMatrices::RowGuard::before_row(Index row) {
     }
     const auto row_end = to_sizet(_outer[to_sizet(row) + 1U]);
     while (_next < row_end) {
-        _kept.push_back({.position = _next, .value = _values[_next]});
+        const Origin made_by = detail::origin_in(_sources->laid_out()[_next]);
+        _kept.push_back({.position = _next,
+                         .value = _values[_next],
+                         .generated = rank(made_by) == OriginRank::generated});
         _next = find_protected(_next + 1U);
     }
     _next_row = find_row(row + 1);
 }
 
-void CouplingMatrices::RowGuard::after_row() {
+void CouplingMatrices::RowGuard::after_row(const HandOver& hand_over) {
     for (const Kept& kept : _kept) {
+        if (kept.generated && _values[kept.position] != 0.0) {
+            hand_over(Index{_inner[kept.position]}, _values[kept.position]);
+        }
         _values[kept.position] = kept.value;
     }
     _kept.clear();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -142,6 +143,15 @@ class ThermalNetwork {
     /// Throws std::invalid_argument unless the value is finite and positive.
     void set_stefan_boltzmann(double value);
 
+    /// The couplings of the last trace of a RadiativeRetracer that are not
+    /// among the radiative couplings, since the network builder had coupled
+    /// their nodes already, across a blanket: only that retracer adds them.
+    /// A solve without a retracer warns of them.
+    [[nodiscard]] std::size_t traced_aside() const noexcept {
+        return _traced_aside;
+    }
+    void set_traced_aside(std::size_t count) noexcept { _traced_aside = count; }
+
   private:
     // An independent copy: nodes, the conductive, radiative and one-way
     // couplings attached to the copied nodes, and the Stefan-Boltzmann
@@ -157,6 +167,7 @@ class ThermalNetwork {
     std::shared_ptr<RadiativeCouplings> _radiative_couplings;
     std::shared_ptr<OneWayCouplings> _one_way_couplings;
     double _stefan_boltzmann = STF_BOLTZ;
+    std::size_t _traced_aside = 0;
 };
 
 }  // namespace pycanha

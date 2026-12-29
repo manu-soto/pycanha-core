@@ -1982,25 +1982,6 @@ void merge_into_tmm(ThermalMathematicalModel& tmm,
         "build_tmm_from_gmm");
 }
 
-// Sets to 0 the radiative couplings an earlier build made, so that those the
-// build no longer makes couple nothing. They stay stored: no structure
-// changes for them.
-void clear_built_radiative(RadiativeCouplings& couplings) {
-    CouplingMatrices& matrices = couplings.matrices();
-    for (const CouplingBlock block :
-         {CouplingBlock::dd, CouplingBlock::db, CouplingBlock::bb}) {
-        const std::span<double> values = matrices.value_storage(block).values;
-        const std::span<const Origin> origins =
-            matrices.sources(block).laid_out();
-        for (std::size_t entry = 0; entry < values.size(); ++entry) {
-            if (pycanha::detail::origin_in(origins[entry]) ==
-                Origin::conduction_builder) {
-                values[entry] = 0.0;
-            }
-        }
-    }
-}
-
 // The radiative conductors, by node number. In a tmm that held a network
 // already, a value of the user or a file on one of them is treated as
 // options.existing says.
@@ -2022,7 +2003,10 @@ void write_radiative(ThermalMathematicalModel& tmm,
     }
     RadiativeCouplings& couplings = tmm.radiative_couplings();
     if (report.existing.merged) {
-        clear_built_radiative(couplings);
+        // Those of an earlier build that this one no longer makes couple
+        // nothing, and a trace may write them.
+        couplings.matrices().give_up(Origin::conduction_builder,
+                                     Origin::radiative);
     }
     if (values.empty()) {
         return;

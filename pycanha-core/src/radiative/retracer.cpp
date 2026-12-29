@@ -30,6 +30,9 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/ids.hpp"
+#include "pycanha-core/parameters/formula.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
@@ -616,8 +619,28 @@ SparseMatrix RadiativeRetracer::finish_nodes(detail::NodeCouplings nodes) {
 }
 
 void RadiativeRetracer::write_couplings(const SparseMatrix& couplings) {
+    // A formula of the user or a file on a coupling of the network builder
+    // gives the whole coupling, as on any other.
+    const Formulas& formulas = _tmm->formulas();
+    const auto stands_alone = [this, &formulas](Index row, Index col) {
+        const Nodes& nodes = _tmm->nodes();
+        const auto first = nodes.get_node_num_sm_from_idx(row);
+        const auto second = nodes.get_node_num_sm_from_idx(col);
+        if (!first.has_value() || !second.has_value()) {
+            return false;
+        }
+        const std::shared_ptr<Formula> formula =
+            formulas.find(_tmm->entities().radiative_coupling(
+                first->first, second->first, first->second, second->second));
+        return formula != nullptr &&
+               rank(formula->origin()) != OriginRank::generated;
+    };
+    const bool any_formula = formulas.active && formulas.size() > 0U;
     detail::SplitResult split = detail::split_into_slots(
-        couplings, _tmm->network().radiative_matrices());
+        couplings, _tmm->network().radiative_matrices(),
+        any_formula ? detail::StandsAlone(stands_alone)
+                    : detail::StandsAlone());
+    _tmm->network().set_traced_aside(split.aside);
     _overflow = std::move(split.overflow);
     _statistics.overflow_couplings = _overflow.nonZeros();
     _statistics.overflow_share = split.trace_total > 0.0
@@ -786,7 +809,9 @@ bool RadiativeRetracer::end_solve() {
     if (!_options.write_back || _overflow.nonZeros() == 0) {
         return false;
     }
-    detail::insert_new_pairs(*_tmm, _overflow);
+    if (!detail::insert_new_pairs(*_tmm, _overflow)) {
+        return false;
+    }
     _overflow = SparseMatrix();
     _load.clear();
     _fit.reset();
