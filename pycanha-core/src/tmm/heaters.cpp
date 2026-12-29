@@ -24,6 +24,7 @@
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
@@ -990,6 +991,25 @@ void Heaters::slopes(const ThermalMathematicalModel& tmm,
         }
         for (std::size_t i = before; i < out.size(); ++i) {
             out[i].heater = position;
+        }
+    }
+}
+
+void Heaters::append_timed_tables(double start, double end,
+                                  std::vector<TimedTable>& tables) const {
+    if (!active) {
+        return;
+    }
+    for (const auto& entry : _entries) {
+        if (entry->is_pid || entry->table == nullptr ||
+            entry->thermostat.power_dependence != PowerDependence::TIME) {
+            continue;
+        }
+        TimedTable timed(entry->table->lookup_table(),
+                         {.period = entry->thermostat.power_period}, start,
+                         end);
+        if (!timed.constant()) {
+            tables.push_back(std::move(timed));
         }
     }
 }

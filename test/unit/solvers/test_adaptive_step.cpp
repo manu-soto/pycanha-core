@@ -4,9 +4,11 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,6 +24,8 @@
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/thermaldata/dense_time_series.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
@@ -303,6 +307,223 @@ TEST_CASE("Adaptive steps shorten at the entry to and exit from an eclipse",
     REQUIRE(run.report.steps < 600);
     REQUIRE(adaptive_error < 0.05);
     REQUIRE(adaptive_error * 5.0 < fixed_error);
+}
+
+TEST_CASE("Adaptive steps do not pass over a pulse of a table of time",
+          "[solver][transient][adaptive]") {
+    // 100 W for 200 s in a run of 10000 s, on a node at rest: nothing else
+    // asks for a step shorter than the run.
+    constexpr double run_end = 10000.0;
+    constexpr double pulse = 200.0;
+    constexpr double power = 100.0;
+    struct Case {
+        std::string formula;
+        double starts_at;
+    };
+    const auto pulsed =
+        GENERATE(Case{.formula = "pulse(time)", .starts_at = 3000.0},
+                 Case{.formula = "0.5*(pulse(time) + pulse(1.0*time))",
+                      .starts_at = 3000.0},
+                 Case{.formula = "pulse(2*time - shift)", .starts_at = 1750.0},
+                 Case{.formula = "pulse", .starts_at = 3000.0});
+    CAPTURE(pulsed.formula);
+    const bool halved = pulsed.starts_at < 3000.0;
+
+    auto model = make_linear_model();
+    model->nodes().set_C(1, 1000.0);
+    model->nodes().set_T(1, sink_temperature);
+    model->conductive_couplings().set_coupling_value(1, 2, 0.1);
+    model->parameters().add_parameter("shift", 500.0);
+    const pycanha::LookupTable1D table(
+        Eigen::Vector<double, 6>(0.0, 3000.0, 3001.0, 3000.0 + pulse,
+                                 3001.0 + pulse, run_end),
+        Eigen::Vector<double, 6>(0.0, 0.0, power, power, 0.0, 0.0));
+    model->parameters().add_table("pulse", table,
+                                  pulsed.formula == "pulse" ? "time" : "");
+    model->formulas().add_formula("QI1", pulsed.formula);
+
+    CrankNicolson solver(model);
+    Settings settings = adaptive_settings(run_end, 10.0, run_end);
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+
+    // The pulse enters as a step of its length, half of it when the argument
+    // runs twice as fast, and decays with 10000 s.
+    const double length = halved ? 0.5 * pulse : pulse;
+    const double middle = pulsed.starts_at + (0.5 * (length + 1.0));
+    const double expected =
+        sink_temperature +
+        (power * length / 1000.0 * std::exp(-(run_end - middle) / run_end));
+    INFO(solver.report().to_string());
+    REQUIRE(solver.report().converged());
+    REQUIRE(model->nodes().get_T(1) ==
+            Catch::Approx(expected).epsilon(0.0).margin(0.05));
+    // Long steps still, away from the pulse.
+    REQUIRE(solver.report().max_step > 500.0);
+}
+
+namespace {
+
+// The ends of the longest steps from `start` to `end` that the tables of time
+// of the model's formulas allow, `end` left out.
+std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
+                                double start, double end) {
+    constexpr double near = 1.0e-9;
+    std::vector<double> stops;
+    const auto tables = model.formulas().timed_tables(start, end);
+    double at = start;
+    while (true) {
+        double reach = end;
+        for (const auto& table : tables) {
+            reach = table.straight_until(at, reach, near);
+        }
+        REQUIRE(reach > at);
+        if (reach >= end) {
+            return stops;
+        }
+        stops.push_back(reach);
+        at = reach;
+    }
+}
+
+}  // namespace
+
+TEST_CASE("The steps that the tables of time allow", "[parameters][adaptive]") {
+    auto model = make_linear_model();
+    auto& parameters = model->parameters();
+    const auto stops = [&model](double start, double end) {
+        return table_stops(*model, start, end);
+    };
+    using Times = std::vector<double>;
+    // Node 1 heated by another formula than before.
+    const auto heat = [&model](const std::string& formula) {
+        static_cast<void>(model->formulas().remove_formula("QI1"));
+        model->formulas().add_formula("QI1", formula);
+    };
+
+    // A sine wave of 1000 points a turn, with a noise of 0.4 % of its range,
+    // takes few of them; two waves together do not take the steps of both.
+    constexpr int points = 1001;
+    const Eigen::VectorXd x = Eigen::VectorXd::LinSpaced(points, 0.0, 100.0);
+    Eigen::VectorXd wave =
+        (x.array() * (2.0 * std::numbers::pi_v<double> / 100.0)).sin();
+    for (Eigen::Index point = 1; point < points; point += 2) {
+        wave(point) += 0.008;
+    }
+    parameters.add_table("wave", pycanha::LookupTable1D(x, wave));
+    heat("wave(time)");
+    const std::size_t alone = stops(0.0, 100.0).size();
+    REQUIRE(alone > 10U);
+    REQUIRE(alone < 40U);
+    heat("wave(time) + wave(0.9*time + 3)");
+    REQUIRE(stops(0.0, 100.0).size() < alone + 10U);
+
+    // A ramp, held outside: it turns at both ends. One that goes on does not.
+    parameters.add_table(
+        "ramp", pycanha::LookupTable1D(Eigen::Vector3d(10.0, 15.0, 20.0),
+                                       Eigen::Vector3d(0.0, 5.0, 10.0)));
+    heat("ramp(time)");
+    REQUIRE(stops(0.0, 100.0) == Times{10.0, 20.0});
+    REQUIRE(stops(10.0, 20.0).empty());
+    heat("ramp(30 - time)");
+    REQUIRE(stops(0.0, 100.0) == Times{10.0, 20.0});
+    // Not a line in time, and a node's temperature.
+    heat("ramp(time*time) + ramp(time + T2)");
+    REQUIRE(stops(0.0, 100.0).empty());
+    // The mean over the last 5 s turns where either end does.
+    heat("ramp(time - 5, time)");
+    REQUIRE(stops(0.0, 100.0) == Times{10.0, 15.0, 20.0, 25.0});
+    model->formulas().active = false;
+    REQUIRE(stops(0.0, 100.0).empty());
+    model->formulas().active = true;
+
+    // Every period, and every jump of a table of steps.
+    parameters.add_table("orbit", pycanha::LookupTable1D(
+                                      Eigen::Vector4d(0.0, 4.0, 5.0, 10.0),
+                                      Eigen::Vector4d(1.0, 1.0, 0.0, 1.0),
+                                      pycanha::InterpolationMethod::Linear,
+                                      pycanha::ExtrapolationMethod::Periodic));
+    heat("orbit(time)");
+    REQUIRE(stops(3.0, 21.0) == Times{4.0, 5.0, 10.0, 14.0, 15.0, 20.0});
+    parameters.add_table(
+        "switch", pycanha::LookupTable1D(Eigen::Vector4d(0.0, 4.0, 5.0, 10.0),
+                                         Eigen::Vector4d(1.0, 1.0, 0.0, 0.0),
+                                         pycanha::InterpolationMethod::Step));
+    heat("switch(time)");
+    REQUIRE(stops(3.0, 21.0) == Times{5.0});
+}
+
+TEST_CASE("The steps that the table of a thermostat allows",
+          "[heaters][adaptive]") {
+    // 100 W between 4 s and 5 s, read at the time alone or modulo 8 s.
+    const pycanha::LookupTable1D table(Eigen::Vector4d(0.0, 4.0, 5.0, 10.0),
+                                       Eigen::Vector4d(0.0, 100.0, 0.0, 0.0),
+                                       pycanha::InterpolationMethod::Step);
+    const auto stops = [&table](double period, double start, double end) {
+        const pycanha::TimedTable timed(table, {.period = period}, start, end);
+        std::vector<double> found;
+        double at = timed.straight_until(start, end, 1.0e-9);
+        while (at < end) {
+            found.push_back(at);
+            at = timed.straight_until(at, end, 1.0e-9);
+        }
+        return found;
+    };
+    using Times = std::vector<double>;
+    REQUIRE(stops(0.0, 0.0, 30.0) == Times{4.0, 5.0});
+    REQUIRE(stops(8.0, 0.0, 30.0) ==
+            Times{4.0, 5.0, 12.0, 13.0, 20.0, 21.0, 28.0, 29.0});
+    // A run inside one period, not the first one.
+    REQUIRE(stops(8.0, 17.0, 23.0) == Times{20.0, 21.0});
+}
+
+TEST_CASE("Adaptive steps do not pass over a pulse of a thermostat",
+          "[solver][transient][adaptive][heaters]") {
+    // 100 W for 200 s, once in the run or in each of its two halves.
+    constexpr double run_end = 10000.0;
+    constexpr double pulse = 200.0;
+    constexpr double power = 100.0;
+    const bool repeats = GENERATE(false, true);
+    CAPTURE(repeats);
+
+    auto model = make_linear_model();
+    model->nodes().set_C(1, 1000.0);
+    model->nodes().set_T(1, sink_temperature);
+    model->conductive_couplings().set_coupling_value(1, 2, 0.1);
+    model->parameters().add_table(
+        "pulse",
+        pycanha::LookupTable1D(
+            Eigen::Vector<double, 6>(0.0, 3000.0, 3001.0, 3000.0 + pulse,
+                                     3001.0 + pulse, run_end),
+            Eigen::Vector<double, 6>(0.0, 0.0, power, power, 0.0, 0.0)));
+    pycanha::ThermostatHeater heater;
+    heater.nodes.sensors = {1};
+    heater.nodes.loads = {1};
+    heater.on_temperature = 1000.0;
+    heater.off_temperature = 1001.0;
+    heater.power_dependence = pycanha::PowerDependence::TIME;
+    heater.power_table = "pulse";
+    heater.power_period = repeats ? 0.5 * run_end : 0.0;
+    model->heaters().define("heater", heater);
+
+    CrankNicolson solver(model);
+    solver.set_settings(adaptive_settings(run_end, 10.0, run_end));
+    solver.initialize();
+    solver.solve();
+
+    // Each pulse is a step of its length that decays with 10000 s.
+    const auto left = [](double starts_at) {
+        const double middle = starts_at + (0.5 * (pulse + 1.0));
+        return power * pulse / 1000.0 * std::exp(-(run_end - middle) / run_end);
+    };
+    const double expected =
+        sink_temperature + left(3000.0) + (repeats ? left(8000.0) : 0.0);
+    INFO(solver.report().to_string());
+    REQUIRE(solver.report().converged());
+    REQUIRE(model->nodes().get_T(1) ==
+            Catch::Approx(expected).epsilon(0.0).margin(0.05));
+    REQUIRE(solver.report().max_step > 500.0);
 }
 
 TEST_CASE("A rejected step runs its callbacks again, after_timestep once",

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -7,6 +8,7 @@
 
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
 
 namespace pycanha {
 class DataModel;
@@ -66,24 +68,28 @@ namespace pycanha::solvers::transient {
  * by about three times their own error: the estimate is a third of that
  * difference, the largest over the nodes with capacity at the start of the
  * step. It also sees what the end values of a step cannot show, such as a
- * load that changes slope inside the step (a table of time with linear
- * interpolation at the entry to or the exit from an eclipse), and it needs no
- * earlier steps, so a load or a heater that switches between two steps costs
- * nothing. A step costs about three solves of one. A step whose estimate
- * exceeds step_tolerance, or whose iterations stop at max_iterations, is
- * rejected: the temperatures and the time go back to its start and it is
- * taken again shorter, by the factor 0.9 (step_tolerance / estimate)^(1/3)
- * within [0.2, 0.9], or by half when its iterations did not converge. An
- * accepted step proposes the next one by the same factor, at most twice as
- * long (not longer after a rejection), and keeps its length when the factor
- * is between 1 and 1.2. A step never ends past the next output time or
- * end_time: it ends there when it reaches it, and when less than two steps
- * remain the rest is taken in two equal steps. Outputs come at start_time +
- * k output_interval and at the end. The time_change callback runs at the end
- * of the whole step and at the middle and the end of the halves, solver_loop
- * at the start of each half and before each iteration; a rejected attempt
- * runs them again. after_timestep and the outputs run once per accepted
- * step, at its end.
+ * load that changes slope inside the step, and it needs no earlier steps, so
+ * a load or a heater that switches between two steps costs nothing. A step
+ * costs about three solves of one. A step whose estimate exceeds
+ * step_tolerance, or whose iterations stop at max_iterations, is rejected: the
+ * temperatures and the time go back to its start and it is taken again shorter,
+ * by the factor 0.9 (step_tolerance / estimate)^(1/3) within [0.2, 0.9], or by
+ * half when its iterations did not converge. An accepted step proposes the next
+ * one by the same factor, at most twice as long (not longer after a rejection),
+ * and keeps its length when the factor is between 1 and 1.2. A step never ends
+ * past the next output time or end_time: it ends there when it reaches it, and
+ * when less than two steps remain the rest is taken in two equal steps. The
+ * same holds for the tables of time that the formulas and the thermostats
+ * read, taken once per solve: a pulse shorter than a step would leave no trace
+ * in the estimate, so a step ends at the last point of each table up to which
+ * a straight line follows it within a hundredth of its range. What a callback
+ * or a callable formula does to the model at a time of its own is not known
+ * here: with a pulse in one, set max_time_step to less than its length.
+ * Outputs come at start_time + k output_interval and at the end. The
+ * time_change callback runs at the end of the whole step and at the middle and
+ * the end of the halves, solver_loop at the start of each half and before each
+ * iteration; a rejected attempt runs them again. after_timestep and the outputs
+ * run once per accepted step, at its end.
  *
  * With iteration_method = ESATAN the steps iterate as ESATAN-TMS does, node
  * by node and without a matrix (see IterationMethod). The callbacks are the
@@ -238,8 +244,13 @@ class CrankNicolson : public Solver {
     void solve_fixed();
     void solve_adaptive();
     [[nodiscard]] bool adapts_step() const noexcept;
-    // The next output time after the current time, or end_time.
-    [[nodiscard]] double next_stop() const noexcept;
+    // The next output time after the current time, or end_time; or the time
+    // before it that a table asks for, when a step of `proposal` passes it.
+    struct Stop {
+        double time = 0.0;
+        bool output = false;
+    };
+    [[nodiscard]] Stop next_stop(double proposal) const;
     // Sets the length of the next step from `proposal` for the stop at
     // `stop`, and whether the step ends there.
     void choose_step(double proposal, double stop);
@@ -339,14 +350,15 @@ class CrankNicolson : public Solver {
     // time_step_mode = ADAPTIVE: the start of the current step as
     // begin_step() left it (its temperatures, K T + Q, capacities and
     // weights) and the end of its whole step; the index of the next output;
-    // the length proposed for the current step before a stop shortened it,
-    // and whether the step ends at the stop.
+    // the tables of time; the length proposed for the current step before a
+    // stop shortened it, and whether the step ends at the stop.
     VectorXd _kept_t_n0;
     VectorXd _kept_kt_q_n0;
     VectorXd _kept_capacities_n0;
     VectorXd _kept_start_rate_weight;
     VectorXd _t_whole;
     int _next_output = 1;
+    std::vector<TimedTable> _timed_tables;
     double _proposal = 0.0;
     bool _lands = false;
     bool _min_step_warned = false;
