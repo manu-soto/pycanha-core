@@ -354,9 +354,12 @@ void SteadyState::solve() {
             Td = Td_solver;
         }
         // Judged now, against the trace this solve used: the callback below
-        // may trace again at the new temperatures.
-        const bool accepted =
-            within_tolerance && retracer_accepts() && residual_accepts();
+        // may trace again at the new temperatures. The first solve used what
+        // the callbacks and the heaters had left before this solve(): they
+        // may set something else now.
+        const bool loads_known = solver_iter > 0 || !loads_follow_solve();
+        const bool accepted = loads_known && within_tolerance &&
+                              retracer_accepts() && residual_accepts();
 
         this->callback_solver_loop();
 
@@ -439,6 +442,10 @@ double SteadyState::relative_residual_now() {
 bool SteadyState::residual_accepts() {
     return !(_resolved.residual_tolerance > 0.0) ||
            relative_residual_now() <= _resolved.residual_tolerance;
+}
+
+bool SteadyState::loads_follow_solve() const noexcept {
+    return tmm.runs_callbacks() || !tmm.heaters().empty();
 }
 
 void SteadyState::record_balance() {
