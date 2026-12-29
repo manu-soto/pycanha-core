@@ -1,6 +1,7 @@
 #include <Eigen/Core>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
@@ -400,6 +401,41 @@ TEST_CASE("The initial state applies inside the band only", "[api][heaters]") {
     tm.heaters().reset("on", tm.tmm().time);
     REQUIRE(tm.heaters().status("on").switch_ons == 0);
     REQUIRE(tm.heaters().status("on").time_on == 0.0);
+}
+
+TEST_CASE("A steady state leaves a thermostat's switch as it was",
+          "[api][heaters]") {
+    // 282.5 K, between 280 K and 285 K, on a sink at 270 K: 20 W more or less
+    // for 1 s are 0.2 K of the 100 J/K.
+    const bool initially_on = GENERATE(false, true);
+    const auto make = [initially_on](ThermalModel& tm) {
+        plate_and_sink(tm, 282.5);
+        auto heater = thermostat({1}, {1}, 280.0, 285.0, 20.0);
+        heater.initially_on = initially_on;
+        tm.heaters().define("h", heater);
+    };
+    ThermalModel alone("alone");
+    make(alone);
+    solve_transient(alone, 1.0, 0.1);
+
+    ThermalModel after("after_a_steady_state");
+    make(after);
+    solve_steady(after);
+    after.tmm().nodes().set_T(1, 282.5);
+    solve_transient(after, 1.0, 0.1);
+
+    REQUIRE(after.heaters().status("h").on == initially_on);
+    REQUIRE(temperature(after, 1) ==
+            Catch::Approx(temperature(alone, 1)).margin(1e-9));
+
+    // And the state a transient ended in, over a steady state.
+    after.tmm().nodes().set_T(1, 279.0);
+    solve_transient(after, 1.0, 0.1);
+    REQUIRE(after.heaters().status("h").on);
+    solve_steady(after);
+    after.tmm().nodes().set_T(1, 282.5);
+    solve_transient(after, 1.0, 0.1);
+    REQUIRE(after.heaters().status("h").on);
 }
 
 TEST_CASE("A PID heater holds its set point", "[api][heaters]") {

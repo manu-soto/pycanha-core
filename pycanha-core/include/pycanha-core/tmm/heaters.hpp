@@ -85,8 +85,10 @@ struct ThermostatHeater {
     double power_period = 0.0;
     double multiplier = 1.0;
     TransientMode transient_mode = TransientMode::ON_OFF;
-    /// The ON_OFF state when the first measurement falls between the on and
-    /// off temperatures.
+    /// The ON_OFF state when the first measurement of a transient falls
+    /// between the on and off temperatures. A steady state does not switch the
+    /// heater: the transient after it starts from here, or from the state the
+    /// transient before it ended in.
     bool initially_on = false;
     SteadyMode steady_mode = SteadyMode::PROPORTIONAL;
     double steady_fraction = 1.0;   ///< FIXED: the fraction of the power.

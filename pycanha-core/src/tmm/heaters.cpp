@@ -360,13 +360,16 @@ struct Heaters::Entry {
 
     // The state between evaluations.
     bool evaluated{false};
+    // The switch, and whether a transient has moved it: a steady state does
+    // not, and leaves it as it was.
     bool switch_on{false};
+    bool switch_started{false};
     bool damping_started{false};
     bool on_at_step_end{false};
-    // The switch and whether it was evaluated, at the start of a step that
+    // The switch and whether it was started, at the start of a step that
     // may be taken again.
     bool kept_switch_on{false};
-    bool kept_evaluated{false};
+    bool kept_switch_started{false};
     double last_step_end{nan_value};
     // The length of the steps the totals count.
     double counted_time{0.0};
@@ -676,8 +679,9 @@ class Heaters::Evaluation {
             return proportional_fraction(measured, heater.on_temperature,
                                          heater.off_temperature);
         }
-        if (!entry.evaluated) {
+        if (!entry.switch_started) {
             entry.switch_on = heater.initially_on;
+            entry.switch_started = true;
         }
         if (measured <= heater.on_temperature) {
             entry.switch_on = true;
@@ -997,14 +1001,14 @@ void Heaters::slopes(const ThermalMathematicalModel& tmm,
 void Heaters::keep_step_start() noexcept {
     for (const auto& entry : _entries) {
         entry->kept_switch_on = entry->switch_on;
-        entry->kept_evaluated = entry->evaluated;
+        entry->kept_switch_started = entry->switch_started;
     }
 }
 
 void Heaters::restore_step_start() noexcept {
     for (const auto& entry : _entries) {
         entry->switch_on = entry->kept_switch_on;
-        entry->evaluated = entry->kept_evaluated;
+        entry->switch_started = entry->kept_switch_started;
     }
 }
 
