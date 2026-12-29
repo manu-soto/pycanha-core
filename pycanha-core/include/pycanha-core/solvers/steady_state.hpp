@@ -32,7 +32,11 @@ namespace pycanha::solvers::steady {
  *
  * The formulas run once before the first linear solve and then after each
  * one, before the user's callbacks. A value written by hand on something a
- * formula writes is therefore replaced when the solve starts.
+ * formula writes is therefore replaced when the solve starts. The user's
+ * callbacks run after each linear solve only, and a PID has no integral
+ * before the first one, so a solve with callbacks or heaters takes two
+ * iterations at least: the first one knows what they set in the solve
+ * before, and never ends the iteration.
  *
  * A singular matrix (a group of diffusive nodes without a path to a boundary
  * node) is reported as an ERROR and leaves the temperatures of that solve
@@ -152,6 +156,9 @@ class SteadyState : public Solver {
     [[nodiscard]] double relative_residual_now();
     // residual_tolerance is met (always, when it is 0).
     [[nodiscard]] bool residual_accepts();
+    // Whether a user callback or a heater sets loads or couplings after
+    // each linear solve.
+    [[nodiscard]] bool loads_follow_solve() const noexcept;
     // The report's energy balance at the temperatures reached.
     void record_balance();
     // Linearizes the network at the converged temperatures and factorizes
