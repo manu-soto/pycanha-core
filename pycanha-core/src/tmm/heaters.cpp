@@ -85,6 +85,32 @@ double proportional_fraction(double measured, double on, double off) {
     return (off - measured) / (off - on);
 }
 
+// d(measure)/dT of the sensor nodes: of the first extreme one alone for a
+// minimum or a maximum.
+std::vector<HeaterSlope::Term> measure_slopes(
+    const std::vector<double>& temperatures, const std::vector<Index>& sensors,
+    MeasureMethod method) {
+    std::vector<HeaterSlope::Term> slopes;
+    if (method == MeasureMethod::AVERAGE) {
+        slopes.reserve(sensors.size());
+        for (const Index sensor : sensors) {
+            slopes.push_back(
+                {.node = sensor,
+                 .value = 1.0 / static_cast<double>(sensors.size())});
+        }
+        return slopes;
+    }
+    const auto temperature = [&temperatures](Index index) {
+        return temperatures[to_sizet(index)];
+    };
+    const auto extreme =
+        method == MeasureMethod::MINIMUM
+            ? std::ranges::min_element(sensors, {}, temperature)
+            : std::ranges::max_element(sensors, {}, temperature);
+    slopes.push_back({.node = *extreme, .value = 1.0});
+    return slopes;
+}
+
 void check_nodes(const std::string& name, const HeaterNodes& nodes) {
     if (nodes.sensors.empty()) {
         throw std::invalid_argument(
@@ -152,6 +178,13 @@ double limit_power(const PidHeater& pid, double power) {
     const double lower = pid.allow_cooling ? -pid.max_power : 0.0;
     const double limited = std::clamp(power, lower, pid.max_power);
     return (std::abs(limited) < pid.min_power) ? 0.0 : limited;
+}
+
+// Whether limit_power() gives back a power around `power` as it is.
+bool within_limits(const PidHeater& pid, double power) {
+    const double lower = pid.allow_cooling ? -pid.max_power : 0.0;
+    return power >= lower && power <= pid.max_power &&
+           std::abs(power) >= pid.min_power;
 }
 
 // Whether the unlimited power is saturated in the direction the error
@@ -347,6 +380,8 @@ struct Heaters::Entry {
     double trial_error{0.0};
     double trial_integral{0.0};
     double trial_derivative{0.0};
+    // The integral grew over the current step (no windup).
+    bool trial_integrates{false};
 
     [[nodiscard]] const HeaterNodes& nodes() const noexcept {
         return is_pid ? pid.nodes : thermostat.nodes;
@@ -485,10 +520,12 @@ class Heaters::Evaluation {
             derivative = (error - entry.pid_error) / step;
         }
         const double proportional = controller.proportional_gain * error;
-        if (winds_up(controller,
-                     proportional + (controller.integral_gain * integral) +
-                         (controller.derivative_gain * derivative),
-                     error)) {
+        entry.trial_integrates =
+            !winds_up(controller,
+                      proportional + (controller.integral_gain * integral) +
+                          (controller.derivative_gain * derivative),
+                      error);
+        if (!entry.trial_integrates) {
             integral = entry.pid_integral;
         }
         const double power = limit_power(
@@ -506,6 +543,103 @@ class Heaters::Evaluation {
         }
         entry.evaluated = true;
         set_pid_status(entry, power, proportional, integral, derivative);
+    }
+
+    // Appends the slopes of a thermostat (see Heaters::slopes()).
+    static void thermostat_slopes(const Entry& entry,
+                                  const ThermalMathematicalModel& tmm,
+                                  bool steady, std::vector<HeaterSlope>& out) {
+        const ThermostatHeater& heater = entry.thermostat;
+        if (steady && heater.steady_mode == SteadyMode::SET_POINT) {
+            for (const Index index : entry.load_index) {
+                const HeaterSlope::Term node{.node = index, .value = 1.0};
+                out.push_back({.sensors = {node},
+                               .loads = {node},
+                               .own = {},
+                               .holds = true});
+            }
+            return;
+        }
+        const auto& temperatures = tmm.nodes().T_vector;
+        const double measured =
+            measure(temperatures, entry.sensor_index, heater.nodes.measure);
+        const double on = heater.on_temperature;
+        const double off = heater.off_temperature;
+        const bool proportional =
+            steady ? heater.steady_mode == SteadyMode::PROPORTIONAL
+                   : heater.transient_mode == TransientMode::PROPORTIONAL;
+        double fraction = heater.steady_fraction;
+        HeaterSlope slope;
+        if (proportional) {
+            fraction = proportional_fraction(measured, on, off);
+            if (measured > on && measured < off) {
+                slope.proportional = 1.0 / (off - on);
+            }
+        } else if (!steady) {
+            fraction = entry.switch_on ? 1.0 : 0.0;
+        }
+        const bool own =
+            heater.power_dependence == PowerDependence::LOAD_TEMPERATURE &&
+            fraction != 0.0;
+        if (slope.proportional == 0.0 && !own) {
+            return;
+        }
+        slope.sensors = measure_slopes(temperatures, entry.sensor_index,
+                                       heater.nodes.measure);
+        for (std::size_t i = 0; i < entry.load_index.size(); ++i) {
+            const Index index = entry.load_index[i];
+            const double temperature = temperatures[to_sizet(index)];
+            const double share = heater.multiplier * entry.shares[i];
+            slope.loads.push_back(
+                {.node = index,
+                 .value = share * nominal_power(heater, entry.table, tmm.time,
+                                                temperature)});
+            if (own) {
+                slope.own.push_back({.node = index,
+                                     .value = fraction * share *
+                                              entry.table->slope(temperature)});
+            }
+        }
+        out.push_back(std::move(slope));
+    }
+
+    // Appends the slope of a PID (see Heaters::slopes()).
+    static void pid_slope(const Entry& entry,
+                          const ThermalMathematicalModel& tmm, bool steady,
+                          std::vector<HeaterSlope>& out) {
+        const PidHeater& controller = entry.pid;
+        const HeaterStatus& last = entry.status;
+        // At a limit the power is constant.
+        const double free =
+            within_limits(controller,
+                          last.proportional + last.integral + last.derivative)
+                ? 1.0
+                : 0.0;
+        const bool dead =
+            std::abs(controller.set_point - last.measured_temperature) <
+            controller.dead_band;
+        HeaterSlope slope;
+        slope.proportional = free * controller.proportional_gain;
+        slope.error = dead ? 0.0 : -1.0;
+        if (steady) {
+            if (free == 0.0 || dead) {
+                return;
+            }
+            slope.holds = controller.integral_gain != 0.0;
+        } else {
+            slope.remembers = true;
+            slope.integral = free * controller.integral_gain;
+            slope.derivative = free * controller.derivative_gain;
+            slope.step = entry.trial_time - entry.pid_time;
+            slope.integrates = entry.trial_integrates;
+        }
+        slope.sensors = measure_slopes(tmm.nodes().T_vector, entry.sensor_index,
+                                       controller.nodes.measure);
+        for (std::size_t i = 0; i < entry.load_index.size(); ++i) {
+            slope.loads.push_back(
+                {.node = entry.load_index[i], .value = entry.shares[i]});
+        }
+        out.push_back(std::move(slope));
     }
 
   private:
@@ -819,6 +953,24 @@ void Heaters::update(ThermalMathematicalModel& tmm) {
         entry->status.evaluated = true;
     }
     write_loads(tmm);
+}
+
+void Heaters::slopes(const ThermalMathematicalModel& tmm,
+                     std::vector<HeaterSlope>& out) const {
+    out.clear();
+    if (!active) {
+        return;
+    }
+    for (const auto& entry : _entries) {
+        if (!entry->evaluated) {
+            continue;
+        }
+        if (entry->is_pid) {
+            Evaluation::pid_slope(*entry, tmm, _steady, out);
+        } else {
+            Evaluation::thermostat_slopes(*entry, tmm, _steady, out);
+        }
+    }
 }
 
 void Heaters::keep_step_start() noexcept {

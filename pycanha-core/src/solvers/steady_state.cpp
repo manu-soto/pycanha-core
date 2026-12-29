@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <Eigen/Core>
+#include <Eigen/LU>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include "energy_balance.hpp"
 #include "factorizer.hpp"
 #include "formula_tangent.hpp"
+#include "heater_tangent.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
@@ -430,8 +432,8 @@ void SteadyState::factorize_tangent() {
     // The last iteration linearized the network at the temperatures before
     // its change: linearize again at the converged ones, which gives the
     // tangent A = -dR/dT at the couplings' values, and factorize it (no
-    // iteration on older factors). How the formulas move those values with
-    // the temperatures is added by solve_tangent().
+    // iteration on older factors). How the formulas and the heaters move
+    // values with the temperatures is added by solve_tangent().
     if (_radiation) {
         _t_cubed_domain = (4.0 * tnw.stefan_boltzmann()) * Td.array().cube();
     }
@@ -457,14 +459,20 @@ Eigen::MatrixXd SteadyState::jacobian() {
     detail::FormulaTangent tangent(tmm, names, nd, nb);
     // dR/dp at the converged temperatures, through every formula that reads
     // a selected parameter.
-    evaluate_tangent(tangent);
+    detail::HeaterTangent heaters;
+    evaluate_tangent(tangent, heaters);
+    Eigen::MatrixXd rhs = tangent.heat_parameters();
+    if (!heaters.empty()) {
+        rhs += heaters.heat_parameters();
+    }
     Eigen::MatrixXd derivatives =
-        solve_tangent(tangent.heat_parameters(), tangent, "derivative");
+        solve_tangent(rhs, tangent, heaters, "derivative");
     _derivative_parameter_names = std::move(names);
     return derivatives;
 }
 
-void SteadyState::evaluate_tangent(detail::FormulaTangent& tangent) const {
+void SteadyState::evaluate_tangent(detail::FormulaTangent& tangent,
+                                   detail::HeaterTangent& heaters) const {
     tangent.evaluate(
         {.domain = Td,
          .boundary = Tb,
@@ -478,18 +486,22 @@ void SteadyState::evaluate_tangent(detail::FormulaTangent& tangent) const {
                            "temperatures are left out ({})",
                            name(), left_out.count, left_out.example);
     }
+    heaters.evaluate(tmm, tangent, Eigen::MatrixXd{});
 }
 
 Eigen::MatrixXd SteadyState::solve_tangent(
     const Eigen::MatrixXd& rhs, const detail::FormulaTangent& tangent,
-    std::string_view what) {
-    // The network holds the factors of A; the formulas that follow the
-    // temperatures make the tangent K = A - df/dT, and A u is what the
-    // factors were solved for. Zero columns are left out of the solves (with
-    // reuse_factors, PARDISO's iteration on the factors fails on a zero
+    const detail::HeaterTangent& heaters, std::string_view what) {
+    // The network holds the factors of A; the formulas and the heaters that
+    // follow the temperatures make the tangent K = A - df/dT, and A u is what
+    // the factors were solved for. Zero columns are left out of the solves
+    // (with reuse_factors, PARDISO's iteration on the factors fails on a zero
     // right-hand side, error -4).
-    const detail::SparseRows& follow = tangent.heat_temperatures();
-    const bool follows = tangent.follows_temperatures();
+    detail::SparseRows follow = tangent.heat_temperatures();
+    if (!heaters.empty()) {
+        follow += heaters.heat_temperatures();
+    }
+    const bool follows = follow.nonZeros() > 0;
     const detail::MatrixProduct multiply = [&follow, follows](
                                                const Eigen::MatrixXd& preimage,
                                                const Eigen::MatrixXd& block,
@@ -503,17 +515,37 @@ Eigen::MatrixXd SteadyState::solve_tangent(
     constexpr detail::CorrectedLimits limits{.aim = 1e-10, .most_solves = 300};
     const std::string solve_name =
         std::string(name()) + ": the " + std::string(what) + " solve";
+    // A heater that holds the temperature m it measures gives a power p that
+    // is one more unknown, and one more equation: K u - S p = rhs, dm = 0.
+    const Index held = heaters.held_loads().cols();
+    Eigen::MatrixXd columns(nd, rhs.cols() + held);
+    columns << rhs, heaters.held_loads();
     detail::CorrectedSolver solver;
     Eigen::MatrixXd solution;
     const detail::CorrectedSolve outcome =
-        solver.solve(*_network, multiply, rhs, Eigen::MatrixXd{}, limits,
+        solver.solve(*_network, multiply, columns, Eigen::MatrixXd{}, limits,
                      solution, solve_name);
     if (!outcome.converged) {
         throw std::runtime_error(
             std::format("{} did not converge (relative residual {:.1e})",
                         solve_name, outcome.residual));
     }
-    return solution;
+    if (held == 0) {
+        return solution;
+    }
+    const Eigen::MatrixXd free = solution.leftCols(rhs.cols());
+    const Eigen::MatrixXd heated = solution.rightCols(held);
+    const Eigen::FullPivLU<Eigen::MatrixXd> response(
+        heaters.held_change(tangent, heated, /*with_parameters=*/false));
+    if (!response.isInvertible()) {
+        throw std::runtime_error(
+            solve_name +
+            ": the power of a heater that holds a temperature does not reach "
+            "its sensors");
+    }
+    const bool with_parameters = !tangent.parameter_names().empty();
+    return free - (heated * response.solve(heaters.held_change(
+                                tangent, free, with_parameters)));
 }
 
 Eigen::MatrixXd SteadyState::linear_response(const Eigen::MatrixXd& heat) {
@@ -525,12 +557,11 @@ Eigen::MatrixXd SteadyState::linear_response(const Eigen::MatrixXd& heat) {
                                     "diffusive node (" + std::to_string(nd) +
                                     "), not " + std::to_string(heat.rows()));
     }
-    // No parameter: the temperature part of the formulas alone.
+    // No parameter: the temperature part of the formulas and heaters alone.
     detail::FormulaTangent tangent(tmm, {}, nd, nb);
-    if (tangent.follows_temperatures()) {
-        evaluate_tangent(tangent);
-    }
-    return solve_tangent(heat, tangent, "response");
+    detail::HeaterTangent heaters;
+    evaluate_tangent(tangent, heaters);
+    return solve_tangent(heat, tangent, heaters, "response");
 }
 
 void SteadyState::deinitialize() { release(); }
