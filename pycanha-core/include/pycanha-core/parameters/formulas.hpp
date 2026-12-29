@@ -20,6 +20,7 @@
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
 #include "pycanha-core/tmm/modelstatus.hpp"
 #include "pycanha-core/tmm/nodesources.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
@@ -373,6 +374,14 @@ class Formulas {
 
     // Built on each call by one pass over the formulas.
     [[nodiscard]] FormulaDependencies dependencies() const;
+
+    // The tables of time between `start` and `end`, for a solver that
+    // chooses its steps: those evaluated at `time`, whoever reads them, and,
+    // while the formulas are active, those a formula calls with a line in
+    // time (table(time), table(2*time - 100)). What a callable formula reads
+    // is not known. Parses the formulas that call a table again.
+    [[nodiscard]] std::vector<TimedTable> timed_tables(double start,
+                                                       double end) const;
 
     // The formulas that read node temperatures, so that their values follow
     // the temperatures during a solve, and whose target is of one of

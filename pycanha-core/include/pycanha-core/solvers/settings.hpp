@@ -127,7 +127,10 @@ enum class TimeStepMode : std::uint8_t {
     /// iterations do not converge, is taken again from its start with a
     /// shorter length. time_step is the length of the first step; the steps
     /// stay within [min_time_step, max_time_step] and end exactly at every
-    /// output time.
+    /// output time and where a table of time that a formula or a thermostat
+    /// reads turns or jumps by more than a hundredth of its range. A pulse
+    /// that a callback sets is seen only with a max_time_step below its
+    /// length.
     ADAPTIVE,
 };
 
