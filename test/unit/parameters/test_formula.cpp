@@ -1,4 +1,5 @@
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstddef>
@@ -7,7 +8,9 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
@@ -242,6 +245,7 @@ TEST_CASE("Parameter-only expressions list their inputs and follow values",
     REQUIRE(formula.get_value() == Catch::Approx(7.0));
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("A parameter goes before a constant of its name",
           "[formulas][parameter]") {
     auto network = make_single_node_network();
@@ -298,6 +302,37 @@ TEST_CASE("A model reads a parameter named as a constant",
     formulas.add_formula("QI1", "2*E");
     formulas.apply_formulas();
     CHECK(network->nodes().get_qi(1) == Catch::Approx(1.6));
+
+    // So does a template.
+    formulas.remove_formula("QI1");
+    const std::vector<pycanha::NodeNum> nodes{1};
+    const std::vector<pycanha::NodeSlot> slots{{.name = "i", .values = nodes}};
+    formulas.add_formulas({.target = "QI{i}", .expression = "3*E"}, slots, {});
+    formulas.apply_formulas();
+    CHECK(network->nodes().get_qi(1) == Catch::Approx(2.4));
+}
+
+TEST_CASE("A copied model reads the constants and parameters of the original",
+          "[formulas][parameter]") {
+    const auto value = [](pycanha::ThermalMathematicalModel& model) {
+        model.formulas().apply_formulas();
+        return model.nodes().get_qi(1);
+    };
+    pycanha::ThermalMathematicalModel model("m");
+    model.add_node(pycanha::Node(1));
+    model.formulas().add_formula("QI1", "2*E");
+    model.parameters().add_parameter("E", 0.8);
+    CHECK(value(model) == Catch::Approx(2.0 * std::numbers::e));
+    CHECK(value(*model.copy()) == Catch::Approx(2.0 * std::numbers::e));
+
+    // Both readings of one text, side by side.
+    model.formulas().add_formula("QS1", "2*E");
+    const auto copied = model.copy();
+    copied->parameters().set_parameter("E", 0.5);
+    CHECK(value(*copied) == Catch::Approx(2.0 * std::numbers::e));
+    CHECK(copied->nodes().get_qs(1) == Catch::Approx(1.0));
+    CHECK(value(model) == Catch::Approx(2.0 * std::numbers::e));
+    CHECK(model.nodes().get_qs(1) == Catch::Approx(1.6));
 }
 
 TEST_CASE("Parameter-only expressions report a removed parameter",

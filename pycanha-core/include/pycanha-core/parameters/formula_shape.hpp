@@ -82,9 +82,16 @@ struct ShapeText {
     std::vector<std::pair<std::string, EntityPattern>> entities;
     std::vector<std::string> numbers;
     std::uint32_t node_slots{0U};
+    // The names in the expression of constants of the parser, such as `pi`,
+    // that it reads as parameters. Kept, so that a copy means the same
+    // whatever parameters there are by then.
+    std::vector<std::string> symbols;
+
+    // Fills `symbols` with those that are parameters now.
+    void find_symbols(const Parameters& parameters);
 
     // Identifies the shape: its target and printed expression without
-    // blanks.
+    // blanks, and its symbols.
     [[nodiscard]] std::string key() const;
 };
 
