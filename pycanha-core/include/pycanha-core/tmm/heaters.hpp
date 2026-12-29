@@ -147,6 +147,60 @@ struct HeaterStatus {
     double derivative = 0.0;
 };
 
+/// How the loads of a heater follow the temperatures, to first order, around
+/// its last evaluation. The heater measures a temperature, which moves its
+/// drive (a thermostat: the fraction of its power; a PID: its power in W),
+/// which moves its loads.
+struct HeaterSlope {
+    /// A node, by its internal index, and a derivative.
+    struct Term {
+        Index node = 0;
+        double value = 0.0;
+    };
+    /// d(measured temperature)/d(temperature) of the sensor nodes.
+    std::vector<Term> sensors;
+    /// d(load)/d(drive) of the load nodes [W].
+    std::vector<Term> loads;
+    /// d(load)/d(own temperature) of the load nodes [W/K], at a fixed drive:
+    /// a power read from a table at the temperature of each load node.
+    std::vector<Term> own;
+    /// The heater gives whatever power keeps its measured temperature: a
+    /// node at a set point, a PID with an integral gain in a steady state.
+    /// The members below are then of no use.
+    bool holds = false;
+
+    /// d(drive)/d(error), the error falling as the measured temperature
+    /// rises: of a thermostat's fraction, or of the proportional term.
+    double proportional = 0.0;
+    /// d(error)/d(measured temperature): -1, or 0 inside a dead band.
+    double error = -1.0;
+
+    /// A PID in a transient: its power also moves with the integral and with
+    /// the error of the last step's end.
+    bool remembers = false;
+    /// d(power)/d(integral) and d(power)/d(derivative of the error).
+    double integral = 0.0;
+    double derivative = 0.0;
+    /// The time since the last step's end [s]; the integral grows over it
+    /// unless the power is saturated.
+    double step = 0.0;
+    bool integrates = false;
+
+    /// d(integral)/d(error at either end of the step).
+    [[nodiscard]] double half_step() const noexcept {
+        return integrates ? 0.5 * step : 0.0;
+    }
+    /// d(drive)/d(measured temperature) at the end of a step.
+    [[nodiscard]] double drive() const noexcept {
+        if (!remembers) {
+            return error * proportional;
+        }
+        return step == 0.0 ? 0.0
+                           : error * (proportional + (integral * half_step()) +
+                                      (derivative / step));
+    }
+};
+
 /// The model's native heaters: evaluated by the solvers themselves, with no
 /// callback.
 ///
@@ -216,6 +270,15 @@ class Heaters {
     void update(ThermalMathematicalModel& tmm);
     /// Adds the time step that ends at the model time to the totals.
     void end_step(const ThermalMathematicalModel& tmm);
+    /// How the loads follow the temperatures around the last evaluation, one
+    /// slope per heater (one per load node of a SET_POINT heater), for a
+    /// solver that differentiates the energy balance. A heater whose loads do
+    /// not follow any temperature there has none, and neither has an ON_OFF
+    /// thermostat, whose power is constant between switches; a PID in a
+    /// transient always has one. Empty when the heaters are not active.
+    void slopes(const ThermalMathematicalModel& tmm,
+                std::vector<HeaterSlope>& out) const;
+
     /// For a solver that takes a time step again (an adaptive step that
     /// rejects an attempt): keep the state of the heaters at the start of the
     /// step, and go back to it, so every attempt starts from the same on/off

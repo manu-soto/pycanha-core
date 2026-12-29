@@ -96,6 +96,7 @@ FormulaTangent::FormulaTangent(ThermalMathematicalModel& model,
     _heat_parameters = Eigen::MatrixXd::Zero(nd, count);
     _capacity_parameters = Eigen::MatrixXd::Zero(nd, count);
     _boundary_parameters = Eigen::MatrixXd::Zero(nb, count);
+    _boundary_temperatures.resize(nb, nd);
     _heat_temperatures.resize(nd, nd);
     _capacity_temperatures.resize(nd, nd);
 }
@@ -312,11 +313,10 @@ void FormulaTangent::add_boundary_temperatures(const State& state) {
         coupling += *state.one_way_boundary;
     }
     _heat_parameters.noalias() += coupling * _boundary_parameters;
+    _boundary_temperatures.setFromTriplets(_boundary_entries.begin(),
+                                           _boundary_entries.end());
     if (!_boundary_entries.empty()) {
-        SparseRows boundary(_nb, _nd);
-        boundary.setFromTriplets(_boundary_entries.begin(),
-                                 _boundary_entries.end());
-        _heat_temperatures += SparseRows(coupling * boundary);
+        _heat_temperatures += SparseRows(coupling * _boundary_temperatures);
     }
 }
 
