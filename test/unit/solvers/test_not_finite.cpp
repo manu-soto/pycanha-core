@@ -146,6 +146,9 @@ TEST_CASE("A steady state with a NaN load does not converge",
     const int lost = GENERATE(1, 2, 3);
     const bool reuse = GENERATE(false, true);
     CAPTURE(lost, reuse);
+    if (reuse && pycanha::solvers::accelerate_available()) {
+        return;  // Accelerate cannot reuse factors.
+    }
     Settings settings = run_settings();
     settings.reuse_factors = reuse;
     const Model model = make_separate_nodes();
@@ -222,7 +225,12 @@ TEST_CASE("A transient with a NaN load loses the nodes it reaches only",
     const int lost = GENERATE(1, 2, 3);
     CAPTURE(lost);
     Settings settings = run_settings();
-    SECTION("reusing factors") { settings.reuse_factors = true; }
+    SECTION("reusing factors") {
+        if (pycanha::solvers::accelerate_available()) {
+            return;  // It cannot reuse them.
+        }
+        settings.reuse_factors = true;
+    }
     SECTION("factorizing each iteration") { settings.reuse_factors = false; }
     SECTION("ESATAN's iteration") {
         settings.iteration_method = IterationMethod::ESATAN;
