@@ -391,6 +391,11 @@ class Formulas {
     [[nodiscard]] std::pair<std::size_t, std::optional<Entity>>
     temperature_formulas_on(std::span<const EntityType> types) const;
 
+    // Whether the value of a formula may change with the temperatures during
+    // a solve: it reads one, or it is callable and nobody knows what it
+    // reads. Never while the formulas are not `active`.
+    [[nodiscard]] bool may_follow_temperatures() const;
+
   private:
     // Renumbering nodes (flattening a model) rewrites the formulas' keys.
     friend class ThermalMathematicalModel;

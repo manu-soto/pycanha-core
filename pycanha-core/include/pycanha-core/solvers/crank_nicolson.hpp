@@ -62,15 +62,20 @@ namespace pycanha::solvers::transient {
  * every output_interval, rounded up to whole steps, and at the end.
  *
  * With time_step_mode = ADAPTIVE the length of each step follows an estimate
- * of its local error, by step doubling: the step is solved whole, then again
- * from the same start as two half steps, which are kept. The local error of
- * the trapezoidal rule grows as h^3, so the halves differ from the whole step
- * by about three times their own error: the estimate is a third of that
+ * of its local error, by step doubling: the step is solved as two half steps
+ * and compared with the same step taken whole. The local error of the
+ * trapezoidal rule grows as h^3, so the halves differ from the whole step by
+ * about three times their own error: the estimate is a third of that
  * difference, the largest over the nodes with capacity at the start of the
- * step. It also sees what the end values of a step cannot show, such as a
- * load that changes slope inside the step, and it needs no earlier steps, so
- * a load or a heater that switches between two steps costs nothing. A step
- * costs about three solves of one. A step whose estimate exceeds
+ * step. The whole step is only solved when something besides the network may
+ * follow the temperatures: a formula that reads one, a callable formula, a
+ * heater that is no plain switch, a callback of the user, a retracer.
+ * Otherwise the difference follows from the temperatures and heat flows at the
+ * start, the middle and the end of the halves with one linear solve. The
+ * estimate also sees what the end values of
+ * a step cannot show, such as a load that changes slope inside the step, and
+ * it needs no earlier steps, so a load or a heater that switches between two
+ * steps costs nothing. A step whose estimate exceeds
  * step_tolerance, or whose iterations stop at max_iterations, is rejected: the
  * temperatures and the time go back to its start and it is taken again shorter,
  * by the factor 0.9 (step_tolerance / estimate)^(1/3) within [0.2, 0.9], or by
@@ -86,9 +91,10 @@ namespace pycanha::solvers::transient {
  * or a callable formula does to the model at a time of its own is not known
  * here: with a pulse in one, set max_time_step to less than its length.
  * Outputs come at start_time + k output_interval and at the end. The
- * time_change callback runs at the end of the whole step and at the middle and
- * the end of the halves, solver_loop at the start of each half and before each
- * iteration; a rejected attempt runs them again. after_timestep and the outputs
+ * time_change callback runs at the end of the step taken whole, then at the
+ * middle and at the end of the halves, solver_loop at the start of each half
+ * and before each iteration; a rejected attempt runs them again.
+ * after_timestep and the outputs
  * run once per accepted step, at its end.
  *
  * With iteration_method = ESATAN the steps iterate as ESATAN-TMS does, node
@@ -195,6 +201,10 @@ class CrankNicolson : public Solver {
     // The right-hand side of the step for capacity_scheme.
     void build_rhs();
     void solve_step();
+    // Solves the network's system for _rhs into `solution`, sized as it; from
+    // zero when it iterates on earlier factors. Throws std::runtime_error
+    // when it fails.
+    void solve_system(VectorXd& solution);
     // Throws std::runtime_error: PARDISO perturbed pivots in the
     // factorization of this step's matrix.
     [[noreturn]] void refuse_perturbed_pivots();
@@ -251,17 +261,17 @@ class CrankNicolson : public Solver {
         bool output = false;
     };
     [[nodiscard]] Stop next_stop(double proposal) const;
-    // Sets the length of the next step from `proposal` for the stop at
-    // `stop`, and whether the step ends there.
+    // Sets the length of the halves of the next step from `proposal` for the
+    // stop at `stop`, and whether the step ends there.
     void choose_step(double proposal, double stop);
     // Takes the step set from the current time, after its begin_step(),
     // rejected and taken again shorter until it is accepted; returns the
     // length proposed for the next step.
     [[nodiscard]] double take_adaptive_step(double stop);
-    // One attempt of an adaptive step from `start` to `end`: whole, then as
-    // two halves, which are kept. `error` estimates the local error of the
-    // halves [K] (0 when an iteration loop did not converge, after which
-    // the attempt stops).
+    // One attempt of an adaptive step from `start` to `end`, as two halves.
+    // `error` estimates their local error [K] (0 when an iteration loop did
+    // not converge). An attempt whose first half did not converge stops
+    // there, unless it is the `last` one: taken whatever comes of it.
     struct StepAttempt {
         // The iterations of its loops, and of the longest one.
         int iterations = 0;
@@ -269,7 +279,20 @@ class CrankNicolson : public Solver {
         bool converged = false;
         double error = 0.0;
     };
-    [[nodiscard]] StepAttempt attempt_step(double start, double end);
+    [[nodiscard]] StepAttempt attempt_step(double start, double end, bool last);
+    // Whether anything but the network itself may follow the temperatures
+    // during a step. The linear system of solve_step_error() knows nothing of
+    // it, so the step is taken whole for its estimate.
+    [[nodiscard]] bool follows_temperatures() const;
+    // Iterates the step from `start` to `end` taken whole, keeps its
+    // temperatures in _t_whole and goes back to its start.
+    [[nodiscard]] StepIterations iterate_whole(double start, double end);
+    // The local error [K] of the two halves just solved, the largest over
+    // the nodes with capacity: a third of their difference from the same
+    // step taken whole.
+    [[nodiscard]] double estimate_step_error();
+    // Sets _step_error, that difference, without the step taken whole.
+    void solve_step_error();
     // Moves the time to `end` and iterates the step there.
     [[nodiscard]] StepIterations iterate_to(double end);
     // What the step needs from its start (begin_step()), kept for its next
@@ -297,7 +320,7 @@ class CrankNicolson : public Solver {
     // Steps of time_step; the rest of num_time_steps are of _end_step.
     int _full_steps = 0;
     double _end_step = 0.0;
-    // Length of the current step [s].
+    // Length [s] of the current step, or of each half of an adaptive one.
     double _step = 0.0;
     int num_outputs = 0;
     int wait_n_dtimes = 0;
@@ -349,13 +372,17 @@ class CrankNicolson : public Solver {
 
     // time_step_mode = ADAPTIVE: the start of the current step as
     // begin_step() left it (its temperatures, K T + Q, capacities and
-    // weights) and the end of its whole step; the index of the next output;
-    // the tables of time; the length proposed for the current step before a
-    // stop shortened it, and whether the step ends at the stop.
+    // weights) and the difference between its end and that of the same step
+    // taken whole; the index of the next output; the tables of time; the length
+    // proposed for the current step before a stop shortened it, and whether the
+    // step ends at the stop.
     VectorXd _kept_t_n0;
     VectorXd _kept_kt_q_n0;
     VectorXd _kept_capacities_n0;
     VectorXd _kept_start_rate_weight;
+    VectorXd _step_error;
+    // Whether this solve takes each step whole too, and its end.
+    bool _takes_whole_steps = false;
     VectorXd _t_whole;
     int _next_output = 1;
     std::vector<TimedTable> _timed_tables;

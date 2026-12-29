@@ -1759,18 +1759,30 @@ std::vector<TimedTable> Formulas::timed_tables(double start, double end) const {
     return tables;
 }
 
+namespace {
+
+[[nodiscard]] bool reads_temperature(const detail::FormulaShape& shape) {
+    return std::ranges::any_of(shape.entities,
+                               [](const detail::EntityPattern& entity) {
+                                   return entity.type == EntityType::t;
+                               });
+}
+
+}  // namespace
+
+bool Formulas::may_follow_temperatures() const {
+    return active && std::ranges::any_of(_batches, [](const Batch& batch) {
+               return batch.live > 0U && (batch.shape == nullptr ||
+                                          reads_temperature(*batch.shape));
+           });
+}
+
 std::pair<std::size_t, std::optional<Entity>> Formulas::temperature_formulas_on(
     std::span<const EntityType> types) const {
     std::pair<std::size_t, std::optional<Entity>> found{0U, std::nullopt};
     if (!active) {
         return found;
     }
-    const auto reads_temperature = [](const detail::FormulaShape& shape) {
-        return std::ranges::any_of(shape.entities,
-                                   [](const detail::EntityPattern& entity) {
-                                       return entity.type == EntityType::t;
-                                   });
-    };
     for (const Batch& stored : _batches) {
         if ((stored.shape == nullptr) || (stored.live == 0U) ||
             (std::ranges::find(types, stored.shape->text.target.type) ==

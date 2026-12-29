@@ -310,6 +310,11 @@ class Heaters {
     void keep_step_start() noexcept;
     void restore_step_start() noexcept;
 
+    /// Whether a load of a transient follows the temperatures by more than
+    /// the switch of a thermostat: a proportional one, a power read at a
+    /// temperature, a PID.
+    [[nodiscard]] bool follow_temperatures() const noexcept;
+
     /// For a solver that chooses its time steps: appends the tables of time
     /// that give a thermostat its power between `start` and `end`. Call it
     /// after begin_solve().
