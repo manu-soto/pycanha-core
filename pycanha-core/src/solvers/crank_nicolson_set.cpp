@@ -660,14 +660,13 @@ void CrankNicolsonSet::check_shared_radiation(bool with_callbacks_only) const {
             _radiation->matches(radiative.sparse_dd(), radiative.sparse_db());
         changed[index] = same ? 0 : 1;
     });
-    for (std::size_t index = 0; index < changed.size(); ++index) {
-        if (changed[index] != 0) {
-            throw std::runtime_error(std::format(
-                "CrankNicolsonSet: the radiative couplings of case {} changed "
-                "during the run; the cases share them, so they must stay as "
-                "they were at initialize() (run that case alone)",
-                index));
-        }
+    const auto first = std::ranges::find(changed, char{1});
+    if (first != changed.end()) {
+        throw std::runtime_error(std::format(
+            "CrankNicolsonSet: the radiative couplings of case {} changed "
+            "during the run; the cases share them, so they must stay as "
+            "they were at initialize() (run that case alone)",
+            std::distance(changed.begin(), first)));
     }
 }
 
