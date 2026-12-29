@@ -65,6 +65,8 @@ class GeometryModel {
     [[nodiscard]] std::shared_ptr<GeometryGroupCutted> get_cut_group(
         const std::string& name) const;
 
+    // Takes an object and its subtree out of the model. A target or a cutter
+    // leaves its cut group: without its cutter, the rest is no longer cut.
     void remove(const std::string& name);
     void remove(const std::shared_ptr<Geometry>& object);
     void rename(const std::string& current_name, std::string new_name);
@@ -177,6 +179,8 @@ class GeometryModel {
                                 std::vector<std::shared_ptr<Geometry>>& out);
     void register_node(const std::shared_ptr<Geometry>& node);
     void unregister_node(const std::shared_ptr<Geometry>& node);
+    // Takes `node` out of the group or cut group that holds it.
+    void detach(const std::shared_ptr<Geometry>& node);
     void mark_structural_change() noexcept;
     void rebuild_mesh() const;
     void rebuild_faces_of_node() const;
@@ -187,8 +191,8 @@ class GeometryModel {
     std::unordered_map<std::string, GeometryId> _name_to_id;
     std::unordered_map<std::uint64_t, std::string> _id_to_name;
     std::unordered_map<std::uint64_t, std::shared_ptr<Geometry>> _by_id;
-    std::unordered_map<std::uint64_t, std::shared_ptr<GeometryGroup>>
-        _parent_of;
+    // The group or cut group that holds each registered object.
+    std::unordered_map<std::uint64_t, std::shared_ptr<Geometry>> _parent_of;
 
     std::uint64_t _structure_version = 0;
     // Per-model counter seeding auto-generated "geo_<k>" names. Not atomic
