@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -445,19 +446,23 @@ TEST_CASE("Adaptive steps do not pass over a pulse of a table of time",
 
 namespace {
 
+// How near two times are the same [s]. Not in the functions: GCC says that a
+// constant only a lambda reads is not used.
+constexpr double near = 1.0e-9;
+
 // The ends of the longest steps from `start` to `end` that the tables of time
 // of the model's formulas allow, `end` left out.
 std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
                                 double start, double end) {
-    constexpr double near = 1.0e-9;
     std::vector<double> stops;
     const auto tables = model.formulas().timed_tables(start, end);
     double at = start;
     while (true) {
-        double reach = end;
-        for (const auto& table : tables) {
-            reach = table.straight_until(at, reach, near);
-        }
+        const double reach =
+            std::accumulate(tables.begin(), tables.end(), end,
+                            [at](double before, const auto& table) {
+                                return table.straight_until(at, before, near);
+                            });
         REQUIRE(reach > at);
         if (reach >= end) {
             return stops;
@@ -915,7 +920,6 @@ TEST_CASE("A table keeps the loads that follow it", "[parameters][adaptive]") {
 
 TEST_CASE("The integral that a line leaves out of a table of time",
           "[thermaldata][adaptive]") {
-    constexpr double near = 1.0e-9;
     const auto approx = [](double value) { return Catch::Approx(value); };
     // 100 units * s about 11 s.
     const pycanha::LookupTable1D pulse(
