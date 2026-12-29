@@ -380,6 +380,28 @@ std::vector<double> band_emissivity(const MaterialTable& materials, Band band) {
     return emissivity;
 }
 
+void TracedOptics::take(const MaterialTable& materials, Band band) {
+    const auto rows =
+        materials.properties.middleCols<3>(band == Band::Solar ? 3 : 0);
+    if (!_taken) {
+        _rows = rows;
+        _emissivity = band_emissivity(materials, band);
+        _taken = true;
+        return;
+    }
+    if ((rows.array() != _rows.array()).any()) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the optical properties of the scene changed "
+            "since the first batch of this accumulator; reset it or use "
+            "another one");
+    }
+}
+
+std::vector<double> TracedOptics::emissivity(const MaterialTable& scene,
+                                             Band band) const {
+    return _taken ? _emissivity : band_emissivity(scene, band);
+}
+
 ExchangeResult assemble_exchange(const ExchangeInputs& in,
                                  const AccumConfig& config,
                                  const AssemblyTuning& tuning) {
