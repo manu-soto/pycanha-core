@@ -736,6 +736,122 @@ TEST_CASE("Adaptive steps of one length keep one factorization",
     REQUIRE(report.factorizations == 1);
 }
 
+TEST_CASE("Each half of a step iterates from where the temperatures go",
+          "[solver][transient][adaptive]") {
+    // The halves of steps of 25 s against fixed steps as long as they are.
+    const auto run = [](double length, TimeStepMode mode) {
+        pycanha::ThermalModel tm("eclipse");
+        build_eclipse_model(tm.tmm());
+        auto& solver = tm.solvers().transient().crank_nicolson();
+        Settings settings = eclipse_settings(length, orbit_end);
+        settings.time_step_mode = mode;
+        if (mode == TimeStepMode::ADAPTIVE) {
+            settings.max_time_step = length;
+            settings.step_tolerance = 1.0e3;
+        }
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        return solver.report();
+    };
+    const SolverReport fixed = run(12.5, TimeStepMode::FIXED);
+    const SolverReport adaptive = run(25.0, TimeStepMode::ADAPTIVE);
+    REQUIRE(fixed.converged());
+    REQUIRE(adaptive.converged());
+    const double per_fixed = static_cast<double>(fixed.iterations) /
+                             static_cast<double>(fixed.steps);
+    const double per_half = static_cast<double>(adaptive.iterations) /
+                            static_cast<double>(2 * adaptive.steps);
+    INFO("iterations: " << per_fixed << " of a fixed step, " << per_half
+                        << " of a half");
+    REQUIRE(per_half < 0.9 * per_fixed);
+}
+
+TEST_CASE("A half is not accepted on the formulas of its start",
+          "[solver][transient][adaptive]") {
+    // Half of the coupling as a load that follows the temperature, and an
+    // iteration tolerance above what a half of 2 s changes in that load.
+    auto model = make_linear_model();
+    model->conductive_couplings().set_coupling_value(1, 2, 0.5 * conductance);
+    model->formulas().add_formula("QS1", "0.5 * (200.0 - T1)");
+    CrankNicolson solver(model);
+    Settings settings = adaptive_settings(100.0, 4.0, 0.0);
+    settings.tolerance = 0.05;
+    settings.max_time_step = 4.0;
+    settings.step_tolerance = 1.0e3;
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    INFO(solver.report().to_string());
+    REQUIRE(solver.report().steps == 25);
+    REQUIRE(largest_error(solver) < 0.01);
+}
+
+TEST_CASE("A solve that threw leaves no temperatures to start from",
+          "[solver][transient][adaptive]") {
+    // Fixed steps of a node in balance, after adaptive ones whose callback
+    // throws within a step that looks ahead.
+    const auto run_fixed = [](bool after_a_throw) {
+        auto model = make_linear_model();
+        CrankNicolson solver(model);
+        Settings settings = adaptive_settings(100.0, 10.0, 0.0);
+        if (after_a_throw) {
+            solver.set_settings(settings);
+            solver.initialize();
+            model->python_callbacks_active = true;
+            model->python_extern_callback_solver_loop = [&model]() {
+                if (model->time > 50.0) {
+                    throw std::runtime_error("stop");
+                }
+            };
+            REQUIRE_THROWS_AS(solver.solve(), std::runtime_error);
+            model->python_callbacks_active = false;
+            solver.deinitialize();
+        }
+        model->nodes().set_T(1, sink_temperature + (dissipation / conductance));
+        settings.time_step_mode = TimeStepMode::FIXED;
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.report().steps == 10);
+        return solver.report().iterations;
+    };
+    REQUIRE(run_fixed(false) == 10);
+    REQUIRE(run_fixed(true) == 10);
+}
+
+TEST_CASE("A thermostat does not see where a half starts to iterate from",
+          "[solver][transient][adaptive][heaters]") {
+    // On, the heater settles the node 0.1 K below the switch-off: the line
+    // through the first half goes past it, the temperature never does.
+    constexpr double settled = 224.9;
+    auto model = make_linear_model();
+    model->nodes().set_T(1, sink_temperature);
+    pycanha::ThermostatHeater heater;
+    heater.nodes.sensors = {1};
+    heater.nodes.loads = {1};
+    heater.on_temperature = 205.0;
+    heater.off_temperature = 225.0;
+    // Its power takes the place of the 10 W of the node.
+    heater.power = conductance * (settled - sink_temperature);
+    heater.initially_on = true;
+    model->heaters().define("heater", heater);
+
+    CrankNicolson solver(model);
+    Settings settings = adaptive_settings(2000.0, 200.0, 0.0);
+    settings.max_time_step = 200.0;
+    settings.step_tolerance = 1.0e3;
+    // A relaxed iteration stops on the way to its solution.
+    settings.relaxation = GENERATE(1.0, 0.5);
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    INFO(solver.report().to_string());
+    REQUIRE(solver.report().steps == 10);
+    REQUIRE(model->heaters().status("heater").on);
+    REQUIRE(model->nodes().get_T(1) == Catch::Approx(settled).margin(1.0e-6));
+}
+
 TEST_CASE("The adaptive step settings resolve with their defaults",
           "[solver][transient][adaptive][settings]") {
     const ResolveContext context{.solver_type = SolverType::CRANK_NICOLSON,

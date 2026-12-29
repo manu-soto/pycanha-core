@@ -240,6 +240,9 @@ constexpr double kept_growth = 1.2;
 constexpr double least_share = 0.1;
 // The cut of a step whose iterations did not converge.
 constexpr double nonconverged_cut = 0.5;
+// A half of a step longer than this many times the one before it starts its
+// iterations from the change of this many of those.
+constexpr double farthest_ahead = 2.0;
 
 // Switches the formulas and the heaters off for its lifetime, then puts their
 // switches back as they were, whatever happens in between: the heaters are
@@ -451,7 +454,7 @@ SolverMemory CrankNicolson::memory_now() const {
                      bytes_of(_ones_boundary) + bytes_of(_kept_t_n0) +
                      bytes_of(_kept_kt_q_n0) + bytes_of(_kept_capacities_n0) +
                      bytes_of(_kept_start_rate_weight) + bytes_of(_step_error) +
-                     common_bytes();
+                     bytes_of(_t_past) + bytes_of(_t_ahead) + common_bytes();
     memory.output = output_bytes();
     return memory;
 }
@@ -732,6 +735,8 @@ void CrankNicolson::solve() {
     callback_solver_loop();
     outputs_first_last();
 
+    // A solve that threw may have left it.
+    _looks_ahead = false;
     if (adapts_step()) {
         solve_adaptive();
     } else {
@@ -760,6 +765,7 @@ bool CrankNicolson::adapts_step() const noexcept {
 void CrankNicolson::solve_adaptive() {
     _next_output = 1;
     _takes_whole_steps = follows_temperatures();
+    _past_time = time;
     _timed_tables =
         tmm.formulas().timed_tables(_resolved.start_time, _resolved.end_time);
     tmm.heaters().append_timed_tables(_resolved.start_time, _resolved.end_time,
@@ -872,16 +878,22 @@ CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start, double end,
     };
     bool converged = true;
     if (_takes_whole_steps) {
+        look_ahead(start, end);
         const StepIterations whole = iterate_whole(start, end);
         count(whole);
         if (!whole.converged && !last) {
             return attempt;
         }
         converged = whole.converged;
+        // Both halves are on the way to its end.
+        _t_past = _t_whole;
+        _past_time = end;
     }
 
     // The first half, from the start that begin_step() prepared.
-    const StepIterations first = iterate_to(start + _step);
+    const double middle = start + _step;
+    look_ahead(start, middle);
+    const StepIterations first = iterate_to(middle);
     count(first);
     if (!first.converged && !last) {
         return attempt;
@@ -895,8 +907,16 @@ CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start, double end,
     // What the heaters did in the first half: the callback evaluated them at
     // its end. A rejection takes it back.
     tmm.heaters().end_step(tmm);
+    if (!_takes_whole_steps) {
+        _t_past = _kept_t_n0;
+        _past_time = start;
+    }
+    look_ahead(middle, end);
     const StepIterations second = iterate_to(end);
     count(second);
+    // The next half to be solved starts at the end, or at the start again.
+    _t_past = _t_n0;
+    _past_time = middle;
     attempt.converged = converged && first.converged && second.converged;
     if (attempt.converged && nd > 0) {
         attempt.error = estimate_step_error();
@@ -1005,6 +1025,21 @@ void CrankNicolson::solve_step_error() {
             solve_system(_step_error);
         }
     }
+}
+
+// On the line through the temperatures at `from` and those of the past: ahead
+// of them, or between them when the past is later: an attempt that was
+// rejected, or the end of the step taken whole.
+void CrankNicolson::look_ahead(double from, double to) {
+    if (nd == 0 || from == _past_time) {
+        return;
+    }
+    const double share =
+        std::min((to - from) / (from - _past_time), farthest_ahead);
+    _t_ahead = _t_n0 + share * (_t_n0 - _t_past);
+    _looks_ahead =
+        (_t_ahead.array() > 0.0).all() &&
+        (_t_ahead - _t_n0).cwiseAbs().maxCoeff() >= _resolved.tolerance;
 }
 
 CrankNicolson::StepIterations CrankNicolson::iterate_to(double end) {
@@ -1137,6 +1172,15 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
         prepare_iteration(iterations);
         solve_step();
         converged = accept_iteration(previous_change);
+        if (std::exchange(_looks_ahead, false)) {
+            // The formulas and the callbacks saw the start of the step, not
+            // the temperatures the iteration started from: it is never the
+            // last one, and its change says nothing about the next ones.
+            converged = false;
+            previous_change = 0.0;
+            begin_relaxation_loop();
+            begin_reuse_loop();
+        }
         if (converged || only_lost_nodes_change()) {
             break;
         }
@@ -1147,6 +1191,11 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
 void CrankNicolson::prepare_iteration(int iteration) {
     _iteration = iteration;
     callback_iteration(iteration);
+    if (_looks_ahead) {
+        // After the callback: a thermostat, or whatever else keeps a state,
+        // must not see temperatures that may never come.
+        Td = _t_ahead;
+    }
     build_conductance_matrix();
     build_heat_flux();
 }
@@ -1163,10 +1212,14 @@ bool CrankNicolson::accept_iteration(double& previous_change) {
     {
         PYCANHA_PROFILE_SCOPE("Write Td in TMM");
         const double factor = relaxation_factor(converged);
-        if (factor < 1.0) {
-            Td += factor * dTd;
-        } else {
+        if (factor >= 1.0) {
             Td = Td_solver;
+        } else if (_looks_ahead) {
+            // From the temperatures that the formulas saw: a thermostat must
+            // not see where the iteration started either.
+            Td = _t_n0 + factor * (Td_solver - _t_n0);
+        } else {
+            Td += factor * dTd;
         }
     }
     // The retracer judges the temperatures this solve produced against the

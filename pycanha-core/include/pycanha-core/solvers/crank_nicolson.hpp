@@ -75,7 +75,9 @@ namespace pycanha::solvers::transient {
  * estimate also sees what the end values of
  * a step cannot show, such as a load that changes slope inside the step, and
  * it needs no earlier steps, so a load or a heater that switches between two
- * steps costs nothing. A step whose estimate exceeds
+ * steps costs nothing. Each half iterates from where the temperatures were
+ * going in the half before it, or from those of the step taken whole. A step
+ * whose estimate exceeds
  * step_tolerance, or whose iterations stop at max_iterations, is rejected: the
  * temperatures and the time go back to its start and it is taken again shorter,
  * by the factor 0.9 (step_tolerance / estimate)^(1/3) within [0.2, 0.9], or by
@@ -293,6 +295,10 @@ class CrankNicolson : public Solver {
     [[nodiscard]] double estimate_step_error();
     // Sets _step_error, that difference, without the step taken whole.
     void solve_step_error();
+    // Sets the temperatures the next iterate_step() iterates from: those at
+    // `from`, the start of a half that ends at `to`, plus the change that
+    // the past ones and they point to. None when it is below the tolerance.
+    void look_ahead(double from, double to);
     // Moves the time to `end` and iterates the step there.
     [[nodiscard]] StepIterations iterate_to(double end);
     // What the step needs from its start (begin_step()), kept for its next
@@ -384,6 +390,14 @@ class CrankNicolson : public Solver {
     // Whether this solve takes each step whole too, and its end.
     bool _takes_whole_steps = false;
     VectorXd _t_whole;
+    // The temperatures at _past_time, the start of the half solved before or
+    // the end of the step taken whole (nothing while it is the start of the
+    // run), and those look_ahead() set for the first iteration of the next
+    // loop.
+    VectorXd _t_past;
+    double _past_time = 0.0;
+    VectorXd _t_ahead;
+    bool _looks_ahead = false;
     int _next_output = 1;
     std::vector<TimedTable> _timed_tables;
     double _proposal = 0.0;
