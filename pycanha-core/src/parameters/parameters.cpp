@@ -514,6 +514,11 @@ void Parameters::set_parameter(const std::string& name, ThermalValue value) {
         return;
     }
 
+    if (std::holds_alternative<double>(slot->value) &&
+        std::holds_alternative<std::int64_t>(value)) {
+        value = static_cast<double>(std::get<std::int64_t>(value));
+    }
+
     if (slot->value.index() != value.index()) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "Parameter '{}' type mismatch", name);
