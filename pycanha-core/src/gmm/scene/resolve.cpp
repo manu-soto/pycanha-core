@@ -86,6 +86,9 @@ std::vector<ResolvedTarget> collect_targets(
     while (!stack.empty()) {
         WalkFrame frame = std::move(stack.back());
         stack.pop_back();
+        // Here, where one thread visits every object: the items are meshed on
+        // several, and an edit found then would tell the model from all.
+        frame.node.get().notice_edits();
 
         // A frame break starts a new rigid sub-frame AT this node, so its own
         // transform belongs to the part placement rather than to the geometry

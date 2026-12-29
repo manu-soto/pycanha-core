@@ -38,7 +38,9 @@ class GeometryItem final : public Geometry {
     void create_mesh() override;
 
   protected:
-    void invalidate_cache() override;
+    void invalidate_cache() const override;
+    [[nodiscard]] bool parts_edited() const override;
+    void keep_parts() const override;
 
   private:
     [[nodiscard]] MeshOptions effective_options() const;
@@ -51,6 +53,9 @@ class GeometryItem final : public Geometry {
     // The options the cached mesh was made with. Those of the model may change
     // without the item being told, and so may its model.
     mutable MeshOptions _cached_options;
+    mutable Primitive _known_primitive;
+    mutable ThermalMesh _known_thermal_mesh;
+    mutable std::optional<MeshOptions> _known_mesh_options;
 };
 
 }  // namespace pycanha::gmm

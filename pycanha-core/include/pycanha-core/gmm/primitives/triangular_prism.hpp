@@ -55,6 +55,8 @@ class TriangularPrism {
     /// Total area of the closed solid: two bases plus three walls.
     [[nodiscard]] double surface_area() const noexcept;
 
+    bool operator==(const TriangularPrism&) const = default;
+
   private:
     Point3D _p1;
     Point3D _p2;
