@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <cstdint>
 
 #include "pycanha-core/radiative/radiative.hpp"
+#include "radiative/submission_size.hpp"
 
 namespace rad = pycanha::radiative;
 
@@ -33,4 +35,34 @@ TEST_CASE("radiative types: results carry statistics", "[radiative]") {
     REQUIRE(exchange_result.band == rad::Band::IR);
     const rad::SolarResult solar_result;
     REQUIRE(solar_result.direct.size() == 0);
+}
+
+TEST_CASE("radiative types: the size of a GPU submission follows its time",
+          "[radiative]") {
+    using pycanha::radiative::detail::SubmissionSize;
+    constexpr std::uint64_t most = 1U << 22U;
+    // As many rays as 64 bounces each allow, whatever the limit is.
+    SubmissionSize size(10'000, 1);
+    REQUIRE(size.rays_per_emitter() == most * 64 / 10'000);
+    REQUIRE(SubmissionSize(64, 1).rays_per_emitter() == most);
+    REQUIRE(SubmissionSize(10'000, 65'535).rays_per_emitter() == 1);
+    // Short submissions grow eight times, up to the most.
+    size.took(1'000, 1.0e-4);
+    REQUIRE(size.rays_per_emitter() == 8'000);
+    size.took(most, 1.0e-4);
+    REQUIRE(size.rays_per_emitter() == most);
+    // Long ones shrink to a quarter of a second, never to nothing.
+    size.took(1'000, 1.0);
+    REQUIRE(size.rays_per_emitter() == 250);
+    size.took(1, 10.0);
+    REQUIRE(size.rays_per_emitter() == 1);
+
+    // With several dispatches in a submission, the first one is as careful,
+    // and the most grows with them; a dispatch never does.
+    SubmissionSize several(10'000, 1'000, 256);
+    REQUIRE(several.rays_per_emitter() == most * 64 / 10'000 / 1'000);
+    REQUIRE(several.rays_per_dispatch() == most / 1'000);
+    several.took(most, 1.0e-4);
+    REQUIRE(several.rays_per_emitter() == most / 1'000 * 256);
+    REQUIRE(several.rays_per_dispatch() == most / 1'000);
 }

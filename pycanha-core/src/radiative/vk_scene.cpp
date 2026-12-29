@@ -39,6 +39,7 @@
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #include "pycanha-core/utils/logger.hpp"
+#include "submission_size.hpp"
 #include "vk_accum.hpp"
 #include "vk_device.hpp"
 
@@ -46,14 +47,8 @@ namespace pycanha::radiative::detail {
 
 namespace {
 
-// Keep single GPU submissions well under the ~2 s Windows watchdog (TDR)
-// limit by bounding the rays per dispatch. TODO(radiative): replace the
-// fixed bound with timestamp-based calibration targeting ~0.25 s chunks.
-constexpr std::uint64_t max_rays_per_chunk_total = 1U << 22U;
-// Several chunks per submission (dispatch_batch): the target wall time of one
-// submission, and a bound on the chunks it may hold.
-constexpr double target_submit_seconds = 0.25;
-constexpr std::uint64_t max_chunks_per_submit = 256;
+// A bound on the dispatches one submission may hold (dispatch_batch).
+constexpr std::uint64_t max_dispatches_per_submission = 256;
 
 constexpr std::uint32_t workgroup_size_x = 64;
 
@@ -1823,41 +1818,37 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .escape_resolution = kernel.escape_resolution,
         .sun_grid_cols = kernel.sun_grid_cols};
 
-    const std::uint64_t rays_per_chunk =
-        std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());
-    // Several chunks go in one submission. The chunks only add to the
-    // accumulator with integer atomics, which commute, so nothing between two
-    // chunks of a submission needs ordering, and the GPU no longer drains and
-    // waits for the host after every chunk (a few milliseconds of work on a
-    // current card). The count is calibrated on the first submission's wall
-    // time to keep each submission near target_submit_seconds, far below the
-    // ~2 s Windows watchdog whatever the device.
-    std::uint64_t chunks_per_submit = 1;
+    // A submission holds as many rays as fit its time, in dispatches of at
+    // most 2^22. The dispatches only add to the accumulator with integer
+    // atomics, which commute, so nothing between two of them needs ordering,
+    // and the GPU does not drain and wait for the host after each one (a few
+    // milliseconds of work on a current card).
+    SubmissionSize size(settings.max_bounces, emitters.size(),
+                        max_dispatches_per_submission);
     std::uint64_t done = 0;
     while (done < settings.rays_per_face) {
-        const auto started = std::chrono::steady_clock::now();
-        std::uint64_t chunks_here = 0;
-        submit_once([this, &kernel, &push, &done, &chunks_here, &settings,
-                     rays_per_chunk, chunks_per_submit](VkCommandBuffer cmd) {
+        const std::uint64_t rays =
+            std::min(size.rays_per_emitter(), settings.rays_per_face - done);
+        const auto start = std::chrono::steady_clock::now();
+        submit_once([this, &kernel, &push, &size, done,
+                     rays](VkCommandBuffer cmd) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                               kernel.pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     _pipeline_layout, 0, 1, &_descriptor_set, 0,
                                     nullptr);
-            while (chunks_here < chunks_per_submit &&
-                   done < settings.rays_per_face) {
+            for (std::uint64_t sent = 0; sent < rays;) {
                 const std::uint64_t chunk =
-                    std::min(rays_per_chunk, settings.rays_per_face - done);
+                    std::min(size.rays_per_dispatch(), rays - sent);
                 push.rays_this_chunk = static_cast<std::uint32_t>(chunk);
-                push.ray_index_offset = static_cast<std::uint32_t>(done);
+                push.ray_index_offset = static_cast<std::uint32_t>(done + sent);
                 const auto groups_x = static_cast<std::uint32_t>(
                     (chunk + workgroup_size_x - 1) / workgroup_size_x);
                 vkCmdPushConstants(cmd, _pipeline_layout,
                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                    sizeof(PushConstants), &push);
                 vkCmdDispatch(cmd, groups_x, push.num_emitters, 1);
-                done += chunk;
-                ++chunks_here;
+                sent += chunk;
             }
             // The accumulator is device-local now, so the host never reads it
             // here; what the next submission needs is to see these atomics.
@@ -1874,14 +1865,10 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                                  &barrier, 0, nullptr, 0, nullptr);
         });
-        const double seconds = std::chrono::duration<double>(
-                                   std::chrono::steady_clock::now() - started)
-                                   .count();
-        const double per_chunk = seconds / static_cast<double>(chunks_here);
-        chunks_per_submit = std::clamp<std::uint64_t>(
-            static_cast<std::uint64_t>(target_submit_seconds /
-                                       std::max(per_chunk, 1e-6)),
-            1, max_chunks_per_submit);
+        const std::chrono::duration<double> elapsed =
+            std::chrono::steady_clock::now() - start;
+        size.took(rays, elapsed.count());
+        done += rays;
     }
 }
 
