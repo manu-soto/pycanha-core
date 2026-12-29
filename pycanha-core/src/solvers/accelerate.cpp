@@ -153,6 +153,7 @@ class AccelerateFactorizer final : public Factorizer {
                     .maxCoeff();
             std::copy_n(matrix.valuePtr(), _factorized_values.size(),
                         _factorized_values.begin());
+            _finite_matrix = matrix.coeffs().isFinite().all();
         }
     }
 
@@ -248,17 +249,19 @@ class AccelerateFactorizer final : public Factorizer {
     bool _factored = false;
     SparseStatus_t _status = SparseStatusOK;
     double _matrix_norm = 0.0;
+    bool _finite_matrix = true;
 
     // Accelerate's LU does not report a singular matrix: with a zero pivot
     // it returns a status OK and a wrong solution. A backward error
     // |A x - b| / (|A| |x| + |b|) far above rounding marks it as singular,
     // with the A of the factors: `matrix` only gives its pattern. Cholesky
-    // reports it itself.
+    // reports it itself. A load or a coupling that is not a number spoils the
+    // solution of a regular matrix too, and says nothing of it.
     template <typename Dense>
     void check_backward_error(const SparseMatrix& matrix, const Dense& b,
                               const Dense& x) {
         constexpr double tolerance = 1e-8;
-        if (_symmetric || x.size() == 0) {
+        if (_symmetric || x.size() == 0 || !_finite_matrix || !b.allFinite()) {
             return;
         }
         const Eigen::Map<const SparseMatrix> factorized(
