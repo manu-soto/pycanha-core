@@ -3,10 +3,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <sstream>
 #include <vector>
 
 #include "pycanha-core/gmm/geometrymodel.hpp"
+#include "pycanha-core/gmm/mesh/mesh_options.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/cylinder.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
@@ -27,6 +29,7 @@ using pycanha::gmm::GeometryGroup;
 using pycanha::gmm::GeometryGroupCutted;
 using pycanha::gmm::GeometryItem;
 using pycanha::gmm::GeometryModel;
+using pycanha::gmm::MeshOptions;
 using pycanha::gmm::Rectangle;
 using pycanha::gmm::Sphere;
 using pycanha::gmm::ThermalMesh;
@@ -155,6 +158,51 @@ TEST_CASE("GeometryModel structure version tracks structural changes",
     const auto version_before_remove = model.get_structure_version();
     model.remove("trim");
     REQUIRE(model.get_structure_version() == version_before_remove + 1U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("New default mesh options reach the items already meshed",
+          "[gmm][geometrymodel]") {
+    using std::numbers::pi;
+    const auto make_tube = [](const char* name) {
+        return std::make_shared<GeometryItem>(
+            name,
+            Cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                     0.0, 2.0 * pi),
+            ThermalMesh{});
+    };
+    const auto triangles = [](const auto& meshed) {
+        return meshed.mesh().triangles.rows();
+    };
+    const MeshOptions fine{.deviation_tolerance = 1.0e-5};
+    const auto tube = make_tube("tube");
+    const auto coarse = triangles(*tube);
+    tube->set_mesh_options_override(fine);
+    const auto expected = triangles(*tube);
+    REQUIRE(expected > coarse);
+    tube->set_mesh_options_override(std::nullopt);
+
+    GeometryModel model("scene");
+    model.add(tube);
+    const auto own = make_tube("own");
+    own->set_mesh_options_override(MeshOptions{});
+    model.add(own);
+    REQUIRE(triangles(*tube) == coarse);
+    REQUIRE(triangles(model) == 2 * coarse);
+
+    model.set_default_mesh_options(fine);
+    REQUIRE(triangles(*tube) == expected);
+    REQUIRE(triangles(*own) == coarse);
+    REQUIRE(triangles(model) == expected + coarse);
+
+    // Nor does an item keep the mesh it had before it was added.
+    const auto late = make_tube("late");
+    REQUIRE(triangles(*late) == coarse);
+    model.add(late);
+    REQUIRE(triangles(model) == (2 * expected) + coarse);
+    // Out of the model it is meshed as it was on its own.
+    model.remove("late");
+    REQUIRE(triangles(*late) == coarse);
 }
 
 TEST_CASE("GeometryGroupCutted rejects non-solid cutters",

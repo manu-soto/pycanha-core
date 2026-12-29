@@ -182,6 +182,8 @@ class GeometryModel {
     // Takes `node` out of the group or cut group that holds it.
     void detach(const std::shared_ptr<Geometry>& node);
     void mark_structural_change() noexcept;
+    // Whether the cached mesh is that of the scene as it is.
+    [[nodiscard]] bool mesh_is_current() const noexcept;
     void rebuild_mesh() const;
     void rebuild_faces_of_node() const;
 
@@ -200,6 +202,8 @@ class GeometryModel {
     // existing geo_<N> names when loading a foreign format.
     std::uint64_t _auto_name_counter = 0;
     MeshOptions _default_mesh_options{};
+    // The default options the cached mesh was made with.
+    mutable MeshOptions _cached_mesh_options{};
 
     std::vector<NonGeometricNode> _non_geometric_nodes;
     std::vector<EdgeInterface> _edge_interfaces;

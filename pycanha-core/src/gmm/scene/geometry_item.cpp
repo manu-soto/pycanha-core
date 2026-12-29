@@ -69,8 +69,8 @@ MeshOptions GeometryItem::effective_options() const {
 
 TriMeshD GeometryItem::build_mesh() const {
     const UvMesher mesher;
-    TriMeshD built =
-        mesher.mesh(_primitive, _thermal_mesh, effective_options());
+    _cached_options = effective_options();
+    TriMeshD built = mesher.mesh(_primitive, _thermal_mesh, _cached_options);
     // Stamp provenance: a single primitive range spanning this item's faces.
     built.primitives.assign(
         1, TriMeshD::PrimitiveRange{
@@ -82,7 +82,7 @@ TriMeshD GeometryItem::build_mesh() const {
 }
 
 std::shared_ptr<const TriMeshD> GeometryItem::mesh_ptr() const {
-    if (_cached_mesh == nullptr) {
+    if (_cached_mesh == nullptr || _cached_options != effective_options()) {
         detail::renew_mesh(_cached_mesh, build_mesh());
     }
     return _cached_mesh;

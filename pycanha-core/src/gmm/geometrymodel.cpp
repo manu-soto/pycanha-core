@@ -568,14 +568,19 @@ void GeometryModel::notify_content_changed() noexcept {
     mark_structural_change();
 }
 
+bool GeometryModel::mesh_is_current() const noexcept {
+    return !_mesh_dirty && _cached_mesh_options == _default_mesh_options;
+}
+
 void GeometryModel::rebuild_mesh() const {
     detail::renew_mesh(_cached_mesh, _root->mesh().cast<float>());
+    _cached_mesh_options = _default_mesh_options;
     _mesh_dirty = false;
     _faces_of_node_dirty = true;
 }
 
 std::shared_ptr<const TriMeshF> GeometryModel::mesh_ptr() const {
-    if (_mesh_dirty) {
+    if (!mesh_is_current()) {
         rebuild_mesh();
     }
     return _cached_mesh;
@@ -599,7 +604,7 @@ const std::shared_ptr<GeometryGroup>& GeometryModel::root_group()
 }
 
 void GeometryModel::rebuild_faces_of_node() const {
-    if (_mesh_dirty) {
+    if (!mesh_is_current()) {
         rebuild_mesh();
     }
     _cached_faces_of_node.clear();
@@ -615,7 +620,7 @@ void GeometryModel::rebuild_faces_of_node() const {
 }
 
 std::span<const FaceId> GeometryModel::faces_of_node(NodeNum node_num) const {
-    if (_faces_of_node_dirty) {
+    if (_faces_of_node_dirty || !mesh_is_current()) {
         rebuild_faces_of_node();
     }
     const auto it = _cached_faces_of_node.find(node_num);
