@@ -96,6 +96,30 @@ TEST_CASE("GeometryModel manages hierarchy and lookups",
     REQUIRE_THROWS(model.add(make_panel("ghost"), "missing-parent"));
 }
 
+TEST_CASE("What outlives its model belongs to none", "[gmm][geometrymodel]") {
+    const auto panel = make_panel("panel");
+    const auto rig = std::make_shared<GeometryGroup>(
+        "rig", std::vector<std::shared_ptr<Geometry>>{panel});
+    std::shared_ptr<GeometryGroup> root;
+    {
+        GeometryModel model("first");
+        model.add(rig);
+        root = model.root_group();
+        REQUIRE(panel->owning_model() == &model);
+    }
+    CHECK(panel->owning_model() == nullptr);
+    CHECK(rig->owning_model() == nullptr);
+    CHECK(root->owning_model() == nullptr);
+
+    // An edit reaches no model that is gone, and another one takes it.
+    panel->set_transform(
+        CoordinateTransformation::from_translation({0.0, 0.0, 1.0}));
+    GeometryModel model("second");
+    model.add(rig);
+    CHECK(panel->owning_model() == &model);
+    CHECK(model.contains("panel"));
+}
+
 TEST_CASE("GeometryModel remove unknown name logs warning",
           "[gmm][geometrymodel]") {
     const LoggerRegistryGuard logger_registry_guard;
