@@ -234,7 +234,7 @@ TEST_CASE("Edits made in place to the parts of an object are taken",
                        std::vector<std::shared_ptr<GeometryItem>>{hole})});
     model.add(rig);
     REQUIRE(area_of(model) == Catch::Approx(1.0).margin(1e-5));
-    REQUIRE(model.faces_of_node(101).empty());
+    REQUIRE(model.faces_of_node(102).empty());
     const auto version = model.get_structure_version();
     REQUIRE(model.get_structure_version() == version);
 
@@ -247,7 +247,8 @@ TEST_CASE("Edits made in place to the parts of an object are taken",
         if (item_first) {
             static_cast<void>(panel->mesh());
         }
-        CHECK_FALSE(model.faces_of_node(101).empty());
+        // The hole takes the whole of the first cell.
+        CHECK(model.faces_of_node(101).empty());
         CHECK_FALSE(model.faces_of_node(102).empty());
         CHECK(model.get_structure_version() == version + 1U);
     }
