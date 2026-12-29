@@ -116,8 +116,8 @@ TEST_CASE("Accelerate does not take a NaN for a singular matrix",
     ResolvedSettings settings;
     settings.backend = Backend::ACCELERATE;
     settings.factorization = Factorization::LU;
-    const auto factorizer =
-        pycanha::solvers::detail::make_factorizer(settings, false);
+    const auto factorizer = pycanha::solvers::detail::make_factorizer(
+        settings, /*symmetric=*/false);
     factorizer->analyze_pattern(matrix);
     Eigen::VectorXd b = Eigen::VectorXd::Ones(matrix.rows());
     Eigen::VectorXd x;
