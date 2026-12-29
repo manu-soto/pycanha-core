@@ -33,9 +33,11 @@ struct ParsedExpression {
 // Parses a formula expression. Python's `**` is accepted for powers and
 // GL(i,j) / GR(i,j) for couplings. Throws std::invalid_argument when the text
 // does not parse or uses array access; the message quotes `display`, or the
-// expression itself when `display` is empty.
-[[nodiscard]] ParsedExpression parse_expression(const std::string& expression,
-                                                std::string_view display = {});
+// expression itself when `display` is empty. The names in `symbols` are read
+// as symbols where the parser has a constant of that name, such as `pi`.
+[[nodiscard]] ParsedExpression parse_expression(
+    const std::string& expression, std::string_view display = {},
+    std::span<const std::string> symbols = {});
 
 // A node of an entity in a formula shape: one of the formula's own nodes
 // (`slot` true, `value` is the slot), or a node fixed by the shape (`value`
