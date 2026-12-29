@@ -106,16 +106,20 @@ class CouplingMatrices {
     [[nodiscard]] BlockStorage value_storage(CouplingBlock block);
 
     /// For a generator that rewrites every value of a block through
-    /// value_storage(), row by row: keeps the couplings it may not overwrite
-    /// (see CouplingSources::may_overwrite).
+    /// value_storage(), row by row: keeps the couplings that another made.
     ///
     /// Call before_row() and after_row() around the write of next_row(); the
     /// rows are written in increasing order and the others need no call. The
-    /// couplings of a user or a file get their value back, and what the
-    /// generator wrote there is dropped. The block's structure must not
-    /// change in between.
+    /// kept couplings get their value back. What the generator wrote on one
+    /// of a user or a file, which stands for the whole coupling, is dropped;
+    /// what it wrote on one of another generator, which is one more path
+    /// between the two nodes, is handed over: after_row() passes its column
+    /// in the block and its value. The block's structure must not change in
+    /// between.
     class RowGuard {
       public:
+        using HandOver = std::function<void(Index column, double value)>;
+
         RowGuard(CouplingMatrices& matrices, CouplingBlock block,
                  Origin generator);
 
@@ -126,16 +130,17 @@ class CouplingMatrices {
         [[nodiscard]] Index next_row() const noexcept { return _next_row; }
         /// Nothing happens for a row other than next_row().
         void before_row(Index row);
-        void after_row();
+        void after_row(const HandOver& hand_over);
 
       private:
         struct Kept {
             std::size_t position;
             double value;
+            bool generated;
         };
         RowGuard(const BlockStorage& storage, const CouplingSources& sources,
                  Origin generator);
-        // The first coupling from `from` on the generator may not overwrite.
+        // The first coupling from `from` on that the generator did not make.
         [[nodiscard]] std::size_t find_protected(std::size_t from) const;
         // The row of _next, which is `from` or a later one.
         [[nodiscard]] Index find_row(Index from) const;
@@ -143,6 +148,7 @@ class CouplingMatrices {
         const CouplingSources* _sources;
         Origin _generator;
         std::span<const StorageIndex> _outer;
+        std::span<const StorageIndex> _inner;
         std::span<double> _values;
         // The protected couplings of the row being written.
         std::vector<Kept> _kept;

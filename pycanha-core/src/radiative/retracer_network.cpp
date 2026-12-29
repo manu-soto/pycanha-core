@@ -334,26 +334,32 @@ SplitResult split_into_slots(const SparseMatrix& trace,
         .values = std::span<const double>(trace.valuePtr(), stored),
         .num_diffusive = nd};
 
-    // The couplings a user or a file set keep their value. They are few, so
+    // The couplings a user or a file set keep their value, and so do those
+    // of the network builder, the radiation across a blanket: what the trace
+    // finds between the same two nodes joins the overflow. They are few, so
     // the rows between them are written without a test, and they get it back
     // once their own row is written.
     using RowGuard = CouplingMatrices::RowGuard;
     struct Guard {
         RowGuard rows;
-        Index offset = 0;  // the trace row of the block's first row
+        // The trace row and column of the block's first row and column.
+        Index row_offset = 0;
+        Index col_offset = 0;
     };
     std::array<Guard, 3> guards{
         {{.rows = RowGuard(matrices, CouplingBlock::dd, Origin::radiative)},
-         {.rows = RowGuard(matrices, CouplingBlock::db, Origin::radiative)},
+         {.rows = RowGuard(matrices, CouplingBlock::db, Origin::radiative),
+          .col_offset = nd},
          {.rows = RowGuard(matrices, CouplingBlock::bb, Origin::radiative),
-          .offset = nd}}};
+          .row_offset = nd,
+          .col_offset = nd}}};
     Index written = 0;
     while (written < num_nodes) {
         Index guarded = num_nodes;
         for (const Guard& guard : guards) {
             if (guard.rows.has_next()) {
                 guarded =
-                    std::min(guarded, guard.offset + guard.rows.next_row());
+                    std::min(guarded, guard.row_offset + guard.rows.next_row());
             }
         }
         write_rows(write, written, guarded, overflow, result);
@@ -361,11 +367,17 @@ SplitResult split_into_slots(const SparseMatrix& trace,
             break;
         }
         for (Guard& guard : guards) {
-            guard.rows.before_row(guarded - guard.offset);
+            guard.rows.before_row(guarded - guard.row_offset);
         }
         write_rows(write, guarded, guarded + 1, overflow, result);
         for (Guard& guard : guards) {
-            guard.rows.after_row();
+            guard.rows.after_row([&overflow, &result, guarded, &guard](
+                                     Index column, double value) {
+                overflow.emplace_back(
+                    static_cast<SparseIndex>(guarded),
+                    static_cast<SparseIndex>(column + guard.col_offset), value);
+                result.overflow_total += value;
+            });
         }
         written = guarded + 1;
     }
@@ -377,7 +389,7 @@ SplitResult split_into_slots(const SparseMatrix& trace,
     return result;
 }
 
-void insert_new_pairs(ThermalMathematicalModel& tmm,
+bool insert_new_pairs(ThermalMathematicalModel& tmm,
                       const SparseMatrix& couplings) {
     ThermalNetwork& network = tmm.network();
     network.synchronize_structure();
@@ -385,18 +397,19 @@ void insert_new_pairs(ThermalMathematicalModel& tmm,
     const NodePairs pairs =
         new_pairs(couplings, network.radiative_matrices(), tmm.nodes());
     if (pairs.first.empty()) {
-        return;
+        return false;
     }
     RadiativeCouplings& stored = tmm.radiative_couplings();
     if (pairs.first_submodel.empty()) {
         static_cast<void>(stored.add_couplings(pairs.first, pairs.second,
                                                pairs.values, CouplingMerge::NEW,
                                                Origin::radiative));
-        return;
+        return true;
     }
     static_cast<void>(stored.add_couplings(
         pairs.first, pairs.second, pairs.values, CouplingMerge::NEW,
         pairs.first_submodel, pairs.second_submodel, Origin::radiative));
+    return true;
 }
 
 ExistingCouplingReport prepare_couplings(
