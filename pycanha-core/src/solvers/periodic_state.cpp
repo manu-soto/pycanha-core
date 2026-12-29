@@ -31,6 +31,7 @@
 #include "pycanha-core/thermaldata/data_model.hpp"
 #include "pycanha-core/thermaldata/data_model_store.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
@@ -726,6 +727,12 @@ bool PeriodicState::run_phase(const Phase& phase,
         }
         balance_arithmetic_nodes(phase.time_step, phase.steps);
         start_state = Td;
+        // The heaters take the periods, the settling ones too, as one
+        // transient, and count the last one alone.
+        if (report.periods > 0) {
+            tmm.heaters().continue_next_solve();
+        }
+        tmm.heaters().reset_all(_resolved.start_time);
         if (phase.runner != nullptr) {
             phase.runner->solve();
         } else {

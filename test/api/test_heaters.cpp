@@ -167,6 +167,28 @@ TEST_CASE(
     REQUIRE(temperature(native, 1) < 286.0);
 }
 
+TEST_CASE("The duty cycle counts the steps of every solve", "[api][heaters]") {
+    // The same 1000 s again: the model time goes back, the totals go on.
+    ThermalModel tm("repeated");
+    plate_and_sink(tm, 300.0);
+    tm.heaters().define("h", thermostat({1}, {1}, 280.0, 285.0, 40.0));
+    double time_on = 0.0;
+    for (int solve = 1; solve <= 3; ++solve) {
+        solve_transient(tm, 1000.0, 1.0);
+        const HeaterStatus status = tm.heaters().status("h");
+        REQUIRE(status.time_on > time_on);
+        REQUIRE(status.duty_cycle ==
+                Catch::Approx(status.time_on / (1000.0 * solve)).margin(1e-12));
+        time_on = status.time_on;
+    }
+    // After a reset, the next solve alone.
+    tm.heaters().reset_all(tm.tmm().time);
+    solve_transient(tm, 1000.0, 1.0);
+    const HeaterStatus status = tm.heaters().status("h");
+    REQUIRE(status.duty_cycle ==
+            Catch::Approx(status.time_on / 1000.0).margin(1e-12));
+}
+
 TEST_CASE("Proportional thermostats reach the law's fixed point",
           "[api][heaters]") {
     // 20 W over a 40 K band on 1 W/K: G (T - 270) = 20 (320 - T) / 40.

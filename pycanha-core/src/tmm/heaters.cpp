@@ -334,11 +334,14 @@ struct Heaters::Entry {
     bool kept_switch_on{false};
     bool kept_evaluated{false};
     double last_step_end{nan_value};
-    double reference_time{nan_value};
+    // The length of the steps the totals count.
+    double counted_time{0.0};
 
     // PID: the values kept at the last step end (in a steady state, at the
     // last evaluation), and those the current step would keep.
     bool pid_started{false};
+    // The first evaluation of a transient that goes on from the last one.
+    bool pid_continues{false};
     double pid_time{0.0};
     double pid_error{0.0};
     double pid_integral{0.0};
@@ -472,7 +475,12 @@ class Heaters::Evaluation {
             entry.pid_integral = 0.0;
             entry.pid_derivative = 0.0;
             first = true;
+        } else if (entry.pid_continues) {
+            // The same integral, from the temperatures this solve starts at.
+            entry.pid_time = _time;
+            entry.pid_error = error;
         }
+        entry.pid_continues = false;
         // A steady state takes one unit of pseudo-time per evaluation after
         // the first.
         const double time =
@@ -668,7 +676,8 @@ void Heaters::reset(std::string_view name, double time) {
     entry->status.switch_ons = 0;
     entry->status.time_on = 0.0;
     entry->status.duty_cycle = 0.0;
-    entry->reference_time = time;
+    entry->counted_time = 0.0;
+    entry->last_step_end = time;
 }
 
 void Heaters::reset_all(double time) {
@@ -781,6 +790,7 @@ void Heaters::write_loads(ThermalMathematicalModel& tmm) const {
 }
 
 void Heaters::begin_solve(ThermalMathematicalModel& tmm, bool steady) {
+    const bool continues = std::exchange(_continue, false) && !steady;
     if (_entries.empty()) {
         return;
     }
@@ -789,12 +799,10 @@ void Heaters::begin_solve(ThermalMathematicalModel& tmm, bool steady) {
     resolve(tmm);
     for (const auto& entry : _entries) {
         entry->damping_started = false;
-        entry->pid_started = false;
+        entry->pid_started = continues && entry->pid_started;
+        entry->pid_continues = entry->pid_started;
         if (!steady) {
             entry->last_step_end = tmm.time;
-            if (std::isnan(entry->reference_time)) {
-                entry->reference_time = tmm.time;
-            }
         }
     }
 }
@@ -842,21 +850,22 @@ void Heaters::end_step(const ThermalMathematicalModel& tmm) {
             entry->keep_pid_step();
         }
         HeaterStatus& totals = entry->status;
+        // A heater defined during the step does not count it.
+        const double step = std::isnan(entry->last_step_end)
+                                ? 0.0
+                                : time - entry->last_step_end;
+        entry->counted_time += step;
         if (totals.on) {
             if (!entry->on_at_step_end) {
                 ++totals.switch_ons;
             }
-            if (!std::isnan(entry->last_step_end)) {
-                totals.time_on += time - entry->last_step_end;
-            }
+            totals.time_on += step;
         }
         entry->on_at_step_end = totals.on;
         entry->last_step_end = time;
-        if (std::isnan(entry->reference_time)) {
-            entry->reference_time = time;
-        }
-        const double elapsed = time - entry->reference_time;
-        totals.duty_cycle = (elapsed > 0.0) ? totals.time_on / elapsed : 0.0;
+        totals.duty_cycle = (entry->counted_time > 0.0)
+                                ? totals.time_on / entry->counted_time
+                                : 0.0;
     }
 }
 
