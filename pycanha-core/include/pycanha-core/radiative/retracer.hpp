@@ -122,8 +122,9 @@ struct RetracerStatistics {
     /// Active faces without a node, whose optical properties are taken at
     /// 273.15 K and whose couplings are dropped.
     std::int64_t faces_without_node = 0;
-    /// Of the last trace: couplings with no slot in the model and their
-    /// share of the sum of every coupling [m^2/m^2].
+    /// Of the last trace: couplings with no slot in the model (or whose slot
+    /// holds a coupling of the network builder) and their share of the sum of
+    /// every coupling [m^2/m^2].
     std::int64_t overflow_couplings = 0;
     double overflow_share = 0.0;
     /// Of the last trace, over the faces with a node [m^2]: the couplings to
@@ -197,6 +198,12 @@ struct RetracerStatistics {
  * model's radiative matrices (the overflow) is carried as an internal load,
  * exact at convergence; with write-back, end_solve() inserts the overflow
  * of the last trace into the model, which then needs initialize() again.
+ *
+ * The radiative couplings that the network builder made (the effective
+ * emittance across a blanket) keep their value: no ray sees them. What a
+ * trace finds between the two nodes of one, by reflection on the rest of the
+ * model, is one more path beside it: it is part of the overflow, and stays
+ * out of the model at the end of the solve.
  *
  * Only the IR band is traced: solar loads and solar optical properties are
  * not touched. Inactive faces and the Monte-Carlo residue are dropped from

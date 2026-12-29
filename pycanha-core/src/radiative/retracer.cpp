@@ -786,7 +786,9 @@ bool RadiativeRetracer::end_solve() {
     if (!_options.write_back || _overflow.nonZeros() == 0) {
         return false;
     }
-    detail::insert_new_pairs(*_tmm, _overflow);
+    if (!detail::insert_new_pairs(*_tmm, _overflow)) {
+        return false;
+    }
     _overflow = SparseMatrix();
     _load.clear();
     _fit.reset();
