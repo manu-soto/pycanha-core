@@ -30,6 +30,18 @@ class CallbackContext {
 
 class CallbackRegistry {
   public:
+    // One of the callbacks below, as the model runs it.
+    struct Call {
+        CallbackRegistry* registry;
+        std::function<void(CallbackContext&)> CallbackRegistry::* callback;
+
+        void operator()() const { registry->invoke(registry->*callback); }
+        // Whether it has anything to run now.
+        [[nodiscard]] bool runs() const noexcept {
+            return registry->active && static_cast<bool>(registry->*callback);
+        }
+    };
+
     explicit CallbackRegistry(ThermalModel& tm);
 
     bool active{true};
@@ -42,6 +54,7 @@ class CallbackRegistry {
     void invoke_after_timestep();
 
   private:
+    void invoke(const std::function<void(CallbackContext&)>& callback);
     [[nodiscard]] CallbackContext make_context() const;
 
     ThermalModel* _tm{nullptr};
