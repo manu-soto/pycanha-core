@@ -81,14 +81,16 @@ TriMeshD GeometryItem::build_mesh() const {
     return built;
 }
 
-const TriMeshD& GeometryItem::mesh() const {
-    if (!_cached_mesh.has_value()) {
-        _cached_mesh = build_mesh();
+std::shared_ptr<const TriMeshD> GeometryItem::mesh_ptr() const {
+    if (_cached_mesh == nullptr) {
+        detail::renew_mesh(_cached_mesh, build_mesh());
     }
-    return *_cached_mesh;
+    return _cached_mesh;
 }
 
-void GeometryItem::create_mesh() { _cached_mesh = build_mesh(); }
+void GeometryItem::create_mesh() {
+    detail::renew_mesh(_cached_mesh, build_mesh());
+}
 
 void GeometryItem::invalidate_cache() { _cached_mesh.reset(); }
 
