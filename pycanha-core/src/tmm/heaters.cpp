@@ -1050,6 +1050,16 @@ void Heaters::slopes(const ThermalMathematicalModel& tmm,
     }
 }
 
+bool Heaters::follow_temperatures() const noexcept {
+    return active && std::ranges::any_of(_entries, [](const auto& entry) {
+               const ThermostatHeater& heater = entry->thermostat;
+               return entry->is_pid ||
+                      heater.transient_mode == TransientMode::PROPORTIONAL ||
+                      heater.power_dependence ==
+                          PowerDependence::LOAD_TEMPERATURE;
+           });
+}
+
 void Heaters::append_timed_tables(double start, double end,
                                   std::vector<TimedTable>& tables) const {
     if (!active) {

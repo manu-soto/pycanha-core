@@ -38,6 +38,7 @@
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/parameters/table.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/thermaldata/timed_table.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
@@ -1692,71 +1693,185 @@ FormulaDependencies Formulas::dependencies() const {
 
 namespace {
 
-// Which of `alive` are not 0, or the first of them alone.
-template <typename Flags>
-[[nodiscard]] std::vector<std::size_t> alive_instances(const Flags& alive,
-                                                       bool first_only) {
-    std::vector<std::size_t> instances;
-    for (std::size_t instance = 0U; instance < alive.size(); ++instance) {
-        if (alive[instance] == 0U) {
-            continue;
+// The tables of time that a model reads, each line in time of one once: many
+// formulas may read it.
+class TimedTableReaders {
+  public:
+    TimedTableReaders(const Parameters& parameters, double start, double end)
+        : _parameters(&parameters), _start(start), _end(end) {}
+
+    // A reader of the table `name`: a heat load that follows it, or anything
+    // else.
+    void add(const std::string& name, const TimedTable::Reading& reading,
+             const std::optional<TimedTable::Load>& load) {
+        const Table* table = _parameters->find_table(name);
+        if (table == nullptr) {
+            return;
         }
-        instances.push_back(instance);
-        if (first_only) {
-            break;
+        const std::tuple key{name, reading.rate, reading.offset};
+        auto found = _lines.find(key);
+        if (found == _lines.end()) {
+            // The others jump at their points, and which side of the jump a
+            // step reads there is theirs to say.
+            const bool linear = table->lookup_table().interpolation_method() ==
+                                InterpolationMethod::Linear;
+            Line first{.table = TimedTable(table->lookup_table(), reading,
+                                           _start, _end),
+                       .loads = {},
+                       .loads_alone = linear};
+            found = _lines.emplace(key, std::move(first)).first;
+        }
+        Line& line = found->second;
+        if (load.has_value()) {
+            line.loads.push_back(*load);
+        } else {
+            line.loads_alone = false;
         }
     }
-    return instances;
+
+    // The tables that change, with their loads when nothing else reads them.
+    [[nodiscard]] std::vector<TimedTable> take() {
+        std::vector<TimedTable> tables;
+        for (auto& [key, line] : _lines) {
+            if (line.table.constant()) {
+                continue;
+            }
+            if (line.loads_alone) {
+                line.table.set_loads(std::move(line.loads));
+            }
+            tables.push_back(std::move(line.table));
+        }
+        return tables;
+    }
+
+  private:
+    struct Line {
+        TimedTable table;
+        std::vector<TimedTable::Load> loads;
+        bool loads_alone{false};
+    };
+
+    const Parameters* _parameters;
+    double _start;
+    double _end;
+    // By name, rate and offset.
+    std::map<std::tuple<std::string, double, double>, Line> _lines;
+};
+
+// The loads that formulas read: what they do is not known from the load alone.
+class LoadsRead {
+  public:
+    // Those of `batch`; a callable formula may read any.
+    template <typename FormulaBatch>
+    void add(const FormulaBatch& batch) {
+        if (batch.shape == nullptr) {
+            _any = true;
+            return;
+        }
+        for (const detail::EntityPattern& entity : batch.shape->entities) {
+            if (!is_load(entity.type)) {
+                continue;
+            }
+            for (std::size_t instance = 0U; instance < batch.alive.size();
+                 ++instance) {
+                if (batch.alive[instance] != 0U) {
+                    _loads.emplace(entity.type, entity.node_1.node(
+                                                    batch.nodes_of(instance)));
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] bool contain(EntityType type, NodeNum node) const {
+        return _any || _loads.contains({type, node});
+    }
+
+  private:
+    std::set<std::pair<EntityType, NodeNum>> _loads;
+    bool _any{false};
+};
+
+// The formulas of `batch` as readers of the table that `call` names.
+template <typename FormulaBatch>
+void add_readers(const FormulaBatch& batch, const detail::TimedCall& call,
+                 const Parameters& parameters, const LoadsRead& loads_read,
+                 TimedTableReaders& readers) {
+    const detail::EntityPattern& target = batch.shape->text.target;
+    std::optional<detail::TimedLine> line;
+    bool found = false;
+    for (std::size_t instance = 0U; instance < batch.alive.size(); ++instance) {
+        if (batch.alive[instance] == 0U) {
+            continue;
+        }
+        // One stands for all, unless each has numbers of its own there.
+        if (!found || call.own_numbers) {
+            line = detail::line_in_time(*batch.shape, call,
+                                        batch.numbers_of(instance), parameters);
+            found = true;
+        }
+        if (!line.has_value()) {
+            continue;
+        }
+        std::optional<TimedTable::Load> load;
+        if (line->factor.has_value() && is_load(target.type)) {
+            const NodeNum node = target.node_1.node(batch.nodes_of(instance));
+            if (!loads_read.contain(target.type, node)) {
+                load = {.node = node, .factor = *line->factor};
+            }
+        }
+        readers.add(call.table, {.rate = line->rate, .offset = line->offset},
+                    load);
+    }
 }
 
 }  // namespace
 
 std::vector<TimedTable> Formulas::timed_tables(double start, double end) const {
-    std::vector<TimedTable> tables;
     if (_parameters == nullptr) {
-        return tables;
+        return {};
     }
-    // Each line in time of a table once: many formulas may read it.
-    std::set<std::tuple<std::string, double, double>> done;
-    const auto add = [&](const std::string& name,
-                         const TimedTable::Reading& reading) {
-        const Table* table = _parameters->find_table(name);
-        if (table == nullptr ||
-            !done.emplace(name, reading.rate, reading.offset).second) {
-            return;
-        }
-        TimedTable timed(table->lookup_table(), reading, start, end);
-        if (!timed.constant()) {
-            tables.push_back(std::move(timed));
-        }
-    };
+    TimedTableReaders readers(*_parameters, start, end);
     for (const std::string& name : _parameters->table_names()) {
         if (_parameters->table(name).evaluated_at() == "time") {
-            add(name, {});
+            readers.add(name, {}, std::nullopt);
         }
     }
     if (!active) {
-        return tables;
+        return readers.take();
+    }
+    LoadsRead loads_read;
+    for (const Batch& batch : _batches) {
+        if (batch.live > 0U) {
+            loads_read.add(batch);
+        }
     }
     for (const Batch& batch : _batches) {
         if (batch.shape == nullptr || batch.live == 0U) {
             continue;
         }
         for (const auto& call : detail::timed_calls(*batch.shape)) {
-            // One stands for all, unless each has numbers of its own there.
-            for (const std::size_t instance :
-                 alive_instances(batch.alive, !call.own_numbers)) {
-                const auto line = detail::line_in_time(
-                    *batch.shape, call, batch.numbers_of(instance),
-                    *_parameters);
-                if (line.has_value()) {
-                    add(call.table,
-                        {.rate = line->first, .offset = line->second});
-                }
-            }
+            add_readers(batch, call, *_parameters, loads_read, readers);
         }
     }
-    return tables;
+    return readers.take();
+}
+
+namespace {
+
+[[nodiscard]] bool reads_temperature(const detail::FormulaShape& shape) {
+    return std::ranges::any_of(shape.entities,
+                               [](const detail::EntityPattern& entity) {
+                                   return entity.type == EntityType::t;
+                               });
+}
+
+}  // namespace
+
+bool Formulas::may_follow_temperatures() const {
+    return active && std::ranges::any_of(_batches, [](const Batch& batch) {
+               return batch.live > 0U && (batch.shape == nullptr ||
+                                          reads_temperature(*batch.shape));
+           });
 }
 
 std::pair<std::size_t, std::optional<Entity>> Formulas::temperature_formulas_on(
@@ -1765,12 +1880,6 @@ std::pair<std::size_t, std::optional<Entity>> Formulas::temperature_formulas_on(
     if (!active) {
         return found;
     }
-    const auto reads_temperature = [](const detail::FormulaShape& shape) {
-        return std::ranges::any_of(shape.entities,
-                                   [](const detail::EntityPattern& entity) {
-                                       return entity.type == EntityType::t;
-                                   });
-    };
     for (const Batch& stored : _batches) {
         if ((stored.shape == nullptr) || (stored.live == 0U) ||
             (std::ranges::find(types, stored.shape->text.target.type) ==

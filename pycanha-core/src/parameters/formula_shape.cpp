@@ -941,6 +941,40 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
     return shape;
 }
 
+namespace {
+
+// What `tree` changes by per unit of `call`, a function call in it, or null
+// unless that is one expression whatever the call gives.
+[[nodiscard]] ExpressionNode factor_of(const ExpressionNode& tree,
+                                       const ExpressionNode& call) {
+    const SymbolNode unit = SymEngine::symbol("the value of the table");
+    try {
+        const ExpressionNode factor =
+            SymEngine::diff(tree->subs({{call, unit}}), unit);
+        if (!SymEngine::free_symbols(*factor).contains(unit)) {
+            return factor;
+        }
+    } catch (const SymEngine::SymEngineException&) {
+        // It has no derivative.
+        return {};
+    }
+    return {};
+}
+
+// Nothing when it reads what is not in `values`: a node, a coupling or a
+// table.
+[[nodiscard]] std::optional<double> number_of(
+    const ExpressionNode& expression,
+    const SymEngine::map_basic_basic& values) {
+    try {
+        return SymEngine::eval_double(*expression->subs(values));
+    } catch (const SymEngine::SymEngineException&) {
+        return std::nullopt;
+    }
+}
+
+}  // namespace
+
 std::vector<TimedCall> timed_calls(const FormulaShape& shape) {
     std::vector<TimedCall> calls;
     if (shape.lowered.tables.empty() ||
@@ -967,21 +1001,32 @@ std::vector<TimedCall> timed_calls(const FormulaShape& shape) {
 
     const SymEngine::RCP<const SymEngine::Basic> zero = SymEngine::integer(0);
     std::vector<SymEngine::RCP<const SymEngine::Basic>> open{parsed.tree};
+    SymEngine::set_basic done;
     while (!open.empty()) {
         const SymEngine::RCP<const SymEngine::Basic> node = open.back();
         open.pop_back();
         const auto arguments = node->get_args();
         open.insert(open.end(), arguments.begin(), arguments.end());
-        if (node->get_type_code() != SymEngine::SYMENGINE_FUNCTIONSYMBOL) {
+        // The same call at two places is one: its factor has both.
+        if (node->get_type_code() != SymEngine::SYMENGINE_FUNCTIONSYMBOL ||
+            !done.insert(node).second) {
             continue;
         }
         call.table =
             SymEngine::down_cast<const SymEngine::FunctionSymbol&>(*node)
                 .get_name();
+        // The mean of a table between two arguments is not one value of it.
+        call.factor = {};
+        if (arguments.size() == 1U) {
+            call.factor = factor_of(parsed.tree, node);
+        }
         for (const auto& argument : arguments) {
-            const auto symbols = SymEngine::free_symbols(*argument);
+            auto symbols = SymEngine::free_symbols(*argument);
             if (!symbols.contains(time)) {
                 continue;
+            }
+            if (!call.factor.is_null()) {
+                symbols.merge(SymEngine::free_symbols(*call.factor));
             }
             call.own_numbers = std::ranges::any_of(
                 shape.text.numbers, [&symbols](const std::string& number) {
@@ -999,13 +1044,21 @@ std::vector<TimedCall> timed_calls(const FormulaShape& shape) {
     return calls;
 }
 
-std::optional<std::pair<double, double>> line_in_time(
-    const FormulaShape& shape, const TimedCall& call,
-    std::span<const double> numbers, const Parameters& parameters) {
+std::optional<TimedLine> line_in_time(const FormulaShape& shape,
+                                      const TimedCall& call,
+                                      std::span<const double> numbers,
+                                      const Parameters& parameters) {
     SymEngine::map_basic_basic values;
     for (std::size_t slot = 0U; slot < numbers.size(); ++slot) {
         values[SymEngine::symbol(shape.text.numbers[slot])] =
             SymEngine::real_double(numbers[slot]);
+    }
+    TimedLine line;
+    if (!call.factor.is_null()) {
+        line.factor = number_of(call.factor, values);
+        if (line.factor == 0.0) {
+            line.factor.reset();
+        }
     }
     for (const auto& [symbol, name] : call.parameters) {
         const auto value = parameters.get_parameter_optional(name);
@@ -1020,13 +1073,14 @@ std::optional<std::pair<double, double>> line_in_time(
                 SymEngine::real_double(static_cast<double>(*whole));
         }
     }
-    try {
-        return std::pair{SymEngine::eval_double(*call.rate->subs(values)),
-                         SymEngine::eval_double(*call.offset->subs(values))};
-    } catch (const SymEngine::SymEngineException&) {
-        // It reads a node, a coupling or another table.
+    const auto rate = number_of(call.rate, values);
+    const auto offset = number_of(call.offset, values);
+    if (!rate.has_value() || !offset.has_value()) {
         return std::nullopt;
     }
+    line.rate = *rate;
+    line.offset = *offset;
+    return line;
 }
 
 const ShapeDerivatives& shape_derivatives(const FormulaShape& shape) {

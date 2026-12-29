@@ -7,12 +7,16 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "pycanha-core/config.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/callback_registry.hpp"
@@ -35,6 +39,8 @@
 
 namespace {
 
+using pycanha::solvers::Backend;
+using pycanha::solvers::CapacityScheme;
 using pycanha::solvers::IterationMethod;
 using pycanha::solvers::ResolveContext;
 using pycanha::solvers::Settings;
@@ -93,6 +99,80 @@ std::vector<double> output_times(const pycanha::DenseTimeSeries& table) {
         times.push_back(table.times()(row));
     }
     return times;
+}
+
+// Three nodes with capacity, one of them (3) of a time constant of a few
+// seconds, a node without any (4) and space, under a load that grows with the
+// time.
+std::shared_ptr<pycanha::ThermalMathematicalModel> make_stiff_model() {
+    auto model = std::make_shared<pycanha::ThermalMathematicalModel>("stiff");
+    const std::vector<double> capacities{500.0, 2000.0, 4.0, 0.0};
+    for (int number = 1; number <= 4; ++number) {
+        pycanha::Node node(number);
+        node.set_T(300.0 - (5.0 * number));
+        node.set_C(capacities[static_cast<std::size_t>(number - 1)]);
+        model->add_node(node);
+    }
+    pycanha::Node space(99);
+    space.set_type(pycanha::BOUNDARY_NODE);
+    space.set_T(3.0);
+    model->add_node(space);
+    model->add_conductive_coupling(1, 2, 0.5);
+    model->add_conductive_coupling(1, 3, 0.4);
+    model->add_conductive_coupling(3, 4, 0.3);
+    model->add_radiative_coupling(1, 99, 0.3);
+    model->add_radiative_coupling(3, 99, 0.05);
+    model->add_radiative_coupling(4, 99, 0.02);
+    model->formulas().add_formula("QS3", "5.0 + 0.5 * time");
+    return model;
+}
+
+// What changes during a step of the stiff model besides its load of time. All
+// but the first two follow the temperatures; the loads by half as much as the
+// couplings of node 3 do.
+enum class Change : std::uint8_t {
+    NOTHING,
+    CAPACITY_WITH_TIME,
+    CAPACITY,
+    LOAD,
+    HEATER,
+    CALLBACK,
+};
+
+void add_change(pycanha::ThermalMathematicalModel& model, Change change) {
+    constexpr double slope = 0.6;
+    constexpr double balance = 285.0;
+    switch (change) {
+        case Change::NOTHING:
+            return;
+        case Change::CAPACITY_WITH_TIME:
+            model.formulas().add_formula("C1", "500.0 + 5.0 * time");
+            return;
+        case Change::CAPACITY:
+            model.formulas().add_formula("C1", "2.0 * T1");
+            return;
+        case Change::LOAD:
+            model.formulas().add_formula("QI3", "0.6 * (T3 - 285.0)");
+            return;
+        case Change::HEATER: {
+            pycanha::ThermostatHeater heater;
+            heater.nodes.sensors = {3};
+            heater.nodes.loads = {3};
+            heater.on_temperature = 235.0;
+            heater.off_temperature = 335.0;
+            heater.power = slope * 100.0;
+            heater.transient_mode = pycanha::TransientMode::PROPORTIONAL;
+            model.heaters().define("heater", heater);
+            return;
+        }
+        case Change::CALLBACK:
+            model.python_callbacks_active = true;
+            model.python_extern_callback_solver_loop = [&model]() {
+                auto& nodes = model.nodes();
+                nodes.set_qi(3, slope * (nodes.get_T(3) - balance));
+            };
+            return;
+    }
 }
 
 // The largest difference from the exact solution at the outputs.
@@ -545,7 +625,7 @@ TEST_CASE("Steps whose iterations do not converge are halved to the minimum",
     auto model = make_linear_model();
     CrankNicolson solver(model);
     // One iteration never meets the tolerance; on this linear model it is
-    // the whole trapezoidal step.
+    // the trapezoidal step.
     Settings settings = adaptive_settings(5.0, 8.0, 0.0);
     settings.max_iterations = 1;
     settings.min_time_step = 1.0;
@@ -555,15 +635,16 @@ TEST_CASE("Steps whose iterations do not converge are halved to the minimum",
 
     const SolverReport& report = solver.report();
     INFO(report.to_string());
-    // 5 s (to the end), 2.5 s and 1.25 s rejected, then 1 s steps.
+    // 5 s (to the end), 2.5 s and 1.25 s rejected, then 1 s steps, each as
+    // two halves.
     REQUIRE(report.rejected_steps == 3);
     REQUIRE(report.steps == 5);
     REQUIRE(report.nonconverged_steps == 5);
     REQUIRE(report.min_step == 1.0);
     REQUIRE(report.max_step == 1.0);
     double temperature = start_temperature;
-    for (int step = 0; step < 5; ++step) {
-        const double c_over = 2.0 * capacity;
+    for (int half = 0; half < 10; ++half) {
+        const double c_over = 4.0 * capacity;
         temperature =
             (((c_over - conductance) * temperature) + (2.0 * dissipation) +
              (2.0 * conductance * sink_temperature)) /
@@ -572,6 +653,456 @@ TEST_CASE("Steps whose iterations do not converge are halved to the minimum",
     const pycanha::DenseTimeSeries& table = solver.output_model().T();
     REQUIRE(table.num_timesteps() == 2);
     REQUIRE(table.values()(1, 0) == Catch::Approx(temperature).margin(1e-9));
+}
+
+TEST_CASE("The estimate is a third of the difference from the whole step",
+          "[solver][transient][adaptive]") {
+    const auto error_of = [](const Settings& numerics, Change change) {
+        // One step of 40 s: whole, as two of 20 s, and adaptive.
+        const auto run = [&](double time_step, TimeStepMode mode) {
+            auto model = make_stiff_model();
+            add_change(*model, change);
+            CrankNicolson solver(model);
+            Settings settings = numerics;
+            settings.tolerance = 1.0e-9;
+            settings.max_iterations = 100;
+            settings.threads = 1;
+            settings.start_time = 0.0;
+            settings.end_time = 40.0;
+            settings.time_step = time_step;
+            settings.output_interval = 0.0;
+            settings.time_step_mode = mode;
+            if (mode == TimeStepMode::ADAPTIVE) {
+                settings.step_tolerance = 1.0e3;
+            }
+            solver.set_settings(settings);
+            solver.initialize();
+            solver.solve();
+            const Eigen::VectorXd end =
+                solver.output_model().T().values().row(1).transpose();
+            return std::pair{end, solver.report()};
+        };
+        const auto [whole, one] = run(40.0, TimeStepMode::FIXED);
+        const auto [halves, two] = run(20.0, TimeStepMode::FIXED);
+        const auto [adaptive, report] = run(40.0, TimeStepMode::ADAPTIVE);
+        REQUIRE(one.steps == 1);
+        REQUIRE(two.steps == 2);
+        REQUIRE(report.steps == 1);
+        REQUIRE((adaptive - halves).cwiseAbs().maxCoeff() < 1.0e-7);
+        // The three nodes with capacity come first.
+        const double difference =
+            (whole - halves).head(3).cwiseAbs().maxCoeff();
+        INFO("change " << static_cast<int>(change) << ", difference "
+                       << difference << ", estimate " << report.max_step_error);
+        REQUIRE(difference > 0.1);
+        REQUIRE(report.max_step_error > 0.97 * difference / 3.0);
+        REQUIRE(report.max_step_error < 1.05 * difference / 3.0);
+    };
+
+    Settings numerics;
+    const Change change =
+        GENERATE(Change::NOTHING, Change::CAPACITY_WITH_TIME, Change::CAPACITY,
+                 Change::LOAD, Change::HEATER, Change::CALLBACK);
+    numerics.capacity_scheme = GENERATE(CapacityScheme::AVERAGE_RATE,
+                                        CapacityScheme::AVERAGE_CAPACITY);
+    SECTION("on the default configuration") { error_of(numerics, change); }
+    SECTION("on the factors of each iteration") {
+        numerics.backend = Backend::EIGEN;
+        error_of(numerics, change);
+    }
+    if constexpr (pycanha::MKL_ENABLED) {
+        SECTION("on earlier factors, loosely") {
+            numerics.backend = GENERATE(Backend::PARDISO, Backend::LAPACK);
+            numerics.reuse_factors = true;
+            error_of(numerics, change);
+        }
+    }
+}
+
+TEST_CASE("Adaptive steps of one length keep one factorization",
+          "[solver][transient][adaptive]") {
+    auto model = make_linear_model();
+    CrankNicolson solver(model);
+    // At rest from the start: 100 steps of 1 s, none longer.
+    model->nodes().set_T(1, sink_temperature + (dissipation / conductance));
+    Settings settings = adaptive_settings(100.0, 1.0, 0.0);
+    settings.max_time_step = 1.0;
+    settings.fixed_couplings = true;
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    const SolverReport& report = solver.report();
+    INFO(report.to_string());
+    REQUIRE(report.steps == 100);
+    REQUIRE(report.factorizations == 1);
+}
+
+TEST_CASE("Each half of a step iterates from where the temperatures go",
+          "[solver][transient][adaptive]") {
+    // The halves of steps of 25 s against fixed steps as long as they are.
+    const auto run = [](double length, TimeStepMode mode) {
+        pycanha::ThermalModel tm("eclipse");
+        build_eclipse_model(tm.tmm());
+        auto& solver = tm.solvers().transient().crank_nicolson();
+        Settings settings = eclipse_settings(length, orbit_end);
+        settings.time_step_mode = mode;
+        if (mode == TimeStepMode::ADAPTIVE) {
+            settings.max_time_step = length;
+            settings.step_tolerance = 1.0e3;
+        }
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        return solver.report();
+    };
+    const SolverReport fixed = run(12.5, TimeStepMode::FIXED);
+    const SolverReport adaptive = run(25.0, TimeStepMode::ADAPTIVE);
+    REQUIRE(fixed.converged());
+    REQUIRE(adaptive.converged());
+    const double per_fixed = static_cast<double>(fixed.iterations) /
+                             static_cast<double>(fixed.steps);
+    const double per_half = static_cast<double>(adaptive.iterations) /
+                            static_cast<double>(2 * adaptive.steps);
+    INFO("iterations: " << per_fixed << " of a fixed step, " << per_half
+                        << " of a half");
+    REQUIRE(per_half < 0.9 * per_fixed);
+}
+
+TEST_CASE("A half is not accepted on the formulas of its start",
+          "[solver][transient][adaptive]") {
+    // Half of the coupling as a load that follows the temperature, and an
+    // iteration tolerance above what a half of 2 s changes in that load.
+    auto model = make_linear_model();
+    model->conductive_couplings().set_coupling_value(1, 2, 0.5 * conductance);
+    model->formulas().add_formula("QS1", "0.5 * (200.0 - T1)");
+    CrankNicolson solver(model);
+    Settings settings = adaptive_settings(100.0, 4.0, 0.0);
+    settings.tolerance = 0.05;
+    settings.max_time_step = 4.0;
+    settings.step_tolerance = 1.0e3;
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    INFO(solver.report().to_string());
+    REQUIRE(solver.report().steps == 25);
+    REQUIRE(largest_error(solver) < 0.01);
+}
+
+TEST_CASE("A solve that threw leaves no temperatures to start from",
+          "[solver][transient][adaptive]") {
+    // Fixed steps of a node in balance, after adaptive ones whose callback
+    // throws within a step that looks ahead.
+    const auto run_fixed = [](bool after_a_throw) {
+        auto model = make_linear_model();
+        CrankNicolson solver(model);
+        Settings settings = adaptive_settings(100.0, 10.0, 0.0);
+        if (after_a_throw) {
+            solver.set_settings(settings);
+            solver.initialize();
+            model->python_callbacks_active = true;
+            model->python_extern_callback_solver_loop = [&model]() {
+                if (model->time > 50.0) {
+                    throw std::runtime_error("stop");
+                }
+            };
+            REQUIRE_THROWS_AS(solver.solve(), std::runtime_error);
+            model->python_callbacks_active = false;
+            solver.deinitialize();
+        }
+        model->nodes().set_T(1, sink_temperature + (dissipation / conductance));
+        settings.time_step_mode = TimeStepMode::FIXED;
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.report().steps == 10);
+        return solver.report().iterations;
+    };
+    REQUIRE(run_fixed(false) == 10);
+    REQUIRE(run_fixed(true) == 10);
+}
+
+TEST_CASE("A thermostat does not see where a half starts to iterate from",
+          "[solver][transient][adaptive][heaters]") {
+    // On, the heater settles the node 0.1 K below the switch-off: the line
+    // through the first half goes past it, the temperature never does.
+    constexpr double settled = 224.9;
+    auto model = make_linear_model();
+    model->nodes().set_T(1, sink_temperature);
+    pycanha::ThermostatHeater heater;
+    heater.nodes.sensors = {1};
+    heater.nodes.loads = {1};
+    heater.on_temperature = 205.0;
+    heater.off_temperature = 225.0;
+    // Its power takes the place of the 10 W of the node.
+    heater.power = conductance * (settled - sink_temperature);
+    heater.initially_on = true;
+    model->heaters().define("heater", heater);
+
+    CrankNicolson solver(model);
+    Settings settings = adaptive_settings(2000.0, 200.0, 0.0);
+    settings.max_time_step = 200.0;
+    settings.step_tolerance = 1.0e3;
+    // A relaxed iteration stops on the way to its solution.
+    settings.relaxation = GENERATE(1.0, 0.5);
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    INFO(solver.report().to_string());
+    REQUIRE(solver.report().steps == 10);
+    REQUIRE(model->heaters().status("heater").on);
+    REQUIRE(model->nodes().get_T(1) == Catch::Approx(settled).margin(1.0e-6));
+}
+
+TEST_CASE("A table keeps the loads that follow it", "[parameters][adaptive]") {
+    auto model = make_linear_model();
+    model->parameters().add_parameter("gain", 2.0);
+    const auto add_table = [&model](const std::string& name,
+                                    pycanha::InterpolationMethod method) {
+        model->parameters().add_table(
+            name,
+            pycanha::LookupTable1D(Eigen::Vector3d(0.0, 50.0, 100.0),
+                                   Eigen::Vector3d(0.0, 1.0, 0.0), method));
+    };
+    add_table("hill", pycanha::InterpolationMethod::Linear);
+    add_table("stairs", pycanha::InterpolationMethod::Step);
+    // The factors of the loads of the only table there is.
+    const auto factors = [&model](const std::vector<std::string>& formulas) {
+        const std::vector<std::string> targets{"QI1", "QS1", "C1"};
+        for (const std::string& target : targets) {
+            static_cast<void>(model->formulas().remove_formula(target));
+        }
+        for (std::size_t i = 0; i < formulas.size(); ++i) {
+            model->formulas().add_formula(targets[i], formulas[i]);
+        }
+        const auto tables = model->formulas().timed_tables(0.0, 100.0);
+        REQUIRE(tables.size() == 1U);
+        std::vector<double> found;
+        for (const auto& load : tables.front().loads()) {
+            REQUIRE(load.node == 1);
+            found.push_back(load.factor);
+        }
+        return found;
+    };
+    using Factors = std::vector<double>;
+    REQUIRE(factors({"hill(time)"}) == Factors{1.0});
+    REQUIRE(factors({"3.0 - (hill(time) - 2.0) / 4.0"}) == Factors{-0.25});
+    REQUIRE(factors({"0.5 * hill(time)", "hill(time) + 0.0001 * T1"}) ==
+            Factors{0.5, 1.0});
+    REQUIRE(factors({"0.5 * hill(time) + 0.25 * hill(time)"}) == Factors{0.75});
+    REQUIRE(factors({"hill(time)", "2.0 * QR1"}) == Factors{1.0});
+    // A formula that reads the load.
+    REQUIRE(factors({"hill(time)", "1000.0 * QI1"}).empty());
+    REQUIRE(factors({"hill(time)", "1.0", "100.0 + QI1"}).empty());
+    // Another reader; not a number of times the table; a parameter, which
+    // may change; the mean of the table; and one that jumps.
+    REQUIRE(factors({"hill(time)", "1.0", "100.0 + hill(time)"}).empty());
+    REQUIRE(factors({"hill(time) * hill(time)"}).empty());
+    REQUIRE(factors({"T1 * hill(time)"}).empty());
+    REQUIRE(factors({"gain * hill(time)"}).empty());
+    REQUIRE(factors({"stairs(time)"}).empty());
+    // A callable formula may read any load.
+    model->formulas().add_callable_formula("QR1", [] { return 0.0; });
+    REQUIRE(factors({"hill(time)"}).empty());
+}
+
+TEST_CASE("The integral that a line leaves out of a table of time",
+          "[thermaldata][adaptive]") {
+    constexpr double near = 1.0e-9;
+    const auto approx = [](double value) { return Catch::Approx(value); };
+    // 100 units * s about 11 s.
+    const pycanha::LookupTable1D pulse(
+        Eigen::Vector<double, 5>(0.0, 10.0, 11.0, 12.0, 30.0),
+        Eigen::Vector<double, 5>(0.0, 0.0, 100.0, 0.0, 0.0),
+        pycanha::InterpolationMethod::Linear,
+        pycanha::ExtrapolationMethod::Periodic);
+    const pycanha::TimedTable timed(pulse, {}, 0.0, 60.0);
+    REQUIRE(timed.unseen(0.0, 10.0) == 0.0);
+    REQUIRE(timed.unseen(0.0, 30.0) == approx(100.0));
+    REQUIRE(timed.unseen(0.0, 60.0) == approx(200.0));
+    // Simpson's rule gives 4/3 of a triangle.
+    REQUIRE(timed.unseen(10.0, 12.0) == approx(-100.0 / 3.0));
+    const pycanha::TimedTable twice(pulse, {.rate = 2.0}, 0.0, 30.0);
+    REQUIRE(twice.unseen(0.0, 15.0) == approx(50.0));
+    const pycanha::TimedTable backwards(pulse, {.rate = -1.0, .offset = 30.0},
+                                        0.0, 30.0);
+    REQUIRE(backwards.unseen(0.0, 30.0) == approx(100.0));
+    // The line to the top of the pulse leaves out 500, that from its foot
+    // nothing.
+    REQUIRE(timed.straight_until(0.0, 30.0, near, 499.0) == 10.0);
+    REQUIRE(timed.straight_until(0.0, 30.0, near, 501.0) == 30.0);
+
+    // A noise of 1 unit at each second: the lines to its zeros leave out half
+    // of their length.
+    constexpr int points = 101;
+    Eigen::VectorXd noise(points);
+    for (Eigen::Index point = 0; point < points; ++point) {
+        noise(point) = static_cast<double>(point % 2);
+    }
+    const pycanha::LookupTable1D table(
+        Eigen::VectorXd::LinSpaced(points, 0.0, 100.0), noise);
+    const pycanha::TimedTable noisy(table, {}, 0.0, 100.0);
+    REQUIRE(noisy.straight_until(0.0, 100.0, near) == 1.0);
+    REQUIRE(noisy.straight_until(0.0, 100.0, near, 10.5) == 21.0);
+    REQUIRE(noisy.straight_until(0.0, 100.0, near, 51.0) == 100.0);
+    const pycanha::TimedTable faster(table, {.rate = 2.0}, 0.0, 50.0);
+    REQUIRE(faster.straight_until(0.0, 50.0, near, 10.5) == 21.5);
+}
+
+TEST_CASE("Adaptive steps come to an end with a NaN in a table of time",
+          "[solver][transient][adaptive][nan]") {
+    auto model = make_linear_model();
+    model->parameters().add_table(
+        "load",
+        pycanha::LookupTable1D(
+            Eigen::Vector<double, 5>(0.0, 5.0, 6.0, 7.0, 40.0),
+            Eigen::Vector<double, 5>(
+                0.0, 0.0, std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0)));
+    model->formulas().add_formula("QS1", "load(time)");
+    CrankNicolson solver(model);
+    solver.set_settings(adaptive_settings(40.0, 40.0, 0.0));
+    solver.initialize();
+    solver.solve();
+    INFO(solver.report().to_string());
+    REQUIRE_FALSE(solver.converged());
+    REQUIRE(solver.report().steps < 50);
+}
+
+TEST_CASE("A load that something else reads keeps the stops of its table",
+          "[solver][transient][adaptive]") {
+    // 10 J in 2 s, next to nothing for node 1, are 10 kJ for node 3, whose
+    // load a formula or a callback makes of that of node 1.
+    constexpr double run_end = 1000.0;
+    const bool by_formula = GENERATE(true, false);
+    const auto run = [&](TimeStepMode mode, double time_step) {
+        auto model = make_linear_model();
+        model->nodes().set_C(1, 1.0e5);
+        pycanha::Node node(3);
+        node.set_T(sink_temperature);
+        node.set_C(100.0);
+        model->add_node(node);
+        model->add_conductive_coupling(3, 2, 1.0);
+        model->parameters().add_table(
+            "pulse",
+            pycanha::LookupTable1D(
+                Eigen::Vector<double, 5>(0.0, 900.0, 901.0, 902.0, run_end),
+                Eigen::Vector<double, 5>(0.0, 0.0, 10.0, 0.0, 0.0)));
+        model->formulas().add_formula("QS1", "pulse(time)");
+        if (by_formula) {
+            model->formulas().add_formula("QS3", "1000.0 * QS1");
+        } else {
+            model->python_callbacks_active = true;
+            model->python_extern_callback_solver_loop = [&model]() {
+                auto& nodes = model->nodes();
+                nodes.set_qs(3, 1000.0 * nodes.get_qs(1));
+            };
+        }
+        CrankNicolson solver(model);
+        Settings settings = adaptive_settings(run_end, time_step, 0.0);
+        settings.time_step_mode = mode;
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        INFO(solver.report().to_string());
+        REQUIRE(solver.converged());
+        return model->nodes().get_T(3);
+    };
+    const double reference = run(TimeStepMode::FIXED, 1.0);
+    REQUIRE(reference > sink_temperature + 30.0);
+    REQUIRE(run(TimeStepMode::ADAPTIVE, 10.0) ==
+            Catch::Approx(reference).epsilon(0.0).margin(0.05));
+}
+
+TEST_CASE("The estimate has the heat that a step does not see",
+          "[solver][transient][adaptive]") {
+    // At rest but for 100 J in 2 s of a step of 40 s: what it leaves is
+    // 100 J / (C + G 20 s).
+    auto model = make_linear_model();
+    model->nodes().set_T(1, sink_temperature + (dissipation / conductance));
+    model->parameters().add_table(
+        "pulse", pycanha::LookupTable1D(
+                     Eigen::Vector<double, 5>(0.0, 5.0, 6.0, 7.0, 40.0),
+                     Eigen::Vector<double, 5>(0.0, 0.0, 100.0, 0.0, 0.0)));
+    model->formulas().add_formula("QS1", "pulse(time)");
+    CrankNicolson solver(model);
+    Settings settings = adaptive_settings(40.0, 40.0, 0.0);
+    settings.step_tolerance = 1.0e3;
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    INFO(solver.report().to_string());
+    REQUIRE(solver.report().steps == 1);
+    REQUIRE(
+        solver.report().max_step_error ==
+        Catch::Approx(100.0 / (capacity + (20.0 * conductance))).epsilon(0.04));
+}
+
+TEST_CASE("The noise of a load does not shorten the steps",
+          "[solver][transient][adaptive]") {
+    // 10 W with a noise of 0.5 W at every 10 s on a node of 1e5 J/K.
+    constexpr double run_end = 10000.0;
+    constexpr int points = 1001;
+    const auto run = [&](TimeStepMode mode) {
+        auto model = make_linear_model();
+        model->nodes().set_C(1, 1.0e5);
+        Eigen::VectorXd load = Eigen::VectorXd::Constant(points, dissipation);
+        for (Eigen::Index point = 1; point < points; point += 2) {
+            load(point) += 0.5;
+        }
+        model->parameters().add_table(
+            "load",
+            pycanha::LookupTable1D(
+                Eigen::VectorXd::LinSpaced(points, 0.0, run_end), load));
+        model->formulas().add_formula("QI1", "load(time)");
+        CrankNicolson solver(model);
+        Settings settings = adaptive_settings(run_end, 10.0, run_end);
+        settings.time_step_mode = mode;
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        return std::pair{model->nodes().get_T(1), solver.report()};
+    };
+    const auto [reference, fixed] = run(TimeStepMode::FIXED);
+    const auto [temperature, report] = run(TimeStepMode::ADAPTIVE);
+    INFO(report.to_string());
+    REQUIRE(fixed.steps == 1000);
+    REQUIRE(report.steps < 50);
+    REQUIRE(temperature == Catch::Approx(reference).epsilon(0.0).margin(0.02));
+}
+
+TEST_CASE("Adaptive steps see the pulses of nodes without capacity",
+          "[solver][transient][adaptive]") {
+    // 500 J on each of ten nodes that pass them on to node 1.
+    constexpr double run_end = 10000.0;
+    constexpr double pulse_middle = 3005.0;
+    auto model = make_linear_model();
+    model->nodes().set_C(1, 1000.0);
+    model->nodes().set_T(1, sink_temperature);
+    model->nodes().set_qi(1, 0.0);
+    model->conductive_couplings().set_coupling_value(1, 2, 0.1);
+    model->parameters().add_table(
+        "pulse", pycanha::LookupTable1D(
+                     Eigen::Vector<double, 5>(0.0, 3000.0, pulse_middle, 3010.0,
+                                              run_end),
+                     Eigen::Vector<double, 5>(0.0, 0.0, 100.0, 0.0, 0.0)));
+    for (int number = 11; number <= 20; ++number) {
+        pycanha::Node node(number);
+        node.set_T(sink_temperature);
+        model->add_node(node);
+        model->add_conductive_coupling(1, number, 1.0);
+        model->formulas().add_formula("QS" + std::to_string(number),
+                                      "pulse(time)");
+    }
+    CrankNicolson solver(model);
+    solver.set_settings(adaptive_settings(run_end, 10.0, run_end));
+    solver.initialize();
+    solver.solve();
+    const double expected =
+        sink_temperature +
+        (10.0 * 500.0 / 1000.0 * std::exp(-(run_end - pulse_middle) / run_end));
+    INFO(solver.report().to_string());
+    REQUIRE(model->nodes().get_T(1) ==
+            Catch::Approx(expected).epsilon(0.0).margin(0.05));
+    REQUIRE(solver.report().max_step > 500.0);
 }
 
 TEST_CASE("The adaptive step settings resolve with their defaults",

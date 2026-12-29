@@ -1033,9 +1033,9 @@ constexpr std::array<FieldEntry, field_count> field_table{
          .group = "",
          .doc = "FIXED: every step is time_step long. ADAPTIVE: the length "
                 "of each step follows an estimate of its local error: each "
-                "step is solved whole and again as two halves, which are "
-                "kept, and a third of their difference estimates their "
-                "error (about three solves per step). The steps grow where "
+                "step is solved as two halves, and a third of their "
+                "difference from the same step taken whole, which one linear "
+                "solve gives, estimates their error. The steps grow where "
                 "the temperatures change smoothly and shorten where they "
                 "change fast, as at the entry to and the exit from an "
                 "eclipse. A step whose estimate exceeds step_tolerance on a "

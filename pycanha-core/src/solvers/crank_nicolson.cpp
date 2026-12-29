@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -18,6 +20,7 @@
 
 #include "esatan_iteration.hpp"
 #include "factorizer.hpp"
+#include "largest_change.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
@@ -239,6 +242,9 @@ constexpr double kept_growth = 1.2;
 constexpr double least_share = 0.1;
 // The cut of a step whose iterations did not converge.
 constexpr double nonconverged_cut = 0.5;
+// A half of a step longer than this many times the one before it starts its
+// iterations from the change of this many of those.
+constexpr double farthest_ahead = 2.0;
 
 // Switches the formulas and the heaters off for its lifetime, then puts their
 // switches back as they were, whatever happens in between: the heaters are
@@ -440,16 +446,17 @@ SolverMemory CrankNicolson::memory_now() const {
         memory.exact = true;
         memory.matrix = _esatan->bytes();
     }
-    memory.matrix +=
-        bytes_of(_rhs) + bytes_of(_capacities_n0) + bytes_of(_t_n0) +
-        bytes_of(_start_rate_weight) + bytes_of(_capacities) +
-        bytes_of(_capacities_inverse) + bytes_of(_capacity_diagonal) +
-        bytes_of(_t3_domain) + bytes_of(_t4_domain) + bytes_of(_t4_boundary) +
-        bytes_of(_radiation_linear_term) + bytes_of(_kt_q_n0) +
-        bytes_of(_a_times_t) + bytes_of(_ones_domain) +
-        bytes_of(_ones_boundary) + bytes_of(_kept_t_n0) +
-        bytes_of(_kept_kt_q_n0) + bytes_of(_kept_capacities_n0) +
-        bytes_of(_kept_start_rate_weight) + bytes_of(_t_whole) + common_bytes();
+    memory.matrix += bytes_of(_rhs) + bytes_of(_capacities_n0) +
+                     bytes_of(_t_n0) + bytes_of(_start_rate_weight) +
+                     bytes_of(_capacities) + bytes_of(_capacities_inverse) +
+                     bytes_of(_capacity_diagonal) + bytes_of(_t3_domain) +
+                     bytes_of(_t4_domain) + bytes_of(_t4_boundary) +
+                     bytes_of(_radiation_linear_term) + bytes_of(_kt_q_n0) +
+                     bytes_of(_a_times_t) + bytes_of(_ones_domain) +
+                     bytes_of(_ones_boundary) + bytes_of(_kept_t_n0) +
+                     bytes_of(_kept_kt_q_n0) + bytes_of(_kept_capacities_n0) +
+                     bytes_of(_kept_start_rate_weight) + bytes_of(_step_error) +
+                     bytes_of(_t_past) + bytes_of(_t_ahead) + common_bytes();
     memory.output = output_bytes();
     return memory;
 }
@@ -730,6 +737,8 @@ void CrankNicolson::solve() {
     callback_solver_loop();
     outputs_first_last();
 
+    // A solve that threw may have left it.
+    _looks_ahead = false;
     if (adapts_step()) {
         solve_adaptive();
     } else {
@@ -757,10 +766,9 @@ bool CrankNicolson::adapts_step() const noexcept {
 
 void CrankNicolson::solve_adaptive() {
     _next_output = 1;
-    _timed_tables =
-        tmm.formulas().timed_tables(_resolved.start_time, _resolved.end_time);
-    tmm.heaters().append_timed_tables(_resolved.start_time, _resolved.end_time,
-                                      _timed_tables);
+    _takes_whole_steps = follows_temperatures();
+    _past_time = time;
+    find_step_tables();
     _min_step_warned = false;
     tmm.heaters().begin_uneven_steps();
     double proposal = std::clamp(_resolved.time_step, _resolved.min_time_step,
@@ -784,6 +792,46 @@ void CrankNicolson::solve_adaptive() {
     }
 }
 
+void CrankNicolson::find_step_tables() {
+    std::vector<TimedTable> tables =
+        tmm.formulas().timed_tables(_resolved.start_time, _resolved.end_time);
+    tmm.heaters().append_timed_tables(_resolved.start_time, _resolved.end_time,
+                                      tables);
+    // A callback of the user may read any load, or any table.
+    const bool loads_known = !tmm.runs_callbacks();
+    _step_tables.clear();
+    _step_tables.reserve(tables.size());
+    for (TimedTable& table : tables) {
+        // Several formulas may load one node.
+        std::map<Index, double> loads;
+        for (const TimedTable::Load& load : table.loads()) {
+            const auto index = tmm.nodes().get_idx_from_node_num(
+                node_key::number(load.node), node_key::submodel(load.node));
+            if (loads_known && index.has_value() && *index < nd) {
+                loads[*index] += load.factor;
+            }
+        }
+        _step_tables.push_back(
+            {.table = std::move(table), .loads = {loads.begin(), loads.end()}});
+    }
+}
+
+double CrankNicolson::most_left_out(const StepTable& step_table) const {
+    if (step_table.loads.empty()) {
+        return 0.0;
+    }
+    // Heat on a node without capacity goes to others: only the estimate can
+    // tell what it does to them.
+    double least = std::numeric_limits<double>::infinity();
+    for (const auto& [node, factor] : step_table.loads) {
+        const double capacity = Cd[node];
+        if (capacity > 0.0) {
+            least = std::min(least, capacity / std::abs(factor));
+        }
+    }
+    return _resolved.step_tolerance * least;
+}
+
 CrankNicolson::Stop CrankNicolson::next_stop(double proposal) const {
     double output = _resolved.end_time;
     if (_next_output < num_outputs - 1) {
@@ -792,8 +840,9 @@ CrankNicolson::Stop CrankNicolson::next_stop(double proposal) const {
     }
     const double farthest = std::min(output, time + proposal);
     double reach = farthest;
-    for (const TimedTable& table : _timed_tables) {
-        reach = table.straight_until(time, reach, eps_time);
+    for (const StepTable& step_table : _step_tables) {
+        reach = step_table.table.straight_until(time, reach, eps_time,
+                                                most_left_out(step_table));
     }
     if (reach < farthest) {
         return {.time = reach, .output = false};
@@ -812,7 +861,7 @@ void CrankNicolson::choose_step(double proposal, double stop) {
         // Two equal steps rather than a full one and a short one.
         step = 0.5 * rest;
     }
-    set_step_length(step);
+    set_step_length(0.5 * step);
 }
 
 double CrankNicolson::take_adaptive_step(double stop) {
@@ -823,15 +872,16 @@ double CrankNicolson::take_adaptive_step(double stop) {
     const bool lost = !_kept_t_n0.allFinite();
     bool rejected = false;
     while (true) {
-        const double length = _step;
+        const double length = 2.0 * _step;
         const double end = _lands ? stop : start + length;
-        const StepAttempt attempt = attempt_step(start, end);
-        const bool small =
-            attempt.converged && attempt.error <= _resolved.step_tolerance;
         // A step at min_time_step, or shortened below it to end at a stop,
         // is taken whatever its estimate.
-        if (small || lost || length <= _resolved.min_time_step) {
-            // The report's longest loop is one of the three.
+        const bool last = lost || length <= _resolved.min_time_step;
+        const StepAttempt attempt = attempt_step(start, end, last);
+        const bool small =
+            attempt.converged && attempt.error <= _resolved.step_tolerance;
+        if (small || last) {
+            // The report's longest loop is one of the two.
             record_step_iterations(time_iter, time, attempt.longest,
                                    attempt.converged);
             _report.iterations += attempt.iterations - attempt.longest;
@@ -855,64 +905,207 @@ double CrankNicolson::take_adaptive_step(double stop) {
         // just rejected, so that every attempt is shorter than the last.
         const double rest = stop - start;
         _lands = rest <= shorter + eps_time && rest < length;
-        set_step_length(_lands ? rest : shorter);
+        set_step_length(0.5 * (_lands ? rest : shorter));
     }
 }
 
-// The trapezoidal rule leaves an error of C h^3 in a step of length h: the
-// whole step about C h^3, the two halves about C h^3 / 4, so their difference
-// is three times the error of the halves.
-CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start,
-                                                       double end) {
+CrankNicolson::StepAttempt CrankNicolson::attempt_step(double start, double end,
+                                                       bool last) {
     StepAttempt attempt;
     const auto count = [&attempt](const StepIterations& loop) {
         attempt.iterations += loop.iterations;
         attempt.longest = std::max(attempt.longest, loop.iterations);
     };
-    const StepIterations whole = iterate_to(end);
-    count(whole);
-    if (!whole.converged) {
-        return attempt;
+    bool converged = true;
+    if (_takes_whole_steps) {
+        look_ahead(start, end);
+        const StepIterations whole = iterate_whole(start, end);
+        count(whole);
+        if (!whole.converged && !last) {
+            return attempt;
+        }
+        converged = whole.converged;
+        // Both halves are on the way to its end.
+        _t_past = _t_whole;
+        _past_time = end;
     }
-    _t_whole = Td;
 
-    // The first half from the same start, which begin_step() prepared.
-    Td = _kept_t_n0;
-    tmm.heaters().restore_step_start();
-    const double middle = start + (0.5 * (end - start));
-    set_step_length(middle - start);
+    // The first half, from the start that begin_step() prepared.
+    const double middle = start + _step;
+    look_ahead(start, middle);
     const StepIterations first = iterate_to(middle);
     count(first);
-    if (!first.converged) {
-        // Should the step be kept (at min_time_step), it is the whole one.
-        Td = _t_whole;
-        set_step_length(end - start);
-        time = end;
-        tmm.time = time;
-        callback_transient_time_change();
+    if (!first.converged && !last) {
         return attempt;
     }
 
     // The second half: a step of its own from the middle.
     _inside_step = false;
     _iteration = 0;
-    set_step_length(end - middle);
     callback_solver_loop();
     begin_step();
     // What the heaters did in the first half: the callback evaluated them at
     // its end. A rejection takes it back.
     tmm.heaters().end_step(tmm);
+    if (!_takes_whole_steps) {
+        _t_past = _kept_t_n0;
+        _past_time = start;
+    }
+    look_ahead(middle, end);
     const StepIterations second = iterate_to(end);
     count(second);
-    attempt.converged = second.converged;
-    if (nd > 0) {
-        constexpr double richardson = 3.0;
-        attempt.error =
-            (_kept_start_rate_weight.array() * (Td - _t_whole).array().abs())
-                .maxCoeff() /
-            richardson;
+    // The next half to be solved starts at the end, or at the start again.
+    _t_past = _t_n0;
+    _past_time = middle;
+    attempt.converged = converged && first.converged && second.converged;
+    if (attempt.converged && nd > 0) {
+        attempt.error = estimate_step_error(start, end);
+        if (!std::isfinite(attempt.error)) {
+            // It says nothing about the next length either.
+            attempt.converged = false;
+            attempt.error = 0.0;
+        }
     }
     return attempt;
+}
+
+// Before the halves, so that the heaters, the formulas and the callbacks end
+// where the halves do.
+CrankNicolson::StepIterations CrankNicolson::iterate_whole(double start,
+                                                           double end) {
+    const double half = _step;
+    set_step_length(2.0 * half);
+    const StepIterations whole = iterate_to(end);
+    _t_whole = Td;
+    restore_step_start(start);
+    set_step_length(half);
+    return whole;
+}
+
+bool CrankNicolson::follows_temperatures() const {
+    return tmm.runs_callbacks() || _retracer != nullptr ||
+           tmm.heaters().follow_temperatures() ||
+           tmm.formulas().may_follow_temperatures();
+}
+
+// The trapezoidal rule leaves an error of c h^3 in a step of length h: the
+// whole step about c h^3, the two halves about c h^3 / 4, so their difference
+// e is three times the error of the halves. The whole step need not be solved
+// to know it, unless the loads, the couplings or the capacities follow the
+// temperatures in a way that the matrix K does not have
+// (follows_temperatures()). With T0, Tm and T the start, the middle and the end
+// of the
+// halves, f = K T + Q the heat flows and s = h / 2 = _step, the three steps are
+//   (2 C / s) (Tm - T0) = f0 + fm,   (2 C / s) (T - Tm) = fm + f,
+//   (C / s) (T + e - T0) = f0 + f(T + e),
+// where f(T + e) = f + K e but for terms in e^2, and f follows from the second
+// one. What is left is one linear system for e:
+//   (C / s - K) e = f0 - fm + (C / s) (T - 2 Tm + T0).
+// A capacity that changes over the step enters as in build_rhs().
+//
+// That is the error of a load that its values at T0, Tm and T tell. A table
+// may do more between them: with H the heat [J] that its integral has beyond
+// Simpson's rule on the three, which is what the error above makes of them,
+// the halves lack (C / s - K)^-1 H / s, so H / s leaves the right-hand side of
+// e / 3.
+double CrankNicolson::estimate_step_error(double start, double end) {
+    PYCANHA_PROFILE_SCOPE("Step error");
+    if (_takes_whole_steps) {
+        _rhs.setZero(nd);
+    } else {
+        build_step_error_rhs();
+    }
+    add_unseen_heat(start, end);
+    solve_step_error();
+    if (_takes_whole_steps) {
+        _step_error += _t_whole - Td;
+    }
+    constexpr double richardson = 3.0;
+    return detail::largest_magnitude(
+               _kept_start_rate_weight.cwiseProduct(_step_error)) /
+           richardson;
+}
+
+void CrankNicolson::build_step_error_rhs() {
+    const auto start_rates = _kept_start_rate_weight.array();
+    const auto middle_rates = _start_rate_weight.array();
+    if (_resolved.capacity_scheme == CapacityScheme::AVERAGE_CAPACITY) {
+        _rhs = (_capacities + _capacities_n0).cwiseProduct(Td - _t_n0) -
+               0.5 * (_capacities + _kept_capacities_n0)
+                         .cwiseProduct(Td - _kept_t_n0);
+        _rhs /= _step;
+        _rhs.array() += start_rates * _kept_kt_q_n0.array();
+        _rhs.array() -= middle_rates * _kt_q_n0.array();
+    } else {
+        _rhs = _capacities.cwiseProduct(Td - 2.0 * _t_n0 + _kept_t_n0) / _step;
+        _rhs.array() +=
+            (start_rates > 0.0)
+                .select(_capacities.array() * _kept_kt_q_n0.array() /
+                            _kept_capacities_n0.array(),
+                        0.0);
+        _rhs.array() -= (middle_rates > 0.0)
+                            .select(_capacities.array() * _kt_q_n0.array() /
+                                        _capacities_n0.array(),
+                                    0.0);
+    }
+}
+
+void CrankNicolson::solve_step_error() {
+    _step_error.setZero(nd);
+    if (_rhs.isZero(0.0)) {
+        return;
+    }
+    if (_resolved.reuse_factors) {
+        // The matrix of the whole step, on the factors there are.
+        const double half = _step;
+        set_step_length(2.0 * half);
+        build_conductance_matrix();
+        solve_system(_step_error);
+        set_step_length(half);
+    } else {
+        // The factors of the last iteration are those of 2 C / s - K, so
+        //   (2 C / s - K) e = rhs + (C / s) e
+        // is solved a few times, starting from (C / s) e = rhs. That is right
+        // for a node that changes slowly over the step. For one that follows
+        // its neighbours at once the first pass gives twice e, and each of
+        // the next ones halves what is left or better: 4 % at most after
+        // three.
+        constexpr int passes = 3;
+        const VectorXd right = _rhs;
+        _rhs *= 2.0;
+        solve_system(_step_error);
+        for (int pass = 1; pass < passes; ++pass) {
+            _rhs = right + 0.5 * _capacity_diagonal.cwiseProduct(_step_error);
+            solve_system(_step_error);
+        }
+    }
+}
+
+void CrankNicolson::add_unseen_heat(double start, double end) {
+    for (const StepTable& step_table : _step_tables) {
+        if (step_table.loads.empty()) {
+            continue;
+        }
+        const double unseen = step_table.table.unseen(start, end);
+        for (const auto& [node, factor] : step_table.loads) {
+            _rhs[node] -= 3.0 * factor * unseen / _step;
+        }
+    }
+}
+
+// On the line through the temperatures at `from` and those of the past: ahead
+// of them, or between them when the past is later: an attempt that was
+// rejected, or the end of the step taken whole.
+void CrankNicolson::look_ahead(double from, double to) {
+    if (nd == 0 || from == _past_time) {
+        return;
+    }
+    const double share =
+        std::min((to - from) / (from - _past_time), farthest_ahead);
+    _t_ahead = _t_n0 + share * (_t_n0 - _t_past);
+    _looks_ahead =
+        (_t_ahead.array() > 0.0).all() &&
+        (_t_ahead - _t_n0).cwiseAbs().maxCoeff() >= _resolved.tolerance;
 }
 
 CrankNicolson::StepIterations CrankNicolson::iterate_to(double end) {
@@ -1045,6 +1238,15 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
         prepare_iteration(iterations);
         solve_step();
         converged = accept_iteration(previous_change);
+        if (std::exchange(_looks_ahead, false)) {
+            // The formulas and the callbacks saw the start of the step, not
+            // the temperatures the iteration started from: it is never the
+            // last one, and its change says nothing about the next ones.
+            converged = false;
+            previous_change = 0.0;
+            begin_relaxation_loop();
+            begin_reuse_loop();
+        }
         if (converged || only_lost_nodes_change()) {
             break;
         }
@@ -1055,6 +1257,11 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
 void CrankNicolson::prepare_iteration(int iteration) {
     _iteration = iteration;
     callback_iteration(iteration);
+    if (_looks_ahead) {
+        // After the callback: a thermostat, or whatever else keeps a state,
+        // must not see temperatures that may never come.
+        Td = _t_ahead;
+    }
     build_conductance_matrix();
     build_heat_flux();
 }
@@ -1071,10 +1278,14 @@ bool CrankNicolson::accept_iteration(double& previous_change) {
     {
         PYCANHA_PROFILE_SCOPE("Write Td in TMM");
         const double factor = relaxation_factor(converged);
-        if (factor < 1.0) {
-            Td += factor * dTd;
-        } else {
+        if (factor >= 1.0) {
             Td = Td_solver;
+        } else if (_looks_ahead) {
+            // From the temperatures that the formulas saw: a thermostat must
+            // not see where the iteration started either.
+            Td = _t_n0 + factor * (Td_solver - _t_n0);
+        } else {
+            Td += factor * dTd;
         }
     }
     // The retracer judges the temperatures this solve produced against the
@@ -1248,7 +1459,6 @@ void CrankNicolson::solve_step() {
         // than the last one is.
         _network->multiply(Td, _a_times_t);
         _rhs -= _a_times_t;
-        Td_solver.setZero();
         if (_rhs.isZero(0.0)) {
             // A zero residual is solved by a zero change, and PARDISO's
             // iteration on old factors fails on a zero right-hand side.
@@ -1259,15 +1469,25 @@ void CrankNicolson::solve_step() {
 
     // The network holds -K + 2C/dt, with a positive diagonal.
     discard_drifted_factors(*_network);
+    solve_system(Td_solver);
+    if (_resolved.reuse_factors) {
+        Td_solver += Td;
+    }
+}
+
+void CrankNicolson::solve_system(VectorXd& solution) {
+    if (_resolved.reuse_factors) {
+        solution.setZero(nd);
+    }
     const auto start = Clock::now();
-    detail::SolveOutcome outcome = _network->solve(_rhs, Td_solver);
+    detail::SolveOutcome outcome = _network->solve(_rhs, solution);
     if (!outcome.succeeded && _resolved.reuse_factors) {
         // A solve on reused factors that fails (PARDISO reports a failed
         // iteration on old factors as error -4 at times) is tried once
         // more on fresh factors of the current matrix.
         _network->discard_factors();
-        Td_solver.setZero();
-        outcome = _network->solve(_rhs, Td_solver);
+        solution.setZero();
+        outcome = _network->solve(_rhs, solution);
     }
     if (!outcome.succeeded) {
         std::string message = std::string(name()) + ": solve failed (" +
@@ -1282,9 +1502,6 @@ void CrankNicolson::solve_step() {
         refuse_perturbed_pivots();
     }
     record_reuse_solve(outcome.factorized, outcome.iterated);
-    if (_resolved.reuse_factors) {
-        Td_solver += Td;
-    }
     record_linear_solve(start, outcome.factorized);
 }
 

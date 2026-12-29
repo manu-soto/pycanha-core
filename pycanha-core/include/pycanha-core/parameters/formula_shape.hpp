@@ -188,8 +188,11 @@ struct TimedCall {
     std::string table;
     SymEngine::RCP<const SymEngine::Basic> rate;
     SymEngine::RCP<const SymEngine::Basic> offset;
-    // Whether they hold a number of the shape, which differs between its
-    // formulas.
+    // What the formula changes by per unit of the table, an expression
+    // without the table; null when it follows the table in any other way.
+    SymEngine::RCP<const SymEngine::Basic> factor;
+    // Whether any of them holds a number of the shape, which differs between
+    // its formulas.
     bool own_numbers{false};
     // The parameters that the shape reads, `time` apart, with their symbols.
     std::vector<std::pair<SymEngine::RCP<const SymEngine::Symbol>, std::string>>
@@ -198,9 +201,16 @@ struct TimedCall {
 // The arguments of a table mean count one by one. Parses the shape again.
 [[nodiscard]] std::vector<TimedCall> timed_calls(const FormulaShape& shape);
 
-// The rate and the offset of `call` in one formula of `shape`, or nothing
-// when they have no number.
-[[nodiscard]] std::optional<std::pair<double, double>> line_in_time(
+// What `call` is in one formula of `shape`. `factor` is empty unless the
+// numbers of the formula alone give it, and are not 0: a parameter may change
+// during a solve.
+struct TimedLine {
+    double rate{0.0};
+    double offset{0.0};
+    std::optional<double> factor;
+};
+// Nothing when the rate and the offset have no number.
+[[nodiscard]] std::optional<TimedLine> line_in_time(
     const FormulaShape& shape, const TimedCall& call,
     std::span<const double> numbers, const Parameters& parameters);
 

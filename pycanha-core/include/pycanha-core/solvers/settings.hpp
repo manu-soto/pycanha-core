@@ -128,9 +128,11 @@ enum class TimeStepMode : std::uint8_t {
     /// shorter length. time_step is the length of the first step; the steps
     /// stay within [min_time_step, max_time_step] and end exactly at every
     /// output time and where a table of time that a formula or a thermostat
-    /// reads turns or jumps by more than a hundredth of its range. A pulse
-    /// that a callback sets is seen only with a max_time_step below its
-    /// length.
+    /// reads turns or jumps by more than a hundredth of its range, unless
+    /// only heat loads follow it, nothing else may read them (a formula, a
+    /// callback) and the heat a longer step would leave out changes no node by
+    /// more than step_tolerance. A pulse that a callback
+    /// sets is seen only with a max_time_step below its length.
     ADAPTIVE,
 };
 

@@ -141,14 +141,34 @@ void TimedTable::set_least() {
     }
 }
 
-double TimedTable::straight_until(double from, double limit,
-                                  double near) const {
+TimedTable::Point TimedTable::point_until(const Place& place,
+                                          double end) const {
+    if (has_point(place)) {
+        const Point& point = _points[place.next];
+        if (point.x + place.shift < end) {
+            return {.x = point.x + place.shift, .y = point.y};
+        }
+    }
+    return {.x = end, .y = value_at(place, end)};
+}
+
+double TimedTable::straight_until(double from, double limit, double near,
+                                  double left_out) const {
     if (constant() || limit <= from + near) {
         return limit;
     }
     const double start = (_rate * from) + _offset;
     const double end = (_rate * limit) + _offset;
-    Place place = place_after(start + (_rate * near));
+    const Place place = place_after(start + (_rate * near));
+    double reached = reach_by_value(place, start, end);
+    if (reached < end && left_out > 0.0) {
+        reached = std::max(
+            reached, reach_by_integral(place, start, end, _rate * left_out));
+    }
+    return reached < end ? (reached - _offset) / _rate : limit;
+}
+
+double TimedTable::reach_by_value(Place place, double start, double end) const {
     const double value = value_at(place, start);
     // The slopes of the lines from the start that pass every point so far
     // near enough, and the last point such a line ended at.
@@ -156,27 +176,72 @@ double TimedTable::straight_until(double from, double limit,
     double highest = std::numeric_limits<double>::infinity();
     double reached = start;
     while (lowest <= highest) {
-        Point point{.x = end, .y = 0.0};
-        if (has_point(place)) {
-            point.x = std::min(point.x, _points[place.next].x + place.shift);
-        }
-        const bool at_end = point.x >= end;
-        point.y = at_end ? value_at(place, end) : _points[place.next].y;
+        const Point point = point_until(place, end);
         const double ahead = point.x - start;
         const double slope = (point.y - value) / ahead;
         if (slope >= lowest && slope <= highest) {
-            if (at_end) {
-                return limit;
-            }
             reached = point.x;
-        } else if (at_end) {
+        }
+        if (point.x >= end) {
             break;
         }
         lowest = std::max(lowest, (point.y - _least - value) / ahead);
         highest = std::min(highest, (point.y + _least - value) / ahead);
         advance(place);
     }
-    return (reached - _offset) / _rate;
+    return reached;
+}
+
+double TimedTable::reach_by_integral(Place place, double start, double end,
+                                     double left_out) const {
+    const double value = value_at(place, start);
+    Point last{.x = start, .y = value};
+    double integral = 0.0;
+    while (last.x < end) {
+        const Point point = point_until(place, end);
+        integral += 0.5 * (last.y + point.y) * (point.x - last.x);
+        const double line = 0.5 * (value + point.y) * (point.x - start);
+        // A straight line always reaches the first point. A value that is no
+        // number leaves out no known heat.
+        const bool within = std::abs(integral - line) <= left_out;
+        if (last.x > start && !within) {
+            break;
+        }
+        last = point;
+        advance(place);
+    }
+    return last.x;
+}
+
+double TimedTable::unseen(double from, double to) const {
+    if (constant()) {
+        return 0.0;
+    }
+    const double start = (_rate * from) + _offset;
+    const double end = (_rate * to) + _offset;
+    Place place = place_after(start);
+    const double first = value_at(place, start);
+    Point last{.x = start, .y = first};
+    Point point = point_until(place, end);
+    if (point.x >= end) {
+        // One straight segment.
+        return 0.0;
+    }
+    double integral = 0.0;
+    while (true) {
+        integral += 0.5 * (last.y + point.y) * (point.x - last.x);
+        last = point;
+        if (last.x >= end) {
+            break;
+        }
+        advance(place);
+        point = point_until(place, end);
+    }
+    const double middle = 0.5 * (start + end);
+    const double seen =
+        (end - start) / 6.0 *
+        (first + (4.0 * value_at(place_after(middle), middle)) + last.y);
+    return (integral - seen) / _rate;
 }
 
 }  // namespace pycanha
