@@ -791,6 +791,9 @@ std::vector<std::uint32_t> NodeExchangeAccumImpl::prepare_emitters(
     std::erase_if(emitters, [this, none](const std::uint32_t face) {
         return _face_column[face] == none;
     });
+    if (emitters.empty() && (_emitters.empty() || !_allocation.empty())) {
+        return emitters;  // no face of a node: not the first batch either
+    }
     std::ranges::sort(emitters, [this](std::uint32_t a, std::uint32_t b) {
         return _face_column[a] != _face_column[b]
                    ? _face_column[a] < _face_column[b]
