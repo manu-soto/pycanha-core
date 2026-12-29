@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -456,7 +457,8 @@ SolverMemory CrankNicolson::memory_now() const {
                      bytes_of(_ones_boundary) + bytes_of(_kept_t_n0) +
                      bytes_of(_kept_kt_q_n0) + bytes_of(_kept_capacities_n0) +
                      bytes_of(_kept_start_rate_weight) + bytes_of(_step_error) +
-                     bytes_of(_t_past) + bytes_of(_t_ahead) + common_bytes();
+                     bytes_of(_t_whole) + bytes_of(_t_past) +
+                     bytes_of(_t_ahead) + common_bytes();
     memory.output = output_bytes();
     return memory;
 }
@@ -839,11 +841,12 @@ CrankNicolson::Stop CrankNicolson::next_stop(double proposal) const {
                                          _resolved.output_interval);
     }
     const double farthest = std::min(output, time + proposal);
-    double reach = farthest;
-    for (const StepTable& step_table : _step_tables) {
-        reach = step_table.table.straight_until(time, reach, eps_time,
-                                                most_left_out(step_table));
-    }
+    const double reach = std::accumulate(
+        _step_tables.begin(), _step_tables.end(), farthest,
+        [this](double before, const StepTable& step_table) {
+            return step_table.table.straight_until(time, before, eps_time,
+                                                   most_left_out(step_table));
+        });
     if (reach < farthest) {
         return {.time = reach, .output = false};
     }

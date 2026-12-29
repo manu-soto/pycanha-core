@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -445,19 +446,23 @@ TEST_CASE("Adaptive steps do not pass over a pulse of a table of time",
 
 namespace {
 
+// How near two times are the same [s]. Not in the functions: GCC says that a
+// constant only a lambda reads is not used.
+constexpr double near = 1.0e-9;
+
 // The ends of the longest steps from `start` to `end` that the tables of time
 // of the model's formulas allow, `end` left out.
 std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
                                 double start, double end) {
-    constexpr double near = 1.0e-9;
     std::vector<double> stops;
     const auto tables = model.formulas().timed_tables(start, end);
     double at = start;
     while (true) {
-        double reach = end;
-        for (const auto& table : tables) {
-            reach = table.straight_until(at, reach, near);
-        }
+        const double reach =
+            std::accumulate(tables.begin(), tables.end(), end,
+                            [at](double before, const auto& table) {
+                                return table.straight_until(at, before, near);
+                            });
         REQUIRE(reach > at);
         if (reach >= end) {
             return stops;
@@ -739,6 +744,12 @@ TEST_CASE("Adaptive steps of one length keep one factorization",
 
 TEST_CASE("Each half of a step iterates from where the temperatures go",
           "[solver][transient][adaptive]") {
+    // On factors of its own an iteration is so exact that the second one nearly
+    // always ends the step, wherever the first one started: only iterations on
+    // earlier factors can be fewer.
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
     // The halves of steps of 25 s against fixed steps as long as they are.
     const auto run = [](double length, TimeStepMode mode) {
         pycanha::ThermalModel tm("eclipse");
@@ -746,6 +757,8 @@ TEST_CASE("Each half of a step iterates from where the temperatures go",
         auto& solver = tm.solvers().transient().crank_nicolson();
         Settings settings = eclipse_settings(length, orbit_end);
         settings.time_step_mode = mode;
+        settings.backend = Backend::PARDISO;
+        settings.reuse_factors = true;
         if (mode == TimeStepMode::ADAPTIVE) {
             settings.max_time_step = length;
             settings.step_tolerance = 1.0e3;
@@ -907,7 +920,6 @@ TEST_CASE("A table keeps the loads that follow it", "[parameters][adaptive]") {
 
 TEST_CASE("The integral that a line leaves out of a table of time",
           "[thermaldata][adaptive]") {
-    constexpr double near = 1.0e-9;
     const auto approx = [](double value) { return Catch::Approx(value); };
     // 100 units * s about 11 s.
     const pycanha::LookupTable1D pulse(
