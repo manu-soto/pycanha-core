@@ -196,6 +196,15 @@ TEST_CASE("Box and prism on a panel, in both senses",
                       TriangularPrism({0.0, 0.0, -1.0}, {1.5, 0.0, -1.0},
                                       {0.0, 1.0, -1.0}, {0.0, 0.0, 1.0}),
                       16.0, 0.75, flat_tolerance);
+    // The same prism with its base in the other order, and from its top.
+    check_both_senses(make_panel(),
+                      TriangularPrism({0.0, 0.0, -1.0}, {0.0, 1.0, -1.0},
+                                      {1.5, 0.0, -1.0}, {0.0, 0.0, 1.0}),
+                      16.0, 0.75, flat_tolerance);
+    check_both_senses(make_panel(),
+                      TriangularPrism({0.0, 0.0, 1.0}, {1.5, 0.0, 1.0},
+                                      {0.0, 1.0, 1.0}, {0.0, 0.0, -1.0}),
+                      16.0, 0.75, flat_tolerance);
 }
 
 TEST_CASE("Incircle of a triangle, in both senses",
