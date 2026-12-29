@@ -88,13 +88,15 @@ A formula or a callback can write any radiative coupling during a solve: at each
 tmm->formulas().add_formula("GR(1,2)", 0.1);   // 0.1 during the solve
 ```
 
+**A coupling of the network builder is kept too**: the one a blanket with a `through_emittance` has between its two faces. What the trace finds between the same two nodes, by reflection on the other surfaces, is one more path between them. The retracer carries it beside the stored coupling, as it does the [overflow](#pattern-and-overflow), and both count in the solve and in its derivatives. A formula of yours or a file's on that coupling gives the whole of it, and the traced path is left out. A coupling that a later build no longer makes is the retracer's from then on.
+
 Conductive couplings, loads and capacities are not touched.
 
 ## Radiative couplings that do not change
 
 When no emissivity depends on temperature, trace once and solve without a retracer. There are two ways.
 
-**A retracer that is never attached to a solver.** `initialize()` makes one trace and writes the couplings, those to space included. They stay in the model:
+**A retracer that is never attached to a solver.** `initialize()` makes one trace and writes the couplings, those to space included. They stay in the model, except the reflected paths across a blanket with a `through_emittance` (see [What it owns](#what-it-owns)), which only the retracer adds. The model remembers how many there were (`network().traced_aside()`), and a solve without a retracer warns of them. In such a model attach the retracer to the solver; without an emissivity table it traces nothing more.
 
 ```cpp
 rad::RadiativeRetracer once(device, gmm, tmm, /*space_node=*/1000, options);
@@ -130,6 +132,7 @@ tmm->radiative_couplings().add_couplings(n1, n2, values,
 
 - Without the last argument the couplings count as yours, and no later trace or retracer replaces them, not even after the geometry changed.
 - `add_couplings` writes only the couplings it is given. One that an earlier trace found and this one does not keeps its old value; a retracer sets it to 0.
+- `OVERWRITE` replaces the coupling that the network builder made between the two faces of a blanket: add it to the traced value of that pair first.
 - This call of `aggregate_matrix` leaves out the couplings to space. Its second form takes a node per column, so that the space column can be given the space node.
 
 ## Life cycle
@@ -181,7 +184,7 @@ The solver's matrices have a fixed structure: a coupling can change value during
 
 plus a trace at the current temperatures. When no material has a table, only the trace at the current temperatures is made. For coatings whose emissivity stays above 0, the pairs do not depend on the emissivity and an empty set (`std::set<PatternState>{}`) gives the same pattern with fewer traces. The states matter when an emissivity reaches 0, which removes pairs from a trace.
 
-A traced coupling without a place in the model (the *overflow*) is not lost: it is carried as an internal load, added to the node loads in every load sum, which makes the result exact at convergence. The transient output `KR` includes it. The report gives `overflow_couplings` and `overflow_share`, the overflow's share of the sum of all couplings. With `write_back = true`, the overflow of the last trace is inserted into the model after the solve, so the next solve has those pairs in its pattern.
+A traced coupling without a place in the model (the *overflow*) is not lost: it is carried as an internal load, added to the node loads in every load sum, which makes the result exact at convergence. That load is the one of the iteration before, so a solve in which the overflow carries much of the heat takes more iterations, and one with a fixed relaxation may not converge: keep the automatic one. The transient output `KR` includes it. The report gives `overflow_couplings` and `overflow_share`, the overflow's share of the sum of all couplings. With `write_back = true`, the overflow of the last trace is inserted into the model after the solve, so the next solve has those pairs in its pattern.
 
 ## Retrace trigger and convergence
 

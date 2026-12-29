@@ -594,6 +594,15 @@ void Solver::begin_solve_report() {
     fresh.initialize_time = _report.initialize_time;
     fresh.warnings = _initialize_warnings;
     _report = std::move(fresh);
+    if (const std::size_t aside = tnw.traced_aside();
+        _retracer == nullptr && aside > 0U) {
+        warn(std::format(
+            "{} couplings of the last radiative trace are left out: the "
+            "network builder had coupled their nodes across a blanket, and "
+            "only the RadiativeRetracer that traced them adds them; attach it "
+            "to the solver",
+            aside));
+    }
 }
 
 void Solver::record_linear_solve(Clock::time_point start, bool factorized) {

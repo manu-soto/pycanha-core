@@ -308,7 +308,8 @@ SparseMatrix pattern_union(std::span<const SparseMatrix* const> traces,
 }
 
 SplitResult split_into_slots(const SparseMatrix& trace,
-                             CouplingMatrices& matrices) {
+                             CouplingMatrices& matrices,
+                             const StandsAlone& stands_alone) {
     const SparseMatrix& dd = matrices.sparse_dd();
     const SparseMatrix& db = matrices.sparse_db();
     const SparseMatrix& bb = matrices.sparse_bb();
@@ -371,12 +372,15 @@ SplitResult split_into_slots(const SparseMatrix& trace,
         }
         write_rows(write, guarded, guarded + 1, overflow, result);
         for (Guard& guard : guards) {
-            guard.rows.after_row([&overflow, &result, guarded, &guard](
-                                     Index column, double value) {
-                overflow.emplace_back(
-                    static_cast<SparseIndex>(guarded),
-                    static_cast<SparseIndex>(column + guard.col_offset), value);
+            guard.rows.after_row([&](Index block_column, double value) {
+                const Index column = block_column + guard.col_offset;
+                if (stands_alone && stands_alone(guarded, column)) {
+                    return;
+                }
+                overflow.emplace_back(static_cast<SparseIndex>(guarded),
+                                      static_cast<SparseIndex>(column), value);
                 result.overflow_total += value;
+                ++result.aside;
             });
         }
         written = guarded + 1;
