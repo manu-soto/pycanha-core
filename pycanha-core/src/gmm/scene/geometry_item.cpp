@@ -85,8 +85,7 @@ TriMeshD GeometryItem::build_mesh() const {
 
 std::shared_ptr<const TriMeshD> GeometryItem::mesh_ptr() const {
     notice_edits();
-    if ((_cached_mesh == nullptr) ||
-        _cached_options != effective_options()) {
+    if ((_cached_mesh == nullptr) || _cached_options != effective_options()) {
         detail::renew_mesh(_cached_mesh, build_mesh());
     }
     return _cached_mesh;
