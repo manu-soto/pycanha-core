@@ -899,6 +899,85 @@ TEST_CASE("radiative vulkan: rays per face alike give the uniform trace",
     }
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("radiative vulkan: node rows take the optics of their first batch",
+          "[radiative][gpu][vulkan][nodes]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    Bench bench;
+    const std::array<std::array<float, 6>, 2> other_rows{gray_row(0.9F),
+                                                         gray_row(0.35F)};
+    rad::MaterialTable other = Bench::materials();
+    for (Eigen::Index row = 0; row < other.properties.rows(); ++row) {
+        for (Eigen::Index column = 0; column < 6; ++column) {
+            other.properties(row, column) =
+                other_rows.at(static_cast<std::size_t>(row))
+                    .at(static_cast<std::size_t>(column));
+        }
+    }
+    rad::TraceSettings settings;
+    settings.rays_per_face = 2'000;
+    settings.seed = 5;
+    const std::vector<std::uint64_t> rays(num_faces, settings.rays_per_face);
+    const rad::AccumConfig config =
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/true, /*keep_full=*/false);
+    // Without and with rays_per_face, which lists the emitters at once.
+    for (const std::vector<std::uint64_t>& allocation :
+         {std::vector<std::uint64_t>{}, rays}) {
+        INFO("allocated " << !allocation.empty());
+        bench.scene.update_materials(Bench::materials());
+        rad::NodeExchangeAccumulator early(bench.scene, rad::Band::IR,
+                                           bench.nodes, config, {}, allocation);
+        bench.scene.update_materials(other);
+        rad::NodeExchangeAccumulator late(bench.scene, rad::Band::IR,
+                                          bench.nodes, config, {}, allocation);
+        bench.scene.accumulate_exchange(early, settings);
+        bench.scene.accumulate_exchange(late, settings);
+        const rad::NodeExchangeResult expected = late.result();
+        REQUIRE(csr_bit_identical(early.result().factors, expected.factors));
+
+        // Read, and refused another batch, once the scene has other optics.
+        bench.scene.update_materials(Bench::materials());
+        REQUIRE(csr_bit_identical(early.result().factors, expected.factors));
+        REQUIRE_THROWS_AS(bench.scene.accumulate_exchange(early, settings),
+                          std::invalid_argument);
+    }
+}
+
+TEST_CASE("radiative vulkan: a batch of faces in no node changes nothing",
+          "[radiative][gpu][vulkan][nodes]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    Bench bench;
+    std::vector<std::uint32_t> outside;
+    for (std::uint32_t face = 0; face < num_faces; ++face) {
+        if (bench.nodes[face] == pycanha::gmm::NO_NODE) {
+            outside.push_back(face);
+        }
+    }
+    REQUIRE_FALSE(outside.empty());
+    rad::TraceSettings settings;
+    settings.rays_per_face = 2'000;
+    settings.seed = 5;
+    const rad::AccumConfig config =
+        with_triangulation(rad::TriangulationMode::RayDensity,
+                           /*area_weights=*/true, /*keep_full=*/false);
+    rad::NodeExchangeAccumulator plain(bench.scene, rad::Band::IR, bench.nodes,
+                                       config);
+    rad::NodeExchangeAccumulator late(bench.scene, rad::Band::IR, bench.nodes,
+                                      config);
+    bench.scene.accumulate_exchange(late, settings, outside);
+    REQUIRE(late.result().stats.total_rays == 0);
+    bench.scene.accumulate_exchange(plain, settings);
+    bench.scene.accumulate_exchange(late, settings);
+    REQUIRE(csr_bit_identical(late.result().factors, plain.result().factors));
+}
+
 TEST_CASE("radiative vulkan: rays per face refuse what they cannot trace",
           "[radiative][gpu][vulkan][nodes]") {
     if (!rad::is_available()) {

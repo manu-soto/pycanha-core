@@ -136,6 +136,7 @@ class ExchangeAccumImpl {
     // Tiled layout: host-side accumulation (Dense reads the GPU buffer).
     std::vector<HostCountRow> _host_rows;
     std::vector<std::uint64_t> _rays_per_row;
+    TracedOptics _optics;
     // Power of two chosen on the first batch; 0 = not chosen yet. Kept as
     // double for exact integer arithmetic on the host (f32 in the shader).
     double _fp_scale = 0.0;
