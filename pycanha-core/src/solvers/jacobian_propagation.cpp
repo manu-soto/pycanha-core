@@ -398,7 +398,7 @@ void JacobianPropagation::solve_temperatures() {
             Td = Td_solver;
         }
 
-        if (converged) {
+        if (converged || only_lost_nodes_change()) {
             break;
         }
         if ((solver_iter > 0) && !(max_dT <= slow * last_change)) {

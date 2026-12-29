@@ -56,6 +56,10 @@ class FactorReuse {
     [[nodiscard]] bool solve(Eigen::VectorXd& b, Eigen::VectorXd& x,
                              int threads, Multiply&& multiply,
                              Precondition&& precondition) {
+        // MKL ends at once on a residual that is not finite, as if zero.
+        if (!b.allFinite()) {
+            return false;
+        }
         const auto size = static_cast<MKL_INT>(b.size());
         const auto needed = to_sizet(work_size(size));
         if (_work.size() < needed) {

@@ -21,6 +21,7 @@
 #include "factorizer.hpp"
 #include "formula_tangent.hpp"
 #include "heater_tangent.hpp"
+#include "largest_change.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/globals.hpp"
@@ -343,7 +344,7 @@ void SteadyState::solve() {
         // Tested on the whole change, whatever the relaxation: a small
         // factor would otherwise pass the tolerance on a loop far from its
         // solution.
-        max_dT = dTd.cwiseAbs().maxCoeff();
+        max_dT = detail::largest_magnitude(dTd);
         const bool within_tolerance = max_dT < _resolved.tolerance;
         const double factor = relaxation_factor(within_tolerance);
         if (factor < 1.0) {
@@ -367,6 +368,9 @@ void SteadyState::solve() {
                                name(), iterations_done, max_dT,
                                _report.factorizations);
             converged = true;
+            break;
+        }
+        if (only_lost_nodes_change()) {
             break;
         }
     }
@@ -449,7 +453,7 @@ void SteadyState::record_balance() {
     const detail::EnergyBalance balance = network_balance(
         KLdd, KLdb, KRdd, KRdb, _one_way, tnw.stefan_boltzmann(), Td, Tb, Qd);
     Index node = 0;
-    _report.max_residual = balance.net.cwiseAbs().maxCoeff(&node);
+    _report.max_residual = detail::largest_magnitude(balance.net, &node);
     _report.max_residual_node = tmm.nodes().node_label_from_idx(node);
     _report.max_relative_residual =
         detail::largest_relative_residual(balance).value;

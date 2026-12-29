@@ -25,6 +25,7 @@
 
 #include "auto_configure.hpp"
 #include "factorizer.hpp"
+#include "largest_change.hpp"
 #include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/config.hpp"
@@ -590,6 +591,7 @@ void Solver::end_initialize_report(Clock::time_point start) {
 }
 
 void Solver::begin_solve_report() {
+    _lost_iterations = 0;
     SolverReport fresh;
     fresh.solver = std::string(name());
     fresh.status = SolveStatus::FAILED;
@@ -650,8 +652,7 @@ void Solver::record_reuse_error() noexcept {
 
 void Solver::record_nonconverged(int step, double time, int iterations) {
     Index max_index = 0;
-    const double change =
-        dTd.size() > 0 ? dTd.cwiseAbs().maxCoeff(&max_index) : 0.0;
+    const double change = detail::largest_magnitude(dTd, &max_index);
     const auto node = tmm.nodes().get_node_num_sm_from_idx(max_index);
     const std::string label = tmm.nodes().node_label_from_idx(max_index);
     NonConvergedStep entry{.step = step,
@@ -967,8 +968,22 @@ void Solver::discard_slow_factors(detail::LinearizedNetwork& network) {
 bool Solver::temperature_convergence_check() {
     PYCANHA_PROFILE_SCOPE("Convergence Check");
     dTd = Td_solver - Td;
-    max_dT = dTd.cwiseAbs().maxCoeff();
+    max_dT = detail::largest_magnitude(dTd);
     return max_dT < _resolved.tolerance;
+}
+
+bool Solver::only_lost_nodes_change() {
+    if (std::isfinite(max_dT)) {
+        _lost_iterations = 0;
+        return false;
+    }
+    // A load that was not a number in one iteration alone spoils its change
+    // and the next one: in a linear network the third is finite again.
+    constexpr int lost_for_good = 3;
+    _lost_iterations = std::min(_lost_iterations + 1, lost_for_good);
+    return _lost_iterations == lost_for_good &&
+           dTd.array().isFinite().select(dTd.array().abs(), 0.0).maxCoeff() <
+               _resolved.tolerance;
 }
 
 void Solver::size_relaxation() {

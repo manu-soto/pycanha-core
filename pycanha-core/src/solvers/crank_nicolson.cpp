@@ -800,6 +800,9 @@ void CrankNicolson::choose_step(double proposal, double stop) {
 double CrankNicolson::take_adaptive_step(double stop) {
     const double start = time;
     keep_step_start();
+    // A NaN at the start of the step stays at any length: the steps left
+    // are as long as they can be, none of them converged.
+    const bool lost = !_kept_t_n0.allFinite();
     bool rejected = false;
     while (true) {
         const double length = _step;
@@ -809,12 +812,15 @@ double CrankNicolson::take_adaptive_step(double stop) {
             attempt.converged && attempt.error <= _resolved.step_tolerance;
         // A step at min_time_step, or shortened below it to end at a stop,
         // is taken whatever its estimate.
-        if (small || length <= _resolved.min_time_step) {
+        if (small || lost || length <= _resolved.min_time_step) {
             // The report's longest loop is one of the three.
             record_step_iterations(time_iter, time, attempt.longest,
                                    attempt.converged);
             _report.iterations += attempt.iterations - attempt.longest;
             record_adaptive_step(length, attempt.error);
+            if (lost) {
+                return _resolved.max_time_step;
+            }
             // The next step is not longer after a rejection or iterations
             // that did not converge.
             return next_step_proposal(length, attempt.error,
@@ -1014,7 +1020,7 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step() {
         prepare_iteration(iterations);
         solve_step();
         converged = accept_iteration(previous_change);
-        if (converged) {
+        if (converged || only_lost_nodes_change()) {
             break;
         }
     }
@@ -1067,7 +1073,7 @@ CrankNicolson::StepIterations CrankNicolson::iterate_step_esatan() {
         refresh_esatan_couplings();
         max_dT = _esatan->iterate(iterations, Td, Tb, Q.head(nd), Cd, dTd);
         converged = max_dT < _resolved.tolerance && retracer_accepts();
-        if (converged) {
+        if (converged || only_lost_nodes_change()) {
             break;
         }
     }

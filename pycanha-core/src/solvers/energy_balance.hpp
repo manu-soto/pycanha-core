@@ -52,7 +52,7 @@ struct EnergyBalance {
 // node and the ratio |net_i| / (through_i + floor), floor a billionth of
 // the largest through_j, so that a node through which almost no heat flows
 // is judged against the model's scale instead of nothing. A net flow within
-// its rounding error counts as zero.
+// its rounding error counts as zero, and one that is NaN is the largest.
 struct RelativeResidual {
     Index node = -1;
     double value = 0.0;

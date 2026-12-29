@@ -120,6 +120,9 @@ RelativeResidual largest_relative_residual(const EnergyBalance& balance) {
     for (Index node = 0; node < balance.net.size(); ++node) {
         const double net = std::abs(balance.net(node));
         const double scale = balance.through(node) + floor;
+        if (std::isnan(net)) {
+            return {.node = node, .value = net};
+        }
         const double ratio =
             net > balance.rounding(node) && scale > 0.0 ? net / scale : 0.0;
         if (ratio > largest.value || largest.node < 0) {
