@@ -99,6 +99,25 @@ TEST_CASE("Parameters update values when type and shape match",
     REQUIRE(std::holds_alternative<Parameters::MatrixRXd>(after_type_mismatch));
 }
 
+TEST_CASE("A whole number is a value of a parameter that holds a double",
+          "[parameters]") {
+    Parameters params;
+    params.add_parameter("conductance", 1.0);
+    params.add_parameter("count", std::int64_t{1});
+
+    params.set_parameter("conductance", std::int64_t{5});
+    const auto conductance = params.get_parameter("conductance");
+    REQUIRE(std::holds_alternative<double>(conductance));
+    REQUIRE(std::get<double>(conductance) == 5.0);
+
+    params.get_parameter_handle("conductance").set_value(std::int64_t{7});
+    REQUIRE(std::get<double>(params.get_parameter("conductance")) == 7.0);
+
+    // What would lose its fraction is still refused.
+    params.set_parameter("count", 2.5);
+    REQUIRE(std::get<std::int64_t>(params.get_parameter("count")) == 1);
+}
+
 TEST_CASE("Parameters report missing entries with NaN", "[parameters]") {
     const Parameters params;
 
