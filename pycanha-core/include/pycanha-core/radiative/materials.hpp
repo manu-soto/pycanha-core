@@ -25,6 +25,10 @@ struct MaterialTable {
     // (a trace reads the numbers above); RadiativeRetracer reads it. Empty,
     // or one entry per row.
     std::vector<std::string> emissivity_ir_tables;
+    // Per row of `properties`: the table that gives the solar absorptivity
+    // against temperature, or empty; empty, or one entry per row. A trace
+    // reads the numbers; see radiative/optical_tables.hpp for the readers.
+    std::vector<std::string> absorptivity_solar_tables;
     // Per face (global, both sides): row index into `properties`, or -1
     // for "no material assigned" (treated as blackbody; warned at build).
     Eigen::VectorXi face_material;

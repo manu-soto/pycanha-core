@@ -86,7 +86,10 @@ class VfAccumImpl {
 
 class ExchangeAccumImpl {
   public:
-    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config);
+    // A nonzero escape resolution is refused: the escape-direction tally is
+    // traced on Vulkan only so far.
+    ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config,
+                      const EscapeTallyConfig& escape);
     ~ExchangeAccumImpl();
     ExchangeAccumImpl(const ExchangeAccumImpl&) = delete;
     ExchangeAccumImpl& operator=(const ExchangeAccumImpl&) = delete;
@@ -133,6 +136,7 @@ class ExchangeAccumImpl {
     // Tiled layout: host-side accumulation (Dense reads the GPU buffer).
     std::vector<HostCountRow> _host_rows;
     std::vector<std::uint64_t> _rays_per_row;
+    TracedOptics _optics;
     // Power of two chosen on the first batch; 0 = not chosen yet. Kept as
     // double for exact integer arithmetic on the host (f32 in the shader).
     double _fp_scale = 0.0;

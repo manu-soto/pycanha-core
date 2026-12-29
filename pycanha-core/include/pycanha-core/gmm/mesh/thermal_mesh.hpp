@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -44,12 +47,35 @@ enum class ActiveSide : std::uint8_t {
 }
 
 /**
+ * @brief How the conduction build joins the two sides of a face pair whose
+ * sides carry different nodes.
+ *
+ * A face pair of area A, with thickness t_i and conductivity k_i on side i,
+ * scaled by what survives of it when it is cut:
+ */
+enum class ThroughThickness : std::uint8_t {
+    /// The two half-slabs in series, A / (t1 / k1 + t2 / k2), when both
+    /// sides conduct; nothing otherwise. The default.
+    ConductiveSides = 0,
+    /// The two half-slabs in series whenever both sides are active, also
+    /// when a side only radiates (ESATAN-TMS's through_cond = "BULK").
+    Bulk = 1,
+    /// No conductor through the thickness ("NONE").
+    None = 2,
+    /// A conductor of through_conductance * A and a radiative conductor of
+    /// through_emittance * A, each only when not zero, whenever both sides
+    /// are active ("EFFECTIVE": an MLI blanket, a gap).
+    Effective = 3,
+};
+
+/**
  * @brief Per-primitive thermal discretization with full legacy parity.
  *
  * Carries the UV cut vectors in the two parametric directions plus the two
  * per-physics active-side selectors and, per side (side 1 = front, side 2 =
  * back), thickness, color, bulk material and optical material. Adds four
- * NodeNum fields driving the face -> tmm-node assignment (see node_of()).
+ * NodeNum fields, and an optional direction-2 step per side, driving the
+ * face -> tmm-node assignment (see node_of()).
  *
  * NOTE on the public surface: there is intentionally no `Side` enum and no
  * `face_id(i, j, side)` accessor. Internal face numbering (even = side 1,
@@ -104,6 +130,25 @@ class ThermalMesh {
     /// shell exists at all" test.
     [[nodiscard]] bool is_side_active(unsigned side) const;
 
+    // --- Through the thickness ---
+    [[nodiscard]] ThroughThickness get_through_thickness() const noexcept {
+        return _through_thickness;
+    }
+    void set_through_thickness(ThroughThickness mode) noexcept {
+        _through_thickness = mode;
+    }
+    /// ThroughThickness::Effective: conductance per unit area [W/(m^2 K)].
+    [[nodiscard]] double get_through_conductance() const noexcept {
+        return _through_conductance;
+    }
+    void set_through_conductance(double conductance);
+    /// ThroughThickness::Effective: effective emittance of the gap, the
+    /// radiative conductor per unit area.
+    [[nodiscard]] double get_through_emittance() const noexcept {
+        return _through_emittance;
+    }
+    void set_through_emittance(double emittance);
+
     // --- Per-side metadata (side1 = front, side2 = back) ---
 
     [[nodiscard]] double get_side1_thick() const noexcept {
@@ -154,6 +199,27 @@ class ThermalMesh {
         _side2_optical = std::move(optical);
     }
 
+    // --- Per-face-pair optical materials ---
+    // One side of one face pair (k, as below) can take an optical material of
+    // its own, as a geometry format may give one to a single face; every other
+    // face keeps its side's. Changing the cuts afterwards leaves the entries
+    // as they are, by index.
+    /// The optical material of @p side (1 or 2) on face pair @p face_pair:
+    /// its own if one was set, else the side's.
+    /// Throws std::invalid_argument if side is not 1/2.
+    [[nodiscard]] const std::shared_ptr<OpticalMaterial>& get_face_optical(
+        MeshIndex face_pair, unsigned side) const;
+    /// Give @p side of face pair @p face_pair its own optical material;
+    /// nullptr returns it to the side's.
+    /// Throws std::invalid_argument if side is not 1/2 or the face pair is
+    /// outside the face-pair grid.
+    void set_face_optical(MeshIndex face_pair, unsigned side,
+                          std::shared_ptr<OpticalMaterial> optical);
+    /// How many face sides have an optical material of their own.
+    [[nodiscard]] std::size_t num_face_opticals() const noexcept {
+        return _face_opticals.size();
+    }
+
     // --- Per-side tmm-node assignment ---
     // Index k of the face pair (i in dir1, j in dir2): k = i + j*(n1-1), i.e.
     // direction 1 varies fastest. That is the order STEP-TAS lists a meshed
@@ -164,6 +230,15 @@ class ThermalMesh {
     // The start fields default to NO_NODE (-1) and the steps to 0, so an
     // unconfigured ThermalMesh maps every face to "no node assigned". Note 0
     // is a legal user node number; only NO_NODE means unassigned.
+    //
+    // A side can also step each direction on its own:
+    //   node_side1(i, j) = node1_start + i * node1_step + j * node1_dir2_step
+    // node1_step is then the step along direction 1 and node1_dir2_step the
+    // step along direction 2; either may be zero (one node across that
+    // direction) or negative (numbers counting down). Left unset, the
+    // direction-2 step is node1_step * (n1-1), which is the consecutive rule
+    // above, and it follows the mesh when the dir1 cuts change. The same holds
+    // for side 2.
     [[nodiscard]] NodeNum get_node1_start() const noexcept {
         return _node1_start;
     }
@@ -181,6 +256,28 @@ class ThermalMesh {
     void set_node2_start(NodeNum value) noexcept { _node2_start = value; }
     void set_node2_step(NodeNum value) noexcept { _node2_step = value; }
 
+    /// Step along direction 2, or std::nullopt when it follows node<side>_step
+    /// (the consecutive rule).
+    [[nodiscard]] std::optional<NodeNum> get_node1_dir2_step() const noexcept {
+        return _node1_dir2_step;
+    }
+    [[nodiscard]] std::optional<NodeNum> get_node2_dir2_step() const noexcept {
+        return _node2_dir2_step;
+    }
+    void set_node1_dir2_step(std::optional<NodeNum> value) noexcept {
+        _node1_dir2_step = value;
+    }
+    void set_node2_dir2_step(std::optional<NodeNum> value) noexcept {
+        _node2_dir2_step = value;
+    }
+
+    /// Node-number step between neighbouring face pairs along @p direction (1
+    /// or 2) on @p side (1 or 2), as node_of() applies it: the unset
+    /// direction-2 step is resolved against the current dir1 cuts.
+    /// Throws std::invalid_argument if direction or side is not 1/2.
+    [[nodiscard]] std::int64_t node_step(unsigned direction,
+                                         unsigned side) const;
+
     /// Node number for face pair (i, j) on @p side (1 or 2).
     /// Throws std::invalid_argument if side is not 1/2 or if (i, j) is outside
     /// the face-pair grid ((dir1-1) x (dir2-1)).
@@ -192,6 +289,10 @@ class ThermalMesh {
 
     ActiveSide _radiative_active_side = ActiveSide::Both;
     ActiveSide _conductive_active_side = ActiveSide::Both;
+
+    ThroughThickness _through_thickness = ThroughThickness::ConductiveSides;
+    double _through_conductance = 0.0;
+    double _through_emittance = 0.0;
 
     double _side1_thick = 0.0;
     double _side2_thick = 0.0;
@@ -208,6 +309,9 @@ class ThermalMesh {
 
     std::shared_ptr<OpticalMaterial> _side1_optical;
     std::shared_ptr<OpticalMaterial> _side2_optical;
+    // (face pair, side) -> the face side's own optical material.
+    std::map<std::pair<MeshIndex, unsigned>, std::shared_ptr<OpticalMaterial>>
+        _face_opticals;
 
     std::vector<double> _dir1_mesh{0.0, 1.0};
     std::vector<double> _dir2_mesh{0.0, 1.0};
@@ -216,6 +320,8 @@ class ThermalMesh {
     NodeNum _node1_step = 0;
     NodeNum _node2_start = NO_NODE;
     NodeNum _node2_step = 0;
+    std::optional<NodeNum> _node1_dir2_step;
+    std::optional<NodeNum> _node2_dir2_step;
 };
 
 }  // namespace pycanha::gmm

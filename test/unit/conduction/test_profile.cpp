@@ -95,7 +95,7 @@ TEST_CASE("profile: a quadrilateral has no closed-form profile",
     // constant-width planar profile describes it. Treating one as its
     // "equivalent rectangle" -- the shape spanned by p2 - p1 and the
     // orthogonal part of p4 - p1 -- silently discards p3 and with it up to
-    // half the area; the discrete shared-edge path handles it instead.
+    // half the area; the far field of each face pair serves instead.
     const Quadrilateral quadrilateral({0.0, 0.0, 0.0}, {3.0, 0.0, 0.0},
                                       {2.5, 2.0, 0.0}, {0.0, 2.0, 0.0});
     REQUIRE_FALSE(profile_of(quadrilateral).has_value());
@@ -301,4 +301,116 @@ TEST_CASE("profile: triangle and cube have no closed form",
     const Cube cube({0.0, 0.0, 0.0}, {1.0, 1.0, 1.0});
     REQUIRE_FALSE(profile_of(triangle).has_value());
     REQUIRE_FALSE(profile_of(cube).has_value());
+}
+
+TEST_CASE("profile: discs and cones unroll into annular sectors",
+          "[conduction][profile]") {
+    const Disc disc({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {2.0, 0.0, 0.0}, 0.5, 2.0,
+                    0.0, pi);
+    REQUIRE(require_profile(disc).sector_angle_ratio().value_or(0.0) == 1.0);
+
+    // The sine of the semi-vertex angle, whichever way the cone narrows.
+    const double height = 2.0;
+    const Cone widening({0.0, 0.0, 0.0}, {0.0, 0.0, height}, {1.5, 0.0, 0.0},
+                        0.4, 1.5, 0.0, pi);
+    const Cone narrowing({0.0, 0.0, 0.0}, {0.0, 0.0, height}, {1.5, 0.0, 0.0},
+                         1.5, 0.4, 0.0, pi);
+    const double sine = 1.1 / std::hypot(height, 1.1);
+    REQUIRE(require_profile(widening).sector_angle_ratio().value_or(0.0) ==
+            Catch::Approx(sine).epsilon(1e-12));
+    REQUIRE(require_profile(narrowing).sector_angle_ratio().value_or(0.0) ==
+            Catch::Approx(sine).epsilon(1e-12));
+
+    const Cone straight({0.0, 0.0, 0.0}, {0.0, 0.0, height}, {1.0, 0.0, 0.0},
+                        1.0, 1.0, 0.0, pi);
+    const Cylinder cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, height},
+                            {1.0, 0.0, 0.0}, 1.0, 0.0, pi);
+    const Sphere sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                        -1.0, 1.0, 0.0, pi);
+    REQUIRE_FALSE(require_profile(straight).sector_angle_ratio().has_value());
+    REQUIRE_FALSE(require_profile(cylinder).sector_angle_ratio().has_value());
+    REQUIRE_FALSE(require_profile(sphere).sector_angle_ratio().has_value());
+}
+
+TEST_CASE("profile: a disc or cone band's reference is its mean potential",
+          "[conduction][profile]") {
+    // The area of a band of either kind grows as rho along the meridian, and
+    // the meridian is linear in the cut fraction, so the area-weighted mean is
+    // a ratio of two plain integrals over the fraction.
+    const auto check_mean = [](const MeridianProfile& profile, double low,
+                               double high) {
+        const double weighted = integrate(
+            [&](double fraction) {
+                return profile.potential(fraction) * profile.rho(fraction);
+            },
+            low, high);
+        const double area = integrate(
+            [&](double fraction) { return profile.rho(fraction); }, low, high);
+        REQUIRE(profile.reference_potential(low, high) ==
+                Catch::Approx(weighted / area).epsilon(1e-10).margin(1e-12));
+    };
+    const auto check_bands = [&](const MeridianProfile& profile) {
+        check_mean(profile, 0.2, 0.7);
+        check_mean(profile, 0.0, 1.0);
+        check_mean(profile, 0.9995, 1.0);  // a thin band takes the series
+    };
+    const double height = 2.0;
+    const Disc annulus({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {2.0, 0.0, 0.0}, 0.5,
+                       2.0, 0.0, pi);
+    const Cone widening({0.0, 0.0, 0.0}, {0.0, 0.0, height}, {1.5, 0.0, 0.0},
+                        0.4, 1.5, 0.0, pi);
+    const Cone narrowing({0.0, 0.0, 0.0}, {0.0, 0.0, height}, {1.5, 0.0, 0.0},
+                         1.5, 0.4, 0.0, pi);
+    check_bands(require_profile(annulus));
+    check_bands(require_profile(widening));
+    check_bands(require_profile(narrowing));
+
+    // A band down to the centre: the mean of ln(r) over a disc of radius b is
+    // ln(b) - 1/2, finite where the potential itself is not.
+    const Disc full({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {2.0, 0.0, 0.0}, 0.0, 2.0,
+                    0.0, 2.0 * pi);
+    const MeridianProfile profile = require_profile(full);
+    REQUIRE(profile.reference_potential(0.0, 0.25) ==
+            Catch::Approx(std::log(0.5) - 0.5).epsilon(1e-12));
+}
+
+TEST_CASE("profile: other bands keep the potential of their middle cut",
+          "[conduction][profile]") {
+    const Cylinder cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 3.0}, {1.1, 0.0, 0.0},
+                            1.1, 0.0, pi);
+    const Sphere sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                        -0.6, 0.7, 0.0, pi);
+    const Paraboloid paraboloid({0.0, 0.0, 0.0}, {0.0, 0.0, 2.0},
+                                {1.0, 0.0, 0.0}, 1.0, 0.0, pi);
+    const auto check_middle = [](const MeridianProfile& profile) {
+        REQUIRE(profile.reference_potential(0.3, 0.8) ==
+                Catch::Approx(profile.potential(0.55)).epsilon(1e-14));
+    };
+    check_middle(require_profile(cylinder));
+    check_middle(require_profile(sphere));
+    check_middle(require_profile(paraboloid));
+}
+
+TEST_CASE("profile: a paraboloid's cuts are divided evenly along its arc",
+          "[conduction][profile]") {
+    const Paraboloid paraboloid({0.0, 0.0, 0.0}, {0.0, 0.0, 0.8},
+                                {1.0, 0.0, 0.0}, 1.0, 0.0, pi);
+    const MeridianProfile profile = require_profile(paraboloid);
+    const auto check_even = [&profile](double low, double high) {
+        const double whole = profile.meridian_length(low, high);
+        for (const double share : {0.0, 0.1, 0.5, 0.75, 1.0}) {
+            const double fraction = profile.arc_fraction(low, high, share);
+            REQUIRE(profile.meridian_length(low, fraction) ==
+                    Catch::Approx(share * whole).epsilon(1e-13).margin(1e-14));
+        }
+    };
+    check_even(0.0, 1.0);  // down to the apex
+    check_even(0.0, 1e-4);
+    check_even(0.3, 1.0);
+
+    // The cuts of the other kinds run even along the arc already.
+    const Sphere sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                        -0.6, 0.7, 0.0, pi);
+    REQUIRE(require_profile(sphere).arc_fraction(0.2, 0.6, 0.25) ==
+            Catch::Approx(0.3).epsilon(1e-14));
 }

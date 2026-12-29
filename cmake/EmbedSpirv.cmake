@@ -2,9 +2,13 @@
 # inline constexpr uint32_t array (little-endian words, as vkCreateShaderModule
 # expects pCode). Arguments:
 #   -DSPV_INPUT=<file.spv> -DHEADER_OUTPUT=<file.h> -DVARIABLE_NAME=<ident>
+#   [-DNAMESPACE=<C++ namespace>] (default pycanha::radiative::kernels)
 
 if(NOT SPV_INPUT OR NOT HEADER_OUTPUT OR NOT VARIABLE_NAME)
     message(FATAL_ERROR "EmbedSpirv.cmake needs SPV_INPUT, HEADER_OUTPUT and VARIABLE_NAME")
+endif()
+if(NOT NAMESPACE)
+    set(NAMESPACE "pycanha::radiative::kernels")
 endif()
 
 file(READ "${SPV_INPUT}" _hex HEX)
@@ -27,11 +31,11 @@ file(WRITE "${HEADER_OUTPUT}" "\
 
 #include <cstdint>
 
-namespace pycanha::radiative::kernels {
+namespace ${NAMESPACE} {
 
 inline constexpr std::uint32_t ${VARIABLE_NAME}[] = {
     ${_words}
 };
 
-}  // namespace pycanha::radiative::kernels
+}  // namespace ${NAMESPACE}
 ")

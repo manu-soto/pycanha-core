@@ -7,10 +7,14 @@
 #include <cstddef>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/solvers/crank_nicolson.hpp"
@@ -378,8 +382,8 @@ TEST_CASE(
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // A relative residual of 1e-1 (iparm[3] = 11) stays in each change,
-    // which shrinks as the inner iterations converge.
+    // A relative residual of 1e-1 stays in each change, which shrinks as
+    // the inner iterations converge.
     const Eigen::VectorXd reference = plate_transient(Settings{});
     REQUIRE(loose_reuse_difference(1e-1, reference) < 1e-7);
 }
@@ -413,10 +417,12 @@ TEST_CASE("CrankNicolson refuses unavailable configurations",
     REQUIRE(refused());
 
     if (pycanha::MKL_ENABLED) {
-        Settings reuse;
-        reuse.reuse_factors = true;
-        reuse.pardiso.level = PardisoLevel::TWO_LEVEL;
-        configure(solver, reuse);
+        // PARDISO's own iteration on earlier factors needs the one-level
+        // factorization.
+        Settings iterating;
+        iterating.pardiso.iparm = std::map<int, int>{{3, 61}};
+        iterating.pardiso.level = PardisoLevel::TWO_LEVEL;
+        configure(solver, iterating);
         REQUIRE(refused());
     }
 }
@@ -449,4 +455,35 @@ TEST_CASE("CrankNicolson freezes time and output settings while initialized",
         solver.set("tolerance", pycanha::solvers::SettingValue{1e-5}));
     solver.solve();
     REQUIRE(compare_temps(*model, false));
+}
+
+TEST_CASE("CrankNicolson callbacks see the iteration of the time step",
+          "[solver][transient]") {
+    auto model = make_model();
+    CrankNicolson solver(model);
+    configure(solver, {});
+    std::vector<int> seen;
+    std::vector<int> taken;
+    model->python_extern_callback_solver_loop = [&]() {
+        seen.push_back(solver.iteration());
+    };
+    model->python_extern_callback_transient_after_timestep = [&]() {
+        taken.push_back(solver.iteration());
+    };
+    model->python_callbacks_active = true;
+    solver.initialize();
+    solver.solve();
+    // Once before the first step; then in each step 0 at its start and
+    // 1 .. n before its n iterations, which after_timestep sees.
+    std::vector<int> expected{0};
+    for (const int iterations : taken) {
+        expected.push_back(0);
+        for (int k = 1; k <= iterations; ++k) {
+            expected.push_back(k);
+        }
+    }
+    REQUIRE(std::cmp_equal(taken.size(), solver.report().steps));
+    REQUIRE(seen == expected);
+    REQUIRE(std::accumulate(taken.begin(), taken.end(), 0) ==
+            solver.report().iterations);
 }

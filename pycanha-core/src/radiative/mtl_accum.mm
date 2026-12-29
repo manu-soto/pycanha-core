@@ -126,8 +126,13 @@ VfResult VfAccumImpl::build_result() const {
     return result;
 }
 
-ExchangeAccumImpl::ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config)
+ExchangeAccumImpl::ExchangeAccumImpl(SceneImpl& scene, Band band, const AccumConfig& config,
+                                     const EscapeTallyConfig& escape)
     : _scene(scene), _band(band), _config(config) {
+    if (escape.resolution != 0) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the escape-direction tally is traced on Vulkan only so far");
+    }
     const std::uint64_t faces = _scene.num_faces();
     std::uint64_t buffer_rows = faces;
     if (_config.layout == AccumLayout::Tiled) {
@@ -152,6 +157,7 @@ void ExchangeAccumImpl::reset() {
         row.clear();
     }
     std::ranges::fill(_rays_per_row, 0);
+    _optics.clear();
     _fp_scale = 0.0;
     _rays_per_face = 0;
     _total_rays = 0;
@@ -188,6 +194,7 @@ float ExchangeAccumImpl::prepare_batch(std::uint64_t rays_per_face) {
                                     "fixed-point accumulation range; reset the accumulator or use "
                                     "fewer rays");
     }
+    _optics.take(_scene.materials(), _band);
     return static_cast<float>(_fp_scale);
 }
 
@@ -210,7 +217,7 @@ ExchangeCellSource ExchangeAccumImpl::cells() const {
 }
 
 ExchangeResult ExchangeAccumImpl::build_result() const {
-    const std::vector<double> emissivity = band_emissivity(_scene.materials(), _band);
+    const std::vector<double> emissivity = _optics.emissivity(_scene.materials(), _band);
     ExchangeResult result = assemble_exchange(ExchangeInputs{.cells = cells(),
                                                              .areas = _scene.face_areas(),
                                                              .emissivity = emissivity,

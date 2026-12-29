@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,17 +68,27 @@ class CouplingMatrices {
     /// The blocks, read only. Only CouplingMatrices and Couplings change
     /// which couplings they store, so that the source of every stored
     /// coupling moves with it.
-    [[nodiscard]] const SparseRowMatrix& sparse_dd() const noexcept {
+    ///
+    /// A coupling added one at a time (add_*_coupling_from_node_idxs) that is
+    /// not stored yet waits in a list of pending insertions; a block receives
+    /// its own at the first access that needs the stored entries, reading the
+    /// block among them, so every block read here holds every coupling. The
+    /// value, existence and count accessors see the pending insertions
+    /// without storing them. Storing them moves the stored values, like any
+    /// insertion: the value pointers taken before are lost.
+    [[nodiscard]] const SparseRowMatrix& sparse_dd() const {
+        store_pending(0);
         return _sparse_dd;
     }
-    [[nodiscard]] const SparseRowMatrix& sparse_db() const noexcept {
+    [[nodiscard]] const SparseRowMatrix& sparse_db() const {
+        store_pending(1);
         return _sparse_db;
     }
-    [[nodiscard]] const SparseRowMatrix& sparse_bb() const noexcept {
+    [[nodiscard]] const SparseRowMatrix& sparse_bb() const {
+        store_pending(2);
         return _sparse_bb;
     }
-    [[nodiscard]] const SparseRowMatrix& sparse(
-        CouplingBlock block) const noexcept;
+    [[nodiscard]] const SparseRowMatrix& sparse(CouplingBlock block) const;
 
     /// Who made each stored coupling of a block, see CouplingSources.
     [[nodiscard]] const CouplingSources& sources(
@@ -94,17 +105,25 @@ class CouplingMatrices {
     /// Compresses the block first (see compress()).
     [[nodiscard]] BlockStorage value_storage(CouplingBlock block);
 
+    /// Sets to 0 every coupling that `maker` made and leaves it to the
+    /// generator `next`. The couplings stay stored: no structure changes.
+    void give_up(Origin maker, Origin next);
+
     /// For a generator that rewrites every value of a block through
-    /// value_storage(), row by row: keeps the couplings it may not overwrite
-    /// (see CouplingSources::may_overwrite).
+    /// value_storage(), row by row: keeps the couplings that another made.
     ///
     /// Call before_row() and after_row() around the write of next_row(); the
     /// rows are written in increasing order and the others need no call. The
-    /// couplings of a user or a file get their value back, and what the
-    /// generator wrote there is dropped. The block's structure must not
-    /// change in between.
+    /// kept couplings get their value back. What the generator wrote on one
+    /// of a user or a file, which stands for the whole coupling, is dropped;
+    /// what it wrote on one of another generator, which is one more path
+    /// between the two nodes, is handed over: after_row() passes its column
+    /// in the block and its value. The block's structure must not change in
+    /// between.
     class RowGuard {
       public:
+        using HandOver = std::function<void(Index column, double value)>;
+
         RowGuard(CouplingMatrices& matrices, CouplingBlock block,
                  Origin generator);
 
@@ -115,16 +134,17 @@ class CouplingMatrices {
         [[nodiscard]] Index next_row() const noexcept { return _next_row; }
         /// Nothing happens for a row other than next_row().
         void before_row(Index row);
-        void after_row();
+        void after_row(const HandOver& hand_over);
 
       private:
         struct Kept {
             std::size_t position;
             double value;
+            bool generated;
         };
         RowGuard(const BlockStorage& storage, const CouplingSources& sources,
                  Origin generator);
-        // The first coupling from `from` on the generator may not overwrite.
+        // The first coupling from `from` on that the generator did not make.
         [[nodiscard]] std::size_t find_protected(std::size_t from) const;
         // The row of _next, which is `from` or a later one.
         [[nodiscard]] Index find_row(Index from) const;
@@ -132,6 +152,7 @@ class CouplingMatrices {
         const CouplingSources* _sources;
         Origin _generator;
         std::span<const StorageIndex> _outer;
+        std::span<const StorageIndex> _inner;
         std::span<double> _values;
         // The protected couplings of the row being written.
         std::vector<Kept> _kept;
@@ -152,7 +173,10 @@ class CouplingMatrices {
     CouplingMatrices();
 
     // Add couplings. Each call is a user write and returns whether it wrote
-    // the value; see CouplingSources for what it does to the source.
+    // the value; see CouplingSources for what it does to the source. A new
+    // value for a stored coupling is written in place; a coupling that is not
+    // stored yet joins the pending insertions, in amortised constant time,
+    // and changes structure_version() at once.
     bool add_ovw_coupling_from_node_idxs(
         Index idx1, Index idx2,
         double val);  ///< Add coupling, overwriting if already exists.
@@ -183,7 +207,9 @@ class CouplingMatrices {
     // Set value, a user write; returns whether the value was written.
     bool set_conductor_value_from_idx(Index idx1, Index idx2, double val);
 
-    // Get value ref
+    // Get value ref. Stores the pending insertions of the block first, so the
+    // pointer is into the stored values and stays valid until
+    // structure_version() changes.
     double* get_conductor_value_ref_from_idx(Index idx1, Index idx2);
 
     // Get address of value
@@ -199,12 +225,13 @@ class CouplingMatrices {
     Eigen::SparseMatrix<double, Eigen::RowMajor> sparse_db_copy();
     Eigen::SparseMatrix<double, Eigen::RowMajor> sparse_bb_copy();
 
-    /// Puts the three blocks in compressed storage. Compressing moves the
-    /// stored values, so a value pointer taken before it is lost, while one
-    /// taken after it stays valid until structure_version() changes: only an
-    /// insertion leaves a block uncompressed again. The sources of couplings
-    /// inserted one at a time are laid into place at the same time. Does
-    /// nothing to a block already compressed whose sources are laid out.
+    /// Stores the pending insertions and puts the three blocks in compressed
+    /// storage. Both move the stored values, so a value pointer taken before
+    /// it is lost, while one taken after it stays valid until
+    /// structure_version() changes: only an insertion makes a block change
+    /// again. The sources of couplings inserted one at a time are laid into
+    /// place at the same time. Does nothing to a block already compressed
+    /// with nothing pending.
     void compress();
 
     /// Changes whenever a coupling is inserted or removed, or the stored
@@ -216,13 +243,13 @@ class CouplingMatrices {
         return _structure_version;
     }
 
-    // Num couplings
+    // Num couplings, the pending insertions included
     [[nodiscard]] Index get_num_diff_diff_couplings() const;
     [[nodiscard]] Index get_num_diff_bound_couplings() const;
     [[nodiscard]] Index get_num_bound_bound_couplings() const;
     [[nodiscard]] Index get_num_total_couplings() const;
 
-    // For coupling iteration
+    // For coupling iteration, in storage order.
     [[nodiscard]] std::tuple<Index, Index, double>
     get_idxs_and_coupling_value_from_coupling_idx(Index cidx) const;
     bool coupling_exists_from_idxs(Index idx1, Index idx2);
@@ -249,11 +276,13 @@ class CouplingMatrices {
                                 Origin source = Origin::user);
 
   private:
-    SparseRowMatrix _sparse_dd;
-    SparseRowMatrix _sparse_db;
-    SparseRowMatrix _sparse_bb;
+    // Mutable, with their sources: reading a block stores its pending
+    // insertions first (see store_pending).
+    mutable SparseRowMatrix _sparse_dd;
+    mutable SparseRowMatrix _sparse_db;
+    mutable SparseRowMatrix _sparse_bb;
     // One per block, in block order (dd, db, bb).
-    std::array<CouplingSources, 3> _sources;
+    mutable std::array<CouplingSources, 3> _sources;
     SolveDepth _solve_depth;
 
     std::uint64_t _structure_version = 0;
@@ -399,6 +428,48 @@ class CouplingMatrices {
         kept,
     };
 
+    // The entry of a position among the pending ones: open addressing with
+    // linear probing over a power-of-two table kept at most half full.
+    class PendingIndex {
+      public:
+        [[nodiscard]] const std::uint32_t* find(
+            std::uint64_t key) const noexcept;
+        // The key must not be there yet.
+        void insert(std::uint64_t key, std::uint32_t entry);
+
+      private:
+        static constexpr std::uint64_t empty_key =
+            std::numeric_limits<std::uint64_t>::max();
+        [[nodiscard]] std::size_t first_slot(std::uint64_t key) const noexcept;
+        void place(std::uint64_t key, std::uint32_t entry) noexcept;
+
+        std::vector<std::uint64_t> _keys;
+        std::vector<std::uint32_t> _entries;
+        std::size_t _count = 0;
+    };
+
+    // The couplings of one block added one at a time and not stored yet, all
+    // of them the user's: entry i has value values[i], and `where` finds an
+    // entry by position. Each position appears once. Their sources are
+    // recorded as the pending inserts of the block's CouplingSources.
+    struct PendingBlock {
+        std::vector<BlockEntry> entries;
+        std::vector<double> values;
+        PendingIndex where;
+    };
+    // Mutable: a read-only access to a block stores them.
+    mutable std::array<PendingBlock, 3> _pending;
+
+    [[nodiscard]] static std::uint64_t pending_key(Index row,
+                                                   Index col) noexcept;
+    // The value of a pending coupling of a block, or nullptr.
+    [[nodiscard]] double* find_pending(int block_id, Index row, Index col);
+    // The value of a coupling of a block, stored or pending, or nullptr.
+    [[nodiscard]] double* find_coupling(int block_id, Index row, Index col);
+    // Stores the pending insertions of one block, with their sources, in one
+    // merge. The structure version was bumped when they were added.
+    void store_pending(int block_id) const;
+
     // How many entries a merge adds to one row.
     struct RowGrowth {
         StorageIndex row;
@@ -428,7 +499,7 @@ class CouplingMatrices {
     // One appender per block that receives entries.
     class BlockAppenders {
       public:
-        BlockAppenders(CouplingMatrices& matrices,
+        BlockAppenders(const CouplingMatrices& matrices,
                        const std::array<Index, 3>& counts);
         void push(const Resolved& resolved, double value, Origin origin);
         void finish() noexcept;
@@ -471,8 +542,8 @@ class CouplingMatrices {
     };
 
     // Block 0 is dd, 1 db, 2 bb.
-    [[nodiscard]] SparseRowMatrix& block(int block_id) noexcept;
-    [[nodiscard]] CouplingSources& sources_of(int block_id) noexcept;
+    [[nodiscard]] SparseRowMatrix& block(int block_id) const noexcept;
+    [[nodiscard]] CouplingSources& sources_of(int block_id) const noexcept;
     // The value of a stored entry of a block, compressed or not, or nullptr.
     [[nodiscard]] static double* find_value(SparseRowMatrix& matrix, Index row,
                                             Index col);
@@ -490,7 +561,8 @@ class CouplingMatrices {
     // The block id of one of the three blocks.
     [[nodiscard]] int block_id_of(const SparseRowMatrix* matrix) const noexcept;
 
-    // Compresses one block and lays out the sources of its pending inserts.
+    // Stores the pending insertions of one block, compresses it and lays out
+    // its sources.
     // Every path that moves stored entries starts here, so that the sources
     // are aligned with the values before they move.
     void compress_block(int block_id);
@@ -570,8 +642,9 @@ class CouplingMatrices {
     // Doesn’t depend on object state -> static
     static inline bool _validate_conductor_value(double value);
 
-    // The single add: inserts the coupling, or merges the value into the
-    // stored one. `verbose` warns about a duplicate.
+    // The single add: a coupling that is not there joins the pending ones,
+    // else the value is merged into the stored or pending one. `verbose`
+    // warns about a duplicate.
     bool add_single(Index idx1, Index idx2, double val, CouplingMerge merge,
                     bool verbose);
 

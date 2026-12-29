@@ -122,6 +122,14 @@ class DataModel {
     [[nodiscard]] NamedConstants& constants() noexcept;
     [[nodiscard]] const NamedConstants& constants() const noexcept;
 
+    /// The Stefan-Boltzmann constant [W m^-2 K^-4] that flow_radiative()
+    /// applies to the stored radiative couplings: the one of the model the
+    /// data comes from (a transient solver stores its network's with every
+    /// output). STF_BOLTZ unless set.
+    [[nodiscard]] double stefan_boltzmann() const noexcept;
+    /// Throws std::invalid_argument unless the value is finite and positive.
+    void set_stefan_boltzmann(double value);
+
     [[nodiscard]] std::vector<DataModelAttribute> populated_attributes() const;
 
     [[nodiscard]] Eigen::MatrixXd flow_conductive(Index node_num_1,
@@ -237,6 +245,7 @@ class DataModel {
     std::vector<SubmodelId> _node_submodels;
     std::vector<std::string> _submodel_names;
     NamedConstants _constants;
+    double _stefan_boltzmann = STF_BOLTZ;
 };
 
 }  // namespace pycanha

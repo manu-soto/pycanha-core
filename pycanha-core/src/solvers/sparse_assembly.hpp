@@ -36,8 +36,43 @@ class SparseAssembly {
                                         const Eigen::VectorXd& diagonal,
                                         Eigen::VectorXd& radiation) = 0;
 
+    /// Whether defer() is available (a radiative, unsymmetric network).
+    [[nodiscard]] virtual bool can_defer() const noexcept { return false; }
+
+    /// assemble() without writing `matrix` (only its pattern is read):
+    /// `radiation` as assemble() computes it, and the arguments and
+    /// couplings kept for multiply_deferred() and write_deferred(). Returns
+    /// false only when the matrix of these arguments is known to be the one
+    /// last written (by assemble() or write_deferred()).
+    [[nodiscard]] virtual bool defer(const SparseMatrix& matrix,
+                                     const Eigen::VectorXd& t3,
+                                     const Eigen::VectorXd& t,
+                                     const Eigen::VectorXd& diagonal,
+                                     Eigen::VectorXd& radiation);
+
+    /// y = M x on the assembly's threads, M the matrix write_deferred()
+    /// writes for the last defer(), without writing it: the product of the
+    /// written matrix to rounding. `pattern` is the network's matrix (only
+    /// its pattern is read).
+    virtual void multiply_deferred(const SparseMatrix& pattern, const double* x,
+                                   double* y) const;
+
+    /// Writes into `matrix` what assemble() writes for the arguments of the
+    /// last defer(), with the couplings it read.
+    virtual void write_deferred(SparseMatrix& matrix);
+
     /// Memory of everything the assembly holds [bytes].
     [[nodiscard]] virtual std::int64_t bytes() const noexcept = 0;
+
+    /// The threads assemble() may run on: the solver's `threads` setting, 0
+    /// for pycanha::solver_threads(). The values do not depend on it.
+    void set_threads(int threads) noexcept { _threads = threads; }
+
+  protected:
+    [[nodiscard]] int threads() const noexcept { return _threads; }
+
+  private:
+    int _threads = 0;
 };
 
 /// The pattern of A with zero values: both triangles, or the upper one in

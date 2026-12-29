@@ -1,11 +1,21 @@
+#include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/geometrymodel.hpp"
+#include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/primitives/rectangle.hpp"
+#include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/radiative/accumulators.hpp"
 #include "pycanha-core/radiative/device.hpp"
 #include "pycanha-core/radiative/materials.hpp"
@@ -18,6 +28,7 @@ namespace rad = pycanha::radiative;
 using radiative_fixtures::csr_bit_identical;
 using radiative_fixtures::csr_value;
 using radiative_fixtures::gray_row;
+using radiative_fixtures::make_box_enclosure;
 using radiative_fixtures::make_materials;
 using radiative_fixtures::make_mirror_bench;
 using radiative_fixtures::make_parallel_plates;
@@ -250,6 +261,47 @@ TEST_CASE("radiative exchange: Russian roulette is threshold-invariant",
     REQUIRE(fine.conservation_error() == 0);
 }
 
+TEST_CASE(
+    "radiative exchange: Sobol emission conserves energy and agrees "
+    "with random",
+    "[radiative][gpu][exchange][qmc]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // The cavity of the Russian-roulette test: many bounces after the
+    // Sobol-sampled emission, which stay pseudo-random.
+    const auto model = make_parallel_plates(0.05);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.2F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 10'000;
+    settings.seed = 33;
+    const std::vector<std::uint32_t> emitters{0};
+
+    rad::ExchangeAccumulator random(scene, rad::Band::IR);
+    scene.accumulate_exchange(random, settings, emitters);
+    const rad::ExchangeResult random_result = random.result();
+
+    settings.sampler = rad::Sampler::Sobol;
+    rad::ExchangeAccumulator sobol(scene, rad::Band::IR);
+    scene.accumulate_exchange(sobol, settings, emitters);
+    const rad::ExchangeResult sobol_result = sobol.result();
+
+    const double tolerance = (4.0 * (random_result.stats.max_stderr +
+                                     sobol_result.stats.max_stderr)) +
+                             0.005;
+    REQUIRE(csr_value(sobol_result.factors, 0, 2) ==
+            Catch::Approx(csr_value(random_result.factors, 0, 2))
+                .margin(tolerance));
+    REQUIRE(random.conservation_error() == 0);
+    REQUIRE(sobol.conservation_error() == 0);
+}
+
 TEST_CASE("radiative exchange: inactive faces absorb into the lost bucket",
           "[radiative][gpu][exchange]") {
     if (!rad::is_available()) {
@@ -289,6 +341,7 @@ TEST_CASE("radiative exchange: inactive faces absorb into the lost bucket",
     REQUIRE(acc.conservation_error() == 0);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("radiative exchange: update_materials swaps properties in place",
           "[radiative][gpu][exchange][scene]") {
     if (!rad::is_available()) {
@@ -325,6 +378,17 @@ TEST_CASE("radiative exchange: update_materials swaps properties in place",
     // correction at this view factor is far below the margin.
     REQUIRE(gray_factor == Catch::Approx(0.5 * black_factor).margin(0.02));
 
+    // A result read now is still that of its own trace, and the two optics
+    // do not mix in one accumulator until it is reset.
+    REQUIRE(csr_value(black_acc.result().factors, 0, 2) == black_factor);
+    REQUIRE_THROWS_AS(scene.accumulate_exchange(black_acc, settings, emitters),
+                      std::invalid_argument);
+    REQUIRE(csr_value(black_acc.result().factors, 0, 2) == black_factor);
+    black_acc.reset();
+    scene.accumulate_exchange(black_acc, settings, emitters);
+    REQUIRE(csr_value(black_acc.result().factors, 0, 2) ==
+            csr_value(gray_acc.result().factors, 0, 2));
+
     // The vf kernel never reads materials: bit-identical before and after.
     rad::VfAccumulator vf_after(scene);
     scene.accumulate_vf(vf_after, settings, emitters);
@@ -339,4 +403,150 @@ TEST_CASE("radiative exchange: update_materials swaps properties in place",
     REQUIRE_THROWS_AS(
         scene.update_materials(make_materials(two_rows, remapped)),
         std::invalid_argument);
+}
+
+TEST_CASE("radiative exchange: a low-emittance closed box keeps its energy",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // Emittance 0.05 on both sides: a ray from inside bounces ~20 times on
+    // average before it is absorbed, and 0.95^64 = 3.7 % of the energy is
+    // still in flight after 64 bounces. With the default trace settings none
+    // of it may be lost.
+    const auto model = make_box_enclosure();
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.05F)};
+    const std::array<int, 6> pair_rows{0, 0, 0, 0, 0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;  // the defaults, max_bounces included
+    settings.rays_per_face = 20'000;
+    settings.seed = 17;
+    // Every face emits: the outer sides' rays escape at once, the inner
+    // sides' bounce inside the box.
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings);
+    const rad::ExchangeResult result = acc.result();
+
+    REQUIRE(acc.conservation_error() == 0);
+    REQUIRE(std::abs(result.stats.lost_energy_fraction) < 1e-4);
+}
+
+TEST_CASE("radiative exchange: layers a micrometre apart keep their bounces",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // Two plates 1 um apart, emittance 0.1: a ray from between them bounces
+    // about ten times and nothing passes to their outer sides. A push off the
+    // surface longer than the gap starts each of those rays beyond the other
+    // plate, and the energy leaves at the first one.
+    const auto model = make_parallel_plates(1.0e-6);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.1F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 20'000;
+    settings.seed = 23;
+    const std::vector<std::uint32_t> emitters{0};
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings, emitters);
+    const rad::ExchangeResult result = acc.result();
+
+    // Between infinite plates the ray is absorbed by the plate it reaches
+    // first with share a / (1 - (1 - a)^2) = 1 / (2 - a), else by its own.
+    const double own = csr_value(result.factors, 0, 0) / 0.1;
+    const double facing = csr_value(result.factors, 0, 2) / 0.1;
+    CHECK(facing == Catch::Approx(1.0 / 1.9).margin(0.01));
+    CHECK(own == Catch::Approx(0.9 / 1.9).margin(0.01));
+    CHECK(csr_value(result.factors, 0, 1) == 0.0);
+    CHECK(csr_value(result.factors, 0, 3) == 0.0);
+}
+
+TEST_CASE("radiative exchange: no bounce leaves a closed box",
+          "[radiative][gpu][exchange]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A closed unit box with emittance 0.1, tilted so that no coordinate is
+    // constant across a wall. A ray that starts below the wall it leaves is
+    // outside the box: it meets that wall from behind and gives it the
+    // energy of all its later bounces, so the outer sides count how often
+    // that goes unnoticed over the ten bounces of a path. (A few rays may
+    // slip out along an edge.) The box is centred on the origin, 3 x 3 cells
+    // a wall: there the coordinates, and the push with them, are smallest
+    // against the length of the rays, which their rounding grows with.
+    using pycanha::gmm::GeometryItem;
+    using pycanha::gmm::Rectangle;
+    using pycanha::gmm::ThermalMesh;
+    const Eigen::Matrix3d tilt =
+        Eigen::AngleAxisd(0.7, Eigen::Vector3d(1.0, 2.0, 3.0).normalized())
+            .toRotationMatrix();
+    pycanha::gmm::GeometryModel model("tilted_box");
+    // Corners p1, p2, p4 of each wall, (p2 - p1) x (p4 - p1) pointing in.
+    constexpr std::array<std::array<double, 9>, 6> walls{{
+        {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0},  // z = 0
+        {0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0},  // z = 1
+        {0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0},  // y = 0
+        {0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0},  // y = 1
+        {0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0},  // x = 0
+        {1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0},  // x = 1
+    }};
+    const std::vector<double> thirds{0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0};
+    for (std::size_t index = 0; index < walls.size(); ++index) {
+        const auto& c = walls.at(index);
+        const pycanha::Point3D centre(0.5, 0.5, 0.5);
+        const pycanha::Point3D p1 =
+            tilt * (pycanha::Point3D(c[0], c[1], c[2]) - centre);
+        const pycanha::Point3D p2 =
+            tilt * (pycanha::Point3D(c[3], c[4], c[5]) - centre);
+        const pycanha::Point3D p4 =
+            tilt * (pycanha::Point3D(c[6], c[7], c[8]) - centre);
+        model.add(std::make_shared<GeometryItem>(
+            "wall_" + std::to_string(index), Rectangle(p1, p2, p4),
+            ThermalMesh(thirds, thirds)));
+    }
+    constexpr std::uint32_t cells = 54;
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.1F)};
+    const std::vector<int> pair_rows(cells, 0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model.mesh_parts(),
+                              make_materials(rows, pair_rows));
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 10'000;
+    settings.seed = 29;
+    std::vector<std::uint32_t> emitters;
+    emitters.reserve(cells);
+    for (std::uint32_t cell = 0; cell < cells; ++cell) {
+        emitters.push_back(2 * cell);
+    }
+    rad::ExchangeAccumulator acc(scene, rad::Band::IR);
+    scene.accumulate_exchange(acc, settings, emitters);
+    const rad::ExchangeResult result = acc.result();
+
+    // Each pair of faces is stored once, in the row of the lower one, so the
+    // outer sides (odd, which emit nothing here) show up as rows too.
+    const Eigen::Index space = 2 * static_cast<Eigen::Index>(cells);
+    double outside = 0.0;
+    double total = 0.0;
+    for (Eigen::Index row = 0; row < result.factors.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(result.factors, row); entry;
+             ++entry) {
+            total += entry.value();
+            if (row % 2 == 1 || entry.col() % 2 == 1 || entry.col() == space) {
+                outside += entry.value();
+            }
+        }
+    }
+    CHECK(total > 0.0);
+    CHECK(outside < 1e-4 * total);
 }

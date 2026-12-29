@@ -15,10 +15,12 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
+#include "pycanha-core/parameters/formula_derivatives.hpp"  // IWYU pragma: export
 #include "pycanha-core/parameters/formula_program.hpp"
 #include "pycanha-core/parameters/formula_shape.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/thermaldata/timed_table.hpp"
 #include "pycanha-core/tmm/modelstatus.hpp"
 #include "pycanha-core/tmm/nodesources.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
@@ -333,6 +335,15 @@ class Formulas {
     // Builds the derivatives of every shape that reads only parameters, so
     // that a shape without derivatives is reported now.
     void calculate_derivatives();
+    // Compiles the partial derivatives a sensitivity to `parameters` needs
+    // (see FormulaDerivatives): those of every formula that reads one of
+    // them, a node temperature, or the target of such a formula. Validates
+    // first. Throws std::invalid_argument when kept formulas read each
+    // other's targets in a loop (a formula its own included), and
+    // std::runtime_error when a kept formula has no closed-form derivative
+    // with respect to a selected parameter it reads.
+    [[nodiscard]] FormulaDerivatives compile_derivatives(
+        std::span<const std::string> parameters);
     // A solve locks the parameters' structure while it runs, and formulas
     // are not compiled until it unlocks them.
     void lock_parameters_for_execution();
@@ -364,6 +375,30 @@ class Formulas {
     // Built on each call by one pass over the formulas.
     [[nodiscard]] FormulaDependencies dependencies() const;
 
+    // The tables of time between `start` and `end`, for a solver that
+    // chooses its steps: those evaluated at `time`, whoever reads them, and,
+    // while the formulas are active, those a formula calls with a line in
+    // time (table(time), table(2*time - 100)). A table keeps the loads that
+    // follow it when only formulas of heat loads read it, each as a number of
+    // times its value, and no formula reads those loads. What a callable
+    // formula reads is not known: with one no table keeps its loads. Parses
+    // the formulas that call a table again.
+    [[nodiscard]] std::vector<TimedTable> timed_tables(double start,
+                                                       double end) const;
+
+    // The formulas that read node temperatures, so that their values follow
+    // the temperatures during a solve, and whose target is of one of
+    // `types`: how many, and the target of one of them. Callable formulas
+    // are not counted, and nothing is while the formulas are not `active`.
+    // For a solver to refuse, by name, what it cannot follow.
+    [[nodiscard]] std::pair<std::size_t, std::optional<Entity>>
+    temperature_formulas_on(std::span<const EntityType> types) const;
+
+    // Whether the value of a formula may change with the temperatures during
+    // a solve: it reads one, or it is callable and nobody knows what it
+    // reads. Never while the formulas are not `active`.
+    [[nodiscard]] bool may_follow_temperatures() const;
+
   private:
     // Renumbering nodes (flattening a model) rewrites the formulas' keys.
     friend class ThermalMathematicalModel;
@@ -389,7 +424,8 @@ class Formulas {
         kept,
     };
     // Removes the formula of type `type` at the nodes with these keys (a
-    // coupling's two, or a node quantity's one and Entity::invalid_node) when
+    // coupling's two, those of a one-way coupling upstream first, or a node
+    // quantity's one and Entity::invalid_node) when
     // its origin ranks below `writer`; a formula of the writer's rank or
     // above stays.
     Release remove_formula_below(EntityType type, NodeNum key_1, NodeNum key_2,
@@ -575,6 +611,29 @@ class Formulas {
     [[nodiscard]] std::vector<std::optional<double>> shared_numbers(
         std::span<const std::size_t> run) const;
     void build_program();
+    // What compile_derivatives() works on: the expression formulas, what
+    // each reads and which formula set it (defined in formulas.cpp).
+    struct DerivativeGraph;
+    [[nodiscard]] DerivativeGraph derivative_graph(
+        const std::unordered_map<std::string, std::uint32_t>& selected) const;
+    // The input `input` (LOAD order) of formula `formula` as a derivative
+    // input, or none when it is a constant to the sensitivities. `position`
+    // gives each kept formula's position in the result.
+    [[nodiscard]] static std::optional<FormulaDerivatives::Input>
+    derivative_input(
+        const DerivativeGraph& graph, std::uint32_t formula,
+        const detail::FormulaShape& shape, std::size_t input,
+        const std::unordered_map<std::string, std::uint32_t>& selected,
+        std::span<const std::uint32_t> position);
+    void add_derivative_items(
+        DerivativeGraph& graph, std::span<const std::uint32_t> order,
+        const std::unordered_map<std::string, std::uint32_t>& selected,
+        FormulaDerivatives& result) const;
+    void derivative_pointers(const DerivativeGraph& graph,
+                             std::uint32_t formula,
+                             std::vector<const double*>& pointers) const;
+    void build_derivative_program(const DerivativeGraph& graph,
+                                  FormulaDerivatives& result) const;
     void run_program();
     // Calls every callable formula of a callable run.
     static void call_run(const detail::ProgramView& program,
@@ -606,10 +665,11 @@ class Formulas {
     // next compile, where the order drops it (see compact()).
     std::vector<detail::FormulaRef> _order;
     std::size_t _removed{0U};
-    // Live formulas on the conductive and on the radiative couplings (see
-    // rank_count).
+    // Live formulas on the conductive, the radiative and the one-way
+    // couplings (see rank_count).
     RankCounts _conductive_formulas;
     RankCounts _radiative_formulas;
+    RankCounts _one_way_formulas;
     // Live formulas on each node quantity, shared with the nodes of the
     // model (see Nodes::link_formulas).
     std::shared_ptr<NodeFormulaCounts> _node_counts{

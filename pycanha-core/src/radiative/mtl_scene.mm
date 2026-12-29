@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -36,21 +37,22 @@
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #include "pycanha-core/utils/logger.hpp"
+#include "submission_size.hpp"
 
 namespace pycanha::radiative::detail {
 
 namespace {
-
-// Keep single GPU submissions well under the GPU watchdog limit by bounding
-// the rays per dispatch. TODO(radiative): replace the fixed bound with
-// timestamp-based calibration targeting ~0.25 s chunks.
-constexpr std::uint64_t max_rays_per_chunk_total = 1U << 22U;
 
 constexpr std::uint32_t workgroup_size_x = 64;
 
 // Host mirrors of the kernel flag bits in common.slang.
 constexpr std::uint32_t flag_normal_emission = 1;
 constexpr std::uint32_t flag_solar_band = 2;
+constexpr std::uint32_t flag_qmc = 4;
+
+[[nodiscard]] std::uint32_t sampler_flags(const TraceSettings& settings) {
+    return settings.sampler == Sampler::Sobol ? flag_qmc : 0U;
+}
 
 // Tolerated float slack when validating that absorptivity + specular +
 // transmission of a band does not exceed one.
@@ -677,7 +679,8 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
     kernel.pipeline = _vf_pipeline;
     kernel.bindings = &_vf_bindings;
     kernel.acc = acc.buffer();
-    kernel.flags = settings.normal_emission ? flag_normal_emission : 0U;
+    kernel.flags = (settings.normal_emission ? flag_normal_emission : 0U) |
+                   sampler_flags(settings);
 
     if (acc.layout() == AccumLayout::Dense) {
         dispatch_rows(kernel, list, settings);
@@ -717,7 +720,8 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc, const TraceSettings&
     kernel.pipeline = _exchange_pipeline;
     kernel.bindings = &_exchange_bindings;
     kernel.acc = acc.buffer();
-    kernel.flags = acc.band() == Band::Solar ? flag_solar_band : 0U;
+    kernel.flags = (acc.band() == Band::Solar ? flag_solar_band : 0U) |
+                   sampler_flags(settings);
     if (settings.normal_emission) {
         kernel.flags |= flag_normal_emission;
     }
@@ -748,6 +752,16 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc, const TraceSettings&
 
 void SceneImpl::accumulate_solar(const SolarState& sun, SolarAccumImpl& acc,
                                  const TraceSettings& settings) {
+    if (settings.solar_source != SolarSource::FaceSamples) {
+        throw std::invalid_argument(
+            "pycanha::radiative: SolarSource::SunPlane and SunGrid are traced "
+            "on Vulkan only so far");
+    }
+    if (settings.solar_diffuse != SolarDiffuse::Trace) {
+        throw std::invalid_argument(
+            "pycanha::radiative: SolarDiffuse::Tally is traced on Vulkan only "
+            "so far");
+    }
     // Every active non-planet face receives its rays_per_face sun samples;
     // there is no emitter-subset variant (the kernel is O(Nf) already).
     const std::vector<std::uint32_t> list = resolve_emitters({}, settings);
@@ -761,7 +775,7 @@ void SceneImpl::accumulate_solar(const SolarState& sun, SolarAccumImpl& acc,
     kernel.bindings = &_solar_bindings;
     kernel.acc = acc.direct_buffer();
     kernel.total_acc = acc.total_buffer();
-    kernel.flags = flag_solar_band;
+    kernel.flags = flag_solar_band | sampler_flags(settings);
     kernel.fp_scale = setup.fp_scale;
     kernel.sun_dir = setup.sun_dir;
     dispatch_rows(kernel, list, settings);
@@ -822,16 +836,17 @@ void SceneImpl::dispatch_rows(const KernelDispatch& kernel, std::span<const std:
                        .sun_dir = kernel.sun_dir,
                        .pad = 0.0F};
 
-    const std::uint64_t rays_per_chunk =
-        std::max<std::uint64_t>(1, max_rays_per_chunk_total / emitters.size());
+    SubmissionSize size(settings.max_bounces, emitters.size());
     std::uint64_t done = 0;
     while (done < settings.rays_per_face) {
-        const std::uint64_t chunk = std::min(rays_per_chunk, settings.rays_per_face - done);
+        const std::uint64_t chunk =
+            std::min(size.rays_per_emitter(), settings.rays_per_face - done);
         push.rays_this_chunk = static_cast<std::uint32_t>(chunk);
         push.ray_index_offset = static_cast<std::uint32_t>(done);
         const auto groups_x =
             static_cast<std::uint64_t>((chunk + workgroup_size_x - 1) / workgroup_size_x);
 
+        const auto start = std::chrono::steady_clock::now();
         submit_once([this, &kernel, &push, groups_x](id<MTLCommandBuffer> cmd) {
             id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoder];
             [encoder setComputePipelineState:kernel.pipeline];
@@ -843,6 +858,8 @@ void SceneImpl::dispatch_rows(const KernelDispatch& kernel, std::span<const std:
             // is all the host needs to see the deposits — no equivalent of
             // the Vulkan host-read barrier is required.
         });
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        size.took(chunk, elapsed.count());
         done += chunk;
     }
 }

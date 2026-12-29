@@ -6,6 +6,7 @@
 
 #include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/jacobian_propagation.hpp"
+#include "pycanha-core/solvers/periodic_state.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 
 namespace pycanha::solvers {
@@ -46,6 +47,13 @@ transient::CrankNicolson& TransientSolvers::crank_nicolson() {
         _crank_nicolson = std::make_unique<transient::CrankNicolson>(_tmm);
     }
     return *_crank_nicolson;
+}
+
+transient::PeriodicState& TransientSolvers::periodic_state() {
+    if (_periodic_state == nullptr) {
+        _periodic_state = std::make_unique<transient::PeriodicState>(_tmm);
+    }
+    return *_periodic_state;
 }
 
 SensitivitySolvers::SensitivitySolvers(

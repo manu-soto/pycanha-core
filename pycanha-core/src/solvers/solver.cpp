@@ -4,6 +4,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -24,22 +25,29 @@
 
 #include "auto_configure.hpp"
 #include "factorizer.hpp"
+#include "largest_change.hpp"
+#include "linearized_network.hpp"
 #include "memory.hpp"
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
+#include "pycanha-core/solvers/network_audit.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/modelstatus.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 #include "pycanha-core/utils/logger.hpp"
 #include "pycanha-core/utils/profiling.hpp"
 #include "pycanha-core/utils/thread_pool.hpp"
+#include "pycanha-core/utils/threads.hpp"
 
 namespace pycanha::solvers {
 
@@ -77,6 +85,9 @@ std::string describe_changes(const StructureVersions& before,
     }
     if (before.radiative != now.radiative) {
         parts.emplace_back("radiative couplings");
+    }
+    if (before.one_way != now.one_way) {
+        parts.emplace_back("one-way couplings");
     }
     std::string text;
     for (std::size_t part = 0; part < parts.size(); ++part) {
@@ -212,12 +223,14 @@ Solver::FormulaExecutionGuard::FormulaExecutionGuard(Solver& solver)
     // Last, because nothing undoes it when the constructor throws.
     _solver.ltcs.enter_solve();
     _solver.rtcs.enter_solve();
+    _solver.tnw.one_way_couplings().enter_solve();
     _solver.tnw.nodes().enter_solve();
 }
 
 Solver::FormulaExecutionGuard::~FormulaExecutionGuard() {
     _solver.ltcs.leave_solve();
     _solver.rtcs.leave_solve();
+    _solver.tnw.one_way_couplings().leave_solve();
     _solver.tnw.nodes().leave_solve();
     _solver.release_formulas_after_execution();
 }
@@ -235,6 +248,9 @@ void Solver::initialize_common(bool log_warnings) {
             "which fixed_couplings = true forbids",
             name()));
     }
+    if (_resolved.fixed_couplings) {
+        refuse_following_formulas();
+    }
     if (log_warnings) {
         if (!_resolved.not_applied.empty()) {
             warn("settings not applied: " +
@@ -249,6 +265,11 @@ void Solver::initialize_common(bool log_warnings) {
     ltcs.compress();
     rtcs.compress();
 
+    OneWayCouplings& one_way = tnw.one_way_couplings();
+    _one_way = one_way.get_num_diffusive_couplings() != 0
+                   ? one_way.solver_matrices()
+                   : OneWayMatrices{};
+
     auto& nodes = tmm.nodes();
     N = nodes.num_nodes();
     nd = KLdd.cols();
@@ -259,6 +280,11 @@ void Solver::initialize_common(bool log_warnings) {
     Q = VectorXd::Zero(N);
     // Here, so that estimate_memory() counts them.
     size_relaxation();
+    // A new network has no factors yet.
+    _reuse_cubes.resize(_resolved.reuse_factors ? nd : 0);
+    _reuse_has_cubes = false;
+    _reuse_iterated = false;
+    _reuse_previous_change = 0.0;
 
     new (&T) WrappVectorXd(nodes.T_vector.data(), N);
     new (&Td) WrappVectorXd(nodes.T_vector.data(), nd);
@@ -271,6 +297,51 @@ void Solver::initialize_common(bool log_warnings) {
     new (&Qd) WrappVectorXd(Q.data(), nd);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     new (&Qb) WrappVectorXd(Q.data() + nd, nb);
+
+    if (log_warnings) {
+        run_audit();
+    }
+}
+
+void Solver::run_audit() {
+    PYCANHA_PROFILE_SCOPE("Network audit");
+    _audit = detail::audit_network(
+        {.conductive = &KLdd,
+         .conductive_boundary = &KLdb,
+         .radiative = &KRdd,
+         .radiative_boundary = &KRdb,
+         .one_way = &_one_way},
+        tmm.nodes(), std::span<const double>(Cd.data(), to_sizet(nd)),
+        detail::AuditEdges::PATTERN);
+    for (const auto& message :
+         _audit.warnings(_solver_type == SolverType::STEADY_STATE)) {
+        warn(message);
+    }
+}
+
+std::string Solver::singular_network_cause() const {
+    const NetworkAudit now = detail::audit_network(
+        {.conductive = &KLdd,
+         .conductive_boundary = &KLdb,
+         .radiative = &KRdd,
+         .radiative_boundary = &KRdb,
+         .one_way = &_one_way},
+        tmm.nodes(), std::span<const double>(Cd.data(), to_sizet(nd)),
+        detail::AuditEdges::NONZERO);
+    return now.singular_cause(_solver_type == SolverType::STEADY_STATE);
+}
+
+std::string Solver::zero_coupling_cause() const {
+    const auto holds_zero = [](const SpMatRow& matrix) {
+        const std::span<const double> values(matrix.valuePtr(),
+                                             to_sizet(matrix.nonZeros()));
+        return std::ranges::find(values, 0.0) != values.end();
+    };
+    const bool zero = holds_zero(KLdd) || holds_zero(KLdb) ||
+                      holds_zero(KRdd) || holds_zero(KRdb) ||
+                      holds_zero(_one_way.domain) ||
+                      holds_zero(_one_way.boundary);
+    return zero ? singular_network_cause() : std::string{};
 }
 
 void Solver::refresh_live_settings() {
@@ -371,9 +442,33 @@ void Solver::callback_transient_after_timestep() {
     check_model_unchanged("after time step");
 }
 
+std::string Solver::following_formulas() const {
+    static constexpr std::array<EntityType, 4> followed{
+        EntityType::gl, EntityType::gr, EntityType::gf, EntityType::c};
+    const auto [count, example] =
+        tmm.formulas().temperature_formulas_on(followed);
+    if (count == 0U || !example.has_value()) {
+        return {};
+    }
+    return std::format(
+        "{} formulas of the node temperatures set couplings or capacities "
+        "(one is {})",
+        count, example->string_representation());
+}
+
+void Solver::refuse_following_formulas() const {
+    if (const std::string found = following_formulas(); !found.empty()) {
+        throw std::invalid_argument(std::format(
+            "{}: {}, which fixed_couplings = true forbids", name(), found));
+    }
+}
 void Solver::compile_formulas() { tmm.formulas().compile_formulas(); }
 
 void Solver::prepare_formulas_for_execution() {
+    // A formula added since initialize() is checked here.
+    if (_resolved.fixed_couplings) {
+        refuse_following_formulas();
+    }
     tmm.parameters().reset_table_ranges();
     if (!tmm.formulas().is_compiled_current()) {
         throw ModelChangedError(std::format(
@@ -383,6 +478,8 @@ void Solver::prepare_formulas_for_execution() {
             "exist); a solve never compiles them: call initialize() again",
             name()));
     }
+    // Before the lock: a heater refused here leaves the parameters free.
+    tmm.heaters().begin_solve(tmm, _solver_type == SolverType::STEADY_STATE);
     tmm.formulas().lock_parameters_for_execution();
 }
 
@@ -417,9 +514,20 @@ void Solver::report_table_ranges() {
 }
 
 std::int64_t Solver::common_bytes() const noexcept {
-    return detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
-           detail::bytes_of(Q) + detail::bytes_of(_relaxation_previous) +
-           detail::bytes_of(_relaxation_difference);
+    std::int64_t bytes = detail::bytes_of(dTd) + detail::bytes_of(Td_solver) +
+                         detail::bytes_of(Q) +
+                         detail::bytes_of(_relaxation_previous) +
+                         detail::bytes_of(_relaxation_difference) +
+                         detail::bytes_of(_reuse_cubes);
+    if (has_one_way()) {
+        // The matrices and a pointer to the stored value of each entry.
+        const auto entries = static_cast<std::int64_t>(
+            _one_way.domain.nonZeros() + _one_way.boundary.nonZeros());
+        bytes += detail::bytes_of(_one_way.domain) +
+                 detail::bytes_of(_one_way.boundary) +
+                 (entries * static_cast<std::int64_t>(sizeof(double*)));
+    }
+    return bytes;
 }
 
 void Solver::sum_loads() {
@@ -483,12 +591,22 @@ void Solver::end_initialize_report(Clock::time_point start) {
 }
 
 void Solver::begin_solve_report() {
+    _lost_iterations = 0;
     SolverReport fresh;
     fresh.solver = std::string(name());
     fresh.status = SolveStatus::FAILED;
     fresh.initialize_time = _report.initialize_time;
     fresh.warnings = _initialize_warnings;
     _report = std::move(fresh);
+    if (const std::size_t aside = tnw.traced_aside();
+        _retracer == nullptr && aside > 0U) {
+        warn(std::format(
+            "{} couplings of the last radiative trace are left out: the "
+            "network builder had coupled their nodes across a blanket, and "
+            "only the RadiativeRetracer that traced them adds them; attach it "
+            "to the solver",
+            aside));
+    }
 }
 
 void Solver::record_linear_solve(Clock::time_point start, bool factorized) {
@@ -534,8 +652,7 @@ void Solver::record_reuse_error() noexcept {
 
 void Solver::record_nonconverged(int step, double time, int iterations) {
     Index max_index = 0;
-    const double change =
-        dTd.size() > 0 ? dTd.cwiseAbs().maxCoeff(&max_index) : 0.0;
+    const double change = detail::largest_magnitude(dTd, &max_index);
     const auto node = tmm.nodes().get_node_num_sm_from_idx(max_index);
     const std::string label = tmm.nodes().node_label_from_idx(max_index);
     NonConvergedStep entry{.step = step,
@@ -620,7 +737,8 @@ std::string Solver::explain() const {
         }
         text += explain_line(field.name, field.value_text, reason);
     }
-    if (resolved.backend == Backend::PARDISO) {
+    // No factorization with iteration_method = ESATAN.
+    if (resolved.backend == Backend::PARDISO && resolved.applies("backend")) {
         const bool symmetric =
             resolved.factorization == Factorization::CHOLESKY;
         text += std::format("\nPARDISO matrix type {}, iparm (zero-based)",
@@ -777,11 +895,95 @@ bool Solver::has_radiation() const noexcept {
     return KRdd.nonZeros() != 0 || KRdb.nonZeros() != 0;
 }
 
+void Solver::warn_if_cpus_busy(int threads) const {
+    if (threads <= 1) {
+        return;
+    }
+    const std::optional<double> busy = pycanha::other_busy_cpus();
+    if (!busy.has_value()) {
+        return;
+    }
+    const int logical = pycanha::logical_cpus();
+    // Half a CPU of margin for the measurement's noise.
+    constexpr double margin = 0.5;
+    if (static_cast<double>(threads) <=
+        static_cast<double>(logical) - *busy + margin) {
+        return;
+    }
+    // Logged only, not kept in the report: it describes the machine at this
+    // moment, not the run.
+    SPDLOG_LOGGER_WARN(
+        get_logger(),
+        "{}: {} threads for the factorizations, but other processes keep "
+        "about {:.0f} of the {} logical CPUs busy. Threads that wait for a "
+        "CPU can make each factorization many times slower: set threads to "
+        "the CPUs left free, or to 1.",
+        name(), threads, *busy, logical);
+}
+
+void Solver::begin_reuse_loop() noexcept { _reuse_previous_change = 0.0; }
+
+void Solver::discard_drifted_factors(detail::LinearizedNetwork& network) {
+    if (!_resolved.reuse_factors || !_reuse_has_cubes || !has_radiation()) {
+        return;
+    }
+    // |T^3 - Tf^3| > drift Tf^3 on some node with capacity: written without
+    // a division, so a node factorized at 0 K counts as moved. A node
+    // without capacity follows its neighbours within each step, and in a
+    // Crank-Nicolson step it may swing far between steps: watched, it would
+    // renew the factors at every step for no gain in the iterations.
+    const bool drifted = ((Cd.array() > 0.0) &&
+                          ((Td.array().cube() - _reuse_cubes.array()).abs() >
+                           reuse_drift * _reuse_cubes.array()))
+                             .any();
+    if (drifted) {
+        network.discard_factors();
+        _reuse_has_cubes = false;
+    }
+}
+
+void Solver::record_reuse_solve(bool factorized, bool iterated) {
+    if (!_resolved.reuse_factors) {
+        return;
+    }
+    _reuse_iterated = iterated;
+    if (factorized) {
+        _reuse_cubes = Td.array().cube();
+        _reuse_has_cubes = true;
+    }
+}
+
+void Solver::discard_slow_factors(detail::LinearizedNetwork& network) {
+    if (!_resolved.reuse_factors) {
+        return;
+    }
+    if (_reuse_iterated && _reuse_previous_change > 0.0 &&
+        max_dT > reuse_contraction * _reuse_previous_change) {
+        network.discard_factors();
+        _reuse_has_cubes = false;
+    }
+    _reuse_previous_change = max_dT;
+}
+
 bool Solver::temperature_convergence_check() {
     PYCANHA_PROFILE_SCOPE("Convergence Check");
     dTd = Td_solver - Td;
-    max_dT = dTd.cwiseAbs().maxCoeff();
+    max_dT = detail::largest_magnitude(dTd);
     return max_dT < _resolved.tolerance;
+}
+
+bool Solver::only_lost_nodes_change() {
+    if (std::isfinite(max_dT)) {
+        _lost_iterations = 0;
+        return false;
+    }
+    // A load that was not a number in one iteration alone spoils its change
+    // and the next one: in a linear network the third is finite again.
+    constexpr int lost_for_good = 3;
+    _lost_iterations = std::min(_lost_iterations + 1, lost_for_good);
+    return _lost_iterations == lost_for_good &&
+           dTd.array().isFinite().select(dTd.array().abs(), 0.0).maxCoeff() <
+               _resolved.tolerance;
 }
 
 void Solver::size_relaxation() {

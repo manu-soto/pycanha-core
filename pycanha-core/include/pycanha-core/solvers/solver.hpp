@@ -10,13 +10,19 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/solvers/network_audit.hpp"
 #include "pycanha-core/solvers/report.hpp"
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/modelstatus.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
+
+namespace pycanha::solvers::detail {
+class LinearizedNetwork;
+}  // namespace pycanha::solvers::detail
 
 namespace pycanha::solvers {
 
@@ -106,6 +112,13 @@ class Solver {
         return _report;
     }
 
+    /// The checks of the network made by the last initialize(): floating
+    /// groups, uncoupled nodes, suspect coupling values (see NetworkAudit).
+    /// Each finding is also one of the report's warnings. A steady state
+    /// with a floating group or an uncoupled node fails at solve() before
+    /// anything is factorised.
+    [[nodiscard]] const NetworkAudit& audit() const noexcept { return _audit; }
+
     /// Every setting that applies, with its effective value, where it comes
     /// from and why; the PARDISO iparm entries the settings give; the set
     /// fields that do not apply, the warnings and the contradictions (listed,
@@ -136,36 +149,37 @@ class Solver {
      *
      * | Solver              | # | With MKL                     | Without MKL  |
      * |---------------------|---|------------------------------|--------------|
-     * | SteadyState         | 1 | DENSE LAPACK, reuse (rule S) | DENSE EIGEN  |
-     * | SteadyState         | 2 | PARDISO TWO_LEVEL ND         | EIGEN COLAMD |
+     * | SteadyState         | 1 | DENSE LAPACK, reuse          | DENSE EIGEN  |
+     * | SteadyState         | 2 | PARDISO ONE_LEVEL ND         | EIGEN COLAMD |
      * | SteadyState         | 3 | PARDISO ONE_LEVEL MD         | EIGEN AMD    |
-     * | CrankNicolson       | 1 | DENSE LAPACK, reuse (rule T) | DENSE EIGEN  |
-     * | CrankNicolson       | 2 | PARDISO ONE_LEVEL MD, reuse  | EIGEN COLAMD |
-     * | CrankNicolson       | 3 | PARDISO TWO_LEVEL ND         | EIGEN AMD    |
-     * | JacobianPropagation | 1 | DENSE LAPACK (rule T)        | DENSE EIGEN  |
-     * | JacobianPropagation | 2 | PARDISO TWO_LEVEL ND         | EIGEN COLAMD |
+     * | CrankNicolson       | 1 | DENSE LAPACK, reuse          | DENSE EIGEN  |
+     * | CrankNicolson       | 2 | PARDISO ONE_LEVEL ND, reuse  | EIGEN COLAMD |
+     * | CrankNicolson       | 3 | PARDISO ONE_LEVEL MD, reuse  | EIGEN AMD    |
+     * | JacobianPropagation | 1 | DENSE LAPACK                 | DENSE EIGEN  |
+     * | JacobianPropagation | 2 | PARDISO ONE_LEVEL ND         | EIGEN COLAMD |
      * | JacobianPropagation | 3 | PARDISO ONE_LEVEL MD         | EIGEN AMD    |
      *
      * Candidates 2 and 3 are SPARSE; ND is NESTED_DISSECTION, MD MIN_DEGREE
-     * and "reuse" reuse_factors = true. Candidate 1 exists only when its rule
-     * holds, with n the diffusive nodes and a coupling a conductive or
-     * radiative link between two of them:
-     * - rule S: n <= 5000 and at least 100 couplings per node on average;
-     * - rule T: n <= 2000 and at least 20 % of the n x n matrix filled.
-     * Dense storage wins where nodes see hundreds of others: it needs no
-     * analysis, and the sparse factors of such a matrix are nearly dense
-     * anyway. Rule T is stricter because a sparse transient does its
-     * analysis once for all its steps.
+     * and "reuse" reuse_factors = true. Candidate 1 exists only when the
+     * dense rule holds, the same for every solver type: n <= 2000 diffusive
+     * nodes and at least 20 % of the n x n matrix filled (the diagonal and
+     * the conductive or radiative links between two diffusive nodes). Dense
+     * storage wins on such a matrix: it needs no analysis, and its sparse
+     * factors are nearly dense anyway. The couplings per node alone do not
+     * decide it: the sparse factors of a model whose nodes are coupled in
+     * groups fill less than those of a random network with as many
+     * couplings.
      *
      * Every candidate sets factorization = AUTO (Cholesky without radiative
      * couplings, except with sparse Eigen; LU otherwise) and, with MKL,
-     * threads = 0. reuse_factors iterates on the previous factors (PARDISO
-     * CGS, or CG for Cholesky; LAPACK FGMRES) and refactorizes only when that
-     * fails. It needs MKL and never applies to JacobianPropagation, whose
-     * sensitivity solve needs the factors of the current matrix. A steady
-     * state without it still solves an unchanged matrix with the existing
-     * factors. The PARDISO minimum degree analysis is done once, but can
-     * take long on models where a few nodes are coupled to many.
+     * threads = 0. reuse_factors iterates on the previous factors (FGMRES
+     * preconditioned by a solve on them, with LAPACK and PARDISO) and
+     * refactorizes only when that fails. reuse_factors needs MKL and never
+     * applies to JacobianPropagation, whose sensitivity solve needs the
+     * factors of the current matrix. A steady state without it still solves
+     * an unchanged matrix with the existing factors. The PARDISO minimum
+     * degree analysis is done once, but can take long on models where a few
+     * nodes are coupled to many.
      *
      * Without max_memory the first candidate is taken. With max_memory
      * [bytes], a candidate whose estimate_memory() exceeds it is skipped, and
@@ -214,6 +228,12 @@ class Solver {
     const SpMatRow& KRdd;
     const SpMatRow& KRdb;
     const SpMatRow& KRbb;
+
+    /// The one-way couplings into the diffusive nodes, row = downstream
+    /// node, column = upstream node [W/K]: built by initialize_common(),
+    /// empty without one-way couplings. Their values are copied again by
+    /// refresh() before every linearisation.
+    OneWayMatrices _one_way;
 
     WrappVectorXd T;
     WrappVectorXd Td;
@@ -288,6 +308,19 @@ class Solver {
     /// Logs a WARN prefixed with the solver name and keeps it in the report.
     void warn(const std::string& message);
 
+    /// Audits the network (initialize_common() with log_warnings) and warns
+    /// about each finding.
+    void run_audit();
+    /// After a failed factorization: why the matrix is singular, from an
+    /// audit of the couplings whose value is not zero now and of the current
+    /// capacities; empty when the audit finds no cause.
+    [[nodiscard]] std::string singular_network_cause() const;
+    /// The same when some stored coupling has the value zero, empty (and
+    /// cheap) when none has: the groups the values cut off, which the
+    /// patterns still join.
+    [[nodiscard]] std::string zero_coupling_cause() const;
+    NetworkAudit _audit;
+
     void begin_initialize_report();
     void end_initialize_report(Clock::time_point start);
     /// Clears the counters of the report, keeping initialize()'s warnings;
@@ -337,6 +370,12 @@ class Solver {
 
     [[nodiscard]] bool temperature_convergence_check();
 
+    /// Once the changes dTd and max_dT of an iteration are known: whether a
+    /// node has lost its temperature (NaN) for good and the others have
+    /// converged, so that more iterations would give nothing. The iteration
+    /// has not converged.
+    [[nodiscard]] bool only_lost_nodes_change();
+
     /// Starts the relaxation of a solve(): call after
     /// refresh_live_settings().
     void begin_relaxation();
@@ -349,6 +388,11 @@ class Solver {
     /// takes the whole change (the factor is then 1). Records the factors
     /// used in the report.
     [[nodiscard]] double relaxation_factor(bool whole);
+    /// The previous iteration of the loop took its whole change (factor 1),
+    /// or the loop has just started.
+    [[nodiscard]] bool relaxation_undamped() const noexcept {
+        return _relaxation_applied >= 1.0;
+    }
 
     /// The retracer's begin_solve(), when there is one.
     void begin_retracer();
@@ -364,6 +408,52 @@ class Solver {
     /// The model has radiative couplings (between diffusive nodes or to
     /// boundary nodes).
     [[nodiscard]] bool has_radiation() const noexcept;
+    /// The model has one-way couplings into diffusive nodes (valid after
+    /// initialize_common()).
+    [[nodiscard]] bool has_one_way() const noexcept {
+        return !_one_way.empty();
+    }
+
+    /// When active formulas that read node temperatures set couplings or
+    /// capacities, which therefore follow the temperatures during a solve:
+    /// how many, naming one; else empty.
+    [[nodiscard]] std::string following_formulas() const;
+    /// Throws std::invalid_argument with following_formulas(), which
+    /// fixed_couplings = true cannot follow.
+    void refuse_following_formulas() const;
+
+    /// Logs a WARN when the factorizations will run on more threads than
+    /// the logical CPUs other processes leave free (see
+    /// pycanha::other_busy_cpus(), which never waits: nothing when the
+    /// previous measurement is too recent). Nothing for one thread.
+    void warn_if_cpus_busy(int threads) const;
+
+    /// The refactorization rule of reuse_factors, for the linear solves of
+    /// an iteration loop (one time step of a transient). Nothing happens
+    /// without reuse_factors.
+    /// Starts a loop.
+    void begin_reuse_loop() noexcept;
+    /// Before a linear solve at the temperatures Td: discards the factors
+    /// when, with radiative couplings, the temperature of a node with
+    /// capacity has moved since their factorization by enough to change its
+    /// cube by more than reuse_drift.
+    void discard_drifted_factors(detail::LinearizedNetwork& network);
+    /// After a linear solve at the temperatures Td: `factorized` when it
+    /// computed the factors, `iterated` when it iterated on the factors of
+    /// an earlier matrix.
+    void record_reuse_solve(bool factorized, bool iterated);
+    /// Once the change max_dT of the iteration is known: discards the
+    /// factors when its solve iterated on earlier factors and the change is
+    /// larger than reuse_contraction times the change of the previous
+    /// iteration of the loop.
+    void discard_slow_factors(detail::LinearizedNetwork& network);
+
+    /// The largest change of a cube T^3 since the factorization, relative to
+    /// it, that keeps the factors.
+    static constexpr double reuse_drift = 0.15;
+    /// The largest ratio of an iteration's change to the previous one that
+    /// keeps the factors it iterated on.
+    static constexpr double reuse_contraction = 0.25;
 
   private:
     void prepare_formulas_for_execution();
@@ -395,6 +485,18 @@ class Solver {
     VectorXd _relaxation_difference;
     double _relaxation_applied = 1.0;
     bool _relaxation_has_previous = false;
+
+    // The refactorization rule of reuse_factors: the cubes of the
+    // temperatures at which the factors in use were computed (when
+    // _reuse_has_cubes), how the last solve was made, and the change of the
+    // previous iteration of the loop (0 at its start).
+    VectorXd _reuse_cubes;
+    bool _reuse_has_cubes = false;
+    bool _reuse_iterated = false;
+    double _reuse_previous_change = 0.0;
+
+    // The iterations in a row whose largest change was not finite.
+    int _lost_iterations = 0;
 };
 
 }  // namespace pycanha::solvers

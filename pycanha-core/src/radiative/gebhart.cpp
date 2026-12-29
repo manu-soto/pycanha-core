@@ -17,9 +17,11 @@
 #include <vector>
 
 #include "csr_assembly.hpp"
+#include "exchange_assemble.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/ids.hpp"
 #include "pycanha-core/radiative/aggregate.hpp"
+#include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
 
 namespace pycanha::radiative {
@@ -259,6 +261,83 @@ SparseMatrix gebhart_node_factors(const SparseMatrix& vf,
         gr.row(node_row) += weight * y.row(face);
     }
     return pack_dense(gr);
+}
+
+namespace {
+
+// A_j a_j per face: the energy each face's row of the exchange carries.
+[[nodiscard]] std::vector<double> diffuse_weights(
+    const ExchangeResult& exchange, const MaterialTable& materials,
+    std::span<const double> face_areas, const Eigen::VectorXd& sources) {
+    const Eigen::Index faces = exchange.factors.rows();
+    if ((exchange.factors.cols() != faces &&
+         exchange.factors.cols() != faces + num_virtual_columns) ||
+        materials.num_faces() != faces ||
+        face_areas.size() != static_cast<std::size_t>(faces) ||
+        sources.rows() != faces) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the exchange result, the material table, the "
+            "face areas and the sources must all have one entry per face");
+    }
+    std::vector<double> weights =
+        detail::band_emissivity(materials, exchange.band);
+    for (Eigen::Index face = 0; face < faces; ++face) {
+        const auto index = static_cast<std::size_t>(face);
+        weights[index] *= face_areas[index];
+        const double source = sources(face);
+        if (!std::isfinite(source) || source < 0.0) {
+            throw std::invalid_argument(
+                "pycanha::radiative: the diffuse source of face " +
+                std::to_string(face) + " is negative or not finite");
+        }
+        if (source > 0.0 && !(weights[index] > 0.0)) {
+            throw std::invalid_argument(
+                "pycanha::radiative: face " + std::to_string(face) +
+                " sends out diffuse light but absorbs nothing in the "
+                "exchange's band, so its row says nothing of where the light "
+                "goes");
+        }
+    }
+    return weights;
+}
+
+}  // namespace
+
+Eigen::VectorXd absorb_diffuse_sources(const ExchangeResult& exchange,
+                                       const MaterialTable& materials,
+                                       std::span<const double> face_areas,
+                                       const Eigen::VectorXd& sources) {
+    const std::vector<double> weights =
+        diffuse_weights(exchange, materials, face_areas, sources);
+    const Eigen::Index faces = exchange.factors.rows();
+    // Each face's source per unit of its row's energy: Q_i is then the sum
+    // over the stored H_ij of the partner's share, in both directions.
+    Eigen::VectorXd per_weight = Eigen::VectorXd::Zero(faces);
+    for (Eigen::Index face = 0; face < faces; ++face) {
+        const double weight = weights[static_cast<std::size_t>(face)];
+        if (weight > 0.0) {
+            per_weight(face) = sources(face) / weight;
+        }
+    }
+    Eigen::VectorXd absorbed = Eigen::VectorXd::Zero(faces);
+    for (Eigen::Index row = 0; row < faces; ++row) {
+        for (SparseMatrix::InnerIterator it(exchange.factors, row); it; ++it) {
+            const Eigen::Index col = it.col();
+            if (col >= faces) {
+                continue;  // space, inactive and lost absorb nothing
+            }
+            if (col < row) {
+                throw std::invalid_argument(
+                    "pycanha::radiative: the exchange result holds an entry "
+                    "below the diagonal; only the upper triangle is stored");
+            }
+            absorbed(row) += it.value() * per_weight(col);
+            if (col != row) {
+                absorbed(col) += it.value() * per_weight(row);
+            }
+        }
+    }
+    return absorbed;
 }
 
 }  // namespace pycanha::radiative

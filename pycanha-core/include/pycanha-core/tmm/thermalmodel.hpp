@@ -18,6 +18,7 @@ class SolverRegistry;
 namespace pycanha {
 
 class Formulas;
+class Heaters;
 class Parameters;
 class CallbackRegistry;
 class ThermalData;
@@ -52,6 +53,9 @@ class ThermalModel {
 
     [[nodiscard]] ThermalData& thermal_data() noexcept;
     [[nodiscard]] const ThermalData& thermal_data() const noexcept;
+    /// The native heaters of the tmm.
+    [[nodiscard]] Heaters& heaters() noexcept;
+    [[nodiscard]] const Heaters& heaters() const noexcept;
 
     [[nodiscard]] solvers::SolverRegistry& solvers() noexcept;
     [[nodiscard]] const solvers::SolverRegistry& solvers() const noexcept;

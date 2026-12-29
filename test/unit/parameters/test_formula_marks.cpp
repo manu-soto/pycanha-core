@@ -7,6 +7,7 @@
 #include <memory>
 #include <numeric>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -19,6 +20,7 @@
 #include "pycanha-core/tmm/couplingmatrices.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -236,6 +238,58 @@ TEST_CASE("formula marks: a user bulk call removes the formulas it meets",
     REQUIRE_FALSE(model.formulas().contains(model.gl(1, 2)));
     REQUIRE(model.formulas().contains(model.gl(3, 4)));
     REQUIRE(model.marked_couplings() == 1U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("formula edits: a value on a one-way coupling removes its formula",
+          "[formulas][one_way]") {
+    const MarkModel model;
+    auto& one_way = model.network().one_way_couplings();
+    for (const auto& [upstream, downstream] :
+         std::array{std::pair{1, 2}, std::pair{2, 1}, std::pair{5, 4},
+                    std::pair{3, 6}, std::pair{6, 3}}) {
+        one_way.add_coupling(upstream, downstream, 0.25);
+    }
+    const auto gf = [&model](int upstream, int downstream) {
+        return Entity::gf(model.network(), upstream, downstream);
+    };
+    model.generate({gf(1, 2), gf(2, 1), gf(5, 4)});
+    model.generate({gf(3, 6), gf(6, 3)}, Origin::esatan_tmm_reader);
+    model.formulas().apply_formulas();
+    REQUIRE(one_way.get_coupling_value(2, 1) == Catch::Approx(1.0));
+
+    // Of the two directions, the one that was written.
+    one_way.set_coupling_value(2, 1, 0.75);
+    REQUIRE_FALSE(model.formulas().contains(gf(2, 1)));
+    REQUIRE(model.formulas().contains(gf(1, 2)));
+    one_way.add_coupling(3, 6, 0.75);
+    REQUIRE_FALSE(model.formulas().contains(gf(3, 6)));
+    REQUIRE(model.formulas().contains(gf(6, 3)));
+    const std::array<NodeNum, 2> upstream{1, 5};
+    const std::array<NodeNum, 2> downstream{2, 4};
+    const std::array<double, 2> values{0.5, 0.6};
+    REQUIRE(one_way.add_couplings(upstream, downstream, values).accepted == 2U);
+    REQUIRE(model.formulas().size() == 1U);
+
+    model.formulas().apply_formulas();
+    REQUIRE(one_way.get_coupling_value(2, 1) == 0.75);
+    REQUIRE(one_way.get_coupling_value(3, 6) == 0.75);
+    REQUIRE(one_way.get_coupling_value(1, 2) == 0.5);
+    REQUIRE(one_way.get_coupling_value(5, 4) == 0.6);
+    REQUIRE(one_way.get_coupling_value(6, 3) == Catch::Approx(1.0));
+
+    SECTION("inside a solve the formula stays") {
+        one_way.enter_solve();
+        one_way.set_coupling_value(6, 3, 2.0);
+        one_way.leave_solve();
+        REQUIRE(model.formulas().contains(gf(6, 3)));
+    }
+
+    SECTION("a user formula stays") {
+        model.formulas().add_formula(gf(1, 2), "a * 4");
+        one_way.set_coupling_value(1, 2, 0.1);
+        REQUIRE(model.formulas().contains(gf(1, 2)));
+    }
 }
 
 TEST_CASE("formula marks: a user formula stays under a user value",

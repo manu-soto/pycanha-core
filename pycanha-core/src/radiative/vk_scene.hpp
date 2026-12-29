@@ -5,6 +5,7 @@
 // solar) and their chunked dispatch.
 
 #include <Eigen/Geometry>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -17,12 +18,14 @@
 #include "pycanha-core/radiative/scene.hpp"
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/radiative/settings.hpp"
+#include "row_arena.hpp"
 #include "vk_device.hpp"
 
 namespace pycanha::radiative::detail {
 
 class VfAccumImpl;
 class ExchangeAccumImpl;
+class NodeExchangeAccumImpl;
 class SolarAccumImpl;
 
 // Minimal RAII-by-owner buffer: created/destroyed by SceneImpl helpers.
@@ -72,9 +75,11 @@ struct InstanceDataGpu {
     std::array<std::array<float, 4>, 3> tf_rows;
 };
 static_assert(sizeof(InstanceDataGpu) == 80);
+// InstanceDataGpu::flags bit of a celestial-body part (INSTANCE_FLAG_PLANET).
+inline constexpr std::uint32_t instance_flag_planet = 1;
 
 // C++ mirror of the Push struct in kernels/common.slang (scalar layout,
-// 64 bytes).
+// 96 bytes).
 struct PushConstants {
     std::uint32_t row_offset;
     std::uint32_t num_emitters;
@@ -89,9 +94,17 @@ struct PushConstants {
     float inv_fp_scale;
     float pad0;  // unused: keeps the 64-byte layout
     std::array<float, 3> sun_dir;
-    float pad;
+    float blend_exponent;  // exchange node rows only
+    std::array<float, 3> plane_origin;
+    float plane_len1;
+    float plane_len2;
+    float plane_area;
+    // Exchange kernel with the escape tally: cells per side of its grid.
+    std::uint32_t escape_resolution;
+    // Solar kernel, SolarSource::SunGrid: cells along the plane's first side.
+    std::uint32_t sun_grid_cols;
 };
-static_assert(sizeof(PushConstants) == 64);
+static_assert(sizeof(PushConstants) == 96);
 
 class SceneImpl {
   public:
@@ -112,8 +125,15 @@ class SceneImpl {
     void accumulate_exchange(ExchangeAccumImpl& acc,
                              const TraceSettings& settings,
                              std::span<const std::uint32_t> emitters);
+    // The exchange kernel in node rows (NodeExchangeAccumulator).
+    void accumulate_exchange(NodeExchangeAccumImpl& acc,
+                             const TraceSettings& settings,
+                             std::span<const std::uint32_t> emitters);
     void accumulate_solar(const SolarState& sun, SolarAccumImpl& acc,
                           const TraceSettings& settings);
+    // SolarSource::SunPlane (called by accumulate_solar).
+    void accumulate_solar_plane(const SolarState& sun, SolarAccumImpl& acc,
+                                const TraceSettings& settings);
     void update_materials(const MaterialTable& materials);
 
     [[nodiscard]] std::uint32_t num_faces() const noexcept {
@@ -132,12 +152,23 @@ class SceneImpl {
         return _default_emitters;
     }
     [[nodiscard]] DeviceImpl& device() const noexcept { return _device; }
+    // Whether a part of the scene is a celestial body (PartKind).
+    [[nodiscard]] bool has_planet() const noexcept {
+        return std::ranges::any_of(
+            _instances_host, [](const InstanceDataGpu& instance) {
+                return (instance.flags & instance_flag_planet) != 0U;
+            });
+    }
     // GPU bytes resident after construction (geometry, acceleration
     // structures, tables) — the fixed cost of the scene for the memory
     // estimate; accumulators come on top.
     [[nodiscard]] std::uint64_t scene_bytes() const noexcept {
         return _scene_bytes;
     }
+    // Where the rows of this scene's accumulators and assemblies take their
+    // memory from: one trace's blocks serve the next (each orbit position,
+    // each band) instead of going back to the system in between.
+    [[nodiscard]] ChunkPool& row_chunks() const noexcept { return _row_chunks; }
 
     // Buffer helpers shared with the accumulator implementations.
     [[nodiscard]] GpuBuffer create_buffer(VkDeviceSize size,
@@ -197,6 +228,13 @@ class SceneImpl {
     void create_pipelines();
     [[nodiscard]] VkPipeline build_compute_pipeline(
         std::span<const std::uint32_t> spirv, const char* what) const;
+    // The pipeline of a kernel for the settings' sampler: `random` as built
+    // by create_pipelines, or the kernel's QMC build (`spirv`, compiled with
+    // PYCANHA_QMC), made into a pipeline on first use.
+    [[nodiscard]] VkPipeline pipeline_for(VkPipeline random, VkPipeline& sobol,
+                                          std::span<const std::uint32_t> spirv,
+                                          const char* what,
+                                          const TraceSettings& settings);
     // Points descriptor `binding` of the scene's set at `buffer`. Only valid
     // while no submitted work uses the set (every dispatch here is waited).
     void write_storage_descriptor(std::uint32_t binding, VkBuffer buffer) const;
@@ -209,7 +247,33 @@ class SceneImpl {
         std::uint32_t flags = 0;
         float fp_scale = 1.0F;
         std::array<float, 3> sun_dir = {0.0F, 0.0F, 0.0F};
+        // SolarSource::SunPlane only (see the Push struct).
+        std::array<float, 3> plane_origin = {0.0F, 0.0F, 0.0F};
+        float plane_len1 = 0.0F;
+        float plane_len2 = 0.0F;
+        float plane_area = 0.0F;
+        // Exchange node rows only: the real columns of a row (nodes + 1;
+        // 0 = the scene's faces) and the blend exponent.
+        std::uint32_t columns = 0;
+        float blend_exponent = 0.0F;
+        // Exchange with the escape tally only: cells per side of its grid.
+        std::uint32_t escape_resolution = 0;
+        // SolarSource::SunGrid only: cells along the plane's first side.
+        std::uint32_t sun_grid_cols = 0;
     };
+    // The exchange pipeline for a trace: the sampler's build, with or
+    // without the escape tally. The tally's builds are created on first use,
+    // so a scene that never tallies never compiles them.
+    [[nodiscard]] VkPipeline exchange_pipeline(const TraceSettings& settings,
+                                               bool escape);
+    // The solar pipeline for a trace: the sampler's build, with diffuse
+    // reflections followed or tallied (SolarDiffuse). The tallied builds are
+    // created on first use.
+    [[nodiscard]] VkPipeline solar_pipeline(const TraceSettings& settings);
+    // Points descriptors 9-12 at a solar accumulator's buffers (12: its
+    // diffuse cells when the settings tally them, else the dummy).
+    void write_solar_descriptors(const SolarAccumImpl& acc,
+                                 const TraceSettings& settings) const;
     // Traces settings.rays_per_face rays for `emitters` (all within
     // [row_offset, row_offset + accumulator rows)), in batches of at most
     // the device's max_dispatch_emitters.
@@ -220,6 +284,24 @@ class SceneImpl {
     void dispatch_batch(const KernelDispatch& kernel,
                         std::span<const std::uint32_t> emitters,
                         const TraceSettings& settings);
+    // Uploads an emitter list into _emitters_buf (grown when needed) and
+    // points descriptor 4 at it.
+    void upload_emitters(std::span<const std::uint32_t> emitters);
+    // Tiled exchange: compacts the block just traced on the device and merges
+    // its non-zero cells into the accumulator's host rows (kernels/
+    // compact.slang), instead of reading the whole block back. False when the
+    // block cannot go this way (no compaction kernel, more rows than one
+    // launch takes, or PYCANHA_TILED_DENSE_READBACK=1): the caller then reads
+    // it back whole. The block's cells are left as they were either way.
+    // `block` are the block's accumulator rows (absolute: the emitter faces,
+    // or in node rows the nodes), `columns` a row's real columns; the
+    // accumulator takes them through absorb_compact. Defined in the .cpp,
+    // which holds every use.
+    template <class Accumulator>
+    [[nodiscard]] bool compact_block(Accumulator& acc,
+                                     std::span<const std::uint32_t> block,
+                                     std::uint32_t row_offset,
+                                     std::uint32_t columns);
     // Shared argument validation of the accumulate_* entry points; returns
     // the effective emitter list (the default list when `emitters` is
     // empty). An empty return means there is nothing to trace.
@@ -236,9 +318,15 @@ class SceneImpl {
     // at the end of construction (build scratch is already freed by then).
     std::uint64_t _allocated_bytes = 0;
     std::uint64_t _scene_bytes = 0;
+    // Host memory of the accumulators' and assemblies' rows, kept from one
+    // trace for the next (row_arena.hpp).
+    mutable ChunkPool _row_chunks;
 
     std::vector<PartGpu> _parts;
     std::vector<InstanceDataGpu> _instances_host;  // updated by transforms
+    // Part-local bounding box of each part (empty for a planet part): the
+    // sun-plane source covers their current world boxes.
+    std::vector<Eigen::AlignedBox3d> _part_local_boxes;
 
     GpuBuffer _instance_ssbo;   // InstanceDataGpu[]
     GpuBuffer _tlas_instances;  // VkAccelerationStructureInstanceKHR[]
@@ -263,6 +351,28 @@ class SceneImpl {
     VkPipeline _vf_pipeline = VK_NULL_HANDLE;
     VkPipeline _exchange_pipeline = VK_NULL_HANDLE;
     VkPipeline _solar_pipeline = VK_NULL_HANDLE;
+    // Sampler::Sobol variants, built on the first trace that asks for them.
+    VkPipeline _vf_pipeline_qmc = VK_NULL_HANDLE;
+    VkPipeline _exchange_pipeline_qmc = VK_NULL_HANDLE;
+    VkPipeline _solar_pipeline_qmc = VK_NULL_HANDLE;
+    // The exchange kernel with the escape tally, for each sampler; built on
+    // the first trace that asks for them.
+    VkPipeline _exchange_escape_pipeline = VK_NULL_HANDLE;
+    VkPipeline _exchange_escape_pipeline_qmc = VK_NULL_HANDLE;
+    // The solar kernel with the diffuse tally (SolarDiffuse::Tally), for each
+    // sampler; built on the first trace that asks for them.
+    VkPipeline _solar_tally_pipeline = VK_NULL_HANDLE;
+    VkPipeline _solar_tally_pipeline_qmc = VK_NULL_HANDLE;
+    // Tiled block compaction (compact_block): the kernel, a u32 per block row
+    // (counts, then each row's first output pair) on the device and its
+    // mapped copy for both directions, and the (column, cell) output pairs
+    // with their readback, grown on demand.
+    VkPipeline _compact_pipeline = VK_NULL_HANDLE;
+    bool _compact_disabled = false;  // PYCANHA_TILED_DENSE_READBACK=1
+    GpuBuffer _compact_counts;
+    GpuBuffer _compact_counts_io;
+    GpuBuffer _compact_entries;
+    GpuBuffer _compact_entries_rb;
     VkDescriptorPool _descriptor_pool = VK_NULL_HANDLE;
     VkDescriptorSet _descriptor_set = VK_NULL_HANDLE;
 

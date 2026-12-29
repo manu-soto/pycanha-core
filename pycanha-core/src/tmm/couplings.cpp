@@ -158,9 +158,10 @@ std::optional<Origin> Couplings::source(NodeNum node_num_1, NodeNum node_num_2,
 }
 
 void Couplings::link_formulas(std::weak_ptr<Formulas> formulas,
-                              EntityType target) noexcept {
+                              EntityType target, bool higher_first) noexcept {
     _formulas = std::move(formulas);
     _formula_target = target;
+    _higher_first = higher_first;
 }
 
 std::shared_ptr<Formulas> Couplings::formulas_to_release(Origin source) const {
@@ -177,8 +178,12 @@ std::shared_ptr<Formulas> Couplings::formulas_to_release(Origin source) const {
 
 void Couplings::release_formula(Formulas& formulas, Index idx1, Index idx2,
                                 Origin source) {
-    const auto release = formulas.remove_formula_below(
-        _formula_target, key_at(idx1), key_at(idx2), rank(source));
+    auto [first, second] = std::minmax({key_at(idx1), key_at(idx2)});
+    if (_higher_first) {
+        std::swap(first, second);
+    }
+    const auto release = formulas.remove_formula_below(_formula_target, first,
+                                                       second, rank(source));
     // A user write dropped the mark already (see
     // CouplingMatrices::write_user_value).
     if ((rank(source) != OriginRank::user) &&

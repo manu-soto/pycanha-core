@@ -46,7 +46,12 @@ class Geometry {
     // Subtree mesh expressed in the object's parent frame (this object's own
     // transform already applied). Lazy; cached by GeometryItem and
     // GeometryGroupCutted, walked on the fly by plain GeometryGroup.
-    [[nodiscard]] virtual const TriMeshD& mesh() const = 0;
+    [[nodiscard]] const TriMeshD& mesh() const { return *mesh_ptr(); }
+
+    // The same mesh, shared: it stays as it is while somebody holds the
+    // pointer, whatever is edited or rebuilt. The reference of mesh() is good
+    // until the next edit, rebuild or, for a group, call.
+    [[nodiscard]] virtual std::shared_ptr<const TriMeshD> mesh_ptr() const = 0;
 
     // Forces a rebuild of this object's mesh (and its subtree).
     virtual void create_mesh() = 0;

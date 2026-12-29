@@ -52,7 +52,7 @@ class GeometryGroupCutted final : public Geometry {
 
     [[nodiscard]] std::span<const std::shared_ptr<Geometry>> children()
         const noexcept override;
-    [[nodiscard]] const TriMeshD& mesh() const override;
+    [[nodiscard]] std::shared_ptr<const TriMeshD> mesh_ptr() const override;
     void create_mesh() override;
 
   private:
@@ -66,7 +66,7 @@ class GeometryGroupCutted final : public Geometry {
     // resolved mesh is not reused by the model's own resolution, so keeping it
     // would spend memory answering a question nobody asks. The two ends are
     // cached instead -- the item's uncut mesh and the model root.
-    mutable TriMeshD _walk_result;
+    mutable std::shared_ptr<TriMeshD> _walk_result;
 };
 
 // True if `primitive` is a closed solid usable as a cutter: a cube, a prism

@@ -764,7 +764,7 @@ class NetworkMerge {
         }
         // Without a node added or removed, _match holds the final indices.
         _conductive->synchronize_structure();
-        CouplingMatrices& matrices = _conductive->_matrices;
+        const CouplingMatrices& matrices = _conductive->_matrices;
         std::size_t visited = 0U;
         std::size_t met = 0U;
         const auto stores = [&](int block_id, const auto& entries) {
@@ -854,8 +854,9 @@ class NetworkMerge {
         }
     }
 
-    void check_removed_couplings_of(Couplings& couplings, const char* kind) {
-        CouplingMatrices& matrices = couplings._matrices;
+    void check_removed_couplings_of(const Couplings& couplings,
+                                    const char* kind) {
+        const CouplingMatrices& matrices = couplings._matrices;
         const auto diff_count = to_idx(_nodes->_diff_node_keys.size());
         const std::array<std::pair<Index, Index>, 3> offsets{
             {{0, 0}, {0, diff_count}, {diff_count, diff_count}}};
@@ -968,7 +969,7 @@ class NetworkMerge {
         if (node_goes(key_1)) {
             return true;
         }
-        if (type == EntityType::gr) {
+        if (type == EntityType::gr || type == EntityType::gf) {
             return node_goes(key_2);
         }
         if (type != EntityType::gl) {
@@ -1295,7 +1296,7 @@ class NetworkMerge {
 
     template <typename Entries>
     void write_block(int block_id, const Entries& entries, BlockTally& tally) {
-        CouplingMatrices& matrices = _conductive->_matrices;
+        const CouplingMatrices& matrices = _conductive->_matrices;
         SpMat& block = matrices.block(block_id);
         CouplingSources& sources = matrices.sources_of(block_id);
         const std::span<double> values(

@@ -89,7 +89,7 @@ TEST_CASE("triangle links: the apex row conducts outward",
     const Primitive triangle =
         Triangle({0.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {0.0, 2.0, 0.0});
     // The row at fan parameter 0 collapses to the apex, so the innermost face
-    // pairs are triangles rather than quadrilaterals; the discrete rule handles
+    // pairs are triangles rather than quadrilaterals; the far field handles
     // them like any other face pair.
     const auto links = intra_primitive_links(
         triangle, shell({0.0, 0.25, 1.0}, {0.0, 1.0}), TmmBuildOptions{});

@@ -13,13 +13,17 @@
 #include <vector>
 
 #include "pycanha-core/config.hpp"
+#include "pycanha-core/solvers/callback_registry.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/solvers/solver_registry.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
+#include "pycanha-core/tmm/thermalmodel.hpp"
 #include "solver_test_models.hpp"
 
 namespace {
@@ -230,7 +234,7 @@ TEST_CASE("SteadyState defaults", "[solver][steady]") {
     SteadyState solver(model);
     const auto resolved = solver.resolved_settings();
     REQUIRE(resolved.backend == models::default_sparse_backend());
-    REQUIRE(resolved.pardiso.level == PardisoLevel::TWO_LEVEL);
+    REQUIRE(resolved.pardiso.level == PardisoLevel::ONE_LEVEL);
     REQUIRE_FALSE(resolved.reuse_factors);
     REQUIRE(solver.settings().solver_type ==
             pycanha::solvers::SolverType::STEADY_STATE);
@@ -577,7 +581,7 @@ TEST_CASE(
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
-    // A relative residual of 1e-1 (iparm[3] = 11) stays in each change, which
+    // A relative residual of 1e-1 (reuse_tolerance) stays in each change, which
     // shrinks with every iteration, and every iteration after the first
     // still reuses the factors.
     const LooseReuse loose = solve_loose_reuse(1e-1);
@@ -672,11 +676,15 @@ TEST_CASE("SteadyState refuses LAPACK in a build without MKL",
     REQUIRE_FALSE(solver.is_initialized());
 }
 
-TEST_CASE("Factor reuse uses Cholesky and CG on a conduction model",
+TEST_CASE("Factor reuse uses Cholesky on a conduction model",
           "[solver][steady][reuse]") {
     if (!pycanha::MKL_ENABLED) {
         SKIP("MKL not built");
     }
+    // FGMRES on the factors of either level, multiplying by the upper
+    // triangle the Cholesky form stores.
+    const auto level =
+        GENERATE(PardisoLevel::ONE_LEVEL, PardisoLevel::TWO_LEVEL);
     const auto model = models::make_plate(15, /*radiation=*/false);
     const auto reference = solve_reference(model, 1e-6);
     models::reset_temperatures(model, 293.15);
@@ -684,11 +692,10 @@ TEST_CASE("Factor reuse uses Cholesky and CG on a conduction model",
     SteadyState solver(model);
     Settings settings;
     settings.reuse_factors = true;
+    settings.pardiso.level = level;
     solver.set_settings(settings);
     solver.initialize();
     REQUIRE(solver.uses_cholesky());
-    REQUIRE(solver.resolved_settings().pardiso.level ==
-            PardisoLevel::ONE_LEVEL);
     solver.solve();
     REQUIRE(solver.converged());
     REQUIRE(models::max_difference(models::temperatures(model), reference) <
@@ -735,6 +742,15 @@ TEST_CASE("Factor reuse never solves with factors of an older matrix",
 namespace {
 
 // Sets a solar load, on a model that has none, after the first pass only.
+double& swept_load() {
+    static double load = 0.0;
+    return load;
+}
+
+void set_swept_load(pycanha::ThermalMathematicalModel* model) {
+    static_cast<void>(model->nodes().set_qi(1, swept_load()));
+}
+
 void set_solar_load_once(pycanha::ThermalMathematicalModel* model) {
     auto& state = models::callback_state();
     ++state.calls;
@@ -744,6 +760,68 @@ void set_solar_load_once(pycanha::ThermalMathematicalModel* model) {
 }
 
 }  // namespace
+
+TEST_CASE("SteadyState ends with the load its callback sets",
+          "[solver][steady][loads]") {
+    // 1 W/K to a 300 K sink, at rest: the first linear solve changes nothing.
+    const auto model = models::make_settling_model();
+    model->nodes().set_T(1, 300.0);
+    model->c_extern_callback_solver_loop = set_swept_load;
+    model->c_callbacks_active = true;
+    SteadyState solver(model);
+    solver.initialize();
+    for (const double load : {10.0, 20.0, 5.0}) {
+        CAPTURE(load);
+        swept_load() = load;
+        solver.solve();
+        REQUIRE(solver.converged());
+        REQUIRE(model->nodes().get_T(1) == Catch::Approx(300.0 + load));
+    }
+    model->c_callbacks_active = false;
+}
+
+TEST_CASE("SteadyState at its solution takes a second iteration for callbacks",
+          "[solver][steady][loads]") {
+    const bool with_callback = GENERATE(false, true);
+    pycanha::ThermalModel tm("settled");
+    pycanha::Node node(1);
+    node.set_T(300.0);
+    tm.tmm().add_node(node);
+    pycanha::Node sink(9);
+    sink.set_type(pycanha::BOUNDARY_NODE);
+    sink.set_T(300.0);
+    tm.tmm().add_node(sink);
+    tm.tmm().add_conductive_coupling(1, 9, 1.0);
+    if (with_callback) {
+        tm.callbacks().solver_loop = [](pycanha::CallbackContext&) {};
+    }
+    auto& solver = tm.solvers().steady().steady_state();
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.converged());
+    REQUIRE(solver.report().iterations == (with_callback ? 2 : 1));
+}
+
+TEST_CASE("SteadyState ends with the load an integral heater sets",
+          "[solver][steady][heaters]") {
+    const auto model = models::make_settling_model();
+    model->nodes().set_T(1, 300.0);
+    pycanha::PidHeater heater;
+    heater.nodes.sensors = {1};
+    heater.nodes.loads = {1};
+    heater.set_point = 310.0;
+    heater.integral_gain = 0.2;
+    model->heaters().define("heater", heater);
+    Settings settings;
+    settings.tolerance = 1.0e-8;
+    settings.max_iterations = 500;
+    SteadyState solver(model);
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.converged());
+    REQUIRE(model->nodes().get_T(1) == Catch::Approx(310.0));
+}
 
 TEST_CASE("SteadyState picks up a load first set during the solve",
           "[solver][steady][loads]") {

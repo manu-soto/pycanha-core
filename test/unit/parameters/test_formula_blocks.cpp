@@ -131,6 +131,7 @@ TEST_CASE("Runs of one shape give the values of their formulas",
         "a * T#**2 + sqrt(T#) - exp(-T# / 100) * abs(@ - T#)",
         "max(T#, 300) * min(T#, a * 1000) / atan2(T#, @)",
         "cp(T#) * @ + cp((T# + tk) / 2)",
+        "@ * cp(T#, tk) + cp(T# * @, T#)",
         "T# * gamma(@ + 1) + log(T#) * sin(@)",
         "@ * gamma(T# / 100)"};
     for (const auto& pattern : patterns) {

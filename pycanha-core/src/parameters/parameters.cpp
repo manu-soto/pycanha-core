@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <Eigen/Core>
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -84,7 +85,7 @@ constexpr bool is_matrix_type_v = IsMatrixType<T>::value;
 // call the built-in rather than the table.
 [[nodiscard]] bool is_reserved_table_name(const std::string& canonical_name) {
     static const std::unordered_set<std::string> reserved = {
-        "t", "c", "qs", "qa", "qe", "qi", "qr", "gl", "gr", "time",
+        "t", "c", "qs", "qa", "qe", "qi", "qr", "gl", "gr", "gf", "time",
         // Functions of one argument.
         "sin", "cos", "tan", "cot", "csc", "sec", "asin", "arcsin", "acos",
         "arccos", "atan", "arctan", "asec", "arcsec", "acsc", "arccsc", "acot",
@@ -552,6 +553,29 @@ void Parameters::set_parameter(const std::string& name, ThermalValue value) {
     invalidate_data_cache();
 }
 
+std::vector<Parameters::ThermalValue> Parameters::values() const {
+    std::vector<ThermalValue> values;
+    values.reserve(_slots.size());
+    std::ranges::transform(_slots, std::back_inserter(values),
+                           &ParameterSlot::value);
+    return values;
+}
+
+void Parameters::restore_values(std::span<const ThermalValue> values) {
+    // A slot is never used again, so its position names the parameter.
+    const std::size_t count = std::min(values.size(), _slots.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        ParameterSlot& slot = _slots[i];
+        const ThermalValue& value = values[i];
+        if (slot.active && slot.value.index() == value.index() &&
+            slot.value != value) {
+            slot.value = value;
+            note_change(slot);
+        }
+    }
+    invalidate_data_cache();
+}
+
 void Parameters::set_internal_parameter(const std::string& name,
                                         ThermalValue value) {
     auto* slot = find_slot(name);
@@ -935,9 +959,25 @@ std::vector<std::string> Parameters::table_names() const {
     return names;
 }
 
+namespace {
+
+// Whether `values` are exactly the stored ones: writing them again is no
+// change, as for a parameter.
+[[nodiscard]] bool same_values(const Eigen::VectorXd& stored,
+                               std::span<const double> values) {
+    return std::cmp_equal(stored.size(), values.size()) &&
+           std::ranges::equal(
+               std::span<const double>(stored.data(), values.size()), values);
+}
+
+}  // namespace
+
 void Parameters::set_table_values(const std::string& name,
                                   std::span<const double> values) {
     auto& written = existing_table(name);
+    if (same_values(written._lookup_table.y(), values)) {
+        return;
+    }
     written._lookup_table.assign_y(values);
     written.update_slopes();
     written._changed = ++_changes;
@@ -946,6 +986,9 @@ void Parameters::set_table_values(const std::string& name,
 void Parameters::set_table_x(const std::string& name,
                              std::span<const double> x) {
     auto& written = existing_table(name);
+    if (same_values(written._lookup_table.x(), x)) {
+        return;
+    }
     written._lookup_table.assign_x(x);
     written.update_slopes();
     written._changed = ++_changes;
