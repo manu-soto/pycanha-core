@@ -39,6 +39,11 @@ class Geometry {
         on_geometry_mutated();
     }
 
+    // Takes the edits made in place to the object's parts, which Python holds
+    // by reference (`item.thermal_mesh.node1_start = 5` calls no setter of the
+    // item): does for them what a setter does. What reads the scene calls it.
+    void notice_edits() const;
+
     // Immediate children (empty for GeometryItem).
     [[nodiscard]] virtual std::span<const std::shared_ptr<Geometry>> children()
         const noexcept = 0;
@@ -55,17 +60,24 @@ class Geometry {
     Geometry(std::string name, CoordinateTransformation transform)
         : _name(std::move(name)),
           _transform(std::move(transform)),
-          _id(next_geometry_id()) {}
+          _id(next_geometry_id()),
+          _known_transform(_transform) {}
 
     // Hook invoked after any content mutation. Non-virtual: it clears the
     // object's own cache (via the virtual invalidate_cache()) AND, if the
     // object is registered, invalidates the owning model's caches (Option B
     // mutation propagation). Defined in geometry.cpp (needs GeometryModel).
-    void on_geometry_mutated();
+    void on_geometry_mutated() const;
 
     // Derived types override to reset their own cached mesh (no-op for a plain
     // GeometryGroup, which does not cache).
-    virtual void invalidate_cache() {}
+    virtual void invalidate_cache() const {}
+
+    // Whether a part is not as it was when keep_parts() was last called.
+    [[nodiscard]] virtual bool parts_edited() const {
+        return _transform != _known_transform;
+    }
+    virtual void keep_parts() const { _known_transform = _transform; }
 
     std::string _name;
     CoordinateTransformation _transform;
@@ -74,6 +86,7 @@ class Geometry {
     // in a name). Registration state is tracked by _owning_model, not by _id.
     GeometryId _id;
     GeometryModel* _owning_model = nullptr;
+    mutable CoordinateTransformation _known_transform;
 
     friend class GeometryModel;
     friend class GeometryGroup;
