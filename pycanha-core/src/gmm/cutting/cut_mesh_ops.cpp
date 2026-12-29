@@ -404,11 +404,22 @@ pycanha::MeshIndex classify_triangle_by_centroid(
             .transpose();
     const Point3D centroid = (p0 + p1 + p2) / 3.0;
 
-    const Point2D uv = std::visit(
+    Point2D uv = std::visit(
         [&centroid](const auto& concrete_primitive) {
             return concrete_primitive.to_uv(centroid);
         },
         primitive);
+    if (const auto* disc = std::get_if<Disc>(&primitive);
+        disc != nullptr && uv.y() > LENGTH_TOL) {
+        // The chords of a ring's edges are nearer the centre than the edges:
+        // in a thin ring the centroid is already in the one inside. The mean
+        // distance of the corners is between the edges.
+        const double radius =
+            ((p0 - disc->p1()).norm() + (p1 - disc->p1()).norm() +
+             (p2 - disc->p1()).norm()) /
+            3.0;
+        uv *= radius / uv.y();
+    }
     Vector3D triangle_normal = (p1 - p0).cross(p2 - p0);
     if (triangle_normal.norm() <= LENGTH_TOL) {
         triangle_normal = std::visit(
