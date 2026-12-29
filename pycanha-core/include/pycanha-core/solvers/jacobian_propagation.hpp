@@ -13,6 +13,7 @@
 namespace pycanha::solvers::detail {
 class CorrectedSolver;
 class FormulaTangent;
+class HeaterTangent;
 }  // namespace pycanha::solvers::detail
 
 namespace pycanha::solvers::sensitivity {
@@ -29,7 +30,11 @@ namespace pycanha::solvers::sensitivity {
  * that reads the temperatures, whose targets (couplings, loads, capacities,
  * boundary temperatures) then follow them. The derivatives of the formulas
  * are evaluated again at both ends of every step, so formulas of the time
- * are followed too.
+ * are followed too. The loads of the native heaters follow the temperatures
+ * of their sensors: a PROPORTIONAL thermostat's and a PID's, with its
+ * integral and derivative terms. An ON_OFF thermostat has a constant power
+ * between switches: the derivatives take the steps where it switches as
+ * fixed, and solve() warns of it.
  *
  * The solver keeps the factors of an earlier step's matrix while they serve:
  * the temperatures iterate on them, and the derivatives are solved, all
@@ -98,8 +103,11 @@ class JacobianPropagation : public transient::CrankNicolson {
     // Throws std::invalid_argument when no derivative parameter is selected
     // or a selected one is read by no formula.
     void collect_parameter_names();
-    // The formulas' derivatives at the current temperatures and values.
+    // The derivatives of the formulas and of the heaters at the current
+    // temperatures and values.
     void evaluate_tangent();
+    // Warns when an ON_OFF thermostat is active.
+    void warn_of_switches();
     // At the start of a step: what the step needs from it (the derivatives
     // of f^n and C^n, or of the start rate).
     void begin_jacobian_step();
@@ -126,6 +134,7 @@ class JacobianPropagation : public transient::CrankNicolson {
     std::vector<std::string> _parameter_names;
     std::vector<std::string> _derivative_parameter_names;
     std::unique_ptr<detail::FormulaTangent> _tangent;
+    std::unique_ptr<detail::HeaterTangent> _heater_tangent;
 
     // The derivatives of the diffusive temperatures (M) and the right-hand
     // side of their step.
