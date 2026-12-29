@@ -739,6 +739,12 @@ TEST_CASE("Adaptive steps of one length keep one factorization",
 
 TEST_CASE("Each half of a step iterates from where the temperatures go",
           "[solver][transient][adaptive]") {
+    // On factors of its own an iteration is so exact that the second one nearly
+    // always ends the step, wherever the first one started: only iterations on
+    // earlier factors can be fewer.
+    if (!pycanha::MKL_ENABLED) {
+        SKIP("MKL not built");
+    }
     // The halves of steps of 25 s against fixed steps as long as they are.
     const auto run = [](double length, TimeStepMode mode) {
         pycanha::ThermalModel tm("eclipse");
@@ -746,6 +752,8 @@ TEST_CASE("Each half of a step iterates from where the temperatures go",
         auto& solver = tm.solvers().transient().crank_nicolson();
         Settings settings = eclipse_settings(length, orbit_end);
         settings.time_step_mode = mode;
+        settings.backend = Backend::PARDISO;
+        settings.reuse_factors = true;
         if (mode == TimeStepMode::ADAPTIVE) {
             settings.max_time_step = length;
             settings.step_tolerance = 1.0e3;

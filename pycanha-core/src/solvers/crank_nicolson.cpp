@@ -456,7 +456,8 @@ SolverMemory CrankNicolson::memory_now() const {
                      bytes_of(_ones_boundary) + bytes_of(_kept_t_n0) +
                      bytes_of(_kept_kt_q_n0) + bytes_of(_kept_capacities_n0) +
                      bytes_of(_kept_start_rate_weight) + bytes_of(_step_error) +
-                     bytes_of(_t_past) + bytes_of(_t_ahead) + common_bytes();
+                     bytes_of(_t_whole) + bytes_of(_t_past) +
+                     bytes_of(_t_ahead) + common_bytes();
     memory.output = output_bytes();
     return memory;
 }
