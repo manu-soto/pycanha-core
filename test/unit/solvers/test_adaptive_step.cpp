@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -374,10 +375,11 @@ std::vector<double> table_stops(const pycanha::ThermalMathematicalModel& model,
     const auto tables = model.formulas().timed_tables(start, end);
     double at = start;
     while (true) {
-        double reach = end;
-        for (const auto& table : tables) {
-            reach = table.straight_until(at, reach, near);
-        }
+        const double reach =
+            std::accumulate(tables.begin(), tables.end(), end,
+                            [at](double before, const auto& table) {
+                                return table.straight_until(at, before, near);
+                            });
         REQUIRE(reach > at);
         if (reach >= end) {
             return stops;
