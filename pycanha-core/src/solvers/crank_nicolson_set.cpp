@@ -768,6 +768,11 @@ const DataModel& CrankNicolsonSet::output_model(std::size_t index) const {
     return member(index).output_model();
 }
 
+std::shared_ptr<DataModel> CrankNicolsonSet::output_model_ptr(
+    std::size_t index) const {
+    return member(index).output_model_ptr();
+}
+
 void CrankNicolsonSet::solve() {
     if (!_initialized) {
         throw std::invalid_argument(
