@@ -364,10 +364,8 @@ struct Heaters::Entry {
     bool switch_on{false};
     bool damping_started{false};
     bool on_at_step_end{false};
-    // The switch and whether it was evaluated, at the start of a step that
-    // may be taken again.
-    bool kept_switch_on{false};
-    bool kept_evaluated{false};
+    // Whether it is on where the step starts, for steps counted by both ends.
+    bool on_at_step_start{false};
     double last_step_end{nan_value};
     // The length of the steps the totals count.
     double counted_time{0.0};
@@ -387,6 +385,55 @@ struct Heaters::Entry {
     double trial_derivative{0.0};
     // The integral grew over the current step (no windup).
     bool trial_integrates{false};
+
+    // What a step changes, at the start of one that may be taken again.
+    struct StepStart {
+        bool evaluated{false};
+        bool switch_on{false};
+        bool on_at_step_end{false};
+        bool on_at_step_start{false};
+        double last_step_end{nan_value};
+        double counted_time{0.0};
+        int switch_ons{0};
+        double time_on{0.0};
+        double duty_cycle{0.0};
+        double pid_time{0.0};
+        double pid_error{0.0};
+        double pid_integral{0.0};
+        double pid_derivative{0.0};
+    };
+    StepStart step_start;
+
+    void keep_step_start() noexcept {
+        step_start = {.evaluated = evaluated,
+                      .switch_on = switch_on,
+                      .on_at_step_end = on_at_step_end,
+                      .on_at_step_start = on_at_step_start,
+                      .last_step_end = last_step_end,
+                      .counted_time = counted_time,
+                      .switch_ons = status.switch_ons,
+                      .time_on = status.time_on,
+                      .duty_cycle = status.duty_cycle,
+                      .pid_time = pid_time,
+                      .pid_error = pid_error,
+                      .pid_integral = pid_integral,
+                      .pid_derivative = pid_derivative};
+    }
+    void restore_step_start() noexcept {
+        evaluated = step_start.evaluated;
+        switch_on = step_start.switch_on;
+        on_at_step_end = step_start.on_at_step_end;
+        on_at_step_start = step_start.on_at_step_start;
+        last_step_end = step_start.last_step_end;
+        counted_time = step_start.counted_time;
+        status.switch_ons = step_start.switch_ons;
+        status.time_on = step_start.time_on;
+        status.duty_cycle = step_start.duty_cycle;
+        pid_time = step_start.pid_time;
+        pid_error = step_start.pid_error;
+        pid_integral = step_start.pid_integral;
+        pid_derivative = step_start.pid_derivative;
+    }
 
     [[nodiscard]] const HeaterNodes& nodes() const noexcept {
         return is_pid ? pid.nodes : thermostat.nodes;
@@ -934,6 +981,7 @@ void Heaters::write_loads(ThermalMathematicalModel& tmm) const {
 
 void Heaters::begin_solve(ThermalMathematicalModel& tmm, bool steady) {
     const bool continues = std::exchange(_continue, false) && !steady;
+    _uneven_steps = false;
     if (_entries.empty()) {
         return;
     }
@@ -947,6 +995,13 @@ void Heaters::begin_solve(ThermalMathematicalModel& tmm, bool steady) {
         if (!steady) {
             entry->last_step_end = tmm.time;
         }
+    }
+}
+
+void Heaters::begin_uneven_steps() noexcept {
+    _uneven_steps = true;
+    for (const auto& entry : _entries) {
+        entry->on_at_step_start = entry->status.on;
     }
 }
 
@@ -1016,15 +1071,13 @@ void Heaters::append_timed_tables(double start, double end,
 
 void Heaters::keep_step_start() noexcept {
     for (const auto& entry : _entries) {
-        entry->kept_switch_on = entry->switch_on;
-        entry->kept_evaluated = entry->evaluated;
+        entry->keep_step_start();
     }
 }
 
 void Heaters::restore_step_start() noexcept {
     for (const auto& entry : _entries) {
-        entry->switch_on = entry->kept_switch_on;
-        entry->evaluated = entry->kept_evaluated;
+        entry->restore_step_start();
     }
 }
 
@@ -1070,13 +1123,18 @@ void Heaters::end_step(const ThermalMathematicalModel& tmm) {
                                 ? 0.0
                                 : time - entry->last_step_end;
         entry->counted_time += step;
-        if (totals.on) {
-            if (!entry->on_at_step_end) {
-                ++totals.switch_ons;
-            }
+        if (totals.on && !entry->on_at_step_end) {
+            ++totals.switch_ons;
+        }
+        if (_uneven_steps) {
+            const int ends_on =
+                (totals.on ? 1 : 0) + (entry->on_at_step_start ? 1 : 0);
+            totals.time_on += 0.5 * ends_on * step;
+        } else if (totals.on) {
             totals.time_on += step;
         }
         entry->on_at_step_end = totals.on;
+        entry->on_at_step_start = totals.on;
         entry->last_step_end = time;
         totals.duty_cycle = (entry->counted_time > 0.0)
                                 ? totals.time_on / entry->counted_time
