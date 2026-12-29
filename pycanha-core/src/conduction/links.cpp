@@ -998,6 +998,7 @@ double cut_link_conductance(const gmm::Primitive& primitive,
 
 double far_field_cut_shape(const gmm::Primitive& primitive,
                            const gmm::ThermalMesh& thermal_mesh,
+                           const TmmBuildOptions& options,
                            const FacePairLink& link,
                            const std::function<bool(const Point3D&)>& kept) {
     const std::optional<MeridianProfile> profile = profile_of(primitive);
@@ -1011,6 +1012,12 @@ double far_field_cut_shape(const gmm::Primitive& primitive,
     const auto point_at = [&primitive](double dir1, double dir2) {
         return gmm::cutting::point_at_fractions(primitive, {dir1, dir2});
     };
+    const std::size_t dir1_face_pairs = dir1_cuts.size() - 1U;
+    const double share =
+        cells.along_dir1 && profile.has_value()
+            ? seam_share(wraps_around(*profile, options, dir1_face_pairs),
+                         dir1_face_pairs)
+            : 1.0;
     double resistance = 0.0;
     for (std::size_t end = 0; end < 2U; ++end) {
         const std::size_t dir1_idx = cells.dir1.at(end);
@@ -1020,19 +1027,26 @@ double far_field_cut_shape(const gmm::Primitive& primitive,
         const std::size_t high_side = cells.along_dir1 ? 1U : 2U;
         const std::size_t low_side = cells.along_dir1 ? 3U : 0U;
         const std::size_t side = end == 0U ? high_side : low_side;
+        // The part of the face pair that feeds this seam.
+        std::array<double, 2> around{dir1_cuts[dir1_idx],
+                                     dir1_cuts[dir1_idx + 1U]};
+        const double width = share * (around[1] - around[0]);
+        if (end == 0U) {
+            around[0] = around[1] - width;
+        } else {
+            around[1] = around[0] + width;
+        }
         const double half =
             flat ? cell_far_field(
                        facing(cell_corners(point_at, dir1_cuts, dir2_cuts,
                                            dir1_idx, dir2_idx),
                               side),
                        0.0, 1.0, kept)
-                 : surface_far_field(
-                       surface_facing(
-                           primitive, *profile,
-                           {dir1_cuts[dir1_idx], dir1_cuts[dir1_idx + 1U]},
-                           {dir2_cuts[dir2_idx], dir2_cuts[dir2_idx + 1U]},
-                           side),
-                       kept);
+                 : surface_far_field(surface_facing(primitive, *profile, around,
+                                                    {dir2_cuts[dir2_idx],
+                                                     dir2_cuts[dir2_idx + 1U]},
+                                                    side),
+                                     kept);
         if (!(half > 0.0)) {
             return 0.0;
         }
