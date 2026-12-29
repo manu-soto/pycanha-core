@@ -572,7 +572,7 @@ TEST_CASE("A restored model solves again as the first time",
           "[api][heaters][modelstate]") {
     // An on/off thermostat with a memory between 280 and 285 K, a controller
     // with an integral, a load and a coupling that follow the time and a
-    // temperature, and a load that a callback leaves behind.
+    // temperature, and a load and a parameter that a callback leaves behind.
     ThermalModel tm("restored");
     plate_and_sink(tm, 282.0);
     add_diffusive(tm, 3, 282.0, 200.0);
@@ -591,13 +591,23 @@ TEST_CASE("A restored model solves again as the first time",
     tm.callbacks().after_timestep = [](pycanha::CallbackContext& ctx) {
         auto& nodes = ctx.tmm().nodes();
         nodes.set_qr(3, 0.01 + nodes.get_qr(3));
+        auto& parameters = ctx.tmm().parameters();
+        parameters.set_parameter(
+            "count", 1.0 + std::get<double>(parameters.get_parameter("count")));
     };
+    tm.tmm().parameters().add_parameter("count", 0.0);
+    tm.tmm().formulas().add_formula("QA3", "0.001 * count");
+    tm.tmm().formulas().apply_formulas();
 
     const auto values = [&tm] {
         auto& nodes = tm.tmm().nodes();
         const HeaterStatus status = tm.heaters().status("switch");
+        const auto& parameters = tm.tmm().parameters();
         return std::vector<double>{
             tm.tmm().time,
+            std::get<double>(parameters.get_parameter("time")),
+            std::get<double>(parameters.get_parameter("count")),
+            nodes.get_qa(3),
             nodes.get_T(1),
             nodes.get_T(3),
             nodes.get_qs(1),
