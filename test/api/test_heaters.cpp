@@ -637,12 +637,21 @@ TEST_CASE("Adaptive steps count what the heaters did in both halves",
             on = !on;
             switch_ons += (on && time < end) ? 1 : 0;
         }
-        settings.max_time_step = 4.0;
+        // Steps as long as the pulses, of 5 s, then steps shorter than them,
+        // whose iterates switch the heater no more than its temperature does.
+        const bool short_steps = GENERATE(false, true);
+        CAPTURE(short_steps);
+        if (short_steps) {
+            settings.max_time_step = 4.0;
+        }
         solve(tm);
         const HeaterStatus status = tm.heaters().status("h");
         CAPTURE(switch_ons, time_on, status.switch_ons, status.time_on);
-        REQUIRE(status.time_on == Catch::Approx(time_on).epsilon(0.03));
-        REQUIRE(std::abs(status.switch_ons - switch_ons) <= 1);
+        REQUIRE(status.time_on ==
+                Catch::Approx(time_on).epsilon(short_steps ? 0.002 : 0.03));
+        if (short_steps) {
+            REQUIRE(std::abs(status.switch_ons - switch_ons) <= 1);
+        }
         REQUIRE(status.duty_cycle ==
                 Catch::Approx(status.time_on / end).margin(1e-12));
     }
