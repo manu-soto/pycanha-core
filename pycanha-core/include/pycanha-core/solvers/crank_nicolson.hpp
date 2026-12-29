@@ -116,9 +116,17 @@ class CrankNicolson : public Solver {
     void set_simulation_time(double start_time, double end_time,
                              double time_step, double output_interval);
 
-    /// The output model of the last initialize().
+    /// The results of the last solve(), or the empty ones initialize() made.
+    /// They are this solver's own: another solver that stores its results
+    /// under the same output_name does not change them. Throws
+    /// std::out_of_range before the first initialize().
     [[nodiscard]] DataModel& output_model();
     [[nodiscard]] const DataModel& output_model() const;
+
+    /// The same results as a pointer. While somebody holds it, the next
+    /// initialize() and solve() write to a new model and leave these results
+    /// as they are; otherwise they use this one again.
+    [[nodiscard]] std::shared_ptr<DataModel> output_model_ptr() const;
 
     /// The iteration of the current time step: 0 in the solver_loop
     /// callback at the start of a step (and before the first step); k in the
@@ -156,7 +164,7 @@ class CrankNicolson : public Solver {
     void set_step_length(double step);
     // Moves the time to the end of step time_iter.
     void advance_time();
-    // Creates the output model in the thermal data.
+    // Empty results for a solve, also stored in the thermal data.
     void create_output_model();
     // At initialize(): warns, naming one, when capacities are formulas of
     // the node temperatures and capacity_scheme = AVERAGE_RATE, which does
@@ -290,6 +298,9 @@ class CrankNicolson : public Solver {
     // changes.
     bool _solves_inexactly = false;
     std::unique_ptr<detail::EsatanIteration> _esatan;
+    std::shared_ptr<DataModel> _output;
+    // Whether a solve has written to _output.
+    bool _output_used = false;
     bool _symmetric = false;
     VectorXd _rhs;
 

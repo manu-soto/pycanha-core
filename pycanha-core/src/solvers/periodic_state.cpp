@@ -698,16 +698,6 @@ void PeriodicState::record_period(const PeriodFigures& figures) {
                        format_value(figures.load_change));
 }
 
-void PeriodicState::restart_period(const VectorXd& start_state, bool settling) {
-    Td = start_state;
-    const auto& outputs = _resolved.output_attributes;
-    if (!settling && (outputs.contains(DataModelAttribute::KL) ||
-                      outputs.contains(DataModelAttribute::KR))) {
-        // The sparse outputs are appended: start them again.
-        create_output_model();
-    }
-}
-
 bool PeriodicState::run_phase(const Phase& phase,
                               const PeriodicSettings& options,
                               SolverReport& total) {
@@ -722,7 +712,7 @@ bool PeriodicState::run_phase(const Phase& phase,
         static_cast<double>(phase.steps) / std::max(num_time_steps, 1);
     for (int period = 0; period < phase.max_periods; ++period) {
         if (period > 0) {
-            restart_period(start_state, phase.runner != nullptr);
+            Td = start_state;
         }
         balance_arithmetic_nodes(phase.time_step, phase.steps);
         start_state = Td;
