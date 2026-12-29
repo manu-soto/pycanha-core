@@ -539,6 +539,27 @@ TEST_CASE("The steps that the tables of time allow", "[parameters][adaptive]") {
     REQUIRE(stops(3.0, 21.0) == Times{5.0});
 }
 
+TEST_CASE("A parameter named as a constant moves the turns of a table",
+          "[parameters][adaptive]") {
+    auto model = make_linear_model();
+    auto& parameters = model->parameters();
+    parameters.add_table(
+        "ramp", pycanha::LookupTable1D(Eigen::Vector3d(10.0, 15.0, 20.0),
+                                       Eigen::Vector3d(0.0, 5.0, 10.0)));
+    parameters.add_parameter("e", 10.0);
+    static_cast<void>(model->formulas().remove_formula("QI1"));
+    SECTION("in its argument") {
+        model->formulas().add_formula("QI1", "ramp(time - e)");
+        REQUIRE(table_stops(*model, 0.0, 100.0) ==
+                std::vector<double>{20.0, 30.0});
+    }
+    SECTION("beside it") {
+        model->formulas().add_formula("QI1", "e * ramp(time)");
+        REQUIRE(table_stops(*model, 0.0, 100.0) ==
+                std::vector<double>{10.0, 20.0});
+    }
+}
+
 TEST_CASE("The steps that the table of a thermostat allows",
           "[heaters][adaptive]") {
     // 100 W between 4 s and 5 s, read at the time alone or modulo 8 s.

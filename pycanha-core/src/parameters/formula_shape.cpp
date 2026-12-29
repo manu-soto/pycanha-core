@@ -1028,7 +1028,8 @@ std::vector<TimedCall> timed_calls(const FormulaShape& shape) {
             shape.parameter_names.end()) {
         return calls;
     }
-    const auto parsed = parse_expression(shape.text.expression);
+    const auto parsed =
+        parse_expression(shape.text.expression, {}, shape.text.symbols);
     const auto inputs = input_symbols(shape.text, parsed);
     SymEngine::RCP<const SymEngine::Basic> time;
     TimedCall call;
