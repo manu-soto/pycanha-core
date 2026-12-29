@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
 #include <memory>
@@ -402,6 +404,137 @@ TEST_CASE("edge interface: two plates joined along their shared edge",
             Catch::Approx(1.0 / ((1.0 / 0.4) + (1.0 / 1.6))));
 }
 
+namespace {
+
+[[nodiscard]] EdgeInterface seam_at(std::string name, std::string first,
+                                    std::string second, double x) {
+    return {.name = std::move(name),
+            .first = std::move(first),
+            .second = std::move(second),
+            .start = {x, 0.0, 0.0},
+            .end = {x, 1.0, 0.0}};
+}
+
+// A unit square of conductivity 1 from x, one cell along x, and those `dir2`
+// gives along y, with its nodes from `start`.
+[[nodiscard]] std::shared_ptr<GeometryItem> square_from(
+    const std::string& name, double x, NodeNum start,
+    std::vector<double> dir2 = {0.0, 1.0}) {
+    return std::make_shared<GeometryItem>(
+        name, Rectangle({x, 0.0, 0.0}, {x + 1.0, 0.0, 0.0}, {x, 1.0, 0.0}),
+        strip({0.0, 1.0}, std::move(dir2), start, 1.0));
+}
+
+// The items without what a box of `size` round `centre` takes.
+[[nodiscard]] std::shared_ptr<GeometryGroupCutted> without_box(
+    std::vector<std::shared_ptr<pycanha::gmm::Geometry>> items,
+    const Point3D& centre, const Point3D& size) {
+    return std::make_shared<GeometryGroupCutted>(
+        "cut", std::move(items),
+        std::vector{std::make_shared<GeometryItem>("box", Cube(centre, size),
+                                                   ThermalMesh{})});
+}
+
+// Two unit squares in a row, nodes 1 and 2, joined at x = 1, without what a
+// box takes of both.
+[[nodiscard]] double squares_joined(const Point3D& centre,
+                                    const Point3D& size) {
+    ThermalModel model("squares");
+    model.gmm().add(without_box(
+        {square_from("a", 0.0, 1), square_from("b", 1.0, 2)}, centre, size));
+    model.gmm().add_edge_interface(seam_at("seam", "a", "b", 1.0));
+    static_cast<void>(model.build_tmm_from_gmm());
+    return conductance(model, 1, 2);
+}
+
+}  // namespace
+
+TEST_CASE("edge interface: what a cut takes of an item does not conduct",
+          "[conduction][interface]") {
+    // k t = 0.1 and 1 m between the squares' references: 0.1 W/K whole.
+    const double whole = 0.1;
+    // A box beside them, or touching them, takes nothing.
+    REQUIRE(squares_joined({1.0, 5.0, 0.0}, {3.0, 1.0, 1.0}) ==
+            Catch::Approx(whole).epsilon(1e-12));
+    REQUIRE(squares_joined({1.0, 1.5, 0.0}, {3.0, 1.0, 1.0}) ==
+            Catch::Approx(whole).epsilon(1e-12));
+    // The half y > 0.5 of both taken away: a strip half as wide.
+    REQUIRE(squares_joined({1.0, 1.0, 0.0}, {3.0, 1.0, 1.0}) ==
+            Catch::Approx(0.5 * whole).epsilon(2e-3));
+    // Only of the second: the strip's half and the first square's to half its
+    // edge, more than a strip and less than a whole square.
+    const double one_side = squares_joined({1.55, 1.0, 0.0}, {1.1, 1.0, 1.0});
+    REQUIRE(one_side > 0.52 * whole);
+    REQUIRE(one_side < 0.75 * whole);
+    // A small hole away from the edge and a small notch on it change little:
+    // the pieces of an edge are held together, not joined one by one.
+    REQUIRE(squares_joined({0.5, 0.5, 0.0}, {0.1, 0.1, 1.0}) ==
+            Catch::Approx(whole).epsilon(0.05));
+    const double notched = squares_joined({1.0, 0.5, 0.0}, {0.1, 0.1, 1.0});
+    REQUIRE(notched < whole);
+    REQUIRE(notched > 0.9 * whole);
+    // A cut all along the joined edge leaves nothing to join.
+    REQUIRE(squares_joined({1.0, 0.5, 0.0}, {0.2, 3.0, 1.0}) == 0.0);
+}
+
+TEST_CASE("edge interface: a cell cut away whole joins nothing",
+          "[conduction][interface]") {
+    // Three squares of two cells in a row, the middle one cut away: before,
+    // its nodes were made by the joints and carried heat across the gap.
+    ThermalModel model("gap");
+    const std::vector<double> halves{0.0, 0.5, 1.0};
+    model.gmm().add(square_from("a", 0.0, 1, halves));
+    model.gmm().add(without_box({square_from("b", 1.0, 11, halves)},
+                                {1.5, 0.5, 0.0}, {1.2, 2.0, 1.0}));
+    model.gmm().add(square_from("c", 2.0, 21, halves));
+    model.gmm().add_edge_interface(seam_at("ab", "a", "b", 1.0));
+    model.gmm().add_edge_interface(seam_at("bc", "b", "c", 2.0));
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.interface_conductors == 0U);
+    REQUIRE(has_code(report, DiagnosticCode::UnjoinedInterface));
+    REQUIRE_FALSE(model.tmm().nodes().is_node(11));
+    REQUIRE_FALSE(model.tmm().nodes().is_node(12));
+
+    // One of its two cells: the other is joined as before.
+    ThermalModel half("half_gap");
+    half.gmm().add(square_from("a", 0.0, 1, halves));
+    half.gmm().add(without_box({square_from("b", 1.0, 11, halves)},
+                               {1.5, 1.0, 0.0}, {1.2, 1.0, 1.0}));
+    half.gmm().add_edge_interface(seam_at("ab", "a", "b", 1.0));
+    REQUIRE(half.build_tmm_from_gmm().interface_conductors == 1U);
+    REQUIRE(conductance(half, 1, 11) == Catch::Approx(0.05).epsilon(1e-9));
+}
+
+TEST_CASE("edge interface: a cut curved cell joins what is left of its edge",
+          "[conduction][interface]") {
+    // The quarter cylinder and the plate of the next test, without z > 0.5:
+    // both halves are half of theirs.
+    const auto joined = [](bool cut) {
+        ThermalModel model("cylinder_cut");
+        std::vector<std::shared_ptr<pycanha::gmm::Geometry>> items{
+            std::make_shared<GeometryItem>(
+                "shell",
+                Cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 1.0,
+                         0.0, 0.5 * pi),
+                strip({0.0, 1.0}, {0.0, 1.0}, 1, 1.0)),
+            std::make_shared<GeometryItem>(
+                "plate",
+                Rectangle({1.0, -1.0, 0.0}, {1.0, 0.0, 0.0}, {1.0, -1.0, 1.0}),
+                strip({0.0, 1.0}, {0.0, 1.0}, 2, 1.0))};
+        model.gmm().add(without_box(
+            std::move(items), {0.0, 0.0, cut ? 1.5 : 5.0}, {4.0, 4.0, 2.0}));
+        model.gmm().add_edge_interface(EdgeInterface{.name = "seam",
+                                                     .first = "shell",
+                                                     .second = "plate",
+                                                     .start = {1.0, 0.0, 0.0},
+                                                     .end = {1.0, 0.0, 1.0}});
+        const TmmBuildReport report = model.build_tmm_from_gmm();
+        REQUIRE_FALSE(has_code(report, DiagnosticCode::PartialEdgeInterface));
+        return conductance(model, 1, 2);
+    };
+    REQUIRE(joined(true) == Catch::Approx(0.5 * joined(false)).epsilon(5e-3));
+}
+
 TEST_CASE("edge interface: an item that is not in the model joins nothing",
           "[conduction][interface]") {
     ThermalModel model("missing");
@@ -414,6 +547,69 @@ TEST_CASE("edge interface: an item that is not in the model joins nothing",
     const TmmBuildReport report = model.build_tmm_from_gmm();
     REQUIRE(has_code(report, DiagnosticCode::UnjoinedInterface));
     REQUIRE(conductor_count(model) == 0);
+}
+
+TEST_CASE("edge interface: the strips a cut leaves of a cell join on their own",
+          "[conduction][interface]") {
+    // A slot along both squares parts the one cell of the first into two
+    // strips of 0.45, each before one of the two cells of the second.
+    ThermalModel model("strips");
+    model.gmm().add(without_box(
+        {square_from("a", 0.0, 1), square_from("b", 1.0, 11, {0.0, 0.5, 1.0})},
+        {1.0, 0.5, 0.0}, {3.0, 0.1, 1.0}));
+    model.gmm().add_edge_interface(seam_at("seam", "a", "b", 1.0));
+    REQUIRE(model.build_tmm_from_gmm().interface_conductors == 2U);
+    REQUIRE(conductance(model, 1, 11) == Catch::Approx(0.045).epsilon(5e-3));
+    REQUIRE(conductance(model, 1, 12) == Catch::Approx(0.045).epsilon(5e-3));
+}
+
+TEST_CASE("edge interface: a curved cell joins part of its edge",
+          "[conduction][interface]") {
+    // A quarter of a cylinder and the plate it unrolls to, both whole, joined
+    // to a square that a box, or its own length, keeps from part of the edge.
+    struct Taken {
+        double centre;
+        double height;
+        double length;
+    };
+    const Taken taken = GENERATE(
+        Taken{.centre = 1.0, .height = 1.0, .length = 1.0},   // the upper half
+        Taken{.centre = 0.5, .height = 0.02, .length = 1.0},  // a notch
+        Taken{.centre = 5.0, .height = 1.0, .length = 0.6});  // a short plate
+    CAPTURE(taken.centre, taken.height, taken.length);
+    const auto joined = [&taken](bool curved) {
+        ThermalModel model("part_of_edge");
+        const auto mesh = strip({0.0, 1.0}, {0.0, 1.0}, 1, 1.0);
+        model.gmm().add(
+            curved ? std::make_shared<GeometryItem>(
+                         "first",
+                         Cylinder({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0},
+                                  {1.0, 0.0, 0.0}, 1.0, 0.0, 0.5 * pi),
+                         mesh)
+                   : std::make_shared<GeometryItem>(
+                         "first",
+                         Rectangle({1.0, 0.0, 0.0}, {1.0, 0.5 * pi, 0.0},
+                                   {1.0, 0.0, 1.0}),
+                         mesh));
+        const double depth = taken.height < 0.1 ? 0.02 : 1.1;
+        model.gmm().add(without_box(
+            {std::make_shared<GeometryItem>(
+                "plate",
+                Rectangle({1.0, -1.0, 0.0}, {1.0, 0.0, 0.0},
+                          {1.0, -1.0, taken.length}),
+                strip({0.0, 1.0}, {0.0, 1.0}, 2, 1.0))},
+            {1.0, -0.5 * depth, taken.centre}, {1.0, depth, taken.height}));
+        model.gmm().add_edge_interface(EdgeInterface{.name = "seam",
+                                                     .first = "first",
+                                                     .second = "plate",
+                                                     .start = {1.0, 0.0, 0.0},
+                                                     .end = {1.0, 0.0, 1.0}});
+        REQUIRE(model.build_tmm_from_gmm().interface_conductors == 1U);
+        return conductance(model, 1, 2);
+    };
+    const double flat = joined(false);
+    REQUIRE(flat > 0.03);
+    REQUIRE(joined(true) == Catch::Approx(flat).epsilon(2e-3));
 }
 
 TEST_CASE("edge interface: a cylinder's straight edge joins a plate",
