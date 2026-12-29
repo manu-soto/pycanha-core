@@ -105,7 +105,8 @@ struct ThermostatHeater {
 /// The integral does not grow while the power is saturated in the direction
 /// the error pushes (no windup). In a steady state, as in ESATAN-TMS, each
 /// evaluation is one unit of pseudo-time. Every solve starts the integral and
-/// the derivative from zero.
+/// the derivative from zero, but for the periods of a PeriodicState, which
+/// follow each other as one transient.
 struct PidHeater {
     HeaterNodes nodes;
     double set_point = 0.0;          ///< [K]
@@ -138,8 +139,10 @@ struct HeaterStatus {
     int switch_ons = 0;
     /// Transient: the time [s] of the steps that ended with the heater on.
     double time_on = 0.0;
-    /// Transient: time_on over the time since the first solve or the last
-    /// reset. Steady state: the power over the power available.
+    /// Transient: time_on over the length of the same steps, those since the
+    /// heater was defined or last reset (a PeriodicState resets it at the
+    /// start of each period). Steady state: the power over the power
+    /// available.
     double duty_cycle = 0.0;
     /// PidHeater: the three terms of the last evaluation [W].
     double proportional = 0.0;
@@ -255,7 +258,7 @@ class Heaters {
         std::string_view name) const noexcept;
 
     /// Zeroes the switch-ons, the time on and the duty cycle of one heater
-    /// and starts its duty cycle again at the model time. Throws
+    /// and starts its duty cycle again at the model time `time`. Throws
     /// std::out_of_range for an unknown name.
     void reset(std::string_view name, double time);
     /// The same for every heater.
@@ -269,6 +272,13 @@ class Heaters {
     /// terms and the steady damping again. It evaluates no heater: update()
     /// does, once the formulas ran.
     void begin_solve(ThermalMathematicalModel& tmm, bool steady);
+    /// The next begin_solve() of a transient is the next period of the last
+    /// one: the PID terms go on from it, whatever the model time it starts
+    /// at. The heaters that are new start as in any solve.
+    /// `false` takes that back: what comes next is a transient of its own.
+    void continue_next_solve(bool continues = true) noexcept {
+        _continue = continues;
+    }
     /// Evaluates every heater at the model's temperatures and time, as the
     /// kind of solve begin_solve() last named, and writes the loads.
     void update(ThermalMathematicalModel& tmm);
@@ -295,6 +305,7 @@ class Heaters {
     class Evaluation;
     std::vector<std::unique_ptr<Entry>> _entries;
     bool _steady = false;
+    bool _continue = false;
     // The node and coupling structure the indexes were resolved for.
     std::uint64_t _resolved_nodes = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t _resolved_conductive =
