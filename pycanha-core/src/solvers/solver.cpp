@@ -222,12 +222,14 @@ Solver::FormulaExecutionGuard::FormulaExecutionGuard(Solver& solver)
     // Last, because nothing undoes it when the constructor throws.
     _solver.ltcs.enter_solve();
     _solver.rtcs.enter_solve();
+    _solver.tnw.one_way_couplings().enter_solve();
     _solver.tnw.nodes().enter_solve();
 }
 
 Solver::FormulaExecutionGuard::~FormulaExecutionGuard() {
     _solver.ltcs.leave_solve();
     _solver.rtcs.leave_solve();
+    _solver.tnw.one_way_couplings().leave_solve();
     _solver.tnw.nodes().leave_solve();
     _solver.release_formulas_after_execution();
 }

@@ -290,12 +290,14 @@ class Couplings {
 
   private:
     // The formulas of the model these couplings belong to, and the entity
-    // type (GL or GR) their targets have there. A value written outside a
-    // solve removes a formula of a lower rank on its coupling, which would
-    // overwrite it. The link is this object's, not its couplings': a copy
-    // has none.
-    void link_formulas(std::weak_ptr<Formulas> formulas,
-                       EntityType target) noexcept;
+    // type (GL, GR or GF) their targets have there. A value written outside
+    // a solve removes a formula of a lower rank on its coupling, which would
+    // overwrite it. The target of a one-way coupling names its upstream node
+    // first, which in one container of OneWayCouplings has the higher number
+    // (`higher_first`). The link is this object's, not its couplings': a
+    // copy has none.
+    void link_formulas(std::weak_ptr<Formulas> formulas, EntityType target,
+                       bool higher_first = false) noexcept;
     // The linked formulas when a write by `source` may meet a formula it
     // removes: by a user or file, outside a solve, and when the formulas
     // hold one of a lower rank on these couplings.
@@ -392,6 +394,7 @@ class Couplings {
     CouplingMatrices _matrices;
     std::weak_ptr<Formulas> _formulas;
     EntityType _formula_target{};
+    bool _higher_first = false;
 
     // Nodes::structure_version() the matrix sizes correspond to.
     std::uint64_t _synced_version = std::numeric_limits<std::uint64_t>::max();
