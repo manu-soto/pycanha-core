@@ -396,6 +396,11 @@ void CrankNicolson::prepare(bool log_warnings) {
         .one_way_boundary = one_way ? &_one_way.boundary : nullptr};
     if (iterates_as_esatan()) {
         _esatan = std::make_unique<detail::EsatanIteration>(couplings, nd);
+    } else if (nd == 0) {
+        // Not every library takes a matrix without rows.
+        throw std::runtime_error(std::string(name()) +
+                                 ": the model has no diffusive node, so there "
+                                 "is nothing to solve");
     } else {
         _network = build_network(
             couplings, {.symmetric = _symmetric,
