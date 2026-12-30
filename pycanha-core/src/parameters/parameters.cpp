@@ -999,6 +999,20 @@ void Parameters::set_table_x(const std::string& name,
     written._changed = ++_changes;
 }
 
+std::unordered_map<Index, Parameters::EvaluatedTable>
+Parameters::evaluated_tables() const {
+    std::unordered_map<Index, EvaluatedTable> published;
+    for (const auto& entry : _tables) {
+        const Table& table = entry.second;
+        if (!table._evaluated_at.empty()) {
+            published.emplace(table._published_idx,
+                              EvaluatedTable{.table = &table,
+                                             .argument = table._argument_idx});
+        }
+    }
+    return published;
+}
+
 void Parameters::update_evaluated_tables() {
     for (const auto& entry : _tables) {
         const auto& evaluated = entry.second;

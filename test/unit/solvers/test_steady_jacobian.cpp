@@ -17,8 +17,10 @@
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
@@ -417,6 +419,58 @@ TEST_CASE("SteadyState jacobian needs a solve", "[solver][steady][jacobian]") {
     const auto model = make_parametric_radiative_model();
     SteadyState solver(model);
     REQUIRE_THROWS_AS(solver.jacobian(), std::logic_error);
+}
+
+TEST_CASE("SteadyState jacobian follows the tables evaluated at a parameter",
+          "[solver][steady][jacobian][table]") {
+    // Two nodes, each with 1 W/K to a sink. `k` is 2 p and `m` is 3 k, read
+    // from tables: QI1 = 2 p^2, and QI2 = 6 p without reading p itself.
+    const auto model =
+        std::make_shared<pycanha::ThermalMathematicalModel>("tables");
+    for (const int number : {1, 2}) {
+        pycanha::Node node(number);
+        node.set_T(300.0);
+        model->add_node(node);
+    }
+    pycanha::Node sink(9);
+    sink.set_type(pycanha::BOUNDARY_NODE);
+    sink.set_T(300.0);
+    model->add_node(sink);
+    model->add_conductive_coupling(1, 9, 1.0);
+    model->add_conductive_coupling(2, 9, 1.0);
+    auto& parameters = model->parameters();
+    parameters.add_parameter("p", 3.0);
+    const auto line = [](double slope) {
+        return pycanha::LookupTable1D(Eigen::Vector2d(0.0, 100.0),
+                                      Eigen::Vector2d(0.0, 100.0 * slope));
+    };
+    parameters.add_table("k", line(2.0), "p");
+    parameters.add_table("m", line(3.0), "k");
+    auto& formulas = model->formulas();
+    const bool only_through_tables = GENERATE(true, false);
+    formulas.add_formula("QI2", "m");
+    if (!only_through_tables) {
+        formulas.add_formula("QI1", "k * p");
+        formulas.parameters_with_derivatives().add_parameter("k");
+    }
+    formulas.parameters_with_derivatives().add_parameter("p");
+
+    SteadyState solver(model);
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.converged());
+    const Eigen::MatrixXd jacobian = solver.jacobian();
+    const Eigen::Index p = jacobian.cols() - 1;
+    CAPTURE(jacobian);
+    CHECK(model->nodes().get_T(2) == Catch::Approx(318.0));
+    CHECK(jacobian(1, p) == Catch::Approx(6.0));
+    if (!only_through_tables) {
+        CHECK(model->nodes().get_T(1) == Catch::Approx(318.0));
+        CHECK(jacobian(0, p) == Catch::Approx(12.0));
+        // With p as it is.
+        CHECK(jacobian(0, 0) == Catch::Approx(3.0));
+        CHECK(jacobian(1, 0) == Catch::Approx(3.0));
+    }
 }
 
 TEST_CASE("SteadyState jacobian needs a converged solve",

@@ -629,13 +629,30 @@ class Formulas {
     [[nodiscard]] DerivativeGraph derivative_graph(
         const SelectedParameters& selected) const;
     // The input `input` (LOAD order) of formula `formula` as a derivative
-    // input, or none when it is a constant to the sensitivities. `position`
+    // input, or none when it is a constant to the sensitivities (but for the
+    // tables evaluated at a parameter, see add_table_inputs()). `position`
     // gives each kept formula's position in the result.
     [[nodiscard]] static std::optional<FormulaDerivatives::Input>
     derivative_input(const DerivativeGraph& graph, std::uint32_t formula,
                      const detail::FormulaShape& shape, std::size_t input,
                      const SelectedParameters& selected,
                      std::span<const std::uint32_t> position);
+    // Adds the input to `result`, or throws or notes why its derivative is
+    // missing. Returns whether it was added.
+    static bool add_derivative_input(const detail::FormulaShape& shape,
+                                     std::size_t input,
+                                     const FormulaDerivatives::Input& found,
+                                     std::uint32_t formula,
+                                     DerivativeGraph& graph,
+                                     FormulaDerivatives& result);
+    // When the input is the value of a table evaluated at a parameter, itself
+    // perhaps that of another table: an input for each selected parameter it
+    // follows, through the slopes of the tables on the way.
+    void add_table_inputs(const detail::FormulaShape& shape, std::size_t input,
+                          std::uint32_t formula,
+                          const SelectedParameters& selected,
+                          DerivativeGraph& graph,
+                          FormulaDerivatives& result) const;
     void add_derivative_items(DerivativeGraph& graph,
                               std::span<const std::uint32_t> order,
                               const SelectedParameters& selected,

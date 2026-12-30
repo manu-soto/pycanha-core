@@ -8,6 +8,7 @@
 
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula_program.hpp"
+#include "pycanha-core/parameters/table.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
@@ -39,7 +40,8 @@ class FormulaDerivatives {
     struct Input {
         enum class Kind : std::uint8_t {
             /// A selected parameter: `index` is its position in
-            /// parameter_names().
+            /// parameter_names(). The formula reads it, or a table that is
+            /// evaluated at it.
             PARAMETER,
             /// The temperature of node `node`, which no kept formula sets.
             TEMPERATURE,
@@ -116,6 +118,15 @@ class FormulaDerivatives {
     LeftOut _left_out;
     bool _reads_temperatures{false};
     detail::FormulaProgram _program;
+    // By what a derivative with respect to the value of a table evaluated at
+    // a parameter is multiplied, to be the one with respect to that
+    // parameter: the slope of the table there.
+    struct TableSlope {
+        std::size_t value{0U};
+        const Table* table{nullptr};
+        const double* argument{nullptr};
+    };
+    std::vector<TableSlope> _table_slopes;
 };
 
 }  // namespace pycanha

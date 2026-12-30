@@ -140,7 +140,7 @@ Every expression formula has derivatives with respect to what it reads: its para
 
 The sensitivity solvers (`SteadyState::jacobian()` and `linear_response()`, `JacobianPropagation`) take the parameters selected in `parameters_with_derivatives()` and compile what they need with `Formulas::compile_derivatives(parameters)`:
 
-- A formula is kept when it reads a selected parameter, a node temperature, or the target of another kept formula. Its partial derivatives are formed with respect to each selected parameter, each node temperature and each target of a kept formula it reads. Anything else it reads is a constant to the sensitivities: a parameter not selected, a coupling, load or capacity no kept formula sets, and the target of a callable formula (a callable has no derivatives).
+- A formula is kept when it reads a selected parameter, a node temperature, or the target of another kept formula. Its partial derivatives are formed with respect to each selected parameter, each node temperature and each target of a kept formula it reads. A formula that reads the value of a table evaluated at a selected parameter reads that parameter too, through the slope of the table there; so does one that reads a table evaluated at the value of such a table. Anything else it reads is a constant to the sensitivities: a parameter not selected, a coupling, load or capacity no kept formula sets, and the target of a callable formula (a callable has no derivatives).
 - The kept formulas are ordered so that each comes after the kept formulas whose targets it reads, so the chain rule runs in one pass: `QI2 = 2 * QI1` with `QI1 = k * T1` gives `QI2` the derivatives `2 k` with respect to `T1` and `2 T1` with respect to `k`. Formulas that read each other's targets in a loop, or a formula its own target, have no order and are refused with `std::invalid_argument`, naming one of them.
 - A selected parameter without a closed-form derivative in a formula that reads it is refused (`std::runtime_error`). A temperature or formula target without one is left out of the sensitivities (as zero), and the solver warns, with the count and the first case.
 - The partial derivatives of formulas of one shape share one run of operations and are evaluated 256 formulas at a time, as the formulas are (see Evaluation). A solver evaluates them again at every state it needs, so the derivatives of formulas of `time` follow the time.
@@ -197,7 +197,7 @@ One WARN per call sums up the collisions and failures, with the first few target
 
 A removed formula of a template leaves a hole that costs one byte until more than half of the formulas stored with it are removed; the next compile then packs them. Adding a formula back on that target makes a new formula at the end of the list.
 
-`dependencies()` groups the targets of the formulas by the parameters, entities and tables they read.
+`dependencies()` groups the targets of the formulas by the parameters, entities and tables they read. A formula that reads a table evaluated at a parameter is under the name of the table, not under that parameter.
 
 ## Compilation and model changes
 
