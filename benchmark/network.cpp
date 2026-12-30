@@ -343,6 +343,56 @@ using Builder = std::shared_ptr<Model> (*)(const NetworkData&);
             .iterations = 1};
 }
 
+// From temperatures far from the steady state towards it: the steps grow
+// from seconds to hours. With capacities that follow the temperatures through
+// a callback, every step is also taken whole.
+[[nodiscard]] Measurement measure_adaptive(const Sizes& sizes,
+                                           bool capacities_follow) {
+    const NetworkData data = make_network(sizes.lattice_side);
+    const auto model = build_in_bulk(data);
+    if (capacities_follow) {
+        Model& network = *model;
+        model->python_extern_callback_solver_loop = [&network, &data] {
+            for (std::size_t k = 0; k < data.numbers.size(); ++k) {
+                if (data.capacity[k] > 0.0) {
+                    const double temperature =
+                        network.nodes().get_T(data.numbers[k]);
+                    network.nodes().set_C(
+                        data.numbers[k],
+                        data.capacity[k] *
+                            (1.0 + (0.002 * (temperature - 270.0))));
+                }
+            }
+        };
+        model->python_callbacks_active = true;
+    }
+    pycanha::solvers::transient::CrankNicolson solver(model);
+    pycanha::solvers::Settings settings;
+    settings.time_step_mode = pycanha::solvers::TimeStepMode::ADAPTIVE;
+    settings.start_time = 0.0;
+    settings.end_time = 50.0 * time_step * sizes.transient_steps;
+    settings.time_step = time_step;
+    settings.output_interval = settings.end_time;
+    solver.set_settings(settings);
+    const auto start = Clock::now();
+    solver.initialize();
+    solver.solve();
+    const double seconds = seconds_since(start);
+    check_temperatures(*model, data);
+    return {.seconds = seconds,
+            .result = mean_temperature(*model, data),
+            .size = node_count(data),
+            .iterations = 1};
+}
+
+[[nodiscard]] Measurement run_adaptive(const Sizes& sizes) {
+    return measure_adaptive(sizes, false);
+}
+
+[[nodiscard]] Measurement run_adaptive_callback(const Sizes& sizes) {
+    return measure_adaptive(sizes, true);
+}
+
 }  // namespace
 
 std::vector<Case> network_cases() {
@@ -371,6 +421,18 @@ std::vector<Case> network_cases() {
          .result_name = "mean T [K]",
          .needs_gpu = false,
          .run = run_transient},
+        {.name = "network.adaptive",
+         .description = "Crank-Nicolson transient with adaptive steps",
+         .size_unit = "nodes",
+         .result_name = "mean T [K]",
+         .needs_gpu = false,
+         .run = run_adaptive},
+        {.name = "network.adaptive_callback",
+         .description = "the same with capacities that a callback changes",
+         .size_unit = "nodes",
+         .result_name = "mean T [K]",
+         .needs_gpu = false,
+         .run = run_adaptive_callback},
     };
 }
 
