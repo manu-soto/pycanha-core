@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "compacted_size.hpp"
 #include "emitter_rows.hpp"
 #include "face_record.hpp"
 #include "pycanha-core/globals.hpp"
@@ -1740,14 +1741,13 @@ bool SceneImpl::compact_block(Accumulator& acc,
     if (total == 0) {
         return true;
     }
-    // The kernel addresses an entry word with a u32: past that, whole.
-    if (2 * total > std::numeric_limits<std::uint32_t>::max()) {
+    const auto entries_size =
+        compacted_bytes(total, _compact_entries.size, _device.max_buffer_bytes);
+    if (!entries_size.has_value()) {
         return false;
     }
-    const VkDeviceSize entry_bytes = total * 2 * sizeof(std::uint64_t);
-    if (_compact_entries.size < entry_bytes) {
-        const VkDeviceSize grown = std::max(
-            entry_bytes, _compact_entries.size + (_compact_entries.size / 2));
+    if (const VkDeviceSize grown = *entries_size;
+        grown != _compact_entries.size) {
         destroy_buffer(_compact_entries);
         destroy_buffer(_compact_entries_rb);
         _compact_entries = create_buffer(grown, storage_and_transfer,
@@ -1778,8 +1778,9 @@ bool SceneImpl::compact_block(Accumulator& acc,
                              &barrier, 0, nullptr, 0, nullptr);
         launch(cmd);
         shader_to_transfer(cmd);
-        const VkBufferCopy out{
-            .srcOffset = 0, .dstOffset = 0, .size = entry_bytes};
+        const VkBufferCopy out{.srcOffset = 0,
+                               .dstOffset = 0,
+                               .size = total * 2 * sizeof(std::uint64_t)};
         vkCmdCopyBuffer(cmd, _compact_entries.buffer,
                         _compact_entries_rb.buffer, 1, &out);
         transfer_to_host(cmd);
@@ -1821,10 +1822,10 @@ void SceneImpl::dispatch_batch(const KernelDispatch& kernel,
         .sun_grid_cols = kernel.sun_grid_cols};
 
     // A submission holds as many rays as fit its time, in dispatches of at
-    // most 2^22. The dispatches only add to the accumulator with integer
-    // atomics, which commute, so nothing between two of them needs ordering,
-    // and the GPU does not drain and wait for the host after each one (a few
-    // milliseconds of work on a current card).
+    // most 65 535 workgroups. The dispatches only add to the accumulator with
+    // integer atomics, which commute, so nothing between two of them needs
+    // ordering, and the GPU does not drain and wait for the host after each one
+    // (a few milliseconds of work on a current card).
     SubmissionSize size(settings.max_bounces, emitters.size(),
                         max_dispatches_per_submission);
     std::uint64_t done = 0;

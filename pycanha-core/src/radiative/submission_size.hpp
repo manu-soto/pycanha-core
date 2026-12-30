@@ -42,8 +42,10 @@ class SubmissionSize {
     }
 
   private:
-    // This many rays of this many bounces are well under the limit.
-    static constexpr std::uint64_t most_rays = 1U << 22U;
+    // This many rays of this many bounces are well under the limit. They are
+    // the most one emitter may send in a dispatch on every device: 65 535
+    // workgroups, the width Vulkan guarantees, of the kernels' 64 rays.
+    static constexpr std::uint64_t most_rays = std::uint64_t{65'535} * 64;
     static constexpr std::uint64_t safe_bounces = 64;
     static constexpr double target_seconds = 0.25;
     static constexpr double most_growth = 8.0;
