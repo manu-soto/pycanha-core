@@ -192,7 +192,7 @@ class LinearizedNetwork {
 
 /// The factors of one matrix, applied to the right-hand sides of other
 /// matrices of the same size: the preconditioner CrankNicolsonSet shares
-/// between its cases.
+/// between its cases. In FP32 where the library can and the matrix allows it.
 /**
  * factorize() takes the matrix of any one network (sparse_matrix()); solve()
  * applies the inverse of the matrix last factorized to every column of b.

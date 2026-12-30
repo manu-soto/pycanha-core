@@ -32,7 +32,8 @@ enum class SolverType : std::uint8_t {
 enum class Storage : std::uint8_t {
     /// Only the non-zero entries: the choice for large models.
     SPARSE,
-    /// Every entry of the n x n matrix [n^2 * 8 bytes each]: faster for small
+    /// Every entry of the n x n factors [n^2 * 8 bytes, or n^2 * 4 with
+    /// reuse_factors, which keeps them in FP32]: faster for small
     /// models whose nodes are coupled to most of the others (radiative
     /// enclosures).
     DENSE,

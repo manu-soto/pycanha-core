@@ -165,7 +165,12 @@ class SparseNetwork final : public LinearizedNetwork {
             return false;
         }
         write_deferred();
-        _factorizer->solve(_matrix, b, x);
+        if (_factors_current) {
+            _factorizer->solve(_matrix, b, x);
+        } else {
+            // On the factors of an earlier matrix the caller iterates in FP64.
+            _factorizer->apply(_matrix, b, x);
+        }
         return _factorizer->succeeded();
     }
 
@@ -337,7 +342,7 @@ class SparseSharedFactors final : public SharedFactors {
     void solve(const Eigen::MatrixXd& b, Eigen::MatrixXd& x) override {
         // The factorizer may write into its right-hand sides.
         _rhs = b;
-        _factorizer->solve(_matrix, _rhs, x);
+        _factorizer->apply(_matrix, _rhs, x);
         if (!_factorizer->succeeded()) {
             throw std::runtime_error("shared factors: solve failed (" +
                                      _factorizer->error_message() + ")");
@@ -363,10 +368,13 @@ class SparseSharedFactors final : public SharedFactors {
 
   private:
     // Every factorization is a new one: the shared factors are refreshed by
-    // their owner, never iterated on.
+    // their owner, never iterated on. In FP32 with PARDISO, unless
+    // pardiso.iparm says otherwise: their owner corrects each solve in FP64.
     [[nodiscard]] static ResolvedSettings direct_settings(
         ResolvedSettings settings) {
+        constexpr int single_precision = 27;
         settings.reuse_factors = false;
+        settings.pardiso.iparm.try_emplace(single_precision, 1);
         return settings;
     }
 

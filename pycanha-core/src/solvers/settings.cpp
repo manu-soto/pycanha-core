@@ -893,9 +893,10 @@ constexpr std::array<FieldEntry, field_count> field_table{
         {.name = "storage",
          .group = "",
          .doc = "SPARSE or DENSE storage of the matrix. DENSE needs n^2 * 8 "
-                "bytes per matrix and pays off for small models whose nodes "
-                "are coupled to most of the others. Default: SPARSE, or DENSE "
-                "with backend = LAPACK.",
+                "bytes for its factors (n^2 * 4 in a transient with "
+                "reuse_factors, in FP32) and pays off for small models whose "
+                "nodes are coupled to most of the others. Default: SPARSE, "
+                "or DENSE with backend = LAPACK.",
          .mutability = Mutability::INIT,
          .solver_types = all_types},
         &solves_directly, only_direct),
@@ -937,6 +938,14 @@ constexpr std::array<FieldEntry, field_count> field_table{
                 "refinement), 20 iterations at most; PARDISO's own CGS on "
                 "one-level factors only when pardiso.iparm sets iparm[3]. "
                 "Not with EIGEN or ACCELERATE. "
+                "In a Crank-Nicolson transient the factors are then in FP32, "
+                "half the size and faster to compute and to solve on, and "
+                "their solutions are corrected in FP64: the temperatures are "
+                "as accurate. When FP32 does not resolve a matrix "
+                "(neighbours tied by couplings many orders of magnitude "
+                "above the others, or a negative coupling), the factors are "
+                "in FP64 for the rest of the run; pardiso.iparm = {27: 0} "
+                "keeps PARDISO's in FP64 from the start. "
                 "The matrix is factorized again when that iteration fails "
                 "and, in a Crank-Nicolson transient, when an iteration on "
                 "earlier factors shrinks the temperature change by less "

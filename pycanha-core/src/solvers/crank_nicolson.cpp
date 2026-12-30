@@ -1503,7 +1503,7 @@ void CrankNicolson::solve_system(VectorXd& solution) {
         }
         throw std::runtime_error(message);
     }
-    if (outcome.factorized && _network->perturbed_pivots() > 0) {
+    if (_network->perturbed_pivots() > 0) {
         refuse_perturbed_pivots();
     }
     record_reuse_solve(outcome.factorized, outcome.iterated);

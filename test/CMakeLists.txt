@@ -137,6 +137,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_fixed_couplings.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_reuse_default.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_factor_reuse.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_single_precision.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_pardiso_refinement.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_varying_assembly.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_weakened_couplings.cpp"

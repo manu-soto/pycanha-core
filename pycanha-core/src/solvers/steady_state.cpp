@@ -241,7 +241,7 @@ bool SteadyState::factorize_and_solve_step() {
     // PARDISO replaces a pivot below 1e-13 relative to the matrix by that
     // value. A matrix diagonally dominant by columns never needs it unless
     // it is singular, and the solution is then meaningless.
-    if (outcome.factorized && _network->perturbed_pivots() > 0) {
+    if (_network->perturbed_pivots() > 0) {
         SPDLOG_LOGGER_ERROR(
             get_logger(),
             "{}: {} pivots perturbed in the LU factorization. The matrix is "

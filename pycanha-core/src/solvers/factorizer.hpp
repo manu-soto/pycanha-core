@@ -35,6 +35,13 @@ class Factorizer {
     /// Several right-hand sides (columns) with the current factors.
     virtual void solve(const SparseMatrix& matrix, Eigen::MatrixXd& b,
                        Eigen::MatrixXd& x) = 0;
+    /// The same with one solve on the factors, which leaves FP32's rounding
+    /// in x when they are in FP32: for a caller that iterates on them in FP64
+    /// (CrankNicolsonSet).
+    virtual void apply(const SparseMatrix& matrix, Eigen::MatrixXd& b,
+                       Eigen::MatrixXd& x) {
+        solve(matrix, b, x);
+    }
     /// Factorize and solve. With reuse, the previous factors may be iterated
     /// on instead (see factors_recomputed()).
     virtual void factorize_and_solve(const SparseMatrix& matrix,
@@ -137,6 +144,13 @@ struct IparmEntry {
     std::string meaning;
 };
 
+/// Whether the factors are in FP32 unless pardiso.iparm says otherwise: in a
+/// Crank-Nicolson transient with reuse_factors, which solves on factors many
+/// times and corrects each solve in FP64. The other solvers factorize at
+/// almost every solve and keep FP64.
+[[nodiscard]] bool iterates_on_single(
+    const ResolvedSettings& settings) noexcept;
+
 /// PARDISO matrix type: 2 (symmetric positive definite) for the Cholesky
 /// form, 1 (structurally symmetric) otherwise.
 [[nodiscard]] int pardiso_matrix_type(bool symmetric) noexcept;
@@ -150,8 +164,9 @@ struct IparmEntry {
 
 /// The iparm entries make_factorizer() passes for the settings: ordering
 /// (1), iteration on the previous factors (3), iterative refinement (7, not
-/// with PARDISO's own iteration), two-level factorization (23), then the
-/// pardiso.iparm entries, which replace them. In index order.
+/// with PARDISO's own iteration), two-level factorization (23), factors in
+/// FP32 (27, see iterates_on_single()), then the pardiso.iparm entries, which
+/// replace them. In index order.
 [[nodiscard]] std::vector<IparmEntry> pardiso_iparm(
     const ResolvedSettings& settings, bool symmetric);
 

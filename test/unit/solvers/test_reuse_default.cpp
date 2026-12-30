@@ -235,8 +235,8 @@ double if_solved(const pycanha::solvers::detail::Factorizer& factorizer,
 struct ReuseSequence {
     bool reuses = false;
     double first = 1.0;     // direct solve of the first matrix
-    double second = 1.0;    // the worst of one and of two right-hand sides
-                            // on the second's factors
+    double second = 1.0;    // direct solve on the second's factors
+    double columns = 1.0;   // two right-hand sides on them, in FP32
     bool iterated = false;  // the third solved on the second's factors
     double third = 1.0;     // that solve
 };
@@ -263,15 +263,14 @@ ReuseSequence run_reuse_sequence() {
     x.setZero();
     factorizer->factorize(second);
     factorizer->solve(second, b, x);
-    const double one = if_solved(*factorizer, relative_residual(second, x, b));
+    result.second = if_solved(*factorizer, relative_residual(second, x, b));
     Eigen::MatrixXd columns(first.rows(), 2);
     columns.col(0) = b;
     columns.col(1) = Eigen::VectorXd::Ones(first.rows());
     Eigen::MatrixXd solutions = Eigen::MatrixXd::Zero(first.rows(), 2);
     factorizer->solve(second, columns, solutions);
-    const double two = if_solved(
+    result.columns = if_solved(
         *factorizer, (second * solutions - columns).norm() / columns.norm());
-    result.second = std::max(one, two);
     x.setZero();
     factorizer->factorize_and_solve(third, b, x);
     result.iterated =
@@ -291,6 +290,7 @@ TEST_CASE("PARDISO computes the factors it is asked for while reusing them",
     REQUIRE(sequence.reuses);
     REQUIRE(sequence.first < 1e-12);
     REQUIRE(sequence.second < 1e-12);
+    REQUIRE(sequence.columns < 1e-6);
     REQUIRE(sequence.iterated);
     REQUIRE(sequence.third < 1e-3);
 }
