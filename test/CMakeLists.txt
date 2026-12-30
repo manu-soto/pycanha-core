@@ -138,6 +138,7 @@ set(UNIT_TEST_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_factor_reuse.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_pardiso_refinement.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_varying_assembly.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_weakened_couplings.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_parallel_linearization.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_deferred_assembly.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/unit/solvers/test_retracer_hooks.cpp"
