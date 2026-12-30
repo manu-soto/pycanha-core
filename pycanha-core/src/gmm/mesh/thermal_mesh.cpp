@@ -18,11 +18,28 @@
 
 namespace pycanha::gmm {
 
+namespace {
+
+// `cuts` from 0 to 1 but for the rounding of the ends: a mesher may take the
+// square root of a cut, or the arc sine of one.
+[[nodiscard]] std::vector<double> with_exact_ends(std::vector<double> cuts) {
+    if (!cuts.empty() && std::abs(cuts.front()) <= LENGTH_TOL) {
+        cuts.front() = 0.0;
+    }
+    if (!cuts.empty() && std::abs(cuts.back() - 1.0) <= LENGTH_TOL) {
+        cuts.back() = 1.0;
+    }
+    return cuts;
+}
+
+}  // namespace
+
 ThermalMesh::ThermalMesh() { validate(); }
 
 ThermalMesh::ThermalMesh(std::vector<double> dir1_mesh,
                          std::vector<double> dir2_mesh)
-    : _dir1_mesh(std::move(dir1_mesh)), _dir2_mesh(std::move(dir2_mesh)) {
+    : _dir1_mesh(with_exact_ends(std::move(dir1_mesh))),
+      _dir2_mesh(with_exact_ends(std::move(dir2_mesh))) {
     validate();
 }
 
@@ -36,7 +53,7 @@ std::span<const double> ThermalMesh::get_dir2_mesh() const noexcept {
 
 void ThermalMesh::set_dir1_mesh(std::vector<double> dir1_mesh) {
     std::vector<double> previous = std::move(_dir1_mesh);
-    _dir1_mesh = std::move(dir1_mesh);
+    _dir1_mesh = with_exact_ends(std::move(dir1_mesh));
     try {
         validate();
     } catch (...) {
@@ -47,7 +64,7 @@ void ThermalMesh::set_dir1_mesh(std::vector<double> dir1_mesh) {
 
 void ThermalMesh::set_dir2_mesh(std::vector<double> dir2_mesh) {
     std::vector<double> previous = std::move(_dir2_mesh);
-    _dir2_mesh = std::move(dir2_mesh);
+    _dir2_mesh = with_exact_ends(std::move(dir2_mesh));
     try {
         validate();
     } catch (...) {

@@ -95,6 +95,8 @@ class ThermalMesh {
     ThermalMesh(std::vector<double> dir1_mesh, std::vector<double> dir2_mesh);
 
     // --- UV cuts ---
+    /// The first and the last cut are 0 and 1: one given within LENGTH_TOL of
+    /// them, as a computed cut may be, is kept as 0 or 1.
     [[nodiscard]] std::span<const double> get_dir1_mesh() const noexcept;
     [[nodiscard]] std::span<const double> get_dir2_mesh() const noexcept;
     void set_dir1_mesh(std::vector<double> dir1_mesh);

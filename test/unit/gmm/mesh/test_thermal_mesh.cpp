@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +72,21 @@ TEST_CASE("ThermalMesh rejects invalid cut definitions", "[gmm][mesh]") {
     // A throwing setter leaves the mesh unchanged.
     REQUIRE(mesh.get_dir1_mesh().size() == 2);
     REQUIRE_THROWS_AS(mesh.set_side1_thick(-1.0), std::invalid_argument);
+}
+
+TEST_CASE("ThermalMesh keeps the first and the last cut at 0 and 1",
+          "[gmm][mesh]") {
+    // As a sum of steps may leave them.
+    const std::vector<double> given{-1e-17, 0.5, 1.0 + 1e-15};
+    const std::vector<double> kept{0.0, 0.5, 1.0};
+    ThermalMesh mesh(given, given);
+    CHECK(std::ranges::equal(mesh.get_dir1_mesh(), kept));
+    CHECK(std::ranges::equal(mesh.get_dir2_mesh(), kept));
+    mesh.set_dir1_mesh({1e-12, 1.0 - 1e-12});
+    mesh.set_dir2_mesh({1e-12, 1.0 - 1e-12});
+    CHECK(std::ranges::equal(mesh.get_dir1_mesh(), std::vector{0.0, 1.0}));
+    CHECK(std::ranges::equal(mesh.get_dir2_mesh(), std::vector{0.0, 1.0}));
+    CHECK_THROWS_AS(mesh.set_dir1_mesh({-1e-6, 1.0}), std::invalid_argument);
 }
 
 TEST_CASE("ThermalMesh node_of follows start + k * step", "[gmm][mesh]") {
