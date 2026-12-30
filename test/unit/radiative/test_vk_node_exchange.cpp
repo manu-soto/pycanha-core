@@ -414,6 +414,9 @@ TEST_CASE("radiative vulkan: node rows refuse what they cannot reproduce",
     // A reset accumulator takes a new set.
     acc.reset();
     bench.scene.accumulate_exchange(acc, settings, other);
+    // The same faces in another scene are not its own.
+    Bench elsewhere;
+    require_emitters_refused(elsewhere.scene, acc, settings, other);
     REQUIRE(acc.result().stats.rays_per_face == 100);
 }
 

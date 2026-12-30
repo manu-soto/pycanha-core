@@ -198,6 +198,7 @@ class NodeExchangeAccumImpl {
     [[nodiscard]] std::uint64_t escape_balance_error() const;
 
     // --- called by SceneImpl::accumulate_exchange ---------------------------
+    [[nodiscard]] SceneImpl& scene() const noexcept { return _scene; }
     [[nodiscard]] Band band() const noexcept { return _band; }
     [[nodiscard]] AccumLayout layout() const noexcept { return _config.layout; }
     [[nodiscard]] std::uint32_t tile_rows() const noexcept {
