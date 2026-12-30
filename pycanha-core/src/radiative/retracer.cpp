@@ -61,9 +61,6 @@ constexpr double no_node_temperature = 273.15;
 // retrace_d_emissivity is relative to the emissivity at the last trace, or to
 // this when the emissivity is lower.
 constexpr double relative_emissivity_floor = 0.01;
-// The sum of the IR properties may exceed 1 by this much, as the scene
-// allows for its single-precision rows.
-constexpr double property_sum_slack = 1e-9;
 // A face row for a face without a material; never read by the kernels,
 // valid for the scene's checks.
 constexpr std::array<float, 6> black_row{1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
@@ -353,7 +350,7 @@ std::vector<const Table*> RadiativeRetracer::resolve_tables() {
         for (Eigen::Index point = 0; point < y.size(); ++point) {
             const double emissivity = y(point);
             const bool in_range = emissivity >= 0.0 && emissivity <= 1.0;
-            if (!in_range || emissivity + others > 1.0 + property_sum_slack) {
+            if (!in_range || emissivity + others > 1.0 + PROPERTY_SUM_SLACK) {
                 throw std::invalid_argument(std::format(
                     "RadiativeRetracer: the emissivity table '{}' gives {} at "
                     "{} K: the emissivity must be in [0, 1] and, with the IR "

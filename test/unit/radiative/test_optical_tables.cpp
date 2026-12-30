@@ -223,6 +223,29 @@ TEST_CASE("optical tables: checks name the table and the row",
     }
 }
 
+TEST_CASE("optical tables: a band may add up to exactly 1",
+          "[radiative][optical_tables]") {
+    // In single precision most of these pairs add up to a little more.
+    for (int tenths = 1; tenths < 10; ++tenths) {
+        CAPTURE(tenths);
+        const double specular = tenths / 10.0;
+        rad::MaterialTable table = cavity_materials();
+        table.properties(1, 4) = static_cast<float>(specular);
+        table.properties(1, 3) = 0.0F;
+        table.absorptivity_solar_tables = {"", "alpha_rest"};
+        table.emissivity_ir_tables.clear();
+        Parameters parameters;
+        parameters.add_table(
+            "alpha_rest", LookupTable1D(Eigen::Vector2d(200.0, 400.0),
+                                        Eigen::Vector2d(0.0, 1.0 - specular)));
+        REQUIRE_NOTHROW(rad::check_optical_tables(table, parameters));
+        const rad::MaterialTable rows = rad::materials_at_temperatures(
+            table, std::vector<double>(10, 400.0), parameters);
+        REQUIRE_NOTHROW(rad::rescale_absorption(std::vector<double>(10, 0.0),
+                                                rows, rows, rad::Band::Solar));
+    }
+}
+
 TEST_CASE("optical tables: properties of every face at its temperature",
           "[radiative][optical_tables]") {
     Parameters parameters;

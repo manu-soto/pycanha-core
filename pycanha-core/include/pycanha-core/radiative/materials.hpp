@@ -12,6 +12,11 @@ namespace pycanha::radiative {
 // a redesign.
 enum class Band : std::uint8_t { IR = 0, Solar = 1 };
 
+// What the three properties of a band may add up to above 1: they are held in
+// single precision, where 0.3 is 0.30000001 and 0.7 + 0.3 more than 1. Every
+// check of a sum uses it, so a row that one takes is not refused by another.
+inline constexpr double PROPERTY_SUM_SLACK = 1e-6;
+
 // Per-face optical material / activity tables consumed by the raytracer.
 // Built by gmm::GeometryModel::material_table() from the per-side ThermalMesh
 // data; power users can fill one by hand (geometry-only workflows).

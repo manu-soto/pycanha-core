@@ -110,7 +110,7 @@ std::uint32_t sampler_flags(const TraceSettings& settings) {
 
 // Tolerated float slack when validating that absorptivity + specular +
 // transmission of a band does not exceed one.
-constexpr float property_sum_slack = 1e-6F;
+constexpr auto property_sum_slack = static_cast<float>(PROPERTY_SUM_SLACK);
 
 // Enum names that do not fit the line-length limit where they are needed.
 constexpr VkStructureType stype_triangles_data =
