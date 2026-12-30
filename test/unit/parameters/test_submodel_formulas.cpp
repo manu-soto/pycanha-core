@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -326,6 +327,19 @@ TEST_CASE("submodel formulas: a formula of another model reads the same names",
     CHECK(network->nodes().get_qi(2, panel) == Catch::Approx(7.0));
     CHECK(network->nodes().get_qi(2, radiator) == Catch::Approx(14.0));
     CHECK(source.network->nodes().get_qi(2, source.panel) == 0.0);
+
+    // A constant stays one where the other model has a parameter of its name.
+    written.add_formula("QI2", "pi * T:panel:2 * p");
+    const auto parameters = std::make_shared<pycanha::Parameters>();
+    parameters->add_parameter("p", 2.0);
+    parameters->add_parameter("pi", 9.0);
+    pycanha::Node second(2);
+    network->add_node(second);
+    Formulas third(network, parameters);
+    third.add_formula(written.find("QI2"));
+    third.apply_formulas();
+    CHECK(network->nodes().get_qi(2) ==
+          Catch::Approx(600.0 * std::numbers::pi));
 }
 
 TEST_CASE("submodel formulas: a renamed submodel keeps its formulas",

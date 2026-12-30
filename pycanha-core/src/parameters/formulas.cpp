@@ -564,7 +564,7 @@ Formulas::Formulas(CopyKey /*key*/, const Formulas& other,
             *count += stored.live;
         }
         _batches.push_back(stored);
-        _batches.back().shape = adopt_shape(stored.shape);
+        _batches.back().shape = adopt_shape(stored.shape, _parameters.get());
     }
     const auto moved = [&new_batch](detail::FormulaRef formula) {
         return detail::FormulaRef{.batch = new_batch[formula.batch],
@@ -702,12 +702,16 @@ std::shared_ptr<const detail::FormulaShape> Formulas::shape_for(
 }
 
 std::shared_ptr<const detail::FormulaShape> Formulas::adopt_shape(
-    const std::shared_ptr<const detail::FormulaShape>& shape) {
+    const std::shared_ptr<const detail::FormulaShape>& shape,
+    const Parameters* named) {
     const auto version =
         _parameters == nullptr ? 0U : _parameters->get_structure_version();
     if ((shape->parameters != _parameters.get()) ||
         (shape->parameters_version != version)) {
-        return shape_for(shape->text, shape->key);
+        return shape_for(named == nullptr
+                             ? shape->text
+                             : detail::current_text(*shape, *named),
+                         shape->key);
     }
     auto& cached = _shapes[shape->key];
     if (auto existing = cached.lock();
@@ -949,11 +953,15 @@ void Formulas::add_formula(const Formula& formula) {
     // The nodes of a formula name their submodels by the ids of its own
     // model. In another one those may be other submodels: read it as text.
     if (expression.entity().network() != _network.get()) {
-        add_formula(expression.entity().string_representation(),
-                    expression.expression());
+        const std::vector<std::string> read =
+            expression.parameter_dependencies();
+        add_formula(
+            expression.entity().string_representation(),
+            detail::with_own_constants(expression.expression(), read,
+                                       *ensure_parameters(_parameters)));
         return;
     }
-    const auto shape = adopt_shape(expression._shape);
+    const auto shape = adopt_shape(expression._shape, expression._parameters);
     if (auto missing = missing_input(*shape, expression._values.nodes);
         missing.has_value()) {
         throw std::invalid_argument(*missing);

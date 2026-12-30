@@ -335,6 +335,86 @@ TEST_CASE("A copied model reads the constants and parameters of the original",
     CHECK(model.nodes().get_qs(1) == Catch::Approx(1.6));
 }
 
+TEST_CASE("A formula is written with the names its parameters have now",
+          "[formulas][parameter]") {
+    using Model = pycanha::ThermalMathematicalModel;
+    const auto value = [](Model& model) {
+        model.formulas().apply_formulas();
+        return model.nodes().get_qi(1);
+    };
+    const auto expression = [](const Model& model) {
+        const auto formula = model.formulas().find("QI1");
+        return dynamic_cast<const pycanha::ExpressionFormula&>(*formula)
+            .expression();
+    };
+    // A copy reads the parameters the formula reads, and so does the formula
+    // taken out and added again.
+    const auto check = [&](Model& model, const std::string& text,
+                           double expected) {
+        CAPTURE(text);
+        CHECK(expression(model) == text);
+        CHECK(value(model) == Catch::Approx(expected));
+        const auto copied = model.copy();
+        CHECK(expression(*copied) == text);
+        CHECK(value(*copied) == Catch::Approx(expected));
+        const auto formula = model.formulas().find("QI1");
+        model.formulas().remove_formula("QI1");
+        model.formulas().add_formula(formula);
+        CHECK(expression(model) == text);
+        CHECK(value(model) == Catch::Approx(expected));
+    };
+    Model model("m");
+    model.add_node(pycanha::Node(1));
+    model.nodes().set_T(1, 2.0);
+    auto& parameters = model.parameters();
+    parameters.add_parameter("P", 3.0);
+    parameters.add_parameter("q", 5.0);
+
+    SECTION("the old name is given to another parameter") {
+        model.formulas().add_formula("QI1", "2 * p + P^2 * T1 - exp(q - 5)");
+        parameters.rename_parameter("P", "P_hot");
+        parameters.add_parameter("P", 50.0);
+        check(model, "2 * P_hot + P_hot^2 * T1 - exp(q - 5)", 23.0);
+        CHECK(model.formulas().find("QI1")->parameter_dependencies() ==
+              std::vector<std::string>{"P_hot", "q"});
+    }
+    SECTION("two parameters exchange their names") {
+        model.formulas().add_formula("QI1", "10 * P + q");
+        parameters.rename_parameter("P", "other");
+        parameters.rename_parameter("q", "P");
+        parameters.rename_parameter("other", "q");
+        check(model, "10 * q + P", 35.0);
+    }
+    SECTION("the new name is a constant of the parser") {
+        model.formulas().add_formula("QI1", "2 * P");
+        parameters.rename_parameter("P", "pi");
+        check(model, "2 * pi", 6.0);
+        parameters.rename_parameter("pi", "ratio");
+        check(model, "2 * ratio", 6.0);
+    }
+    SECTION("the new name is a constant that the formula reads") {
+        model.formulas().add_formula("QI1", "E * P");
+        parameters.rename_parameter("P", "E");
+        check(model, "2.718281828459045 * E", 3.0 * std::numbers::e);
+    }
+    SECTION("the new name is one in another case") {
+        model.formulas().add_formula("QI1", "E * P");
+        parameters.rename_parameter("P", "e");
+        check(model, "2.718281828459045 * e", 3.0 * std::numbers::e);
+    }
+    SECTION("another parameter takes the name of a constant") {
+        model.formulas().add_formula("QI1", "2 * pi");
+        parameters.add_parameter("pi", 9.0);
+        check(model, "2 * 3.141592653589793", 2.0 * std::numbers::pi);
+    }
+    SECTION("the old name was one") {
+        parameters.add_parameter("e", 0.5);
+        model.formulas().add_formula("QI1", "E * e + 1e2");
+        parameters.rename_parameter("e", "eps");
+        check(model, expression(model), 100.25);
+    }
+}
+
 TEST_CASE("Parameter-only expressions report a removed parameter",
           "[formulas][parameter]") {
     auto network = make_single_node_network();
