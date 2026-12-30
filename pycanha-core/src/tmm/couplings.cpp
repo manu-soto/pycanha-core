@@ -493,6 +493,7 @@ bool Couplings::coupling_exists(NodeNum node_num_1, NodeNum node_num_2,
 }
 
 Coupling Couplings::get_coupling_from_coupling_idx(Index cidx) {
+    synchronize_structure();
     const auto [idx1, idx2, value] =
         _matrices.get_idxs_and_coupling_value_from_coupling_idx(cidx);
     if (idx1 < 0 || idx2 < 0) {
@@ -537,6 +538,7 @@ std::optional<CouplingSm> Couplings::get_coupling_sm_from_coupling_idx(
     if (_nodes == nullptr) {
         return std::nullopt;
     }
+    synchronize_structure();
     const auto [idx1, idx2, value] =
         _matrices.get_idxs_and_coupling_value_from_coupling_idx(cidx);
     if (idx1 < 0 || idx2 < 0) {
