@@ -82,4 +82,11 @@ TEST_CASE("UvMesher refines paraboloids and collapses the apex",
     REQUIRE(gmm_test::has_no_degenerate_triangles(fine_mesh, 1e-12));
     REQUIRE(gmm_test::face_ids_cover_all_face_pairs(fine_mesh, thermal_mesh));
     require_refinement_improves_area(paraboloid, thermal_mesh, 0.25, 0.01);
+
+    // With the rounding of a computed first cut, below 0, the same mesh.
+    const auto rounded = mesher.mesh(
+        paraboloid,
+        ThermalMesh({0.0, 0.25, 0.5, 1.0}, {-1e-17, 0.15, 0.55, 1.0}),
+        MeshOptions{0.01});
+    REQUIRE(rounded.vertices == fine_mesh.vertices);
 }
