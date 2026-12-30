@@ -342,15 +342,7 @@ void SteadyState::solve() {
         // solution.
         max_dT = take_change();
         const bool within_tolerance = max_dT < _resolved.tolerance;
-        const double factor = relaxation_factor(within_tolerance);
-        if (factor < 1.0) {
-            Td += factor * dTd;
-        } else if (_resolved.reuse_factors) {
-            Td += dTd;
-        } else {
-            Td = Td_solver;
-        }
-        hold_above_absolute_zero(factor);
+        take_step(relaxation_factor(within_tolerance));
         // Judged now, against the trace this solve used: the callback below
         // may trace again at the new temperatures. The first solve used what
         // the callbacks and the heaters had left before this solve(): they
@@ -395,22 +387,29 @@ void SteadyState::solve() {
     end_retracer();
 }
 
-void SteadyState::hold_above_absolute_zero(double factor) {
+void SteadyState::take_step(double factor) {
+    if (factor < 1.0) {
+        Td_solver = Td + (factor * dTd);
+    } else if (_resolved.reuse_factors) {
+        Td_solver = Td + dTd;
+    }
     _held_node = -1;
     // Rounding leaves a node at 0 K a little below it.
     const double lowest = -_resolved.tolerance;
     // Where nothing radiates the temperatures may be of any scale.
-    if (!(Td.array() < lowest).any() || !radiates()) {
-        return;
-    }
-    for (Index node = 0; node < nd; ++node) {
-        if (Td(node) < lowest) {
-            Td(node) = 0.5 * (Td(node) - (factor * dTd(node)));
-            if (_held_node < 0) {
-                _held_node = node;
+    if ((Td_solver.array() < lowest).any() && radiates()) {
+        for (Index node = 0; node < nd; ++node) {
+            if (Td_solver(node) < lowest) {
+                // From the temperature itself: the new one less its change
+                // is rounding once the change is many times larger.
+                Td_solver(node) = 0.5 * Td(node);
+                if (_held_node < 0) {
+                    _held_node = node;
+                }
             }
         }
     }
+    Td = Td_solver;
 }
 
 bool SteadyState::radiates() const {

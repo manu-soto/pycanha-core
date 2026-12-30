@@ -156,11 +156,11 @@ class SteadyState : public Solver {
     // temperature of the model, 273.15 K or more, with a warning (the steady
     // state does not depend on where its iteration starts).
     void start_positive();
-    // In a network with radiation the T^4 balance also closes below 0 K, and
-    // the iteration can settle there. A temperature that an iteration takes
-    // below 0 K falls to half of what it was instead. `factor` is the part of
-    // the change that was applied. Remembers the first node it held.
-    void hold_above_absolute_zero(double factor);
+    // Applies the part `factor` of the change to the temperatures. In a
+    // network with radiation the T^4 balance also closes below 0 K, and the
+    // iteration can settle there: a temperature that would go below 0 K falls
+    // to half of what it was instead. Remembers the first node it held.
+    void take_step(double factor);
     // Whether any radiative coupling has a value.
     [[nodiscard]] bool radiates() const;
     void warn_of_held_node(bool converged);
