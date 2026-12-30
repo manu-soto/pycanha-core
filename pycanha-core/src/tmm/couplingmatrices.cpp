@@ -568,6 +568,13 @@ bool CouplingMatrices::add_single(Index idx1, Index idx2, double val,
         SPDLOG_LOGGER_ERROR(pycanha::get_logger(), "Invalid indexes.");
         return false;
     }
+    if (idx1 == idx2) {
+        // Its place is on the diagonal, which the blocks do not hold.
+        SPDLOG_LOGGER_ERROR(pycanha::get_logger(),
+                            "A node has no coupling with itself (index {}).",
+                            idx1);
+        return false;
+    }
     if (!_validate_conductor_value(val)) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "Coupling should be positive.");
