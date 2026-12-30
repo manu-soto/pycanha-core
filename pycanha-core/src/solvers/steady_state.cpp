@@ -260,6 +260,7 @@ void SteadyState::solve() {
             get_logger(),
             "{} has not been initialized. Call initialize() before solve().",
             name());
+        _converged = false;
         return;
     }
     const auto start = Clock::now();
@@ -489,6 +490,8 @@ void SteadyState::factorize_tangent() {
                                ": initialize() and solve() before jacobian() "
                                "or linear_response()");
     }
+    // The solver's vectors and matrices are views of the model's storage.
+    check_model_unchanged();
     if (!_converged) {
         throw std::logic_error(std::string(name()) +
                                ": the last solve() did not converge, so its "

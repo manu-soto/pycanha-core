@@ -581,6 +581,7 @@ void Solver::warn(const std::string& message) {
 }
 
 void Solver::begin_initialize_report() {
+    _converged = false;
     _report = SolverReport{};
     _report.solver = std::string(name());
 }
@@ -591,6 +592,7 @@ void Solver::end_initialize_report(Clock::time_point start) {
 }
 
 void Solver::begin_solve_report() {
+    _converged = false;
     _lost_iterations = 0;
     SolverReport fresh;
     fresh.solver = std::string(name());

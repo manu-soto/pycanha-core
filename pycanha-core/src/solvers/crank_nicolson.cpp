@@ -699,13 +699,13 @@ void CrankNicolson::outputs() {
 }
 
 void CrankNicolson::restart_solve() {
+    _converged = false;
     if (!_initialized) {
         throw std::invalid_argument(
             std::string(name()) +
             " has not been initialized. Call initialize() before solve().");
     }
 
-    _converged = false;
     _inside_step = false;
     time = _resolved.start_time;
     tmm.time = time;

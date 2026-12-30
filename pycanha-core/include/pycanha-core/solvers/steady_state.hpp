@@ -98,9 +98,10 @@ class SteadyState : public Solver {
      * its own temperature dependence is not in the tangent.
      *
      * Throws std::logic_error when the solver is not initialized or the last
-     * solve() did not converge, std::invalid_argument when no derivative
-     * parameter is selected, a selected one is read by no formula, or
-     * formulas read each other's targets in a loop, and std::runtime_error
+     * solve() did not converge, ModelChangedError when the structure of the
+     * model changed since initialize(), std::invalid_argument when no
+     * derivative parameter is selected, a selected one is read by no formula,
+     * or formulas read each other's targets in a loop, and std::runtime_error
      * when a formula has no derivative with respect to a selected parameter
      * it reads, the power of a heater that holds a temperature does not
      * reach its sensors, or the factorization or the solve fails.
