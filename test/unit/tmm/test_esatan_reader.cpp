@@ -1,5 +1,7 @@
 #include <H5Cpp.h>  // NOLINT(misc-include-cleaner)
 
+#include <algorithm>
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -25,9 +27,12 @@
 #include "pycanha-core/thermaldata/named_constants.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
+#include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/nodesources.hpp"
+#include "pycanha-core/tmm/radiativecouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 
 namespace {
@@ -59,6 +64,68 @@ std::filesystem::path with_columns_renamed(
     }
     dataset.write(written.data(), type);
     return path;
+}
+
+// A node of a file: its number there, and its number and submodel in a copy.
+struct Place {
+    pycanha::NodeNum original;
+    pycanha::NodeNum number;
+    std::string submodel;
+};
+
+// A copy of a .TMD file whose nodes are numbered from 1 in each of three
+// models: the main one, PANEL below it (or `below_main`) and EDGE below PANEL.
+std::pair<std::filesystem::path, std::vector<Place>> with_submodels(
+    const std::filesystem::path& source,
+    const std::array<char, 8>& below_main = {'P', 'A', 'N', 'E', 'L', ' ', ' ',
+                                             ' '}) {
+    // A file for each name: two tests may run at the same time.
+    const std::string name(below_main.begin(),
+                           std::ranges::find(below_main, ' '));
+    auto path = std::filesystem::temp_directory_path() /
+                ("pycanha_submodels_" + name + ".TMD");
+    std::filesystem::copy_file(
+        source, path, std::filesystem::copy_options::overwrite_existing);
+    const H5::H5File file(path.string(), H5F_ACC_RDWR);
+    const H5::Group group = file.openGroup("AnalysisSet1");
+    const H5::DataSet nodes = group.openDataSet("thermalNodes");
+    const auto count =
+        static_cast<std::size_t>(nodes.getSpace().getSimpleExtentNpoints()) /
+        2U;
+    std::vector<int> table(count * 2U);
+    nodes.read(table.data(), H5::PredType::NATIVE_INT);
+    constexpr std::size_t per_model = 40;
+    const std::array<std::string, 3> names{"root", "panel", "panel__edge"};
+    std::vector<Place> places;
+    for (std::size_t row = 0; row < count; ++row) {
+        const std::size_t model = row / per_model;
+        const auto number = static_cast<int>(row % per_model) + 1;
+        places.push_back({.original = table[2U * row],
+                          .number = number,
+                          .submodel = names.at(model)});
+        table[2U * row] = number;
+        table[(2U * row) + 1U] = static_cast<int>(model) + 1;
+    }
+    nodes.write(table.data(), H5::PredType::NATIVE_INT);
+
+    struct Row {
+        std::array<char, 8> name;
+        int parent;
+    };
+    const std::array<Row, 3> rows{
+        Row{.name = {'M', 'A', 'I', 'N', ' ', ' ', ' ', ' '}, .parent = 0},
+        Row{.name = below_main, .parent = 1},
+        Row{.name = {'E', 'D', 'G', 'E', ' ', ' ', ' ', ' '}, .parent = 2}};
+    const H5::CompType type(sizeof(Row));
+    type.insertMember("modelName", HOFFSET(Row, name),
+                      H5::StrType(H5::PredType::C_S1, rows[0].name.size()));
+    type.insertMember("parentId", HOFFSET(Row, parent),
+                      H5::PredType::NATIVE_INT);
+    group.unlink("models");
+    const hsize_t length = rows.size();
+    group.createDataSet("models", type, H5::DataSpace(1, &length))
+        .write(rows.data(), type);
+    return {path, places};
 }
 // NOLINTEND(misc-include-cleaner)
 
@@ -218,6 +285,73 @@ TEST_CASE("read_tmd_transient preserves inactive nodes in returned columns",
         thermal_data.models().get_model("transient").T();
     REQUIRE(temperature_series.num_columns() ==
             static_cast<pycanha::Index>(node_numbers.size()));
+}
+
+TEST_CASE("a .TMD file with a submodel named ROOT is refused",
+          "[tmm][esatan][submodels]") {
+    const auto path = with_submodels(get_steady_tmd_path(),
+                                     {'R', 'O', 'O', 'T', ' ', ' ', ' ', ' '})
+                          .first;
+    pycanha::ThermalMathematicalModel model("submodels");
+    REQUIRE_THROWS_AS(pycanha::ESATANReader(model).read_tmd(path.string()),
+                      std::runtime_error);
+    REQUIRE(model.nodes().get_num_nodes() == 0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a .TMD file whose submodels share node numbers keeps every node",
+          "[tmm][esatan][submodels]") {
+    const auto source = get_steady_tmd_path();
+    const auto [path, places] = with_submodels(source);
+    pycanha::ThermalMathematicalModel flat("flat");
+    pycanha::ESATANReader(flat).read_tmd(source.string());
+    pycanha::ThermalMathematicalModel model("submodels");
+    pycanha::ESATANReader(model).read_tmd(path.string());
+
+    REQUIRE(flat.submodel_ids().size() == 1U);
+    REQUIRE(model.nodes().get_num_nodes() == flat.nodes().get_num_nodes());
+    std::unordered_map<pycanha::NodeNum, const Place*> place_of;
+    for (const Place& place : places) {
+        place_of.emplace(place.original, &place);
+    }
+    const auto submodel_of = [&model](const Place& place) {
+        const auto submodel = model.submodel_id(place.submodel);
+        REQUIRE(submodel.has_value());
+        return submodel.value_or(pycanha::ROOT_SUBMODEL);
+    };
+    for (const Place& place : places) {
+        if (flat.nodes().is_node(place.original)) {
+            REQUIRE(model.nodes().get_T(place.number, submodel_of(place)) ==
+                    flat.nodes().get_T(place.original));
+        }
+    }
+    const auto same_couplings = [&](auto& expected, auto& got) {
+        const auto arrays = expected.to_arrays();
+        REQUIRE(got.to_arrays_sm().values.size() == arrays.values.size());
+        for (std::size_t i = 0; i < arrays.values.size(); ++i) {
+            const Place& one = *place_of.at(arrays.node_1[i]);
+            const Place& other = *place_of.at(arrays.node_2[i]);
+            REQUIRE(got.get_coupling_value(
+                        one.number, other.number, submodel_of(one),
+                        submodel_of(other)) == arrays.values[i]);
+        }
+        return arrays.values.size();
+    };
+    REQUIRE(same_couplings(flat.conductive_couplings(),
+                           model.conductive_couplings()) > 100U);
+    REQUIRE(same_couplings(flat.radiative_couplings(),
+                           model.radiative_couplings()) > 1000U);
+
+    pycanha::ThermalData thermal_data;
+    static_cast<void>(
+        pycanha::read_tmd_transient(path.string(), thermal_data, "run"));
+    const auto& data = thermal_data.models().get_model("run");
+    for (std::size_t column = 0; column < places.size(); ++column) {
+        REQUIRE(data.node_numbers()[column] == places[column].number);
+        const auto id = std::to_underlying(data.node_submodels()[column]);
+        REQUIRE(data.submodel_names().at(id) == places[column].submodel);
+    }
+    std::filesystem::remove(path);
 }
 
 TEST_CASE("read_tmd_transient can load only requested attributes",
