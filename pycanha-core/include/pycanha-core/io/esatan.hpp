@@ -12,7 +12,9 @@ class ThermalData;
 class ThermalMathematicalModel;
 
 // The data model takes the Stefan-Boltzmann constant of the file, when the
-// file has one.
+// file has one. Its columns are in ROOT, by node number, unless submodels of
+// the file use a number twice: then each is in its submodel, named by the
+// names down to it in lower case ("panel__edge").
 std::vector<Index> read_tmd_transient(
     const std::string& filepath, ThermalData& thermal_data,
     const std::string& model_name, bool overwrite = false,
@@ -26,7 +28,8 @@ class ESATANReader {
     explicit ESATANReader(ThermalMathematicalModel& model);
 
     // The model takes the Stefan-Boltzmann constant of the file, when the
-    // file has one.
+    // file has one, and the submodels of a file that uses a node number
+    // twice, as read_tmd_transient().
     void read_tmd(const std::string& filepath);
 
     bool verbose{false};

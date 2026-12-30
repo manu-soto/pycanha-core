@@ -8,6 +8,7 @@
 #include <Eigen/Core>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -25,6 +26,7 @@
 #include "pycanha-core/thermaldata/named_constants.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
@@ -76,6 +78,7 @@ struct TMDNodeAttributeInfo {
 // The columns of the active nodes of one type, as a .TMD file gives them.
 struct TmdNodeColumns {
     std::vector<NodeNum> numbers;
+    std::vector<SubmodelId> submodels;
     std::vector<double> t;
     std::vector<double> c;
     std::vector<double> qs;
@@ -93,11 +96,13 @@ struct TmdNodeColumns {
     // Appends node `row` of the file; `tabs` turns its temperature into
     // kelvin.
     template <typename Columns>
-    void push(int number, const Columns& attrs, std::size_t row, double tabs) {
+    void push(int number, SubmodelId submodel, const Columns& attrs,
+              std::size_t row, double tabs) {
         const auto at = [&attrs, row](RealNodeAttrIndex index) {
             return attrs.at(static_cast<std::size_t>(index)).at(row);
         };
         numbers.push_back(number);
+        submodels.push_back(submodel);
         t.push_back(at(RealNodeAttrIndex::T) + tabs);
         c.push_back(at(RealNodeAttrIndex::C));
         qs.push_back(at(RealNodeAttrIndex::QS));
@@ -374,21 +379,23 @@ std::vector<char> read_node_types(H5::DataSet& dataset,
     return out;
 }
 
-std::vector<int> map_index_links_to_node_numbers(
-    const std::vector<int>& link_idx, const std::vector<int>& node_nums,
-    const std::string& link_name) {
-    std::vector<int> out;
-    out.reserve(link_idx.size());
-
-    for (const int idx_base1 : link_idx) {
-        if (idx_base1 <= 0 || to_sizet(idx_base1) > node_nums.size()) {
-            throw std::runtime_error("Invalid node index in link dataset '" +
-                                     link_name + "'.");
+// Column `column` of a dataset that names rows of another one of `count`
+// rows, from 1, as rows from 0.
+std::vector<std::size_t> read_rows(H5::DataSet& dataset, hsize_t column,
+                                   std::size_t count,
+                                   const std::string& dataset_name) {
+    const std::vector<int> read =
+        read_int_column_2d(dataset, column, dataset_name);
+    std::vector<std::size_t> rows;
+    rows.reserve(read.size());
+    for (const int from_one : read) {
+        if (from_one <= 0 || to_sizet(from_one) > count) {
+            throw std::runtime_error("Invalid index in dataset '" +
+                                     dataset_name + "'.");
         }
-        out.push_back(node_nums[to_sizet(idx_base1 - 1)]);
+        rows.push_back(to_sizet(from_one - 1));
     }
-
-    return out;
+    return rows;
 }
 
 bool link_exists(const H5::Group& group, const char* name) {
@@ -627,27 +634,140 @@ void populate_constants(const H5::Group& analysis_group,
 struct ActiveCouplings {
     std::vector<NodeNum> node_1;
     std::vector<NodeNum> node_2;
+    std::vector<SubmodelId> submodel_1;
+    std::vector<SubmodelId> submodel_2;
     std::vector<double> values;
 };
 
-ActiveCouplings active_couplings(
-    const std::vector<int>& node_1, const std::vector<int>& node_2,
-    const std::vector<double>& values,
-    const std::unordered_set<int>& inactive_nodes) {
+// The nodes of a file, one row each.
+struct TmdNodes {
+    std::vector<int> numbers;
+    std::vector<char> types;
+    std::vector<SubmodelId> submodels;
+
+    [[nodiscard]] bool active(std::size_t row) const {
+        return types[row] != 'X';
+    }
+};
+
+// The couplings of one kind, "GL" or "GR". The file names their nodes by row,
+// which tells two nodes of one number apart.
+ActiveCouplings read_couplings(const H5::Group& analysis_group,
+                               const H5::Group& data_group,
+                               const std::string& kind, const TmdNodes& nodes) {
+    H5::DataSet links = analysis_group.openDataSet("conductors" + kind);
+    H5::DataSet data = data_group.openDataSet("conductorData" + kind);
+    const std::size_t count = nodes.numbers.size();
+    const auto rows_1 = read_rows(links, 0, count, "conductors" + kind);
+    const auto rows_2 = read_rows(links, 1, count, "conductors" + kind);
+    const std::vector<double> values =
+        read_double_attr_3d(data, 0, "conductorData" + kind);
+    if (rows_1.size() != values.size()) {
+        throw std::runtime_error("Mismatch in " + kind + " dataset sizes.");
+    }
+
     ActiveCouplings active;
     active.node_1.reserve(values.size());
     active.node_2.reserve(values.size());
+    active.submodel_1.reserve(values.size());
+    active.submodel_2.reserve(values.size());
     active.values.reserve(values.size());
     for (std::size_t i = 0; i < values.size(); ++i) {
-        if (inactive_nodes.contains(node_1[i]) ||
-            inactive_nodes.contains(node_2[i])) {
+        const std::size_t row_1 = rows_1[i];
+        const std::size_t row_2 = rows_2[i];
+        if (!nodes.active(row_1) || !nodes.active(row_2)) {
             continue;
         }
-        active.node_1.push_back(node_1[i]);
-        active.node_2.push_back(node_2[i]);
+        active.node_1.push_back(nodes.numbers[row_1]);
+        active.node_2.push_back(nodes.numbers[row_2]);
+        active.submodel_1.push_back(nodes.submodels[row_1]);
+        active.submodel_2.push_back(nodes.submodels[row_2]);
         active.values.push_back(values[i]);
     }
     return active;
+}
+
+// A row of the models of a file: the main model, whose parent is 0, and its
+// submodels, each after its parent.
+struct TmdModel {
+    std::string name;
+    int parent = 0;
+};
+
+std::vector<TmdModel> read_models(const H5::Group& analysis_group) {
+    const H5::DataSet dataset = analysis_group.openDataSet("models");
+    const auto count =
+        static_cast<std::size_t>(dataset.getSpace().getSimpleExtentNpoints());
+    const H5::CompType file_type = dataset.getCompType();
+    const H5::StrType name_type = file_type.getMemberStrType(
+        static_cast<unsigned>(file_type.getMemberIndex("modelName")));
+    const std::size_t width = name_type.getSize();
+
+    H5::CompType const names_type(width);
+    names_type.insertMember("modelName", 0, name_type);
+    std::vector<char> names(count * width, '\0');
+    dataset.read(names.data(), names_type);
+    H5::CompType const parents_type(sizeof(int));
+    parents_type.insertMember("parentId", 0, H5::PredType::NATIVE_INT);
+    std::vector<int> parents(count);
+    dataset.read(parents.data(), parents_type);
+
+    std::vector<TmdModel> models;
+    models.reserve(count);
+    for (std::size_t row = 0; row < count; ++row) {
+        models.push_back(
+            {.name = extract_fixed_string({&names[row * width], width}),
+             .parent = parents[row]});
+    }
+    return models;
+}
+
+// The submodels of the nodes of a file.
+struct TmdSubmodels {
+    // A submodel has the name the reader of analysis files gives it, the
+    // names down to it in lower case joined by "__"; the main model is ROOT.
+    std::vector<std::string> names{"root"};
+    std::vector<std::size_t> of_node;  // Into names, one per node.
+};
+
+// Numbers that are all different name the nodes on their own, and every node
+// is in ROOT. When submodels of the file use a number twice, each node is in
+// its submodel.
+TmdSubmodels read_submodels(const H5::Group& analysis_group,
+                            H5::DataSet& nodes_dataset,
+                            const std::vector<int>& node_numbers) {
+    TmdSubmodels submodels;
+    submodels.of_node.assign(node_numbers.size(), 0U);
+    const std::unordered_set<int> distinct(node_numbers.begin(),
+                                           node_numbers.end());
+    if (distinct.size() == node_numbers.size() ||
+        !link_exists(analysis_group, "models")) {
+        return submodels;
+    }
+    const std::vector<TmdModel> models = read_models(analysis_group);
+    for (std::size_t row = 1; row < models.size(); ++row) {
+        const auto& [model_name, parent] = models[row];
+        if (parent <= 0 || to_sizet(parent) > row) {
+            throw std::runtime_error("Submodel '" + model_name +
+                                     "' comes before its parent in the "
+                                     "models of the file.");
+        }
+        std::string name =
+            parent == 1 ? "" : submodels.names[to_sizet(parent - 1)] + "__";
+        std::ranges::transform(
+            model_name, std::back_inserter(name), [](unsigned char letter) {
+                return static_cast<char>(std::tolower(letter));
+            });
+        if (name == submodels.names.front()) {
+            throw std::runtime_error("Submodel '" + model_name +
+                                     "' of the file has the name of the model "
+                                     "itself, ROOT.");
+        }
+        submodels.names.push_back(std::move(name));
+    }
+    submodels.of_node =
+        read_rows(nodes_dataset, 1, models.size(), "thermalNodes");
+    return submodels;
 }
 
 }  // namespace
@@ -686,6 +806,13 @@ std::vector<Index> read_tmd_transient(
     const std::vector<double> time_values = read_times(times_dataset, "times");
     const auto num_timesteps = static_cast<Index>(time_values.size());
     const auto num_nodes = static_cast<Index>(node_numbers.size());
+    TmdSubmodels submodels =
+        read_submodels(analysis_group, nodes_dataset, node_numbers);
+    std::vector<SubmodelId> node_submodels;
+    node_submodels.reserve(node_numbers.size());
+    std::ranges::transform(
+        submodels.of_node, std::back_inserter(node_submodels),
+        [](std::size_t row) { return static_cast<SubmodelId>(row); });
 
     std::vector<Index> model_node_numbers;
     model_node_numbers.reserve(node_numbers.size());
@@ -693,7 +820,8 @@ std::vector<Index> read_tmd_transient(
         node_numbers, std::back_inserter(model_node_numbers),
         [](const auto node_number) { return to_idx(node_number); });
 
-    DataModel model(std::move(model_node_numbers));
+    DataModel model(std::move(model_node_numbers), std::move(node_submodels),
+                    std::move(submodels.names));
     if (const auto sigma = read_stefan_boltzmann(analysis_group)) {
         model.set_stefan_boltzmann(*sigma);
     }
@@ -736,28 +864,35 @@ void ESATANReader::read_tmd(const std::string& filepath) {
     const H5::Group data_group = analysis_group.openGroup("DataGroup1");
 
     H5::DataSet nodes_dataset = analysis_group.openDataSet("thermalNodes");
-    H5::DataSet gl_dataset = analysis_group.openDataSet("conductorsGL");
-    H5::DataSet gr_dataset = analysis_group.openDataSet("conductorsGR");
-
     H5::DataSet node_real_data_dataset =
         data_group.openDataSet("thermalNodesRealData");
     H5::DataSet node_string_data_dataset =
         data_group.openDataSet("thermalNodesStringData");
-    H5::DataSet gl_data_dataset = data_group.openDataSet("conductorDataGL");
-    H5::DataSet gr_data_dataset = data_group.openDataSet("conductorDataGR");
     const double tabs = read_tabs(analysis_group);
     if (const auto sigma = read_stefan_boltzmann(analysis_group)) {
         _model.set_stefan_boltzmann(*sigma);
     }
 
-    const std::vector<int> node_numbers =
-        read_int_column_2d(nodes_dataset, 0, "thermalNodes");
-    const std::vector<char> node_types =
-        read_node_types(node_string_data_dataset, "thermalNodesStringData");
-
-    if (node_numbers.size() != node_types.size()) {
+    TmdNodes nodes{
+        .numbers = read_int_column_2d(nodes_dataset, 0, "thermalNodes"),
+        .types =
+            read_node_types(node_string_data_dataset, "thermalNodesStringData"),
+        .submodels = {}};
+    if (nodes.numbers.size() != nodes.types.size()) {
         throw std::runtime_error(
             "Mismatch between thermalNodes and thermalNodesStringData sizes.");
+    }
+    const TmdSubmodels submodels =
+        read_submodels(analysis_group, nodes_dataset, nodes.numbers);
+    std::vector<SubmodelId> ids{ROOT_SUBMODEL};
+    for (std::size_t i = 1; i < submodels.names.size(); ++i) {
+        const std::string& name = submodels.names[i];
+        const auto known = _model.submodel_id(name);
+        ids.push_back(known.has_value() ? *known : _model.add_submodel(name));
+    }
+    nodes.submodels.reserve(nodes.numbers.size());
+    for (const std::size_t submodel : submodels.of_node) {
+        nodes.submodels.push_back(ids[submodel]);
     }
 
     const auto held = read_node_quantities(analysis_group);
@@ -773,33 +908,30 @@ void ESATANReader::read_tmd(const std::string& filepath) {
             "thermalNodesRealData");
     }
 
-    std::unordered_set<int> inactive_nodes;
-
     // The active nodes go in as two batches, diffusive and boundary, made by
     // the reader. A batch refuses every copy of a repeated number, so the
     // reader keeps the first copy of a node the file gives twice.
     TmdNodeColumns diffusive;
     TmdNodeColumns boundary;
-    std::unordered_set<int> active_nodes;
-    active_nodes.reserve(node_numbers.size());
+    std::unordered_set<NodeKey> active_nodes;
+    active_nodes.reserve(nodes.numbers.size());
     std::size_t repeated = 0;
     int first_repeated = 0;
-    for (std::size_t i = 0; i < node_numbers.size(); ++i) {
-        const int node_number = node_numbers[i];
-        const char node_type = node_types[i];
-
-        if (node_type == 'X') {
-            inactive_nodes.insert(node_number);
+    for (std::size_t i = 0; i < nodes.numbers.size(); ++i) {
+        const int node_number = nodes.numbers[i];
+        const SubmodelId submodel = nodes.submodels[i];
+        if (!nodes.active(i)) {
             continue;
         }
-        if (!active_nodes.insert(node_number).second) {
+        if (!active_nodes.insert(node_key::make(node_number, submodel))
+                 .second) {
             if (repeated++ == 0) {
                 first_repeated = node_number;
             }
             continue;
         }
-        (node_type == 'B' ? boundary : diffusive)
-            .push(node_number, node_attrs, i, tabs);
+        (nodes.types[i] == 'B' ? boundary : diffusive)
+            .push(node_number, submodel, node_attrs, i, tabs);
     }
     if (repeated > 0) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
@@ -807,59 +939,27 @@ void ESATANReader::read_tmd(const std::string& filepath) {
                            "the first copy of each is kept",
                            filepath, repeated, first_repeated);
     }
-    static_cast<void>(_model.add_nodes(diffusive.batch('D')));
-    static_cast<void>(_model.add_nodes(boundary.batch('B')));
-
-    const std::vector<int> gl_idx_1 =
-        read_int_column_2d(gl_dataset, 0, "conductorsGL");
-    const std::vector<int> gl_idx_2 =
-        read_int_column_2d(gl_dataset, 1, "conductorsGL");
-    const std::vector<double> gl_values =
-        read_double_attr_3d(gl_data_dataset, 0, "conductorDataGL");
-
-    const std::vector<int> gl_node_1 =
-        map_index_links_to_node_numbers(gl_idx_1, node_numbers, "conductorsGL");
-    const std::vector<int> gl_node_2 =
-        map_index_links_to_node_numbers(gl_idx_2, node_numbers, "conductorsGL");
-
-    if (gl_node_1.size() != gl_values.size() ||
-        gl_node_2.size() != gl_values.size()) {
-        throw std::runtime_error("Mismatch in GL dataset sizes.");
-    }
+    static_cast<void>(
+        _model.add_nodes(diffusive.batch('D'), diffusive.submodels));
+    static_cast<void>(
+        _model.add_nodes(boundary.batch('B'), boundary.submodels));
 
     const ActiveCouplings gl =
-        active_couplings(gl_node_1, gl_node_2, gl_values, inactive_nodes);
+        read_couplings(analysis_group, data_group, "GL", nodes);
     static_cast<void>(_model.add_conductive_couplings(
         gl.node_1, gl.node_2, gl.values, CouplingMerge::OVERWRITE,
-        Origin::esatan_tmm_reader));
-
-    const std::vector<int> gr_idx_1 =
-        read_int_column_2d(gr_dataset, 0, "conductorsGR");
-    const std::vector<int> gr_idx_2 =
-        read_int_column_2d(gr_dataset, 1, "conductorsGR");
-    const std::vector<double> gr_values =
-        read_double_attr_3d(gr_data_dataset, 0, "conductorDataGR");
-
-    const std::vector<int> gr_node_1 =
-        map_index_links_to_node_numbers(gr_idx_1, node_numbers, "conductorsGR");
-    const std::vector<int> gr_node_2 =
-        map_index_links_to_node_numbers(gr_idx_2, node_numbers, "conductorsGR");
-
-    if (gr_node_1.size() != gr_values.size() ||
-        gr_node_2.size() != gr_values.size()) {
-        throw std::runtime_error("Mismatch in GR dataset sizes.");
-    }
+        gl.submodel_1, gl.submodel_2, Origin::esatan_tmm_reader));
 
     const ActiveCouplings gr =
-        active_couplings(gr_node_1, gr_node_2, gr_values, inactive_nodes);
+        read_couplings(analysis_group, data_group, "GR", nodes);
     static_cast<void>(_model.add_radiative_couplings(
         gr.node_1, gr.node_2, gr.values, CouplingMerge::OVERWRITE,
-        Origin::esatan_tmm_reader));
+        gr.submodel_1, gr.submodel_2, Origin::esatan_tmm_reader));
 
     if (verbose) {
         SPDLOG_LOGGER_INFO(
             pycanha::get_logger(), "Read TMD {} - {} nodes, {} GLs, {} GRs",
-            filepath, node_numbers.size(), gl_values.size(), gr_values.size());
+            filepath, nodes.numbers.size(), gl.values.size(), gr.values.size());
     }
 }
 
