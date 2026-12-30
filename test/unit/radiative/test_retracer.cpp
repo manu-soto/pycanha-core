@@ -953,8 +953,7 @@ TEST_CASE("The retracer checks the model and the tables",
         rad::RadiativeRetracer retracer(device, gmm, model, space_node);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
     }
-    SECTION("IR properties adding up to more than 1") {
-        add_paint_table(*model);
+    const auto make_shiny_plate = [] {
         auto shiny = std::make_shared<GeometryModel>("shiny");
         auto material = std::make_shared<OpticalMaterial>(
             "shiny", OpticalMaterial::Properties{0.2, 0.3, 0.0, 0.3, 0.0, 0.0});
@@ -963,8 +962,21 @@ TEST_CASE("The retracer checks the model and the tables",
             "plate",
             Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
             one_sided(material, 1)));
-        rad::RadiativeRetracer retracer(device, shiny, model, space_node);
+        return shiny;
+    };
+    SECTION("IR properties adding up to more than 1") {
+        add_paint_table(*model);
+        rad::RadiativeRetracer retracer(device, make_shiny_plate(), model,
+                                        space_node);
         REQUIRE_THROWS_AS(retracer.initialize(), std::invalid_argument);
+    }
+    SECTION("IR properties adding up to 1, a little more in single precision") {
+        model->parameters().add_table(
+            "eps_paint", pycanha::LookupTable1D(Eigen::Vector2d(t_low, t_high),
+                                                Eigen::Vector2d(eps_low, 0.7)));
+        rad::RadiativeRetracer retracer(device, make_shiny_plate(), model,
+                                        space_node, few_ray_options());
+        REQUIRE_NOTHROW(retracer.initialize());
     }
     SECTION("a threshold on a node that is not in the model") {
         add_paint_table(*model);

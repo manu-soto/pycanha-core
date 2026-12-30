@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "retracer_network.hpp"
 
@@ -24,9 +25,6 @@ namespace {
 
 using Triplet = Eigen::Triplet<double, SparseIndex>;
 
-// An emissivity may exceed its face's capture by this much, as a face's
-// properties may add up to 1 plus the same slack in the scene.
-constexpr double capture_slack = 1e-6;
 // Dense systems or node blocks above this size run to gigabytes: refused
 // rather than left to exhaust the memory.
 constexpr Index max_dense = 20'000;
@@ -77,9 +75,9 @@ void check_sizes(const GebhartInput& input) {
 }
 
 // Throws for an emissivity outside [0, capture]; returns it clamped to the
-// capture (it may exceed it by the slack).
+// capture (it may exceed it by what a face's properties may add up to above 1).
 double checked_emissivity(double emissivity, double capture) {
-    if (!(emissivity >= 0.0) || !(emissivity <= capture + capture_slack)) {
+    if (!(emissivity >= 0.0) || !(emissivity <= capture + PROPERTY_SUM_SLACK)) {
         throw std::invalid_argument(
             "CondensedGebhart: an emissivity is outside [0, 1 - specular - "
             "transmissivity] of its face: " +
