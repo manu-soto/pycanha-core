@@ -26,6 +26,9 @@ namespace pycanha::radiative {
 // the diagonal is rejected rather than folded in: it would double-count the
 // coupling it duplicates.
 //
+// An area and an entry must be finite and not negative, and the area positive
+// for a face with a view factor: std::invalid_argument otherwise.
+//
 // `space_fraction_policy` decides what each row's deficit (1 - row_sum)
 // means: 1.0 (default) treats it as a real view to space; 0.0 renormalizes
 // the row to sum to one (closed-enclosure assumption, i.e. the deficit is
@@ -77,9 +80,9 @@ namespace pycanha::radiative {
 // refining such faces brings this to the trace. The exchange's own noise is
 // common to every source vector spread with it.
 //
-// Refused: sizes that do not match, an entry below the diagonal, a source
-// that is negative or not finite, and a source on a face with A_j a_j = 0
-// (its row of the exchange is empty, so nothing says where its light goes).
+// Refused: sizes that do not match, an entry below the diagonal, an area or a
+// source that is negative or not finite, and a source on a face with A_j a_j =
+// 0 (its row of the exchange is empty, so nothing says where its light goes).
 [[nodiscard]] Eigen::VectorXd absorb_diffuse_sources(
     const ExchangeResult& exchange, const MaterialTable& materials,
     std::span<const double> face_areas, const Eigen::VectorXd& sources);

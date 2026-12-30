@@ -1,10 +1,13 @@
 #include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -196,6 +199,39 @@ TEST_CASE("radiative gebhart: invalid inputs are rejected",
         std::invalid_argument);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("radiative gebhart: areas and view factors that are not are refused",
+          "[radiative][gebhart]") {
+    const Eigen::VectorXd emissivity = Eigen::VectorXd::Constant(4, 0.5);
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    const auto by_face = [&](const rad::SparseMatrix& vf,
+                             const std::vector<double>& areas) {
+        static_cast<void>(rad::gebhart_factors(vf, emissivity, areas));
+    };
+    const auto by_node = [&](const rad::SparseMatrix& vf,
+                             const std::vector<double>& areas) {
+        static_cast<void>(rad::gebhart_node_factors(
+            vf, emissivity, std::vector<NodeNum>{1, 2, 3, 4}, areas));
+    };
+    // Faces 0 and 2 see each other; 1 and 3 see nothing.
+    const rad::SparseMatrix vf = make_csr(4, {{0, 2, 0.4}});
+    const double area = GENERATE_COPY(nan, infinity, -1.0, 0.0);
+    CAPTURE(area);
+    const std::vector<double> areas{area, 1.0, 1.0, 1.0};
+    REQUIRE_THROWS_AS(by_face(vf, areas), std::invalid_argument);
+    REQUIRE_THROWS_AS(by_node(vf, areas), std::invalid_argument);
+    const std::vector<double> ones(4, 1.0);
+    for (const double entry : {nan, infinity, -0.4}) {
+        const rad::SparseMatrix wrong = make_csr(4, {{0, 2, entry}});
+        REQUIRE_THROWS_AS(by_face(wrong, ones), std::invalid_argument);
+        REQUIRE_THROWS_AS(by_node(wrong, ones), std::invalid_argument);
+    }
+    // A face without area that sees nothing changes nothing.
+    REQUIRE_NOTHROW(by_face(vf, {1.0, 0.0, 1.0, 1.0}));
+    REQUIRE_NOTHROW(by_node(vf, {1.0, 0.0, 1.0, 1.0}));
+}
+
 TEST_CASE("radiative gebhart: matrix path agrees with the MCRT kernel",
           "[radiative][gpu][gebhart]") {
     if (!rad::is_available()) {
@@ -320,6 +356,14 @@ namespace {
 TEST_CASE("radiative gebhart: diffuse sources refuse what cannot be spread",
           "[radiative][gebhart]") {
     const DiffuseFixture fixture = make_diffuse_fixture();
+    // An area that is none: its share of the light would be lost.
+    for (const double area : {std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::quiet_NaN(), -1.0}) {
+        DiffuseFixture wrong = make_diffuse_fixture();
+        wrong.areas.front() = area;
+        REQUIRE(spreading_refused(wrong, wrong.exchange,
+                                  Eigen::Vector3d(0.0, 1.0, 0.0)));
+    }
     // Light from the face that absorbs nothing: its row is empty.
     REQUIRE(spreading_refused(fixture, fixture.exchange,
                               Eigen::Vector3d(0.0, 0.0, 1.0)));
