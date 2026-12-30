@@ -773,7 +773,7 @@ SolverMemory Solver::estimate_memory_quietly() {
         prepare(/*log_warnings=*/false);
         if (!_prepared) {
             throw std::runtime_error(std::format(
-                "{}: the analysis of the matrix failed; see the log", name()));
+                "{}: the solver could not be prepared; see the log", name()));
         }
     }
     return memory_now();

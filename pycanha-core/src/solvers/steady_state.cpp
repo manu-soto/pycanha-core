@@ -161,6 +161,15 @@ void SteadyState::prepare(bool log_warnings) {
     _derivative_parameter_names.clear();
     // Throws before anything is built when the settings contradict.
     initialize_common(log_warnings);
+    if (nd == 0) {
+        // Not every library takes a matrix without rows.
+        SPDLOG_LOGGER_ERROR(get_logger(),
+                            "{}: the model has no diffusive node, so there is "
+                            "nothing to solve.",
+                            name());
+        release();
+        return;
+    }
     _symmetric = _resolved.factorization == Factorization::CHOLESKY;
     _radiation = has_radiation();
     _network =

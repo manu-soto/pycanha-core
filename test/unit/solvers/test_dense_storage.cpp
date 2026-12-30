@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -323,6 +324,37 @@ TEST_CASE("The network shape counts each coupled pair once",
     REQUIRE(shape.nodes == 9);
     REQUIRE(shape.mean_couplings == Catch::Approx(26.0 / 9.0));
     REQUIRE(shape.fill == Catch::Approx(35.0 / 81.0));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("A model without diffusive nodes is refused by every backend",
+          "[solver][dense]") {
+    const auto model =
+        std::make_shared<pycanha::ThermalMathematicalModel>("boundary");
+    if (GENERATE(false, true)) {
+        for (const int number : {10, 11}) {
+            pycanha::Node node(number);
+            node.set_type(pycanha::BOUNDARY_NODE);
+            node.set_T(300.0);
+            model->add_node(node);
+        }
+        model->add_conductive_coupling(10, 11, 1.0);
+    }
+    for (const auto& [label, settings] :
+         transient_configs(/*radiation=*/false)) {
+        CAPTURE(label);
+        SteadyState steady(model);
+        steady.set_settings(settings);
+        steady.initialize();
+        REQUIRE_FALSE(steady.is_initialized());
+        steady.solve();
+        REQUIRE_FALSE(steady.converged());
+
+        CrankNicolson transient(model);
+        transient.set_settings(settings);
+        transient.set_simulation_time(0.0, 100.0, 10.0, 0.0);
+        REQUIRE_THROWS_AS(transient.initialize(), std::runtime_error);
+    }
 }
 
 TEST_CASE("auto_configure() chooses dense storage for an enclosure",
