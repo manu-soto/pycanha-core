@@ -157,7 +157,7 @@ A formula that reads node temperatures makes its target follow the temperatures 
 
 `JacobianPropagation` differentiates the steps of the capacity scheme the solve uses, so its derivatives match central differences of solves of the same steps to the solver's tolerance.
 
-A table call is differentiated through the table's slope. For `Linear` interpolation that is the slope of the segment that holds the argument, and of the segment above it at a breakpoint, so a derivative jumps where the argument crosses a breakpoint. The stepped interpolations and `Constant` extrapolation have a slope of zero. A `Periodic` table takes the slope at the wrapped argument, so its last point has the slope of the first segment.
+A table call is differentiated through the table's slope. For `Linear` interpolation that is the slope of the segment that holds the argument, and of the segment above it at a breakpoint, so a derivative jumps where the argument crosses a breakpoint. The stepped interpolations, inside the table's range, and `Constant` extrapolation have a slope of zero; `Linear` extrapolation has that of the end segment, whatever the interpolation. A `Periodic` table takes the slope at the wrapped argument, so its last point has the slope of the first segment.
 
 The mean `name(from, to)` has the derivative `(name(from, to) - name(from)) / (to - from)` with respect to `from`, and the same with the arguments swapped with respect to `to`; when both are equal, half the slope at that point for each.
 

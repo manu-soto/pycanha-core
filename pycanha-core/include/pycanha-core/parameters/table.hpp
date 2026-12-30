@@ -123,8 +123,9 @@ struct TableView {
 }
 
 // The derivative of table_value with respect to `argument`: the segment
-// slope for `Linear` interpolation, zero for the stepped methods and for
-// `Constant` extrapolation. At a breakpoint it is the slope of the segment
+// slope for `Linear` interpolation and for `Linear` extrapolation of any
+// method, zero between the points of a stepped table and for `Constant`
+// extrapolation. At a breakpoint it is the slope of the segment
 // above it, which for the last point of a `Periodic` table is the first one.
 [[nodiscard]] double table_slope(const TableView& table, double argument);
 
