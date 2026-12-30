@@ -332,6 +332,7 @@ void SteadyState::solve() {
         // iteration on old factors fails on a zero right-hand side.
         const bool settled = _resolved.reuse_factors && _b.isZero(0.0);
         if (!settled && !factorize_and_solve_step()) {
+            warn_of_held_node(/*converged=*/false);
             finish_solve_report(start, /*failed=*/true);
             return;
         }
@@ -349,6 +350,7 @@ void SteadyState::solve() {
         } else {
             Td = Td_solver;
         }
+        hold_above_absolute_zero(factor);
         // Judged now, against the trace this solve used: the callback below
         // may trace again at the new temperatures. The first solve used what
         // the callbacks and the heaters had left before this solve(): they
@@ -373,6 +375,7 @@ void SteadyState::solve() {
         }
     }
 
+    warn_of_held_node(converged);
     record_steady_iterations(iterations_done, converged);
     record_balance();
     record_retracer();
@@ -390,6 +393,36 @@ void SteadyState::solve() {
     }
     finish_solve_report(start, /*failed=*/!cut_off.empty());
     end_retracer();
+}
+
+void SteadyState::hold_above_absolute_zero(double factor) {
+    _held_node = -1;
+    // Rounding leaves a node at 0 K a little below it.
+    const double lowest = -_resolved.tolerance;
+    // Where nothing radiates the temperatures may be of any scale.
+    if (!(Td.array() < lowest).any() || !radiates()) {
+        return;
+    }
+    for (Index node = 0; node < nd; ++node) {
+        if (Td(node) < lowest) {
+            Td(node) = 0.5 * (Td(node) - (factor * dTd(node)));
+            if (_held_node < 0) {
+                _held_node = node;
+            }
+        }
+    }
+}
+
+bool SteadyState::radiates() const {
+    return KRdd.cwiseAbs().sum() > 0.0 || KRdb.cwiseAbs().sum() > 0.0;
+}
+
+void SteadyState::warn_of_held_node(bool converged) {
+    if (!converged && _held_node >= 0) {
+        warn(std::format(
+            "not converged: the last iteration takes node {} below 0 K",
+            tmm.nodes().node_label_from_idx(_held_node)));
+    }
 }
 
 void SteadyState::start_positive() {

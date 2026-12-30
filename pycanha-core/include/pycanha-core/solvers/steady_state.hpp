@@ -140,6 +140,8 @@ class SteadyState : public Solver {
     // The network holds the factors of the tangent at the temperatures of
     // the last converged solve(); solve() and initialize() clear it.
     bool _tangent_factorized = false;
+    // The first node the last iteration held above 0 K, or -1.
+    Index _held_node = -1;
     std::vector<std::string> _derivative_parameter_names;
 
     void assemble_rhs();
@@ -154,6 +156,14 @@ class SteadyState : public Solver {
     // temperature of the model, 273.15 K or more, with a warning (the steady
     // state does not depend on where its iteration starts).
     void start_positive();
+    // In a network with radiation the T^4 balance also closes below 0 K, and
+    // the iteration can settle there. A temperature that an iteration takes
+    // below 0 K falls to half of what it was instead. `factor` is the part of
+    // the change that was applied. Remembers the first node it held.
+    void hold_above_absolute_zero(double factor);
+    // Whether any radiative coupling has a value.
+    [[nodiscard]] bool radiates() const;
+    void warn_of_held_node(bool converged);
     // The relative residual of the energy balance at the current
     // temperatures and loads (see the setting residual_tolerance).
     [[nodiscard]] double relative_residual_now();
