@@ -91,6 +91,9 @@ ExpressionFormula::ExpressionFormula(
 }
 
 void ExpressionFormula::resolve_inputs() {
+    _parameter_names = _parameters == nullptr
+                           ? _shape->parameter_names
+                           : detail::current_names(*_shape, *_parameters);
     _inputs.clear();
     if (_shape->entities.empty()) {
         return;
@@ -120,7 +123,7 @@ FormulaKind ExpressionFormula::kind() const noexcept { return _shape->kind; }
 
 const Formula::DependencyList& ExpressionFormula::parameter_dependencies()
     const noexcept {
-    return _shape->parameter_names;
+    return _parameter_names;
 }
 
 const std::vector<Entity>& ExpressionFormula::entity_dependencies()
@@ -150,8 +153,7 @@ std::vector<double> ExpressionFormula::input_values() const {
             *_parameters, _shape->parameter_indices[input.index]);
         if (value == nullptr) {
             throw std::runtime_error("ExpressionFormula lost parameter '" +
-                                     _shape->parameter_names[input.index] +
-                                     "'");
+                                     _parameter_names[input.index] + "'");
         }
         values.push_back(*value);
     }
@@ -233,7 +235,8 @@ const std::string& ExpressionFormula::expression() const {
             *_shape, _values.nodes, _values.numbers,
             entity().network() != nullptr
                 ? &std::as_const(*entity().network()).nodes()
-                : nullptr);
+                : nullptr,
+            _parameters);
     }
     return _expression;
 }

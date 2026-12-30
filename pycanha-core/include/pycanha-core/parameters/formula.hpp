@@ -131,7 +131,8 @@ class ExpressionFormula final : public Formula {
     [[nodiscard]] std::unique_ptr<Formula> clone() const override;
     [[nodiscard]] double get_value() const override;
     [[nodiscard]] std::vector<double>* get_derivative_values() override;
-    // Printed from the shape and the formula's numbers on the first call.
+    // Printed from the shape and the formula's numbers on the first call,
+    // with the names its parameters have then.
     [[nodiscard]] const std::string& expression() const;
     [[nodiscard]] Origin origin() const noexcept override { return _origin; }
 
@@ -152,6 +153,8 @@ class ExpressionFormula final : public Formula {
     detail::ShapeValues _values;
     // The entities read, in the order of the shape's entity inputs.
     std::vector<Entity> _inputs;
+    // The parameters read, in the order of the shape's.
+    std::vector<std::string> _parameter_names;
     mutable std::string _expression;
     std::unique_ptr<std::vector<double>> _derivatives;
     Origin _origin{Origin::user};

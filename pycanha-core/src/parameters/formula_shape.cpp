@@ -18,6 +18,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -824,6 +825,54 @@ constexpr std::array<std::string_view, 13> parser_constants = {
     "e",  "E",   "EulerGamma", "Catalan", "GoldenRatio", "pi",   "I",
     "oo", "inf", "zoo",        "nan",     "True",        "False"};
 
+// Whether `name` is one of the parser's constants in `text`, and not a
+// parameter that has its name.
+[[nodiscard]] bool is_constant(const ShapeText& text, std::string_view name) {
+    return std::ranges::contains(parser_constants, name) &&
+           !std::ranges::contains(text.symbols, name);
+}
+
+// The value of a constant of the parser as a number to parse; its name when
+// it is not one real number.
+[[nodiscard]] std::string constant_text(std::string_view name) {
+    if (name == "I" || name == "True" || name == "False") {
+        return std::string(name);
+    }
+    const double value = SymEngine::eval_double(
+        *parse_expression(std::string(name), name, {}).tree);
+    return std::isfinite(value) ? std::format("{}", value) : std::string(name);
+}
+
+// `text` with every name replaced by what `written` gives for it. A name that
+// opens a slot or a parenthesis is an entity or a function, and one before a
+// colon belongs to a node of a submodel.
+template <typename Written>
+[[nodiscard]] std::string with_names(std::string_view text,
+                                     const Written& written) {
+    std::string result;
+    std::size_t position = 0U;
+    while (position < text.size()) {
+        const char ch = text[position];
+        if (!starts_identifier(ch)) {
+            // A number whole, so that its exponent is not taken for a name.
+            const auto end =
+                std::max(scan_number(text, position), position + 1U);
+            result += text.substr(position, end - position);
+            position = end;
+            continue;
+        }
+        const auto end = scan_identifier(text, position);
+        const auto name = text.substr(position, end - position);
+        const auto after = skip_blanks(text, end);
+        const bool opens = (after < text.size()) &&
+                           ((text[after] == '{') || (text[after] == '(') ||
+                            (text[after] == ':'));
+        result += opens ? std::string(name) : written(name);
+        position = end;
+    }
+    return result;
+}
+
 [[nodiscard]] FormulaKind kind_of(const FormulaShape& shape) {
     if (!shape.entities.empty()) {
         return FormulaKind::Entities;
@@ -1168,22 +1217,94 @@ const LoweredExpression& require_derivative(const FormulaShape& shape,
     return derivatives.lowered[input];
 }
 
+std::vector<std::string> current_names(const FormulaShape& shape,
+                                       const Parameters& parameters) {
+    std::vector<std::string> names = shape.parameter_names;
+    for (std::size_t i = 0U; i < names.size(); ++i) {
+        if (auto name =
+                parameters.get_parameter_name(shape.parameter_indices[i]);
+            name.has_value()) {
+            names[i] = *std::move(name);
+        }
+    }
+    return names;
+}
+
+ShapeText current_text(const FormulaShape& shape,
+                       const Parameters& parameters) {
+    ShapeText text = shape.text;
+    // By name in capitals: the text may write a parameter in another case.
+    std::map<std::string, std::string> renamed;
+    const auto names = current_names(shape, parameters);
+    for (std::size_t i = 0U; i < names.size(); ++i) {
+        if (upper(names[i]) != upper(shape.parameter_names[i])) {
+            renamed.emplace(upper(shape.parameter_names[i]), names[i]);
+        }
+    }
+    // Another parameter may have the name of a constant read here by now.
+    const auto is_taken = [&parameters](std::string_view name) {
+        return parameters.contains(std::string(name));
+    };
+    if (renamed.empty() && std::ranges::none_of(parser_constants, is_taken)) {
+        return text;
+    }
+    const auto is_new = [&renamed](std::string_view name) {
+        return std::ranges::contains(std::views::values(renamed), name);
+    };
+    const auto written = [&](std::string_view name) {
+        if (is_constant(shape.text, name)) {
+            return is_taken(name) ? constant_text(name) : std::string(name);
+        }
+        const auto found = renamed.find(upper(name));
+        return found == renamed.end() ? std::string(name) : found->second;
+    };
+    text.print = with_names(shape.text.print, written);
+    text.expression = with_names(shape.text.expression, written);
+    std::erase_if(text.symbols, [&renamed](const std::string& symbol) {
+        return renamed.contains(upper(symbol));
+    });
+    for (const auto name : parser_constants) {
+        if (is_new(name)) {
+            text.symbols.emplace_back(name);
+        }
+    }
+    return text;
+}
+
+std::string with_own_constants(std::string_view expression,
+                               std::span<const std::string> read,
+                               const Parameters& parameters) {
+    return with_names(expression, [&](std::string_view name) {
+        const bool constant =
+            std::ranges::contains(parser_constants, name) &&
+            std::ranges::none_of(read, [name](const std::string& parameter) {
+                return upper(parameter) == upper(name);
+            });
+        return constant && parameters.contains(std::string(name))
+                   ? constant_text(name)
+                   : std::string(name);
+    });
+}
+
 std::string print_expression(const FormulaShape& shape,
                              std::span<const NodeNum> nodes,
                              std::span<const double> numbers,
-                             const Nodes* names) {
-    const std::string_view print = shape.text.print;
+                             const Nodes* names, const Parameters* parameters) {
+    const std::string print = parameters == nullptr
+                                  ? shape.text.print
+                                  : current_text(shape, *parameters).print;
     std::string result;
     result.reserve(print.size() + 16U);
     std::size_t position = 0U;
     while (position < print.size()) {
         const auto open = print.find('{', position);
-        result += print.substr(position, open - position);
-        if (open == std::string_view::npos) {
+        result.append(print, position, open - position);
+        if (open == std::string::npos) {
             break;
         }
         const auto close = print.find('}', open);
-        const auto inside = print.substr(open + 1U, close - open - 1U);
+        const auto inside =
+            std::string_view(print).substr(open + 1U, close - open - 1U);
         if (inside.starts_with('#')) {
             result += format_number(numbers[to_index(inside.substr(1U))]);
         } else {

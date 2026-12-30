@@ -530,8 +530,11 @@ class Formulas {
     // parameters, else a new one.
     [[nodiscard]] std::shared_ptr<const detail::FormulaShape> shape_for(
         detail::ShapeText text, std::string_view display);
+    // `shape` as a shape of these parameters. `named` are those it was built
+    // on, or a copy of them: they have the names of what it reads.
     [[nodiscard]] std::shared_ptr<const detail::FormulaShape> adopt_shape(
-        const std::shared_ptr<const detail::FormulaShape>& shape);
+        const std::shared_ptr<const detail::FormulaShape>& shape,
+        const Parameters* named);
     // Why a formula of `shape` with these node numbers cannot be added (an
     // entity it reads does not exist), if it cannot.
     [[nodiscard]] std::optional<std::string> missing_input(

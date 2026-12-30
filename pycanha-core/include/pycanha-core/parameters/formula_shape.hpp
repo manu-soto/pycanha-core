@@ -223,13 +223,31 @@ struct TimedLine {
     const FormulaShape& shape, const TimedCall& call,
     std::span<const double> numbers, const Parameters& parameters);
 
+// The names that the parameters of `shape` have now in `parameters`, which are
+// those it was built on or a copy of them. One removed has the name it had when
+// the formula was written.
+[[nodiscard]] std::vector<std::string> current_names(
+    const FormulaShape& shape, const Parameters& parameters);
+// The text of `shape` with those names: a formula goes on reading a parameter
+// that is renamed, and its text must say so.
+[[nodiscard]] ShapeText current_text(const FormulaShape& shape,
+                                     const Parameters& parameters);
+// The text of a formula that reads the parameters `read`, for another model
+// with these `parameters`: a constant of the parser whose name one of them has
+// is written as its number.
+[[nodiscard]] std::string with_own_constants(std::string_view expression,
+                                             std::span<const std::string> read,
+                                             const Parameters& parameters);
+
 // The expression of one formula of `shape`. Negative numbers are put in
 // parentheses; a node of a submodel is written with the name `names` gives
-// its submodel now (T:panel:5, GL(panel:5,12)).
+// its submodel now (T:panel:5, GL(panel:5,12)), and a parameter with the one
+// `parameters` gives it, when there are any.
 [[nodiscard]] std::string print_expression(const FormulaShape& shape,
                                            std::span<const NodeNum> nodes,
                                            std::span<const double> numbers,
-                                           const Nodes* names);
+                                           const Nodes* names,
+                                           const Parameters* parameters);
 
 }  // namespace detail
 
