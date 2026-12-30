@@ -386,11 +386,11 @@ using Builder = std::shared_ptr<Model> (*)(const NetworkData&);
 }
 
 [[nodiscard]] Measurement run_adaptive(const Sizes& sizes) {
-    return measure_adaptive(sizes, false);
+    return measure_adaptive(sizes, /*capacities_follow=*/false);
 }
 
 [[nodiscard]] Measurement run_adaptive_callback(const Sizes& sizes) {
-    return measure_adaptive(sizes, true);
+    return measure_adaptive(sizes, /*capacities_follow=*/true);
 }
 
 }  // namespace
