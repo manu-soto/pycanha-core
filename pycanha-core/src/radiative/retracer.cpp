@@ -543,6 +543,7 @@ void RadiativeRetracer::prepare_gebhart() {
     std::vector<double> capture(num_faces, 0.0);
     std::vector<double> emissivity(num_faces, 0.0);
     std::vector<std::uint8_t> variable(num_faces, 0);
+    _tabled_without_node.clear();
     for (std::size_t face = 0; face < num_faces; ++face) {
         const auto row = static_cast<Eigen::Index>(face);
         const float specular = rows.properties(row, 1);
@@ -566,6 +567,9 @@ void RadiativeRetracer::prepare_gebhart() {
         } else {
             emissivity[face] =
                 face_emissivity(face, material, RowState::CURRENT);
+            if (material.view.has_value()) {
+                _tabled_without_node.emplace_back(face, emissivity[face]);
+            }
         }
     }
     _scene.update_materials(rows);
@@ -590,7 +594,20 @@ void RadiativeRetracer::prepare_gebhart() {
     _statistics.eliminated_faces = _gebhart->eliminated_faces();
 }
 
+bool RadiativeRetracer::fixed_emissivity_changed() const {
+    return std::ranges::any_of(_tabled_without_node, [this](const auto& held) {
+        const auto& [face, emissivity] = held;
+        const Material& material = _geometry.materials[static_cast<std::size_t>(
+            _geometry.face_materials[face])];
+        return face_emissivity(face, material, RowState::CURRENT) != emissivity;
+    });
+}
+
 SparseMatrix RadiativeRetracer::recompute_nodes(RowState state) {
+    if (fixed_emissivity_changed()) {
+        prepare_gebhart();
+        ++_statistics.traces;
+    }
     const std::span<const Index> faces = _gebhart->variable_faces();
     _variable_emissivity.resize(faces.size());
     for (std::size_t k = 0; k < faces.size(); ++k) {
