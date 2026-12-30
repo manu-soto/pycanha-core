@@ -613,6 +613,18 @@ Entity Formulas::resolve_entity(std::string_view entity) const {
     return *resolved;
 }
 
+Entity Formulas::own_entity(const Entity& entity) const {
+    if (entity.network() == _network.get()) {
+        return entity;
+    }
+    if (node_key::in_submodel(entity.key_1()) ||
+        node_key::in_submodel(entity.key_2())) {
+        return resolve_entity(entity.string_representation());
+    }
+    return Entity::from_keys(*ensure_network(_network), entity.type(),
+                             entity.key_1(), entity.key_2());
+}
+
 std::optional<Entity> Formulas::try_resolve_entity(
     std::string_view entity) const {
     if (_network == nullptr) {
@@ -868,17 +880,19 @@ void Formulas::insert_user(
 
 std::shared_ptr<Formula> Formulas::create_formula(
     const Entity& entity, const std::string& formula_string) {
-    auto [shape, values] = read_formula(entity, formula_string);
+    const Entity target = own_entity(entity);
+    auto [shape, values] = read_formula(target, formula_string);
     return std::make_shared<ExpressionFormula>(
-        ExpressionFormula::Key{}, entity, std::move(shape), std::move(values),
+        ExpressionFormula::Key{}, target, std::move(shape), std::move(values),
         _parameters.get(), _network.get(), Origin::user);
 }
 
 void Formulas::add_formula(const Entity& entity, double value) {
     static_cast<void>(ensure_network(_network));
-    auto formula = detail::constant_formula(entity, value);
+    const Entity target = own_entity(entity);
+    auto formula = detail::constant_formula(target, value);
     const auto shape = shape_for(std::move(formula.text), "constant");
-    insert_user(shape, entity, formula.values);
+    insert_user(shape, target, formula.values);
 }
 
 void Formulas::add_formula(std::string_view entity, double value) {
@@ -887,11 +901,12 @@ void Formulas::add_formula(std::string_view entity, double value) {
 
 void Formulas::add_formula(const Entity& entity,
                            const std::string& formula_string) {
-    if (has_live(key_of(entity))) {
-        throw std::invalid_argument(already_exists(entity));
+    const Entity target = own_entity(entity);
+    if (has_live(key_of(target))) {
+        throw std::invalid_argument(already_exists(target));
     }
-    const auto [shape, values] = read_formula(entity, formula_string);
-    insert_user(shape, entity, values);
+    const auto [shape, values] = read_formula(target, formula_string);
+    insert_user(shape, target, values);
 }
 
 void Formulas::add_formula(std::string_view entity,
@@ -901,9 +916,9 @@ void Formulas::add_formula(std::string_view entity,
 
 void Formulas::add_callable_formula(const Entity& entity,
                                     CallableFormula::Function function) {
-    append_callable(
-        std::make_shared<CallableFormula>(entity, std::move(function)),
-        Origin::user);
+    append_callable(std::make_shared<CallableFormula>(own_entity(entity),
+                                                      std::move(function)),
+                    Origin::user);
 }
 
 void Formulas::add_callable_formula(std::string_view entity,
@@ -914,13 +929,18 @@ void Formulas::add_callable_formula(std::string_view entity,
 void Formulas::add_formula(const Formula& formula) {
     if (const auto* callable = dynamic_cast<const CallableFormula*>(&formula);
         callable != nullptr) {
-        append_callable(std::make_shared<CallableFormula>(callable->entity(),
-                                                          callable->function()),
-                        Origin::user);
+        add_callable_formula(callable->entity(), callable->function());
         return;
     }
     const auto& expression = dynamic_cast<const ExpressionFormula&>(formula);
     static_cast<void>(ensure_network(_network));
+    // The nodes of a formula name their submodels by the ids of its own
+    // model. In another one those may be other submodels: read it as text.
+    if (expression.entity().network() != _network.get()) {
+        add_formula(expression.entity().string_representation(),
+                    expression.expression());
+        return;
+    }
     const auto shape = adopt_shape(expression._shape);
     if (auto missing = missing_input(*shape, expression._values.nodes);
         missing.has_value()) {
@@ -934,9 +954,9 @@ void Formulas::add_formula(const std::shared_ptr<Formula>& formula) {
         throw std::invalid_argument("Cannot add a null formula");
     }
     // A callable added by pointer is stored as it is, so the caller keeps
-    // the same object.
+    // the same object; one of another model writes there, and is not.
     if (auto callable = std::dynamic_pointer_cast<CallableFormula>(formula);
-        callable != nullptr) {
+        callable != nullptr && callable->entity().network() == _network.get()) {
         append_callable(callable, Origin::user);
         return;
     }
