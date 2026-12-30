@@ -489,7 +489,8 @@ void CrankNicolson::compute_output_schedule() {
     const double time_step = _resolved.time_step;
     if (adapts_step()) {
         // The start, start_time + k output_interval before end_time, and
-        // the end; the number of steps is known only once they are done.
+        // the end; the number of steps is known only once they are done. A
+        // run of no length takes none: its start is its only output.
         const double interval = _resolved.output_interval;
         const int inner =
             interval > 0.0
@@ -498,7 +499,7 @@ void CrankNicolson::compute_output_schedule() {
                                1,
                            0)
                 : 0;
-        num_outputs = inner + 2;
+        num_outputs = total_sim_time > eps_time ? inner + 2 : 1;
         num_time_steps = 0;
         _full_steps = 0;
         _end_step = time_step;
