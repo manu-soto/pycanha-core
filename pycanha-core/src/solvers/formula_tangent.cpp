@@ -6,7 +6,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -44,19 +43,12 @@ namespace {
 std::vector<std::string> selected_parameters(
     const ThermalMathematicalModel& model, std::string_view solver) {
     const auto& formulas = model.formulas();
-    std::unordered_set<std::string> read;
-    for (const auto& formula : formulas.formulas()) {
-        const auto& dependencies = formula->parameter_dependencies();
-        read.insert(dependencies.begin(), dependencies.end());
-    }
-    std::vector<std::string> names;
-    for (const auto& name :
-         formulas.parameters_with_derivatives().parameter_names()) {
-        if (!read.contains(name)) {
+    auto names = formulas.parameters_with_derivatives().parameter_names();
+    for (const auto& name : names) {
+        if (!formulas.reads_parameter(name)) {
             throw std::invalid_argument("Derivative parameter '" + name +
                                         "' is not read by any formula");
         }
-        names.push_back(name);
     }
     if (names.empty()) {
         throw std::invalid_argument(

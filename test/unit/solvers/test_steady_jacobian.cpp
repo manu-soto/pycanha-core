@@ -357,6 +357,62 @@ TEST_CASE("SteadyState jacobian leaves the next solve as it was",
             1e-9);
 }
 
+TEST_CASE("SteadyState jacobian follows a parameter that is renamed",
+          "[solver][steady][jacobian]") {
+    // Two nodes, each with a load and 1 W/K to 280 K: T1 = 280 + load^2 and
+    // T2 = 280 + 3 load, the first one written while the parameter was "q".
+    const auto model =
+        std::make_shared<pycanha::ThermalMathematicalModel>("renamed");
+    for (const int number : {1, 2}) {
+        pycanha::Node node(number);
+        node.set_T(280.0);
+        model->add_node(node);
+    }
+    pycanha::Node sink(9);
+    sink.set_type(pycanha::BOUNDARY_NODE);
+    sink.set_T(280.0);
+    model->add_node(sink);
+    model->add_conductive_coupling(1, 9, 1.0);
+    model->add_conductive_coupling(2, 9, 1.0);
+    auto& formulas = model->formulas();
+    auto& selected = formulas.parameters_with_derivatives();
+    model->parameters().add_parameter("q", 10.0);
+    formulas.add_formula("QI1", "q * q");
+
+    const bool selected_first = GENERATE(true, false);
+    CAPTURE(selected_first);
+    if (selected_first) {
+        selected.add_parameter("q");
+    }
+    model->parameters().rename_parameter("q", "load");
+    if (!selected_first) {
+        selected.add_parameter("load");
+    }
+    formulas.add_formula("QI2", "3 * load");
+
+    CHECK(selected.parameter_names() == std::vector<std::string>{"load"});
+    CHECK(selected.contains("load"));
+    CHECK_FALSE(selected.contains("q"));
+    CHECK(formulas.reads_parameter("load"));
+    CHECK_FALSE(formulas.reads_parameter("q"));
+    const auto dependencies = formulas.dependencies();
+    REQUIRE(dependencies.parameters.contains("load"));
+    CHECK(dependencies.parameters.at("load").size() == 2U);
+    CHECK_FALSE(dependencies.parameters.contains("q"));
+
+    SteadyState solver(model);
+    configure(solver, {});
+    solver.initialize();
+    solver.solve();
+    const Eigen::MatrixXd jacobian = solver.jacobian();
+    REQUIRE(jacobian.cols() == 1);
+    CHECK(jacobian(index_of(model, 1), 0) == Catch::Approx(20.0));
+    CHECK(jacobian(index_of(model, 2), 0) == Catch::Approx(3.0));
+
+    CHECK(selected.remove_parameter("load"));
+    CHECK(selected.parameter_names().empty());
+}
+
 TEST_CASE("SteadyState jacobian needs a solve", "[solver][steady][jacobian]") {
     const auto model = make_parametric_radiative_model();
     SteadyState solver(model);
