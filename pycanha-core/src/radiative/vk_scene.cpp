@@ -107,10 +107,6 @@ std::uint32_t sampler_flags(const TraceSettings& settings) {
     return settings.sampler == Sampler::Sobol ? flag_qmc : 0U;
 }
 
-// Tolerated float slack when validating that absorptivity + specular +
-// transmission of a band does not exceed one.
-constexpr auto property_sum_slack = static_cast<float>(PROPERTY_SUM_SLACK);
-
 // Enum names that do not fit the line-length limit where they are needed.
 constexpr VkStructureType stype_triangles_data =
     VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
@@ -194,27 +190,6 @@ VkTransformMatrixKHR to_vk_transform(const InstanceDataGpu& instance) {
     VkTransformMatrixKHR out;
     std::memcpy(&out.matrix, instance.tf_rows.data(), sizeof(out.matrix));
     return out;
-}
-
-// The kernels assume physically-consistent rows (the shaders never
-// renormalize), so reject impossible tables up front for both bands.
-void validate_material_properties(const MaterialTable& materials) {
-    for (Eigen::Index row = 0; row < materials.properties.rows(); ++row) {
-        for (int band_offset = 0; band_offset < 6; band_offset += 3) {
-            const float a = materials.properties(row, band_offset);
-            const float s = materials.properties(row, band_offset + 1);
-            const float t = materials.properties(row, band_offset + 2);
-            if (a < 0.0F || s < 0.0F || t < 0.0F ||
-                a + s + t > 1.0F + property_sum_slack) {
-                throw std::invalid_argument(
-                    "pycanha::radiative: material row " + std::to_string(row) +
-                    " has an invalid " +
-                    (band_offset == 0 ? std::string("IR")
-                                      : std::string("solar")) +
-                    " property triplet (each in [0, 1], sum <= 1)");
-            }
-        }
-    }
 }
 
 // Packs the 6-DOF property rows into the tightly-packed float layout the
@@ -476,7 +451,8 @@ SceneImpl::SceneImpl(DeviceImpl& device, std::vector<ScenePart> parts,
             "pycanha::radiative: material table has no faces (build it "
             "from the same model as the parts)");
     }
-    validate_material_properties(_materials);
+    // The shaders never renormalize a row nor check an index.
+    check_material_table(_materials);
     for (std::size_t i = 0; i < parts.size(); ++i) {
         if (parts[i].part_id != i) {
             throw std::invalid_argument(
@@ -1579,7 +1555,7 @@ void SceneImpl::update_materials(const MaterialTable& materials) {
             "pycanha::radiative: update_materials must keep the same number "
             "of material rows (face_material indexes into them)");
     }
-    validate_material_properties(materials);
+    check_material_table(materials);
 
     // Overwrite the property rows in place — geometry, acceleration
     // structures and every other table stay untouched. The buffer is

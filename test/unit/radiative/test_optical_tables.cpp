@@ -246,6 +246,45 @@ TEST_CASE("optical tables: a band may add up to exactly 1",
     }
 }
 
+TEST_CASE("optical tables: a material table that cannot be read is refused",
+          "[radiative][optical_tables]") {
+    Parameters parameters;
+    add_paint_tables(parameters);
+    rad::MaterialTable table = cavity_materials();
+    REQUIRE_NOTHROW(rad::check_material_table(table));
+
+    SECTION("a face of a row that does not exist") {
+        table.face_material(3) = 2;
+    }
+    SECTION("a face of a row before the first") { table.face_material(3) = -2; }
+    SECTION("a reflectance that is not a number") {
+        table.properties(1, 4) = std::numeric_limits<float>::quiet_NaN();
+    }
+    SECTION("an emissivity that is not a number") {
+        table.properties(0, 0) = std::numeric_limits<float>::quiet_NaN();
+    }
+    SECTION("a negative transmissivity") { table.properties(0, 2) = -0.1F; }
+    SECTION("a band that adds up to more than 1") {
+        table.properties(1, 3) = 0.5F;
+    }
+    SECTION("an activity shorter than the faces") {
+        table.face_active.conservativeResize(4);
+    }
+    const std::vector<double> faces(10, 300.0);
+    CHECK_THROWS_AS(rad::check_material_table(table), std::invalid_argument);
+    CHECK_THROWS_AS(rad::materials_at_temperatures(table, faces, parameters),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(
+        rad::rescale_absorption(faces, table, table, rad::Band::Solar),
+        std::invalid_argument);
+    if (rad::is_available()) {
+        rad::Device device = rad::Device::create();
+        const auto model = make_open_box();
+        CHECK_THROWS_AS(rad::RadiativeScene(device, model->mesh_parts(), table),
+                        std::invalid_argument);
+    }
+}
+
 TEST_CASE("optical tables: properties of every face at its temperature",
           "[radiative][optical_tables]") {
     Parameters parameters;

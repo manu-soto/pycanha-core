@@ -134,24 +134,11 @@ std::array<double, 3> band_row(const MaterialTable& materials,
         static_cast<double>(materials.properties(row, columns.transmissivity))};
 }
 
-// The scene's own check of a row: an absorptance in [0, 1] that adds up to
-// at most 1 with the band's specular reflectance and transmissivity.
-void check_band_row(Eigen::Index face, std::string_view which,
-                    double absorptance, double others) {
-    const bool in_range = absorptance >= 0.0 && absorptance <= 1.0;
-    if (!in_range || absorptance + others > 1.0 + PROPERTY_SUM_SLACK) {
-        throw std::invalid_argument(std::format(
-            "rescale_absorption: face {} has absorptance {} ({}), which must "
-            "be in [0, 1] and add up to at most 1 with the band's specular "
-            "reflectance and transmissivity ({})",
-            face, absorptance, which, others));
-    }
-}
-
 }  // namespace
 
 void check_optical_tables(const MaterialTable& materials,
                           const Parameters& parameters) {
+    check_material_table(materials);
     const auto rows = static_cast<std::size_t>(materials.num_materials());
     for (const TabledProperty& property : tabled_properties(materials)) {
         if (!property.names->empty() && property.names->size() != rows) {
@@ -222,6 +209,8 @@ RescaledAbsorption rescale_absorption(std::span<const double> absorbed,
             "current faces; all must be equal",
             absorbed.size(), faces, current.num_faces()));
     }
+    check_material_table(traced);
+    check_material_table(current);
     const BandColumns columns = columns_of(band);
     RescaledAbsorption result{.absorbed = Eigen::VectorXd::Zero(faces)};
     for (Eigen::Index face = 0; face < faces; ++face) {
@@ -234,8 +223,6 @@ RescaledAbsorption rescale_absorption(std::span<const double> absorbed,
         }
         const auto [a0, s0, t0] = band_row(traced, face, columns);
         const auto [a1, s1, t1] = band_row(current, face, columns);
-        check_band_row(face, "trace", a0, s0 + t0);
-        check_band_row(face, "now", a1, s1 + t1);
         if (s1 != s0 || t1 != t0) {
             throw std::invalid_argument(std::format(
                 "rescale_absorption: face {} has specular reflectance {} and "

@@ -11,8 +11,9 @@ class Parameters;
 
 namespace pycanha::radiative {
 
-/// Checks every table a material table names, for the IR emissivity and for
-/// the solar absorptivity, against `parameters`. A table must be present and
+/// Checks a material table (check_material_table), and every table it names,
+/// for the IR emissivity and for the solar absorptivity, against
+/// `parameters`. A table must be present and
 /// extrapolate with Constant or Throw (Linear can leave [0, 1]; Periodic
 /// makes no sense in the temperature). At every breakpoint its value must be
 /// in [0, 1] and, with the specular reflectance and the transmissivity of
@@ -78,9 +79,8 @@ struct RescaledAbsorption {
  *
  * Throws std::invalid_argument when the sizes differ from the number of
  * faces, when a face's specular reflectance or transmissivity differs
- * between the two tables, when an absorptance of either table leaves
- * [0, 1] or adds up to more than 1 with the band's specular reflectance and
- * transmissivity, or when `absorbed` is not finite. A face without a
+ * between the two tables, when either table cannot be read
+ * (check_material_table), or when `absorbed` is not finite. A face without a
  * material counts as black in both.
  */
 [[nodiscard]] RescaledAbsorption rescale_absorption(

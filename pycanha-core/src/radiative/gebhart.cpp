@@ -279,6 +279,7 @@ namespace {
             "pycanha::radiative: the exchange result, the material table, the "
             "face areas and the sources must all have one entry per face");
     }
+    check_material_table(materials);
     std::vector<double> weights =
         detail::band_emissivity(materials, exchange.band);
     for (Eigen::Index face = 0; face < faces; ++face) {
