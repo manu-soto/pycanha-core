@@ -78,6 +78,30 @@ bool has_warning(const SteadyState& solver, const std::string& part) {
         [&part](const std::string& warning) { return warning.contains(part); });
 }
 
+// The temperature of a node after some iterations, from 200 K, when 1 W is
+// taken from it and it only radiates to a wall at 200 K, which gives 0.9 W.
+double held_temperature(int iterations, bool reuse_factors) {
+    auto model = std::make_shared<ThermalMathematicalModel>("one node");
+    Node node(1);
+    node.set_T(200.0);
+    model->add_node(node);
+    Node wall(space);
+    wall.set_type(pycanha::BOUNDARY_NODE);
+    wall.set_T(200.0);
+    model->add_node(wall);
+    model->nodes().set_qi(1, -1.0);
+    model->add_radiative_coupling(1, space, 0.01);
+    SteadyState solver(model);
+    solver.set("max_iterations", SettingValue{iterations});
+    solver.set("reuse_factors", SettingValue{reuse_factors});
+    solver.set("relaxation_mode", SettingValue{std::string{"FIXED"}});
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.report().status != SolveStatus::CONVERGED);
+    REQUIRE(has_warning(solver, "takes node 1 below 0 K"));
+    return model->nodes().get_T(1);
+}
+
 }  // namespace
 
 TEST_CASE("A radiative steady state does not start from 0 K",
@@ -223,34 +247,16 @@ TEST_CASE("A node held above 0 K takes half of what it had",
     // was taken from the new temperature less its change, which loses the
     // temperature in the rounding: 0 K after some iterations, then NaN.
     const bool reuse_factors = GENERATE(false, true);
-    const auto solved = [&](int iterations) {
-        auto model = std::make_shared<ThermalMathematicalModel>("one node");
-        Node node(1);
-        node.set_T(200.0);
-        model->add_node(node);
-        Node wall(space);
-        wall.set_type(pycanha::BOUNDARY_NODE);
-        wall.set_T(200.0);
-        model->add_node(wall);
-        model->nodes().set_qi(1, -1.0);
-        model->add_radiative_coupling(1, space, 0.01);
-        SteadyState solver(model);
-        solver.set("max_iterations", SettingValue{iterations});
-        solver.set("reuse_factors", SettingValue{reuse_factors});
-        solver.set("relaxation_mode", SettingValue{std::string{"FIXED"}});
-        solver.initialize();
-        solver.solve();
-        REQUIRE(solver.report().status != SolveStatus::CONVERGED);
-        REQUIRE(has_warning(solver, "takes node 1 below 0 K"));
-        return model->nodes().get_T(1);
-    };
+    if (reuse_factors && !pycanha::MKL_ENABLED) {
+        SKIP("MKL not built: Accelerate cannot reuse factors");
+    }
     // Held from the fourth iteration on.
-    const double after_five = solved(5);
+    const double after_five = held_temperature(5, reuse_factors);
     REQUIRE(after_five > 1.0);
-    REQUIRE(solved(9) == after_five / 16.0);
-    REQUIRE(solved(11) == after_five / 64.0);
+    REQUIRE(held_temperature(9, reuse_factors) == after_five / 16.0);
+    REQUIRE(held_temperature(11, reuse_factors) == after_five / 64.0);
     // Until a factorization refuses the matrix, or to the end.
-    REQUIRE(solved(100) > 0.0);
+    REQUIRE(held_temperature(100, reuse_factors) > 0.0);
 }
 
 TEST_CASE("Without radiation a steady state may be below zero",
