@@ -3,6 +3,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -141,6 +142,21 @@ TEST_CASE("Stepped tables hold values between breakpoints", "[tables]") {
                       Origin::user, "");
     REQUIRE(upper.evaluate(1.1) == Catch::Approx(20.0));
     REQUIRE(upper.evaluate(1.0) == Catch::Approx(10.0));
+}
+
+TEST_CASE("A stepped table extended by a line has the slope of that line",
+          "[tables]") {
+    const auto interpolation =
+        GENERATE(InterpolationMethod::Step, InterpolationMethod::NearestLower,
+                 InterpolationMethod::NearestUpper);
+    const Table table("extended",
+                      linear_table(ExtrapolationMethod::Linear, interpolation),
+                      Origin::user, "");
+    // Ten per unit beyond each end, none between the points.
+    REQUIRE(table.evaluate(5.0) - table.evaluate(4.0) == Catch::Approx(10.0));
+    REQUIRE(table.slope(4.0) == Catch::Approx(10.0));
+    REQUIRE(table.slope(0.0) == Catch::Approx(10.0));
+    REQUIRE(table.slope(2.5) == 0.0);
 }
 
 TEST_CASE("Table slopes are the segment slopes", "[tables]") {

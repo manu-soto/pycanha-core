@@ -123,8 +123,8 @@ struct Segment {
     }
     switch (table.extrap) {
         case ExtrapolationMethod::Linear:
-            if ((x.size() == 1U) ||
-                (table.interp != InterpolationMethod::Linear)) {
+            // A stepped table extends its end segment as a linear one does.
+            if (x.size() == 1U) {
                 return 0.0;
             }
             return segment_slope(x, y_of(table),
