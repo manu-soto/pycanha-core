@@ -60,7 +60,10 @@ class RadiativeScene {
 
     // Traces settings.rays_per_face rays per emitting face and ADDS the
     // first-hit counts into `acc`. `emitters` empty => all active
-    // (non-planet) faces emit; otherwise only the listed faces.
+    // (non-planet) faces emit; otherwise only the listed faces. This and the
+    // other accumulate_*() throw std::invalid_argument for an accumulator
+    // made for another scene. A scene, moved or not, must outlive its
+    // accumulators.
     void accumulate_vf(VfAccumulator& acc, const TraceSettings& settings,
                        std::span<const std::uint32_t> emitters = {});
 

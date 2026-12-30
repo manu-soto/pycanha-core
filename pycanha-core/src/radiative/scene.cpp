@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -24,8 +25,6 @@
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/radiative/settings.hpp"
 #ifdef __APPLE__
-#include <stdexcept>
-
 #include "mtl_accum.hpp"
 #include "mtl_scene.hpp"
 #else
@@ -34,6 +33,22 @@
 #endif
 
 namespace pycanha::radiative {
+
+namespace {
+
+// An accumulator holds counts of the scene it was made for, whose areas and
+// optical properties turn them into its result.
+template <typename AccumImpl>
+AccumImpl& of_scene(AccumImpl& acc, const detail::SceneImpl& scene) {
+    if (&acc.scene() != &scene) {
+        throw std::invalid_argument(
+            "pycanha::radiative: the accumulator was made for another "
+            "RadiativeScene; make one for the scene that traces");
+    }
+    return acc;
+}
+
+}  // namespace
 
 RadiativeScene::RadiativeScene(Device& device, std::vector<ScenePart> parts,
                                MaterialTable materials)
@@ -54,13 +69,14 @@ void RadiativeScene::commit() { _impl->commit(); }
 void RadiativeScene::accumulate_vf(VfAccumulator& acc,
                                    const TraceSettings& settings,
                                    std::span<const std::uint32_t> emitters) {
-    _impl->accumulate_vf(acc.impl(), settings, emitters);
+    _impl->accumulate_vf(of_scene(acc.impl(), *_impl), settings, emitters);
 }
 
 void RadiativeScene::accumulate_exchange(
     ExchangeAccumulator& acc, const TraceSettings& settings,
     std::span<const std::uint32_t> emitters) {
-    _impl->accumulate_exchange(acc.impl(), settings, emitters);
+    _impl->accumulate_exchange(of_scene(acc.impl(), *_impl), settings,
+                               emitters);
 }
 
 #ifdef __APPLE__
@@ -87,14 +103,15 @@ void RadiativeScene::accumulate_exchange(
 void RadiativeScene::accumulate_exchange(
     NodeExchangeAccumulator& acc, const TraceSettings& settings,
     std::span<const std::uint32_t> emitters) {
-    _impl->accumulate_exchange(acc.impl(), settings, emitters);
+    _impl->accumulate_exchange(of_scene(acc.impl(), *_impl), settings,
+                               emitters);
 }
 #endif
 
 void RadiativeScene::accumulate_solar(const SolarState& sun,
                                       SolarAccumulator& acc,
                                       const TraceSettings& settings) {
-    _impl->accumulate_solar(sun, acc.impl(), settings);
+    _impl->accumulate_solar(sun, of_scene(acc.impl(), *_impl), settings);
 }
 
 void RadiativeScene::update_materials(const MaterialTable& materials) {

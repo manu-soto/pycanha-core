@@ -7,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -439,6 +441,46 @@ TEST_CASE("radiative exchange: update_materials swaps properties in place",
     REQUIRE_THROWS_AS(
         scene.update_materials(make_materials(two_rows, remapped)),
         std::invalid_argument);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("radiative: an accumulator takes the rays of its own scene alone",
+          "[radiative][gpu][vf][exchange][solar]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // The same faces twice as far apart: the counts of one scene mean nothing
+    // in the other, and the number of faces does not tell them apart.
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.5F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    const auto near = make_parallel_plates(1.0);
+    const auto far = make_parallel_plates(2.0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, near->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    rad::RadiativeScene other(device, far->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    // Declared here to outlive the accumulators, which use their scene.
+    std::optional<rad::RadiativeScene> moved;
+    rad::TraceSettings settings;
+    settings.rays_per_face = 1'000;
+
+    rad::VfAccumulator vf(scene);
+    rad::ExchangeAccumulator exchange(scene, rad::Band::IR);
+    rad::SolarAccumulator solar(scene);
+    const rad::SolarState sun{.direction = {0.0, 0.0, -1.0},
+                              .irradiance = 1000.0};
+    scene.accumulate_vf(vf, settings);
+    REQUIRE_THROWS_AS(other.accumulate_vf(vf, settings), std::invalid_argument);
+    REQUIRE_THROWS_AS(other.accumulate_exchange(exchange, settings),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(other.accumulate_solar(sun, solar, settings),
+                      std::invalid_argument);
+    // A scene that was moved is the same one.
+    moved.emplace(std::move(scene));
+    moved->accumulate_vf(vf, settings);
+    REQUIRE(vf.result().stats.rays_per_face == 2'000);
 }
 
 TEST_CASE("radiative exchange: a low-emittance closed box keeps its energy",
