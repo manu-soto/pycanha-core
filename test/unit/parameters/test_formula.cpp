@@ -335,6 +335,7 @@ TEST_CASE("A copied model reads the constants and parameters of the original",
     CHECK(model.nodes().get_qs(1) == Catch::Approx(1.6));
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("A formula is written with the names its parameters have now",
           "[formulas][parameter]") {
     using Model = pycanha::ThermalMathematicalModel;
