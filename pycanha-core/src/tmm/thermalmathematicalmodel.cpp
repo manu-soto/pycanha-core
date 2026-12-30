@@ -737,7 +737,20 @@ void ThermalMathematicalModel::renumber(std::span<const NodeKey> new_keys,
         }
     }
 
+    // The direction of a one-way coupling is kept by which of its nodes comes
+    // first: one whose nodes change places has to be stored again.
+    const auto flows = one_way_couplings().flows();
+    const bool turned =
+        std::ranges::any_of(flows, [&](const OneWayCouplings::Flow& flow) {
+            const std::size_t up = to_sizet(flow.upstream);
+            const std::size_t down = to_sizet(flow.downstream);
+            return (old_key(up) < old_key(down)) !=
+                   (new_keys[up] < new_keys[down]);
+        });
     stored.assign_keys(new_keys);
+    if (turned) {
+        one_way_couplings().store_again(flows, new_keys);
+    }
     if (with_formulas) {
         formulas().renumber_nodes(renumbering);
     }
