@@ -48,4 +48,12 @@ struct MaterialTable {
     }
 };
 
+/// Throws std::invalid_argument for a table that cannot be read: a property
+/// that is negative or not a number, a band that adds up to more than 1, a
+/// face of a row that does not exist (-1 is a face without a material), an
+/// activity that is not one per face. All the rows are checked, also one that
+/// no face has and the numbers that a table of the temperature stands in for.
+/// Every function that takes a table calls it.
+void check_material_table(const MaterialTable& materials);
+
 }  // namespace pycanha::radiative
