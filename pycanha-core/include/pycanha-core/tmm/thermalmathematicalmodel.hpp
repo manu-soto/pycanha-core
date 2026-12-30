@@ -27,8 +27,10 @@ class Coupling;
 class ConductiveCouplings;
 class Entity;
 class Formulas;
+class Heaters;
 class Node;
 class Nodes;
+class OneWayCouplings;
 class Parameters;
 class RadiativeCouplings;
 class ThermalData;
@@ -53,6 +55,9 @@ class EntitiesHelper {
                                              NodeNum node_num_2) const;
     [[nodiscard]] Entity radiative_coupling(NodeNum node_num_1,
                                             NodeNum node_num_2) const;
+    /// GF(upstream, downstream): the order of the nodes is kept.
+    [[nodiscard]] Entity one_way_coupling(NodeNum upstream,
+                                          NodeNum downstream) const;
 
     // The same for nodes of submodels.
     [[nodiscard]] Entity attribute(std::string_view token, NodeNum node_num,
@@ -125,6 +130,9 @@ class ThermalMathematicalModel {
     [[nodiscard]] const Formulas& formulas() const noexcept;
     [[nodiscard]] ThermalData& thermal_data() noexcept;
     [[nodiscard]] const ThermalData& thermal_data() const noexcept;
+    /// The native heaters, evaluated by the solvers (see Heaters).
+    [[nodiscard]] Heaters& heaters() noexcept;
+    [[nodiscard]] const Heaters& heaters() const noexcept;
 
     [[nodiscard]] ConductiveCouplings& conductive_couplings() noexcept;
     [[nodiscard]] const ConductiveCouplings& conductive_couplings()
@@ -134,8 +142,11 @@ class ThermalMathematicalModel {
     [[nodiscard]] const RadiativeCouplings& radiative_couplings()
         const noexcept;
 
-    /// Structure versions of the nodes and of the conductive and radiative
-    /// couplings, see ThermalNetwork::structure_versions.
+    [[nodiscard]] OneWayCouplings& one_way_couplings() noexcept;
+    [[nodiscard]] const OneWayCouplings& one_way_couplings() const noexcept;
+
+    /// Structure versions of the nodes and of the conductive, radiative and
+    /// one-way couplings, see ThermalNetwork::structure_versions.
     [[nodiscard]] StructureVersions structure_versions() const noexcept;
 
     /// The counters of the model as it is now: its nodes, its couplings,
@@ -198,8 +209,10 @@ class ThermalMathematicalModel {
      * An independent copy of the model: changing either never changes the
      * other. The only way to copy a model (it has no copy constructor), so
      * no copy is made by accident. The copy is named `new_name`, or the
-     * name + "_copy"; it has the nodes, couplings, submodels, parameters,
-     * tables, expression formulas and time of this model, and the thermal
+     * name + "_copy"; it has the nodes, couplings (one-way ones too),
+     * submodels, Stefan-Boltzmann constant, parameters, tables, expression
+     * formulas, heater definitions (their state starts again) and time of
+     * this model, and the thermal
      * data only when `with_thermal_data`. Callable formulas are left out (a
      * function cannot be copied), with a warning; solvers are not copied.
      */
@@ -240,6 +253,14 @@ class ThermalMathematicalModel {
                                 double value);
     void add_conductive_coupling(Coupling coupling);
     void add_radiative_coupling(Coupling coupling);
+    /// A one-way coupling from `upstream` to `downstream` (see
+    /// OneWayCouplings), overwriting the value of an existing one.
+    void add_one_way_coupling(Index upstream, Index downstream, double value);
+    /// Bulk one-way coupling insertion, see OneWayCouplings::add_couplings.
+    BulkReport add_one_way_couplings(
+        std::span<const NodeNum> upstream, std::span<const NodeNum> downstream,
+        std::span<const double> values,
+        CouplingMerge merge = CouplingMerge::OVERWRITE);
 
     // The same for nodes of submodels: one submodel per node, after the
     // other arguments (bulk: one per end, or one per coupling and end).
@@ -283,6 +304,13 @@ class ThermalMathematicalModel {
     [[nodiscard]] double flow_radiative(Index node_num_1, Index node_num_2);
     [[nodiscard]] double flow_radiative(const std::vector<Index>& node_nums_1,
                                         const std::vector<Index>& node_nums_2);
+    /// See ThermalNetwork::flow_one_way.
+    [[nodiscard]] double flow_one_way(Index upstream, Index downstream);
+    /// The Stefan-Boltzmann constant of the network, see
+    /// ThermalNetwork::stefan_boltzmann.
+    [[nodiscard]] double stefan_boltzmann() const noexcept;
+    /// See ThermalNetwork::set_stefan_boltzmann.
+    void set_stefan_boltzmann(double value);
     /// Flows between nodes of submodels, see ThermalNetwork.
     [[nodiscard]] double flow_conductive(NodeNum node_num_1, NodeNum node_num_2,
                                          SubmodelId submodel_1,
@@ -298,12 +326,15 @@ class ThermalMathematicalModel {
                                         const std::vector<NodeNum>& node_nums_2,
                                         SubmodelId submodel_1,
                                         SubmodelId submodel_2);
-    // Turns the user callbacks (C and Python) on or off. The model time and
-    // the formulas are updated in every callback regardless; the formulas
-    // have their own switch, Formulas::active.
+    // Turns the user callbacks (C and Python) on or off. The model time, the
+    // formulas and the heaters are updated in every callback regardless; the
+    // formulas have their own switch, Formulas::active.
     bool callbacks_active = true;
     bool c_callbacks_active = false;
     bool python_callbacks_active = false;
+    // Whether a solve runs any callback of the user, which may change any
+    // value of the model.
+    [[nodiscard]] bool runs_callbacks() const;
 
     void callback_solver_loop();
     void callback_transient_time_change();
@@ -342,6 +373,7 @@ class ThermalMathematicalModel {
     std::shared_ptr<Parameters> _parameters_shptr;
     std::shared_ptr<Formulas> _formulas_shptr;
     std::shared_ptr<ThermalData> _thermal_data_shptr;
+    std::shared_ptr<Heaters> _heaters;
     solvers::SolverRegistry* _solvers{nullptr};
     solvers::Solver* _current_callback_solver{nullptr};
     EntitiesHelper _entities{*this};

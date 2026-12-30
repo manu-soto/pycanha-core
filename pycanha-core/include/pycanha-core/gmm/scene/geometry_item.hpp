@@ -34,11 +34,13 @@ class GeometryItem final : public Geometry {
 
     [[nodiscard]] std::span<const std::shared_ptr<Geometry>> children()
         const noexcept override;
-    [[nodiscard]] const TriMeshD& mesh() const override;
+    [[nodiscard]] std::shared_ptr<const TriMeshD> mesh_ptr() const override;
     void create_mesh() override;
 
   protected:
-    void invalidate_cache() override;
+    void invalidate_cache() const override;
+    [[nodiscard]] bool parts_edited() const override;
+    void keep_parts() const override;
 
   private:
     [[nodiscard]] MeshOptions effective_options() const;
@@ -47,7 +49,13 @@ class GeometryItem final : public Geometry {
     Primitive _primitive;
     ThermalMesh _thermal_mesh;
     std::optional<MeshOptions> _mesh_options_override;
-    mutable std::optional<TriMeshD> _cached_mesh;
+    mutable std::shared_ptr<TriMeshD> _cached_mesh;  // null: to be built
+    // The options the cached mesh was made with. Those of the model may change
+    // without the item being told, and so may its model.
+    mutable MeshOptions _cached_options;
+    mutable Primitive _known_primitive;
+    mutable ThermalMesh _known_thermal_mesh;
+    mutable std::optional<MeshOptions> _known_mesh_options;
 };
 
 }  // namespace pycanha::gmm

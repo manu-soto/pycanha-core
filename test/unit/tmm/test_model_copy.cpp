@@ -26,8 +26,10 @@
 #include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
@@ -123,6 +125,46 @@ TEST_CASE("model copy: name, contents and independence", "[tmm][copy]") {
     REQUIRE(nodes.get_T(2) == 102.0);
 }
 
+TEST_CASE("model copy: one-way couplings and the Stefan-Boltzmann constant",
+          "[tmm][copy]") {
+    const Model model;
+    model.tmm->add_one_way_coupling(1, 2, 0.25);
+    model.tmm->add_one_way_coupling(2, 1, 0.75);
+    model.tmm->set_stefan_boltzmann(5.6e-8);
+    const auto copy = model.tmm->copy();
+    REQUIRE(copy->one_way_couplings().get_coupling_value(1, 2) == 0.25);
+    REQUIRE(copy->one_way_couplings().get_coupling_value(2, 1) == 0.75);
+    REQUIRE(copy->stefan_boltzmann() == 5.6e-8);
+
+    // Changing the copy leaves the original alone.
+    copy->one_way_couplings().set_coupling_value(1, 2, 9.0);
+    copy->set_stefan_boltzmann(6.0e-8);
+    REQUIRE(model.tmm->one_way_couplings().get_coupling_value(1, 2) == 0.25);
+    REQUIRE(model.tmm->stefan_boltzmann() == 5.6e-8);
+}
+
+TEST_CASE("model copy: heater definitions", "[tmm][copy]") {
+    const Model model;
+    pycanha::ThermostatHeater heater;
+    heater.nodes.sensors = {NodeNum{1}};
+    heater.nodes.loads = {NodeNum{2}};
+    heater.on_temperature = 280.0;
+    heater.off_temperature = 290.0;
+    heater.power = 5.0;
+    model.tmm->heaters().define("h", heater);
+    model.tmm->heaters().active = false;
+    const auto copy = model.tmm->copy();
+    REQUIRE(copy->heaters().names() == std::vector<std::string>{"h"});
+    const auto* copied = copy->heaters().find_thermostat("h");
+    REQUIRE(copied != nullptr);
+    REQUIRE(copied->power == 5.0);
+    REQUIRE_FALSE(copy->heaters().active);
+
+    // Removing the copy's heater leaves the original's.
+    REQUIRE(copy->heaters().remove("h"));
+    REQUIRE(model.tmm->heaters().contains("h"));
+}
+
 TEST_CASE("model copy: formulas run on the copy", "[tmm][copy]") {
     const Model model;
     const auto copy = model.tmm->copy();
@@ -206,6 +248,33 @@ namespace {
 }
 
 }  // namespace
+
+TEST_CASE("model copy: the material of a single face is copied too",
+          "[tmm][copy]") {
+    // Two faces a side: side 1 painted but for a taped second face, whose tape
+    // covers side 2.
+    ThermalModel model("sat");
+    const auto paint = std::make_shared<OpticalMaterial>("white", 0.2, 0.9);
+    const auto tape = std::make_shared<OpticalMaterial>("tape", 0.8, 0.3);
+    ThermalMesh mesh({0.0, 0.5, 1.0}, {0.0, 1.0});
+    mesh.set_side1_optical(paint);
+    mesh.set_side2_optical(tape);
+    mesh.set_face_optical(1U, 1U, tape);
+    model.gmm().add(plate("panel", mesh));
+
+    const auto copy = model.copy();
+    const auto& copied = copy->gmm().get_item("panel")->thermal_mesh();
+    REQUIRE(copied.num_face_opticals() == 1U);
+    const auto& taped = copied.get_face_optical(1U, 1U);
+    REQUIRE(taped != tape);
+    REQUIRE(taped == copied.get_side2_optical());
+    REQUIRE(copied.get_face_optical(0U, 1U) == copied.get_side1_optical());
+
+    // Another tape on the original leaves the copy as it was.
+    const double emissivity = taped->emissivity_ir();
+    tape->set_emissivity_ir(0.05);
+    REQUIRE(taped->emissivity_ir() == emissivity);
+}
 
 TEST_CASE("model copy: a thermal model copies its geometry", "[tmm][copy]") {
     // A group "frame" (moved up 2 m) with a panel painted white on both

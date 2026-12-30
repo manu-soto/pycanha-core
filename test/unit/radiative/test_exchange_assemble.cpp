@@ -10,14 +10,17 @@
 // be 1: it is the one value for which the weight table is exact rather than
 // interpolated.
 
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
+#include "pycanha-core/radiative/cutoff.hpp"
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/results.hpp"
 #include "pycanha-core/radiative/settings.hpp"
@@ -309,6 +312,58 @@ TEST_CASE("radiative exchange assemble: the stored value is the weighted H",
     REQUIRE(value_at(result.factors, 1,
                      static_cast<Eigen::Index>(cells.space_column())) ==
             1.3125);
+}
+
+TEST_CASE(
+    "radiative exchange assemble: area weights leave a uniform trace "
+    "unchanged",
+    "[radiative][exchange][assemble]") {
+    // Every face of make_scene emitted 1024 rays, so the mean is 1024 and the
+    // weights are the same doubles: the tabulated exponent too.
+    const Cells cells = make_scene();
+    for (const double exponent : {1.0, 0.4}) {
+        rad::AccumConfig by_area = ray_density(exponent);
+        by_area.triangulation.area_weights = true;
+        REQUIRE(same_entries(cells.dense(by_area).factors,
+                             cells.dense(ray_density(exponent)).factors));
+        REQUIRE(same_entries(cells.tiled(by_area).factors,
+                             cells.tiled(ray_density(exponent)).factors));
+    }
+}
+
+TEST_CASE(
+    "radiative exchange assemble: area weights do not follow the "
+    "allocation",
+    "[radiative][exchange][assemble]") {
+    // The same pair estimates traced twice: face 0 with four times the rays
+    // of face 1, then both with the same rays. The two directions disagree
+    // (as faces that touch can), so the combined value is wherever the
+    // weight puts it between them.
+    //   forward  = A_0 eps_0 B_01 = 1 * 1   * 0.25  = 0.25
+    //   backward = A_1 eps_1 B_10 = 3 * 0.5 * 0.125 = 0.1875
+    const auto pair = [](std::uint64_t rays_0) {
+        Cells cells(2);
+        cells.set_slot(0, /*area=*/1.0, /*emissivity=*/1.0, rays_0);
+        cells.set_slot(1, 3.0, 0.5, 1024);
+        cells.set(0, 1, rays_0 * 256);  // B_01 = 0.25 at any ray count
+        cells.set(1, 0, 131072);        // B_10 = 0.125
+        return cells;
+    };
+    rad::AccumConfig by_area = ray_density();
+    by_area.triangulation.area_weights = true;
+    // Areas 1 and 3: Y = 1/2, the forward weight 3/4, whatever the rays. The
+    // mean of 4096 and 1024 rays is 2560, whose A/N are not dyadic, so the
+    // allocated trace is compared as a real; the uniform one is exact.
+    const double expected = (0.75 * 0.25) + (0.25 * 0.1875);
+    REQUIRE(value_at(pair(4096).dense(by_area).factors, 0, 1) ==
+            Catch::Approx(expected).epsilon(1e-15));
+    REQUIRE(value_at(pair(1024).dense(by_area).factors, 0, 1) == expected);
+    REQUIRE(value_at(pair(1024).dense(ray_density()).factors, 0, 1) ==
+            expected);
+    // The actual counts move it towards the forward estimate: A/N is 1/4096
+    // against 3/1024, Y = 11/13, the forward weight 12/13.
+    REQUIRE(value_at(pair(4096).dense(ray_density()).factors, 0, 1) ==
+            Catch::Approx(((12.0 * 0.25) + 0.1875) / 13.0).epsilon(1e-15));
 }
 
 TEST_CASE("radiative exchange assemble: reciprocity is structural",
@@ -700,3 +755,287 @@ TEST_CASE("radiative exchange assemble: a zero-emissivity row is unconstrained",
     const rad::ExchangeResult projected = cells.dense(config);
     REQUIRE_FALSE(rad::SparseMatrix::InnerIterator(projected.factors, 3));
 }
+
+TEST_CASE("radiative tiled host rows: sorted merges match the map semantics",
+          "[radiative][assembly]") {
+    detail::HostCountRow row;
+    // A new row: the block's non-zeros in column order.
+    const std::vector<std::uint64_t> first{0, 5, 0, 7, 0, 1};
+    row.add_dense(std::span<const std::uint64_t>(first));
+    REQUIRE(row.size() == 3);
+    // A second batch: adds to columns 1 and 5, inserts 0 and 4, and wraps
+    // column 3 to zero (the entry stays, as the map's += left it).
+    const std::vector<std::uint64_t> second{2, 1, 0, ~std::uint64_t{6}, 4, 9};
+    row.add_dense(std::span<const std::uint64_t>(second));
+    const std::vector<detail::HostCountRow::value_type> expected{
+        {0, 2}, {1, 6}, {3, 0}, {4, 4}, {5, 10}};
+    REQUIRE(std::vector<detail::HostCountRow::value_type>(
+                row.begin(), row.end()) == expected);
+    // u32 cells (the view-factor counts) and the map-like operations.
+    const std::vector<std::uint32_t> counts{0, 0, 3};
+    row.add_dense(std::span<const std::uint32_t>(counts));
+    REQUIRE(row[2] == 3);
+    row[7] += 1;
+    row.erase(0);
+    REQUIRE(row.size() == 6);
+    REQUIRE(row.begin()->first == 1);
+    row.clear();
+    REQUIRE(row.empty());
+}
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+TEST_CASE("radiative exchange assemble: the coupling cut-off is off by default",
+          "[radiative][exchange][assemble][cutoff]") {
+    const Cells cells = make_wide_scene();
+    const rad::ExchangeResult plain = cells.dense(ray_density());
+    // Every switch moved, the fraction left at 0: nothing may change.
+    rad::AccumConfig idle = ray_density();
+    idle.cutoff.limit = rad::CutoffLimit::AtLeast;
+    idle.cutoff.pair_rule = rad::CutoffPairRule::BothFaces;
+    idle.cutoff.remainder = rad::CutoffRemainder::Space;
+    for (const rad::ExchangeResult& result :
+         {cells.dense(idle), cells.tiled(idle)}) {
+        REQUIRE(same_entries(result.factors, plain.factors));
+        REQUIRE(result.stats.cutoff_removed == 0);
+        REQUIRE(result.stats.cutoff_removed_total == 0.0);
+    }
+}
+
+TEST_CASE("radiative exchange assemble: an after-combining cut-off is last",
+          "[radiative][exchange][assemble][cutoff]") {
+    const Cells cells = make_wide_scene();
+    rad::AccumConfig least_squares;
+    least_squares.triangulation.mode =
+        rad::TriangulationMode::ConstrainedLeastSquares;
+    for (const rad::AccumConfig& base : {ray_density(), least_squares}) {
+        rad::AccumConfig config = base;
+        config.cutoff.fraction = 0.1;
+        config.cutoff.stage = rad::CutoffStage::AfterCombining;
+        rad::SparseMatrix expected = cells.dense(base).factors;
+        const rad::CutoffSummary summary =
+            rad::cut_couplings(expected, config.cutoff);
+        REQUIRE(summary.removed > 0);
+        for (const rad::ExchangeResult& result :
+             {cells.dense(config), cells.tiled(config),
+              cells.dense(config, detail::AssemblyTuning{.threads = 3})}) {
+            REQUIRE(same_entries(result.factors, expected));
+            REQUIRE(result.stats.cutoff_removed == summary.removed);
+            REQUIRE(result.stats.cutoff_removed_total == summary.removed_total);
+        }
+    }
+}
+
+TEST_CASE("radiative exchange assemble: the coupling cut-off keeps closure",
+          "[radiative][exchange][assemble][cutoff][closure]") {
+    // The projection closes every row on A_i eps_i. After combining, the
+    // cut-off moves what it removes into a bucket of both faces, so the
+    // closure must survive it for either remainder; before combining, the
+    // projection closes the rows on what the faces kept.
+    const Cells cells = make_wide_scene();
+    for (const auto& [stage, remainder] :
+         {std::pair{rad::CutoffStage::AfterCombining,
+                    rad::CutoffRemainder::Lost},
+          std::pair{rad::CutoffStage::AfterCombining,
+                    rad::CutoffRemainder::Space},
+          std::pair{rad::CutoffStage::BeforeCombining,
+                    rad::CutoffRemainder::Lost}}) {
+        rad::AccumConfig config;
+        config.triangulation.mode =
+            rad::TriangulationMode::ConstrainedLeastSquares;
+        config.cutoff.fraction = 0.2;
+        config.cutoff.stage = stage;
+        config.cutoff.remainder = remainder;
+        const rad::ExchangeResult result = cells.dense(config);
+        REQUIRE(result.stats.cutoff_removed > 0);
+        for (std::size_t face = 0; face < cells.faces(); ++face) {
+            if (cells.rays(face) == 0 || !(cells.emissivity(face) > 0.0)) {
+                continue;
+            }
+            const auto index = static_cast<Eigen::Index>(face);
+            double total = 0.0;
+            for (rad::SparseMatrix::InnerIterator entry(result.factors, index);
+                 entry; ++entry) {
+                total += entry.value();
+            }
+            for (Eigen::Index above = 0; above < index; ++above) {
+                total += value_at(result.factors, above, index);
+            }
+            REQUIRE(total ==
+                    Catch::Approx(cells.area(face) * cells.emissivity(face))
+                        .epsilon(1e-9));
+        }
+    }
+}
+
+namespace {
+
+// Three unit black faces with equal ray counts, so both estimates of a pair
+// weigh exactly 1/2 at exponent 1 and every value below is dyadic. In H
+// (cell / 2^20): face 0 sends 1/2 to face 1 and 1/32 to face 2; face 1
+// sends 1/2 to face 0, 1/4 to face 2 and reabsorbs 1/16 itself; face 2
+// sends 1/8 to face 0 and 1/4 to face 1. The rest of each row escapes.
+[[nodiscard]] Cells make_ranked_scene() {
+    Cells cells(3);
+    for (std::size_t face = 0; face < 3; ++face) {
+        cells.set_slot(face, 1.0, 1.0, 1024);
+    }
+    cells.set(0, 1, 524288);
+    cells.set(0, 2, 32768);
+    cells.set(0, cells.space_column(), 491520);
+    cells.set(1, 0, 524288);
+    cells.set(1, 1, 65536);
+    cells.set(1, 2, 262144);
+    cells.set(1, cells.space_column(), 196608);
+    cells.set(2, 0, 131072);
+    cells.set(2, 1, 262144);
+    cells.set(2, cells.space_column(), 655360);
+    return cells;
+}
+
+}  // namespace
+
+TEST_CASE("radiative exchange assemble: before combining, faces cut their own",
+          "[radiative][exchange][assemble][cutoff]") {
+    const Cells cells = make_ranked_scene();
+    const rad::ExchangeResult plain = cells.dense(ray_density());
+    REQUIRE(value_at(plain.factors, 0, 2) == 0.078125);
+    struct Expected {
+        double fraction;
+        rad::CutoffLimit limit;
+        double h01;
+        double h02;
+        double h11;
+        double h12;
+        std::uint64_t removed;
+        double removed_total;
+    };
+    // 1/10, AtMost: face 0 gives up its 1/32 to face 2 and face 1 its self
+    // coupling (a self estimate counts in the sum and can be given up, as
+    // measured), so the pair (0, 2) keeps half of face 2's 1/8. 4/10: face 2
+    // gives up its 1/8 to face 0 as well, which removes the pair, and face 1
+    // its 1/4 to face 2, which halves that pair. 1/10, AtLeast: each face
+    // also gives up the estimate that crosses its budget.
+    const std::array<Expected, 3> cases{{{.fraction = 0.1,
+                                          .limit = rad::CutoffLimit::AtMost,
+                                          .h01 = 0.5,
+                                          .h02 = 0.0625,
+                                          .h11 = 0.0,
+                                          .h12 = 0.25,
+                                          .removed = 2,
+                                          .removed_total = 0.09375},
+                                         {.fraction = 0.4,
+                                          .limit = rad::CutoffLimit::AtMost,
+                                          .h01 = 0.5,
+                                          .h02 = 0.0,
+                                          .h11 = 0.0,
+                                          .h12 = 0.125,
+                                          .removed = 4,
+                                          .removed_total = 0.46875},
+                                         {.fraction = 0.1,
+                                          .limit = rad::CutoffLimit::AtLeast,
+                                          .h01 = 0.25,
+                                          .h02 = 0.0,
+                                          .h11 = 0.0,
+                                          .h12 = 0.125,
+                                          .removed = 5,
+                                          .removed_total = 0.96875}}};
+    for (const Expected& expected : cases) {
+        rad::AccumConfig config = ray_density();
+        config.cutoff.fraction = expected.fraction;
+        config.cutoff.limit = expected.limit;
+        const rad::ExchangeResult dense = cells.dense(config);
+        REQUIRE(value_at(dense.factors, 0, 1) == expected.h01);
+        REQUIRE(value_at(dense.factors, 0, 2) == expected.h02);
+        REQUIRE(value_at(dense.factors, 1, 1) == expected.h11);
+        REQUIRE(value_at(dense.factors, 1, 2) == expected.h12);
+        REQUIRE(dense.stats.cutoff_removed == expected.removed);
+        REQUIRE(dense.stats.cutoff_removed_total == expected.removed_total);
+        // Nothing is booked anywhere: the buckets are the plain ones.
+        for (Eigen::Index face = 0; face < 3; ++face) {
+            for (Eigen::Index bucket = 3; bucket < 3 + rad::num_virtual_columns;
+                 ++bucket) {
+                REQUIRE(value_at(dense.factors, face, bucket) ==
+                        value_at(plain.factors, face, bucket));
+            }
+        }
+        // A pair removed is not stored as an explicit zero.
+        for (Eigen::Index row = 0; row < 3; ++row) {
+            for (rad::SparseMatrix::InnerIterator entry(dense.factors, row);
+                 entry; ++entry) {
+                REQUIRE(entry.value() != 0.0);
+            }
+        }
+        REQUIRE(same_entries(cells.tiled(config).factors, dense.factors));
+        REQUIRE(same_entries(
+            cells.dense(config, detail::AssemblyTuning{.threads = 3}).factors,
+            dense.factors));
+    }
+}
+
+TEST_CASE(
+    "radiative exchange assemble: before combining, space is not budgeted",
+    "[radiative][exchange][assemble][cutoff]") {
+    // A face's budget is a share of its estimates to faces only, as measured
+    // on an open enclosure. At 2/10, face 2 (1/8 and 1/4 to faces, 5/8 to
+    // space) keeps its 1/8 to face 0; were space in its sum, the budget would
+    // cover it and the pair (0, 2) would go.
+    const Cells cells = make_ranked_scene();
+    rad::AccumConfig config = ray_density();
+    config.cutoff.fraction = 0.2;
+    const rad::ExchangeResult result = cells.dense(config);
+    REQUIRE(value_at(result.factors, 0, 2) == 0.0625);
+    REQUIRE(value_at(result.factors, 1, 1) == 0.0);
+    REQUIRE(value_at(result.factors, 1, 2) == 0.25);
+    REQUIRE(result.stats.cutoff_removed == 2);
+}
+
+TEST_CASE(
+    "radiative exchange assemble: before combining, equal ray density "
+    "weighs equally",
+    "[radiative][exchange][assemble][cutoff]") {
+    // The scene of the cases above with face 2 at half the area and half the
+    // rays: the ray counts differ, the ray density does not, so the estimate
+    // that is left of a pair weighs exactly 1/2 at any exponent, as measured
+    // with unequal ray counts at equal density.
+    Cells cells(3);
+    cells.set_slot(0, 1.0, 1.0, 1024);
+    cells.set_slot(1, 1.0, 1.0, 1024);
+    cells.set_slot(2, 0.5, 1.0, 512);
+    cells.set(0, 1, 524288);
+    cells.set(0, 2, 32768);
+    cells.set(0, cells.space_column(), 491520);
+    cells.set(1, 0, 524288);
+    cells.set(1, 1, 65536);
+    cells.set(1, 2, 262144);
+    cells.set(1, cells.space_column(), 196608);
+    cells.set(2, 0, 131072);
+    cells.set(2, 1, 262144);
+    cells.set(2, cells.space_column(), 131072);
+    for (const double exponent : {0.4, 1.0}) {
+        rad::AccumConfig config = ray_density(exponent);
+        config.cutoff.fraction = 0.1;
+        const rad::ExchangeResult result = cells.dense(config);
+        // Face 0 gave up its 1/32 to face 2; face 2 kept its 1/8.
+        REQUIRE(value_at(result.factors, 0, 2) == 0.0625);
+    }
+}
+
+TEST_CASE(
+    "radiative exchange assemble: before combining only lowers or removes",
+    "[radiative][exchange][assemble][cutoff]") {
+    const Cells cells = make_wide_scene();
+    const rad::ExchangeResult plain = cells.dense(ray_density());
+    rad::AccumConfig config = ray_density();
+    config.cutoff.fraction = 0.2;
+    const rad::ExchangeResult cut = cells.dense(config);
+    REQUIRE(cut.stats.cutoff_removed > 0);
+    REQUIRE_FALSE(same_entries(cut.factors, plain.factors));
+    for (Eigen::Index row = 0; row < cut.factors.rows(); ++row) {
+        for (rad::SparseMatrix::InnerIterator entry(cut.factors, row); entry;
+             ++entry) {
+            REQUIRE(entry.value() <= value_at(plain.factors, row, entry.col()));
+        }
+    }
+    REQUIRE(same_entries(cells.tiled(config).factors, cut.factors));
+}
+// NOLINTEND(readability-function-cognitive-complexity)

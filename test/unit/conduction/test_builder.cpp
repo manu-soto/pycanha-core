@@ -130,6 +130,19 @@ TEST_CASE("builder: a split plate produces one node pair and one conductor",
             Catch::Approx(2.0));
 }
 
+TEST_CASE("builder: nodes numbered below zero get their areas",
+          "[conduction][builder]") {
+    ThermalModel model("below_zero");
+    // Nodes -3 and -2, and a face that the numbering leaves without a node.
+    model.gmm().add(make_plate(
+        "plate", side1_shell({0.0, 0.25, 0.75, 1.0}, {0.0, 1.0}, -3, 1)));
+
+    const TmmBuildReport report = model.build_tmm_from_gmm();
+    REQUIRE(report.nodes_created == 2U);
+    REQUIRE(triangulated_area(model, -3) == Catch::Approx(0.25));
+    REQUIRE(triangulated_area(model, -2) == Catch::Approx(0.5));
+}
+
 TEST_CASE("builder: parallel paths between the same node pair are summed",
           "[conduction][builder]") {
     ThermalModel model("parallel_paths");
@@ -147,9 +160,11 @@ TEST_CASE("builder: parallel paths between the same node pair are summed",
     // The interior seam and the wrap, reduced onto the single node pair.
     REQUIRE(report.face_pair_links_computed == 2U);
     REQUIRE(report.conductors_created == 1U);
-    // Each seam carries height / (radius * PI), and the two add.
+    // The two seams are one interface: each half-shell is fed along its middle
+    // and gives half its flow to each seam from a quarter turn away at most, so
+    // a seam carries height / (radius * PI / 2), and the two add.
     REQUIRE(model.tmm().conductive_couplings().get_coupling_value(1, 2) ==
-            Catch::Approx(2.0 * (2.0 / (1.0 * std::numbers::pi))));
+            Catch::Approx(2.0 * (2.0 / (0.5 * std::numbers::pi))));
 }
 
 TEST_CASE("builder: a self-coupling is dropped", "[conduction][builder]") {

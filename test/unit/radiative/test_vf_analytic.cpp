@@ -284,6 +284,120 @@ TEST_CASE("radiative vf: batches accumulate", "[radiative][gpu][vf]") {
     REQUIRE(result.row_sums(0) == Catch::Approx(1.0).margin(1e-12));
 }
 
+TEST_CASE("radiative vf: Sobol emission is unbiased and beats random sampling",
+          "[radiative][gpu][vf][qmc]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_parallel_plates(1.0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              model->material_table());
+    const double expected = parallel_plates_vf(1.0, 1.0, 1.0);
+    const std::vector<std::uint32_t> emitters{0};
+    constexpr std::uint32_t rays = 1U << 14U;
+    constexpr int seeds = 8;
+
+    // Mean square error over independent seeds (independent scramblings for
+    // Sobol), for each sampler.
+    auto mse = [&](rad::Sampler sampler) {
+        double sum = 0.0;
+        for (int seed = 1; seed <= seeds; ++seed) {
+            rad::VfAccumulator acc(scene);
+            rad::TraceSettings settings;
+            settings.rays_per_face = rays;
+            settings.seed = static_cast<std::uint32_t>(seed);
+            settings.sampler = sampler;
+            scene.accumulate_vf(acc, settings, emitters);
+            const rad::VfResult result = acc.result();
+            const double error = csr_value(result.vf, 0, 2) - expected;
+            sum += error * error;
+            // The space column still closes the row exactly.
+            REQUIRE(result.row_sums(0) == Catch::Approx(1.0).margin(1e-12));
+        }
+        return sum / seeds;
+    };
+    const double binomial_variance = expected * (1.0 - expected) / rays;
+    const double sobol = mse(rad::Sampler::Sobol);
+    const double random = mse(rad::Sampler::Random);
+    // Unbiased: the Sobol RMS error is within the random sampling's spread.
+    REQUIRE(std::sqrt(sobol) < 3.0 * std::sqrt(binomial_variance));
+    // Lower error: at 16k rays on this smooth integrand the scrambled net's
+    // variance is far below the binomial one (about 40x fewer rays for the
+    // same error measured offline); a factor of 4 in variance leaves margin.
+    REQUIRE(sobol < 0.25 * binomial_variance);
+    REQUIRE(random > sobol);
+}
+
+TEST_CASE("radiative vf: Sobol emission is reproducible and seeded",
+          "[radiative][gpu][vf][qmc]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_parallel_plates(1.0);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              model->material_table());
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 5'000;
+    settings.seed = 42;
+    settings.sampler = rad::Sampler::Sobol;
+    rad::VfAccumulator first(scene);
+    scene.accumulate_vf(first, settings);
+    const rad::VfResult first_result = first.result();
+    rad::VfAccumulator second(scene);
+    scene.accumulate_vf(second, settings);
+    require_bit_identical(second.result(), first_result);
+
+    // Another seed is another scrambling: a different estimate.
+    settings.seed = 43;
+    rad::VfAccumulator third(scene);
+    scene.accumulate_vf(third, settings);
+    REQUIRE_FALSE(csr_bit_identical(third.result().vf, first_result.vf));
+
+    // The default sampler after a Sobol trace still gives the Random result.
+    settings.seed = 42;
+    settings.sampler = rad::Sampler::Random;
+    rad::VfAccumulator random_after(scene);
+    scene.accumulate_vf(random_after, settings);
+    rad::RadiativeScene fresh(device, model->mesh_parts(),
+                              model->material_table());
+    rad::VfAccumulator random_fresh(fresh);
+    fresh.accumulate_vf(random_fresh, settings);
+    require_bit_identical(random_after.result(), random_fresh.result());
+}
+
+TEST_CASE("radiative vf: the ray offset keeps a 4 um gap closed",
+          "[radiative][gpu][vf]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // Two unit plates 4 um apart. The push of a few float steps of 1 m (well
+    // under 1 um) starts every ray of plate A short of plate B. An offset of a
+    // fixed number of float ULPs per coordinate, as Waechter & Binder's (15 um
+    // near z = 0, up to 30 um near 1 m), starts them beyond it, and they leave
+    // through the plate: this guards the size of the push.
+    const double gap = 4e-6;
+    const auto model = make_parallel_plates(gap);
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              model->material_table());
+    const std::vector<std::uint32_t> emitters{0};
+    const double expected = parallel_plates_vf(1.0, 1.0, gap);
+
+    rad::TraceSettings settings;
+    settings.rays_per_face = 20'000;
+    settings.seed = 7;
+    rad::VfAccumulator acc(scene);
+    scene.accumulate_vf(acc, settings, emitters);
+    REQUIRE(csr_value(acc.result().vf, 0, 2) ==
+            Catch::Approx(expected).margin(1e-3));
+}
+
 // The ray origin is pushed off the emitting surface to avoid hitting it
 // again. That push must depend only on the float precision at the emission
 // point: a push that grows with the size of the whole scene moves every
@@ -333,10 +447,10 @@ TEST_CASE("radiative vf: close plates do not depend on the scene extent",
     CHECK(both[1].self_hits == 0.0);
 }
 
-// The push must stay large enough for the float32 rounding at the emission
-// point, which grows with the distance from the origin, so that no ray hits
-// the plate it leaves. A push one float step long gives a 1.6 % self-hit
-// fraction 1 km away, hundreds of hits at this ray count.
+// No ray may hit the plate it leaves, near the origin or far from it, where
+// the float32 rounding at the emission point grows. A push one float step long
+// gives a 1.6 % self-hit fraction 1 km away, hundreds of hits at this ray
+// count, unless the rays that meet their own triangle are traced again.
 TEST_CASE("radiative vf: no self hits near or far from the origin",
           "[radiative][gpu][vf]") {
     if (!rad::is_available()) {
@@ -359,5 +473,62 @@ TEST_CASE("radiative vf: no self hits near or far from the origin",
         INFO("tilted plates " << distances.at(index) << " m from the origin");
         CHECK(traces.at(index).self_hits == 0.0);
         CHECK(traces.at(index).vf > 0.0);
+    }
+}
+
+// A plate one micrometre above another must stop every ray it emits, however
+// the plates lie. The push off the surface skips whatever is nearer than it:
+// 16 float steps (2 um near 1 m, 13 um near 7 m) put every ray of these
+// plates beyond the plate they face. The push that lets them see it is close
+// to the rounding error, so the ray that starts below its own triangle, and
+// meets it, has to be recognised: no plate may count itself.
+TEST_CASE("radiative vf: a layer a micrometre away stops every ray",
+          "[radiative][gpu][vf]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    struct Pair {
+        const char* what;
+        double corner;  // each coordinate of plate A's first corner [m]
+        double gap;     // [m]
+        bool tilted;
+    };
+    constexpr std::array<Pair, 4> pairs{{{.what = "aligned, at the origin",
+                                          .corner = 0.0,
+                                          .gap = 1.0e-6,
+                                          .tilted = false},
+                                         {.what = "tilted, at the origin",
+                                          .corner = 0.0,
+                                          .gap = 1.0e-6,
+                                          .tilted = true},
+                                         {.what = "aligned, 6 m away",
+                                          .corner = 6.0,
+                                          .gap = 8.0e-6,
+                                          .tilted = false},
+                                         {.what = "tilted, 6 m away",
+                                          .corner = 6.0,
+                                          .gap = 8.0e-6,
+                                          .tilted = true}}};
+    pycanha::gmm::GeometryModel model("close");
+    for (std::size_t index = 0; index < pairs.size(); ++index) {
+        const Pair& pair = pairs.at(index);
+        // Out of each other's way: a metre of x between the pairs.
+        const pycanha::Point3D corner{pair.corner + (pair.tilted ? 2.0 : 0.0),
+                                      pair.corner, pair.corner};
+        const Eigen::Matrix3d axes =
+            pair.tilted ? tilted_axes() : Eigen::Matrix3d::Identity().eval();
+        add_square_plates(model, "pair_" + std::to_string(index), 0.7, pair.gap,
+                          corner, axes);
+    }
+
+    rad::Device device = rad::Device::create();
+    const std::vector<PlatesTrace> traces = trace_plate_pairs(
+        device, model, static_cast<std::uint32_t>(pairs.size()), 20'000);
+    for (std::size_t index = 0; index < pairs.size(); ++index) {
+        INFO(pairs.at(index).what);
+        // Only the rays along the gap leave between the plates: 1e-5 of them.
+        CHECK(traces.at(index).vf > 0.999);
+        CHECK(traces.at(index).self_hits == 0.0);
     }
 }

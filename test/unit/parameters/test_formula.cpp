@@ -1,12 +1,16 @@
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/entity.hpp"
 #include "pycanha-core/parameters/formula.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
@@ -239,6 +243,96 @@ TEST_CASE("Parameter-only expressions list their inputs and follow values",
     // Adding a parameter changes nothing the formula reads.
     parameters.add_parameter("p3", 9.0);
     REQUIRE(formula.get_value() == Catch::Approx(7.0));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("A parameter goes before a constant of its name",
+          "[formulas][parameter]") {
+    auto network = make_single_node_network();
+    const pycanha::Entity heat_load = pycanha::Entity::qi(*network, 1);
+
+    for (const std::string name :
+         {"e", "E", "pi", "Pi", "EulerGamma", "Catalan", "GoldenRatio", "I",
+          "oo", "inf", "zoo", "nan", "True", "False"}) {
+        CAPTURE(name);
+        pycanha::Parameters parameters;
+        parameters.add_parameter(name, 0.8);
+        parameters.add_parameter("area", 3.0);
+        pycanha::ExpressionFormula formula(heat_load, parameters,
+                                           "2*area*" + name + "**2");
+        CHECK(formula.kind() == pycanha::FormulaKind::Parameters);
+        CHECK(formula.get_value() == Catch::Approx(3.84));
+        parameters.set_parameter(name, 0.5);
+        CHECK(formula.get_value() == Catch::Approx(1.5));
+
+        formula.calculate_derivatives();
+        const auto derivatives = derivatives_by_dependency(formula);
+        REQUIRE(derivatives.size() == 2U);
+        CHECK(derivatives.at(name) == Catch::Approx(6.0));
+        CHECK(derivatives.at("area") == Catch::Approx(0.5));
+    }
+
+    // Names ignore case; without such a parameter the constants stay.
+    pycanha::Parameters parameters;
+    parameters.add_parameter("e", 0.8);
+    const auto value = [&](const std::string& expression) {
+        return pycanha::ExpressionFormula(heat_load, parameters, expression)
+            .get_value();
+    };
+    CHECK(value("2*E") == Catch::Approx(1.6));
+    CHECK(value("2*exp(1)") == Catch::Approx(2.0 * std::numbers::e));
+    CHECK(value("2*pi*e") == Catch::Approx(1.6 * std::numbers::pi));
+    CHECK(value("1e2*e") == Catch::Approx(80.0));
+    parameters.remove_parameter("e");
+    CHECK(value("2*E") == Catch::Approx(2.0 * std::numbers::e));
+}
+
+TEST_CASE("A model reads a parameter named as a constant",
+          "[formulas][parameter]") {
+    auto network = make_single_node_network();
+    auto parameters = std::make_shared<pycanha::Parameters>();
+    pycanha::Formulas formulas(network, parameters);
+
+    // The same text before and after there is such a parameter.
+    formulas.add_formula("QI1", "2*E");
+    formulas.apply_formulas();
+    CHECK(network->nodes().get_qi(1) == Catch::Approx(2.0 * std::numbers::e));
+    formulas.remove_formula("QI1");
+    parameters->add_parameter("E", 0.8);
+    formulas.add_formula("QI1", "2*E");
+    formulas.apply_formulas();
+    CHECK(network->nodes().get_qi(1) == Catch::Approx(1.6));
+
+    // So does a template.
+    formulas.remove_formula("QI1");
+    const std::vector<pycanha::NodeNum> nodes{1};
+    const std::vector<pycanha::NodeSlot> slots{{.name = "i", .values = nodes}};
+    formulas.add_formulas({.target = "QI{i}", .expression = "3*E"}, slots, {});
+    formulas.apply_formulas();
+    CHECK(network->nodes().get_qi(1) == Catch::Approx(2.4));
+}
+
+TEST_CASE("A copied model reads the constants and parameters of the original",
+          "[formulas][parameter]") {
+    const auto value = [](pycanha::ThermalMathematicalModel& model) {
+        model.formulas().apply_formulas();
+        return model.nodes().get_qi(1);
+    };
+    pycanha::ThermalMathematicalModel model("m");
+    model.add_node(pycanha::Node(1));
+    model.formulas().add_formula("QI1", "2*E");
+    model.parameters().add_parameter("E", 0.8);
+    CHECK(value(model) == Catch::Approx(2.0 * std::numbers::e));
+    CHECK(value(*model.copy()) == Catch::Approx(2.0 * std::numbers::e));
+
+    // Both readings of one text, side by side.
+    model.formulas().add_formula("QS1", "2*E");
+    const auto copied = model.copy();
+    copied->parameters().set_parameter("E", 0.5);
+    CHECK(value(*copied) == Catch::Approx(2.0 * std::numbers::e));
+    CHECK(copied->nodes().get_qs(1) == Catch::Approx(1.0));
+    CHECK(value(model) == Catch::Approx(2.0 * std::numbers::e));
+    CHECK(model.nodes().get_qs(1) == Catch::Approx(1.6));
 }
 
 TEST_CASE("Parameter-only expressions report a removed parameter",

@@ -3,8 +3,10 @@
 
 #include <Eigen/Dense>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <cstddef>
 #include <numbers>
 #include <utility>
 #include <vector>
@@ -96,6 +98,42 @@ constexpr double coarse_tolerance = 5e-3;
     return moment / areas.sum();
 }
 
+// The areas of the cells, a column per ring, of a target with 12 of them round
+// its axis that goes the cut route with nothing cut away.
+[[nodiscard]] Eigen::MatrixXd cells_round_axis(
+    const Primitive& target, const std::vector<double>& ring_cuts) {
+    constexpr Eigen::Index around = 12;
+    const auto rings = pycanha::to_idx(ring_cuts.size()) - 1;
+    std::vector<double> round_cuts;
+    for (Eigen::Index cut = 0; cut <= around; ++cut) {
+        round_cuts.push_back(static_cast<double>(cut) / around);
+    }
+    const std::vector<cutting::Cutter> beside{
+        hole(Cube({50.0, 50.0, 50.0}, {1.0, 1.0, 1.0}))};
+    const cutting::ManifoldCutBackend backend;
+    const TriMeshD mesh = backend.cut(
+        GeometryItem("target", target, ThermalMesh{round_cuts, ring_cuts}),
+        beside, CoordinateTransformation{}, pycanha::gmm::MeshOptions{});
+    const auto areas = mesh_ops::compute_areas(mesh);
+    Eigen::MatrixXd cells = Eigen::MatrixXd::Zero(around, rings);
+    for (Eigen::Index row = 0; row < areas.size(); ++row) {
+        const auto pair = static_cast<Eigen::Index>(mesh.face_ids(row)) / 2;
+        cells(pair % around, pair / around) += areas(row);
+    }
+    return cells;
+}
+
+// The largest difference of a cell's area from the mean of its ring, relative
+// to it.
+[[nodiscard]] double uneven_cells(const Primitive& target) {
+    const Eigen::MatrixXd cells =
+        cells_round_axis(target, {0.0, 0.25, 0.5, 0.75, 1.0});
+    const Eigen::RowVectorXd mean = cells.colwise().mean();
+    return ((cells.rowwise() - mean).cwiseAbs().array().rowwise() /
+            mean.array())
+        .maxCoeff();
+}
+
 // The area that `solid` encloses of `target`, and all the rest, each obtained
 // with the sense that leaves it.
 void check_both_senses(const Primitive& target, const Primitive& solid,
@@ -158,6 +196,37 @@ TEST_CASE("Circle on a panel, in both senses", "[gmm][cutting][analytical]") {
                       curved_tolerance);
 }
 
+TEST_CASE("Cells round an axis get equal shares of a cut target",
+          "[gmm][cutting][analytical]") {
+    // Small ones: the chords of their mesh are long for their radius.
+    const Vector3D apex(0.0, 0.0, 0.0);
+    const Vector3D rim(0.0, 0.0, 0.02);
+    const Vector3D reference(1.0, 0.0, 0.0);
+    REQUIRE(uneven_cells(
+                Paraboloid(apex, rim, reference, 0.02, 0.0, 2.0 * pi)) < 1e-3);
+    REQUIRE(uneven_cells(
+                Cone(apex, rim, reference, 0.002, 0.02, 0.0, 2.0 * pi)) < 1e-3);
+}
+
+TEST_CASE("Thin rings of a cut disc keep their own area",
+          "[gmm][cutting][analytical]") {
+    const double radius = 0.02;
+    const Disc disc({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, 0.0,
+                    radius, 0.0, 2.0 * pi);
+    // Rings of 0.2 mm, whose chords are 0.7 mm nearer the centre than they.
+    const std::vector<double> cuts{0.0, 0.97, 0.98, 0.99, 1.0};
+    const Eigen::MatrixXd cells = cells_round_axis(disc, cuts);
+    // The mesh has one chord per cell: a dodecagon, 3 r^2.
+    for (std::size_t ring = 0; ring + 1 < cuts.size(); ++ring) {
+        CAPTURE(ring);
+        const double inner = cuts[ring] * radius;
+        const double outer = cuts[ring + 1] * radius;
+        const double expected = 3.0 * ((outer * outer) - (inner * inner));
+        REQUIRE(cells.col(pycanha::to_idx(ring)).sum() ==
+                Catch::Approx(expected).epsilon(1e-6));
+    }
+}
+
 TEST_CASE("Oblique cylinder on a panel, in both senses",
           "[gmm][cutting][analytical]") {
     // The axis is 60 degrees off the panel's normal: the section is an ellipse
@@ -195,6 +264,15 @@ TEST_CASE("Box and prism on a panel, in both senses",
     check_both_senses(make_panel(),
                       TriangularPrism({0.0, 0.0, -1.0}, {1.5, 0.0, -1.0},
                                       {0.0, 1.0, -1.0}, {0.0, 0.0, 1.0}),
+                      16.0, 0.75, flat_tolerance);
+    // The same prism with its base in the other order, and from its top.
+    check_both_senses(make_panel(),
+                      TriangularPrism({0.0, 0.0, -1.0}, {0.0, 1.0, -1.0},
+                                      {1.5, 0.0, -1.0}, {0.0, 0.0, 1.0}),
+                      16.0, 0.75, flat_tolerance);
+    check_both_senses(make_panel(),
+                      TriangularPrism({0.0, 0.0, 1.0}, {1.5, 0.0, 1.0},
+                                      {0.0, 1.0, 1.0}, {0.0, 0.0, -1.0}),
                       16.0, 0.75, flat_tolerance);
 }
 

@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -28,6 +29,7 @@
 #include "pycanha-core/radiative/materials.hpp"
 #include "pycanha-core/radiative/scene_part.hpp"
 #include "pycanha-core/utils/logger.hpp"
+#include "pycanha-core/utils/parallel_for.hpp"
 
 namespace pycanha::gmm {
 
@@ -108,14 +110,39 @@ std::vector<radiative::ScenePart> GeometryModel::mesh_parts(
     const auto targets =
         detail::collect_targets(*_root, _root->transform(), frame_breaks);
 
+    // Meshed as resolve_subtree() meshes the model: an uncut item fills its
+    // cached mesh, which mutates the item, so those stay on this thread; the
+    // boolean cuts, where the time goes, run across workers, each writing only
+    // its own piece, so the worker count cannot change the result.
+    std::vector<TriMeshD> meshes(targets.size());
+    std::vector<std::size_t> cut_targets;
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        if (targets[index].cutters.empty()) {
+            meshes[index] = detail::mesh_target(targets[index]);
+        } else {
+            cut_targets.push_back(index);
+        }
+    }
+    const unsigned workers =
+        cut_targets.size() > 1U
+            ? std::min<unsigned>(std::thread::hardware_concurrency(),
+                                 static_cast<unsigned>(cut_targets.size()))
+            : 1U;
+    utils::parallel_for_index(
+        cut_targets.size(), workers, [&](std::size_t index) {
+            meshes[cut_targets[index]] =
+                detail::mesh_target(targets[cut_targets[index]]);
+        });
+
     pycanha::MeshIndex face_offset = 0;
-    for (const auto& target : targets) {
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        const auto& target = targets[index];
         PartBuild& part = parts[target.part];
         part.encountered = true;
         part.transform = target.part_to_root;
         report_cross_part_cutters(target);
 
-        part.pieces.push_back(detail::mesh_target(target));
+        part.pieces.push_back(std::move(meshes[index]));
         part.face_offsets.push_back(face_offset);
         face_offset += part.pieces.back().nf();
     }
@@ -198,20 +225,34 @@ radiative::MaterialTable GeometryModel::material_table() const {
         const auto first = static_cast<Eigen::Index>(range.first_face_id);
         const auto last = std::min(
             static_cast<Eigen::Index>(range.last_face_id), num_faces - 2);
+        const bool own_opticals = thermal_mesh.num_face_opticals() > 0U;
         for (Eigen::Index face = first; face <= last; face += 2) {
             table.face_material[face] = side1_row;
             table.face_material[face + 1] = side2_row;
             table.face_active[face] = side1_active;
             table.face_active[face + 1] = side2_active;
+            if (own_opticals) {
+                // A face side with an optical material of its own: the face
+                // pair is the item's (face - first) / 2, direction 1 fastest.
+                const auto face_pair =
+                    static_cast<pycanha::MeshIndex>((face - first) / 2);
+                table.face_material[face] =
+                    row_of(thermal_mesh.get_face_optical(face_pair, 1U));
+                table.face_material[face + 1] =
+                    row_of(thermal_mesh.get_face_optical(face_pair, 2U));
+            }
         }
     }
 
     table.properties.resize(static_cast<Eigen::Index>(unique_materials.size()),
                             6);
     table.emissivity_ir_tables.reserve(unique_materials.size());
+    table.absorptivity_solar_tables.reserve(unique_materials.size());
     for (std::size_t row = 0; row < unique_materials.size(); ++row) {
         table.emissivity_ir_tables.push_back(
             unique_materials[row]->emissivity_ir_table());
+        table.absorptivity_solar_tables.push_back(
+            unique_materials[row]->absorptivity_solar_table());
         const auto& props = unique_materials[row]->get_th_optical_properties();
         for (int dof = 0; dof < 6; ++dof) {
             table.properties(static_cast<Eigen::Index>(row), dof) =

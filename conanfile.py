@@ -77,6 +77,7 @@ class Recipe_pycanha_core(ConanFile):
         "PYCANHA_OPTION_SANITIZE_ADDR": [True, False],
         "PYCANHA_OPTION_SANITIZE_UNDEF": [True, False],
         "PYCANHA_OPTION_RAYTRACING": [True, False],
+        "PYCANHA_OPTION_BENCHMARKS": [True, False],
     }
 
     default_options = {
@@ -98,6 +99,7 @@ class Recipe_pycanha_core(ConanFile):
         "PYCANHA_OPTION_SANITIZE_ADDR": False,
         "PYCANHA_OPTION_SANITIZE_UNDEF": False,
         "PYCANHA_OPTION_RAYTRACING": True,
+        "PYCANHA_OPTION_BENCHMARKS": False,
         # The tracer is headless: no window-system entry points. The volk
         # recipe enables X11 and Wayland by default on Linux and requires
         # xorg/system for them (conan-center-index #31042).
@@ -112,7 +114,13 @@ class Recipe_pycanha_core(ConanFile):
 
     # Sources are located in the same place as this recipe, copy them to the recipe
     exports = "LICENSE", "README.md"
-    exports_sources = "CMakeLists.txt", "pycanha-core/*", "cmake/*", "test/*"
+    exports_sources = (
+        "CMakeLists.txt",
+        "pycanha-core/*",
+        "cmake/*",
+        "test/*",
+        "benchmark/*",
+    )
     # no_copy_source = True # Not needed
 
     def requirements(self):

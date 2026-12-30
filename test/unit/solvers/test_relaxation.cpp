@@ -126,14 +126,21 @@ SolverReport solve_steady(const Model& model, const Settings& settings) {
 }
 
 // Three time steps of `dt` seconds of a coated node; the report and the final
-// temperature.
+// temperature. The error factors above are those of exact linear solves, so
+// the steps factorize directly unless `reuse` leaves reuse_factors at its
+// default (true with radiation in builds with MKL), where each solve stops at
+// a relative residual and two loops agree only to it.
 std::pair<SolverReport, double> coated_transient(double capacity, double dt,
-                                                 RelaxationMode mode) {
+                                                 RelaxationMode mode,
+                                                 bool reuse = false) {
     constexpr int steps = 3;
     auto model = make_coated_node(capacity);
     CrankNicolson solver(model);
     Settings settings = relaxed(mode, 1.0, 50, 1e-6);
     settings.output_name = "relaxation_run";
+    if (!reuse) {
+        settings.reuse_factors = false;
+    }
     solver.set_settings(settings);
     const double end = dt * steps;
     solver.set_simulation_time(0.0, end, dt, end);
@@ -309,14 +316,30 @@ TEST_CASE("Relaxation converges the time steps of a node without capacity",
         coated_transient(0.0, 10.0, RelaxationMode::ADAPTIVE);
     REQUIRE(plain.nonconverged_steps > 0);
     REQUIRE(adaptive.converged());
-    // Each step converges, but the step is the trapezoidal rule on a node
-    // whose capacity is only capacity_delta (1e-7 J/K): the heat at the two
-    // ends of the step cancels, f(T^{n+1}) = -f(T^n), so from 300 K the node
-    // alternates between 300 K and the temperature where f = -f(300 K)
-    // instead of settling.
+    // Each step converges and leaves the node, whose capacity is only
+    // capacity_delta (1e-7 J/K), in balance: from 300 K it reaches its steady
+    // temperature in the first step and stays there. The trapezoidal rule
+    // would cancel the heat at the two ends of the step, f(T^{n+1}) =
+    // -f(T^n), and make it alternate between 300 K and the temperature where
+    // f = -f(300 K).
+    REQUIRE(adaptive_t == Catch::Approx(steady_root()).margin(1e-4));
     const double alternate = temperature_at(-net_heat(300.0));
-    REQUIRE(adaptive_t == Catch::Approx(alternate).margin(1e-4));
     REQUIRE(std::abs(alternate - steady_root()) > 1.0);
+}
+
+TEST_CASE(
+    "Relaxation converges the steps of a node without capacity on "
+    "reused factors",
+    "[solver][transient][relaxation][reuse]") {
+    // The default with radiation: each step converged, to where the direct
+    // solves take the node (whatever the scheme does with a node without
+    // capacity between steps).
+    const auto [reused, reused_t] =
+        coated_transient(0.0, 10.0, RelaxationMode::ADAPTIVE, /*reuse=*/true);
+    const auto [direct, direct_t] =
+        coated_transient(0.0, 10.0, RelaxationMode::ADAPTIVE);
+    REQUIRE((reused.converged() && direct.converged()));
+    REQUIRE(reused_t == Catch::Approx(direct_t).margin(1e-4));
 }
 
 TEST_CASE("Relaxation converges long time steps",

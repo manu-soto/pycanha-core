@@ -16,6 +16,7 @@ namespace pycanha::radiative {
 class Device;
 class VfAccumulator;
 class ExchangeAccumulator;
+class NodeExchangeAccumulator;
 class SolarAccumulator;
 
 namespace detail {
@@ -69,6 +70,13 @@ class RadiativeScene {
                              const TraceSettings& settings,
                              std::span<const std::uint32_t> emitters = {});
 
+    // The same trace summed to nodes as it goes (NodeExchangeAccumulator).
+    // Emitters in no node are skipped; every batch must name the same
+    // emitters (empty = all active faces, as above).
+    void accumulate_exchange(NodeExchangeAccumulator& acc,
+                             const TraceSettings& settings,
+                             std::span<const std::uint32_t> emitters = {});
+
     // Direct + reflected solar absorption for one sun snapshot. Every batch
     // added to `acc` must use the same SolarState (only the seed varies);
     // a different sun needs a fresh accumulator.
@@ -78,6 +86,8 @@ class RadiativeScene {
     // Replace the optical properties WITHOUT rebuilding geometry (BOL/EOL
     // and sensitivity overrides): the new table must keep the same
     // face_material mapping and activity — only the property rows change.
+    // The results of the accumulators traced before keep the optics they were
+    // traced with; one of them needs a reset() to trace the new ones.
     void update_materials(const MaterialTable& materials);
 
     // Total faces (rows/cols of every result matrix).

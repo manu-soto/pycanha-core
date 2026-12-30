@@ -104,7 +104,11 @@ TEST_CASE("ExpressionFormula resolves entity symbols on the right-hand side",
     network->nodes().set_T(2, 9.0);
     formulas.apply_formulas();
     REQUIRE(network->nodes().get_qi(1) == Catch::Approx(20.0));
-    REQUIRE_THROWS_AS(expression->calculate_derivatives(), std::runtime_error);
+    // One derivative per entity read, both 1.
+    expression->calculate_derivatives();
+    REQUIRE(expression->entity_dependencies().size() == 2);
+    REQUIRE(*expression->get_derivative_values() ==
+            std::vector<double>{1.0, 1.0});
 }
 
 TEST_CASE("Formulas call tables and refuse unknown functions",
@@ -122,9 +126,12 @@ TEST_CASE("Formulas call tables and refuse unknown functions",
 
     REQUIRE(formulas.create_formula(target, "kappa(T1)")->get_value() ==
             Catch::Approx(1.5));
+    // Two arguments: the mean between them, here the value at T1.
+    REQUIRE(formulas.create_formula(target, "kappa(T1, T1)")->get_value() ==
+            Catch::Approx(1.5));
     REQUIRE_THROWS_AS(formulas.create_formula(target, "kappa"),
                       std::invalid_argument);
-    REQUIRE_THROWS_AS(formulas.create_formula(target, "kappa(T1, T1)"),
+    REQUIRE_THROWS_AS(formulas.create_formula(target, "kappa(T1, T1, T1)"),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(formulas.create_formula(target, "unknown(T1)"),
                       std::invalid_argument);

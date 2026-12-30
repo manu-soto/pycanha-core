@@ -153,6 +153,32 @@ TEST_CASE("CallbackRegistry time callbacks expose the current time",
     REQUIRE(seen_after_timestep == Catch::Approx(4.5));
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("A model knows whether a solve runs a callback of the user",
+          "[solver][callbacks]") {
+    pycanha::ThermalModel tm("known_callbacks");
+    REQUIRE_FALSE(tm.tmm().runs_callbacks());
+
+    tm.callbacks().time_change = [](pycanha::CallbackContext&) {};
+    REQUIRE(tm.tmm().runs_callbacks());
+    tm.callbacks().active = false;
+    REQUIRE_FALSE(tm.tmm().runs_callbacks());
+    tm.callbacks().active = true;
+    tm.tmm().callbacks_active = false;
+    REQUIRE_FALSE(tm.tmm().runs_callbacks());
+    tm.tmm().callbacks_active = true;
+    tm.callbacks().time_change = nullptr;
+    REQUIRE_FALSE(tm.tmm().runs_callbacks());
+
+    // One given to the model itself, in the place of the registry's.
+    tm.tmm().python_extern_callback_solver_loop = [] {};
+    REQUIRE(tm.tmm().runs_callbacks());
+    tm.tmm().python_callbacks_active = false;
+    REQUIRE_FALSE(tm.tmm().runs_callbacks());
+    tm.tmm().c_callbacks_active = true;
+    REQUIRE(tm.tmm().runs_callbacks());
+}
+
 TEST_CASE("CallbackRegistry active flag suppresses direct invocations",
           "[solver][callbacks]") {
     pycanha::ThermalModel tm("inactive_direct_callback_model");

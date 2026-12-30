@@ -31,6 +31,7 @@ class DeviceImpl {};
 class SceneImpl {};
 class VfAccumImpl {};
 class ExchangeAccumImpl {};
+class NodeExchangeAccumImpl {};
 class SolarAccumImpl {};
 }  // namespace detail
 
@@ -82,6 +83,12 @@ void RadiativeScene::accumulate_exchange(ExchangeAccumulator& /*acc*/,
                                          /*emitters*/) {
     throw_unavailable();
 }
+void RadiativeScene::accumulate_exchange(NodeExchangeAccumulator& /*acc*/,
+                                         const TraceSettings& /*settings*/,
+                                         std::span<const std::uint32_t>
+                                         /*emitters*/) {
+    throw_unavailable();
+}
 void RadiativeScene::accumulate_solar(const SolarState& /*sun*/,
                                       SolarAccumulator& /*acc*/,
                                       const TraceSettings& /*settings*/) {
@@ -112,8 +119,8 @@ VfResult VfAccumulator::result() const { throw_unavailable(); }
 detail::VfAccumImpl& VfAccumulator::impl() noexcept { return *_impl; }
 
 ExchangeAccumulator::ExchangeAccumulator(const RadiativeScene& /*scene*/,
-                                         Band /*band*/,
-                                         AccumConfig /*config*/) {
+                                         Band /*band*/, AccumConfig /*config*/,
+                                         EscapeTallyConfig /*escape*/) {
     throw_unavailable();
 }
 ExchangeAccumulator::~ExchangeAccumulator() = default;
@@ -141,8 +148,40 @@ void SolarAccumulator::reset() { throw_unavailable(); }
 SolarResult SolarAccumulator::result() const { throw_unavailable(); }
 detail::SolarAccumImpl& SolarAccumulator::impl() noexcept { return *_impl; }
 
+NodeExchangeAccumulator::NodeExchangeAccumulator(
+    const RadiativeScene& /*scene*/, Band /*band*/,
+    std::span<const NodeNum> /*node_numbers*/, AccumConfig /*config*/,
+    std::span<const std::int32_t> /*absorptance_groups*/,
+    std::span<const std::uint64_t> /*rays_per_face*/,
+    EscapeTallyConfig /*escape*/) {
+    throw_unavailable();
+}
+NodeExchangeAccumulator::~NodeExchangeAccumulator() = default;
+NodeExchangeAccumulator::NodeExchangeAccumulator(
+    NodeExchangeAccumulator&&) noexcept = default;
+NodeExchangeAccumulator& NodeExchangeAccumulator::operator=(
+    NodeExchangeAccumulator&&) noexcept = default;
+void NodeExchangeAccumulator::reset() { throw_unavailable(); }
+NodeExchangeResult NodeExchangeAccumulator::result() const {
+    throw_unavailable();
+}
+std::uint64_t NodeExchangeAccumulator::escape_balance_error() const {
+    throw_unavailable();
+}
+detail::NodeExchangeAccumImpl& NodeExchangeAccumulator::impl() noexcept {
+    return *_impl;
+}
+
 MemoryEstimate estimate_memory(const RadiativeScene& /*scene*/,
-                               const AccumConfig& /*config*/) {
+                               const AccumConfig& /*config*/,
+                               const EscapeTallyConfig& /*escape*/) {
+    throw_unavailable();
+}
+
+MemoryEstimate estimate_node_memory(const RadiativeScene& /*scene*/,
+                                    std::uint64_t /*num_nodes*/,
+                                    const AccumConfig& /*config*/,
+                                    const EscapeTallyConfig& /*escape*/) {
     throw_unavailable();
 }
 

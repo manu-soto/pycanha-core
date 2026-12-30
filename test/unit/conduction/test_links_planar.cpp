@@ -57,11 +57,10 @@ using pycanha::gmm::ThermalMesh;
 }
 
 // A symmetric trapezoid: the p1-p2 edge is 4 m long, the p4-p3 edge 2 m, and
-// they sit 2 m apart. Its bilinear faces are trapezoids too, so both the
-// shared edge and the reference distances have to come from the patch itself.
-// Every number in the tests below is worked out by hand from
-//   P(u, v) = (4u - 2uv + v,  2v,  0)
-// which is the bilinear map on these four corners.
+// they sit 2 m apart, the bilinear map P(u, v) = (4u - 2uv + v, 2v, 0) on its
+// corners. Its faces are trapezoids too, so each half is ESATAN's far field of
+// the face (cell_far_field); the expected values come from an independent
+// solve of the same mesh with scipy.
 [[nodiscard]] Primitive make_trapezoid() {
     return Quadrilateral({0.0, 0.0, 0.0}, {4.0, 0.0, 0.0}, {3.0, 2.0, 0.0},
                          {1.0, 2.0, 0.0});
@@ -121,24 +120,24 @@ TEST_CASE("planar links: non-uniform cuts use the reference midpoints",
 TEST_CASE("planar links: a trapezoid conducts across its own shared edges",
           "[conduction][links]") {
     SECTION("split along direction 1") {
-        // The shared edge runs from P(0.5, 0) = (2, 0) to P(0.5, 1) = (2, 2),
-        // so it is 2 m long. The reference points are P(0.25, 0.5) = (1.25, 1)
-        // and P(0.75, 0.5) = (2.75, 1), each 0.75 m from the edge midpoint
-        // (2, 1). With k t = 1 the conductance is 2 / (0.75 + 0.75).
+        // The shared edge runs from (2, 0) to (2, 2); each face's far point is
+        // its corner on the long edge, (0, 0) or (4, 0). The discrete form
+        // gave 2 / (0.75 + 0.75) = 1.333, a quarter too much.
         const auto links = intra_primitive_links(
             make_trapezoid(), unit_shell({0.0, 0.5, 1.0}, {0.0, 1.0}),
             TmmBuildOptions{});
-        REQUIRE(link_value(links, 0U, 1U) == Catch::Approx(2.0 / 1.5));
+        REQUIRE(link_value(links, 0U, 1U) ==
+                Catch::Approx(1.0512658362718135).epsilon(1e-9));
     }
 
     SECTION("split along direction 2") {
-        // The shared edge runs from P(0, 0.5) = (0.5, 1) to P(1, 0.5) =
-        // (3.5, 1): 3 m long, the trapezoid's mid-height width. The reference
-        // points are (2, 0.5) and (2, 1.5), each 0.5 m from the edge midpoint.
+        // The shared edge runs from (0.5, 1) to (3.5, 1), the mid-height
+        // width; the discrete form gave 3 / (0.5 + 0.5) = 3.
         const auto links = intra_primitive_links(
             make_trapezoid(), unit_shell({0.0, 1.0}, {0.0, 0.5, 1.0}),
             TmmBuildOptions{});
-        REQUIRE(link_value(links, 0U, 1U) == Catch::Approx(3.0 / 1.0));
+        REQUIRE(link_value(links, 0U, 1U) ==
+                Catch::Approx(2.658310526972918).epsilon(1e-9));
     }
 }
 
@@ -157,7 +156,8 @@ TEST_CASE("planar links: a trapezoid is not its equivalent rectangle",
         intra_primitive_links(make_trapezoid(), mesh, TmmBuildOptions{});
 
     REQUIRE(link_value(rectangle_links, 0U, 1U) == Catch::Approx(4.0));
-    REQUIRE(link_value(trapezoid_links, 0U, 1U) == Catch::Approx(3.0));
+    REQUIRE(link_value(trapezoid_links, 0U, 1U) ==
+            Catch::Approx(2.658310526972918).epsilon(1e-9));
 }
 
 TEST_CASE("planar links: the two sides are independent sheets",

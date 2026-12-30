@@ -47,6 +47,11 @@ cmake_minimum_required(VERSION 3.25)
 # - PYCANHA_OPTION_DOCS:
 # Add a 'doc' target to build documentation.
 
+# - PYCANHA_OPTION_BENCHMARKS:
+# Build the synthetic benchmarks (target "benchmarks", folder benchmark/): a
+# thermal network of N nodes, a scene of N faces and an orbit, timed, with a
+# report that benchmark/compare.py compares between two builds.
+
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # Create a compile_commands.json file for clang-tidy and cppcheck 
 
@@ -69,6 +74,7 @@ option(PYCANHA_OPTION_CPPCHECK             "Add cppcheck."                      
 option(PYCANHA_OPTION_SANITIZE_ADDR        "Enable to sanitize address (Unix only)."       OFF )
 option(PYCANHA_OPTION_SANITIZE_UNDEF       "Enable to sanitize undefined (Unix only)."     OFF )
 option(PYCANHA_OPTION_RAYTRACING           "Enable the GPU RT radiative engine."           ON  )
+option(PYCANHA_OPTION_BENCHMARKS           "Build the synthetic benchmarks."               OFF )
 
 
 
@@ -167,6 +173,11 @@ endif()
 if (NOT BUILD_TESTING STREQUAL OFF)
     enable_testing() #TODO: Not sure if necessary
     add_subdirectory(test)
+endif()
+
+# BENCHMARKS
+if (PYCANHA_OPTION_BENCHMARKS AND PYCANHA_OPTION_LIBRARY)
+    add_subdirectory(benchmark)
 endif()
 
 # EXAMPLES

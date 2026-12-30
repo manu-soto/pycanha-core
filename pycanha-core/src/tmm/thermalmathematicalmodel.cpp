@@ -22,13 +22,16 @@
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/origin.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/solvers/callback_registry.hpp"
 #include "pycanha-core/solvers/solver_registry.hpp"
 #include "pycanha-core/thermaldata/thermaldata.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/coupling.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/modelstatus.hpp"
 #include "pycanha-core/tmm/node.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -282,6 +285,7 @@ ThermalMathematicalModel::ThermalMathematicalModel(std::string model_name)
       _parameters_shptr(std::make_shared<Parameters>()),
       _formulas_shptr(std::make_shared<Formulas>()),
       _thermal_data_shptr(std::make_shared<ThermalData>()),
+      _heaters(std::make_shared<Heaters>()),
       name(std::move(model_name)) {
     associate_resources();
     initialize_internal_time_parameter();
@@ -299,6 +303,7 @@ ThermalMathematicalModel::ThermalMathematicalModel(
       _parameters_shptr(require_parameters(std::move(parameters))),
       _formulas_shptr(require_formulas(std::move(formulas))),
       _thermal_data_shptr(require_thermal_data(std::move(thermal_data))),
+      _heaters(std::make_shared<Heaters>()),
       name(std::move(model_name)) {
     associate_resources();
     initialize_internal_time_parameter();
@@ -399,6 +404,12 @@ const ThermalData& ThermalMathematicalModel::thermal_data() const noexcept {
     return *_thermal_data_shptr;
 }
 
+Heaters& ThermalMathematicalModel::heaters() noexcept { return *_heaters; }
+
+const Heaters& ThermalMathematicalModel::heaters() const noexcept {
+    return *_heaters;
+}
+
 StructureVersions ThermalMathematicalModel::structure_versions()
     const noexcept {
     return _network->structure_versions();
@@ -426,6 +437,15 @@ RadiativeCouplings& ThermalMathematicalModel::radiative_couplings() noexcept {
 const RadiativeCouplings& ThermalMathematicalModel::radiative_couplings()
     const noexcept {
     return _network->radiative_couplings();
+}
+
+OneWayCouplings& ThermalMathematicalModel::one_way_couplings() noexcept {
+    return _network->one_way_couplings();
+}
+
+const OneWayCouplings& ThermalMathematicalModel::one_way_couplings()
+    const noexcept {
+    return _network->one_way_couplings();
 }
 
 void ThermalMathematicalModel::add_node(Node node) { _network->add_node(node); }
@@ -501,6 +521,15 @@ std::shared_ptr<ThermalMathematicalModel> ThermalMathematicalModel::copy(
         std::move(copied_parameters), std::move(copied_formulas),
         std::move(copied_thermal_data));
     model->time = time;
+    // The heaters' definitions; their state and totals start again.
+    for (const std::string& heater : _heaters->names()) {
+        if (const auto* thermostat = _heaters->find_thermostat(heater)) {
+            model->_heaters->define(heater, *thermostat);
+        } else if (const auto* pid = _heaters->find_pid(heater)) {
+            model->_heaters->define(heater, *pid);
+        }
+    }
+    model->_heaters->active = _heaters->active;
     SPDLOG_LOGGER_INFO(get_logger(), "copy: model '{}' copied as '{}'", name,
                        model->name);
     return model;
@@ -708,7 +737,20 @@ void ThermalMathematicalModel::renumber(std::span<const NodeKey> new_keys,
         }
     }
 
+    // The direction of a one-way coupling is kept by which of its nodes comes
+    // first: one whose nodes change places has to be stored again.
+    const auto flows = one_way_couplings().flows();
+    const bool turned =
+        std::ranges::any_of(flows, [&](const OneWayCouplings::Flow& flow) {
+            const std::size_t up = to_sizet(flow.upstream);
+            const std::size_t down = to_sizet(flow.downstream);
+            return (old_key(up) < old_key(down)) !=
+                   (new_keys[up] < new_keys[down]);
+        });
     stored.assign_keys(new_keys);
+    if (turned) {
+        one_way_couplings().store_again(flows, new_keys);
+    }
     if (with_formulas) {
         formulas().renumber_nodes(renumbering);
     }
@@ -804,6 +846,19 @@ void ThermalMathematicalModel::add_radiative_coupling(Coupling coupling) {
     radiative_couplings().add_coupling(coupling);
 }
 
+void ThermalMathematicalModel::add_one_way_coupling(Index upstream,
+                                                    Index downstream,
+                                                    double value) {
+    one_way_couplings().add_coupling(upstream, downstream, value);
+}
+
+BulkReport ThermalMathematicalModel::add_one_way_couplings(
+    std::span<const NodeNum> upstream, std::span<const NodeNum> downstream,
+    std::span<const double> values, CouplingMerge merge) {
+    return one_way_couplings().add_couplings(upstream, downstream, values,
+                                             merge);
+}
+
 double ThermalMathematicalModel::flow_conductive(Index node_num_1,
                                                  Index node_num_2) {
     return network().flow_conductive(node_num_1, node_num_2);
@@ -824,6 +879,19 @@ double ThermalMathematicalModel::flow_radiative(
     const std::vector<Index>& node_nums_1,
     const std::vector<Index>& node_nums_2) {
     return network().flow_radiative(node_nums_1, node_nums_2);
+}
+
+double ThermalMathematicalModel::stefan_boltzmann() const noexcept {
+    return _network->stefan_boltzmann();
+}
+
+void ThermalMathematicalModel::set_stefan_boltzmann(double value) {
+    _network->set_stefan_boltzmann(value);
+}
+
+double ThermalMathematicalModel::flow_one_way(Index upstream,
+                                              Index downstream) {
+    return network().flow_one_way(upstream, downstream);
 }
 
 double ThermalMathematicalModel::flow_conductive(NodeNum node_num_1,
@@ -856,6 +924,21 @@ double ThermalMathematicalModel::flow_radiative(
     SubmodelId submodel_2) {
     return network().flow_radiative(node_nums_1, node_nums_2, submodel_1,
                                     submodel_2);
+}
+
+bool ThermalMathematicalModel::runs_callbacks() const {
+    if (!callbacks_active || c_callbacks_active || !python_callbacks_active) {
+        return callbacks_active && c_callbacks_active;
+    }
+    // A ThermalModel always gives the calls of its registry, which may have
+    // nothing to run.
+    const std::array calls{&python_extern_callback_solver_loop,
+                           &python_extern_callback_transient_time_change,
+                           &python_extern_callback_transient_after_timestep};
+    return std::ranges::any_of(calls, [](const std::function<void()>* call) {
+        const auto* registered = call->target<CallbackRegistry::Call>();
+        return registered == nullptr || registered->runs();
+    });
 }
 
 void ThermalMathematicalModel::callback_solver_loop() {
@@ -978,6 +1061,8 @@ void ThermalMathematicalModel::internal_callback_common() {
 
 void ThermalMathematicalModel::internal_callback_solver_loop() {
     internal_callback_common();
+    // After the formulas: a heater overwrites the loads it heats.
+    _heaters->update(*this);
 }
 
 void ThermalMathematicalModel::internal_callback_transient_time_change() {
@@ -994,6 +1079,7 @@ void ThermalMathematicalModel::internal_callback_transient_after_timestep() {
                         "ThermalMathematicalModel: internal after timestep");
 
     internal_callback_common();
+    _heaters->end_step(*this);
 }
 
 void ThermalMathematicalModel::associate_resources() {
@@ -1119,6 +1205,12 @@ Entity EntitiesHelper::radiative_coupling(NodeNum node_num_1,
                                           SubmodelId submodel_2) const {
     return Entity::gr(_tmm->network(), node_num_1, node_num_2, submodel_1,
                       submodel_2);
+}
+
+Entity EntitiesHelper::one_way_coupling(NodeNum upstream,
+                                        NodeNum downstream) const {
+    return _tmm->entity("GF(" + std::to_string(upstream) + "," +
+                        std::to_string(downstream) + ")");
 }
 
 }  // namespace pycanha

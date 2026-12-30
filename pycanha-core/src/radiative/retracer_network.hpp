@@ -6,7 +6,9 @@
 // have no slot, and whether the model still fits what the retracer built on
 // it. Kept apart from the retracer so it can be tested without a GPU.
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -58,19 +60,30 @@ struct SplitResult {
     SparseMatrix overflow;
     double overflow_total = 0.0;
     double trace_total = 0.0;
+    // The entries of the overflow whose slot holds a coupling of the
+    // network builder.
+    std::size_t aside = 0;
 };
+
+// Whether the coupling of two nodes, by internal index, stands for
+// everything between them: a formula of the user or a file gives it.
+using StandsAlone = std::function<bool(Index row, Index col)>;
 
 // Writes every entry of `trace` (upper triangle by internal node index) into
 // its slot of the radiative coupling blocks, and 0 into every slot the trace
-// has no entry for. The blocks must be compressed; their structure is not
-// changed. One merge per row, O(entries + slots).
-[[nodiscard]] SplitResult split_into_slots(const SparseMatrix& trace,
-                                           CouplingMatrices& matrices);
+// has no entry for. A coupling of the user or a file keeps its value, and the
+// entry is dropped; one of the network builder keeps it too, and the entry,
+// one more path between its nodes, has no slot, unless `stands_alone` says
+// that the coupling is the whole one. The blocks must be compressed; their
+// structure is not changed. One merge per row, O(entries + slots).
+[[nodiscard]] SplitResult split_into_slots(
+    const SparseMatrix& trace, CouplingMatrices& matrices,
+    const StandsAlone& stands_alone = {});
 
 // Inserts the couplings of `couplings` (upper triangle by internal node index)
 // that the model does not store yet, as couplings of the retracer; those it
-// stores stay as they are.
-void insert_new_pairs(ThermalMathematicalModel& tmm,
+// stores stay as they are. Returns whether it inserted any.
+bool insert_new_pairs(ThermalMathematicalModel& tmm,
                       const SparseMatrix& couplings);
 
 // Makes the model ready for traces with the pairs of `pattern` (from
@@ -83,11 +96,12 @@ ExistingCouplingReport prepare_couplings(
     ThermalMathematicalModel& tmm, const SparseMatrix& pattern,
     const ExistingCouplingOptions& options);
 
-// The load [W] of the overflow couplings at the temperatures `t` [K]:
+// The load [W] of the overflow couplings at the temperatures `t` [K], with
+// the Stefan-Boltzmann constant `sigma` of the model:
 // load_i = sigma * sum_j R_ij (T_j^4 - T_i^4). `load` is resized to t.size()
 // and overwritten.
 void overflow_load(const SparseMatrix& overflow, std::span<const double> t,
-                   std::vector<double>& load);
+                   double sigma, std::vector<double>& load);
 
 // What the retracer's initialize() relied on in the model: its nodes, which
 // radiative couplings it stores, its parameters and tables, and the values

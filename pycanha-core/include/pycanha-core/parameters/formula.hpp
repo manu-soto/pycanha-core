@@ -65,13 +65,18 @@ class Formula {
     [[nodiscard]] virtual const std::vector<std::string>& table_dependencies()
         const noexcept;
 
+    // Evaluates the derivatives of the value with respect to every input at
+    // the current model values (see get_derivative_values()).
     virtual void calculate_derivatives() {}
 
     [[nodiscard]] virtual std::unique_ptr<Formula> clone() const = 0;
 
     // The value the formula gives for the current model values.
     [[nodiscard]] virtual double get_value() const = 0;
-    // Null for a formula without derivatives.
+    // The values of the last calculate_derivatives(): one per parameter of
+    // parameter_dependencies(), then one per entity of
+    // entity_dependencies(), in those orders. Null for a formula without
+    // derivatives.
     [[nodiscard]] virtual std::vector<double>* get_derivative_values() = 0;
 
   private:
@@ -86,9 +91,10 @@ class Formula {
 // network, entities. Formulas written the same way apart from their numbers
 // and node numbers share one shape, parsed and lowered to evaluator
 // operations once; a formula keeps only its own numbers and node numbers.
-// Its expression is printed from them on request. Derivatives exist for
-// formulas that read only parameters; they are built on the first
-// calculate_derivatives() call of any formula of the shape.
+// Its expression is printed from them on request. Its derivatives with
+// respect to the parameters and entities it reads are built on the first
+// calculate_derivatives() call of any formula of the shape; that call throws
+// std::runtime_error for an input without a closed-form derivative.
 class ExpressionFormula final : public Formula {
     // Restricts the shape constructor to the Formulas collection.
     class Key {

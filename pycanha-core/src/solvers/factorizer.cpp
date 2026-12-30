@@ -4,7 +4,6 @@
 #include <Eigen/SparseCholesky>
 #include <Eigen/SparseLU>
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -20,6 +19,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/solvers/settings.hpp"
+#include "pycanha-core/utils/threads.hpp"
 
 #if PYCANHA_USE_MKL
 #include "pardiso.hpp"
@@ -228,21 +228,36 @@ std::unique_ptr<Factorizer> make_eigen(const ResolvedSettings& settings,
 
 constexpr int iparm_ordering = 1;
 constexpr int iparm_iterative = 3;
+constexpr int iparm_refinement = 7;
 constexpr int iparm_two_level = 23;
+constexpr int iparm_single = 27;
+
+// The value of iparm entry `index`; 0 when the settings do not decide it.
+int entry_value(const std::vector<IparmEntry>& entries, int index) {
+    const auto found = std::ranges::find(entries, index, &IparmEntry::index);
+    return found == entries.end() ? 0 : found->value;
+}
+
+// Factors in FP32; never with PARDISO's own iteration, which corrects
+// nothing in FP64.
+bool in_single(const std::vector<IparmEntry>& entries) {
+    return entry_value(entries, iparm_single) != 0 &&
+           entry_value(entries, iparm_iterative) == 0;
+}
 
 #if PYCANHA_USE_MKL
 std::unique_ptr<Factorizer> make_pardiso(const ResolvedSettings& settings,
                                          bool symmetric) {
     const std::vector<IparmEntry> entries = pardiso_iparm(settings, symmetric);
-    const auto iterative =
-        std::ranges::find(entries, iparm_iterative, &IparmEntry::index);
+    const int iterative = entry_value(entries, iparm_iterative);
     auto pardiso = std::make_unique<PardisoSolver>(
         symmetric ? PardisoSolver::MatrixType::SYMMETRIC_POSITIVE_DEFINITE
                   : PardisoSolver::MatrixType::STRUCTURALLY_SYMMETRIC,
-        iterative == entries.end() ? 0 : iterative->value);
+        iterative);
     for (const IparmEntry& entry : entries) {
-        if (entry.index == iparm_iterative) {
-            continue;  // passed to the constructor
+        // Passed to the constructor, and set_single_precision() below.
+        if (entry.index == iparm_iterative || entry.index == iparm_single) {
+            continue;
         }
         if (entry.index < 0 ||
             std::cmp_greater_equal(entry.index, PardisoSolver::iparm_size)) {
@@ -251,6 +266,13 @@ std::unique_ptr<Factorizer> make_pardiso(const ResolvedSettings& settings,
                             entry.index, PardisoSolver::iparm_size - 1));
         }
         pardiso->set_iparm(to_sizet(entry.index), entry.value);
+    }
+    // FGMRES iterates on the factors whenever PARDISO does not (iparm[3]).
+    if (settings.reuse_factors && iterative == 0) {
+        pardiso->set_factor_reuse(settings.reuse_tolerance);
+    }
+    if (in_single(entries)) {
+        pardiso->set_single_precision();
     }
     pardiso->apply_live_settings(settings);
     return pardiso;
@@ -292,13 +314,20 @@ std::unique_ptr<Factorizer> make_factorizer(const ResolvedSettings& settings,
 
 namespace {
 
+std::string_view reused_factors(bool reuse, bool single) {
+    if (reuse) {
+        return single ? ", reusing FP32 factors" : ", reusing factors";
+    }
+    return single ? ", FP32 factors" : "";
+}
+
 std::string describe_factorization(const ResolvedSettings& settings,
                                    bool symmetric) {
     const std::string_view form = symmetric ? "Cholesky" : "LU";
     if (settings.storage == Storage::DENSE) {
-        return std::format(
-            "{} dense, {}{}", to_string(settings.backend), form,
-            settings.reuse_factors ? ", reusing factors (FGMRES)" : "");
+        return std::format("{} dense, {}{}", to_string(settings.backend), form,
+                           reused_factors(settings.reuse_factors,
+                                          iterates_on_single(settings)));
     }
     if (settings.backend == Backend::EIGEN) {
         return std::format(
@@ -309,9 +338,12 @@ std::string describe_factorization(const ResolvedSettings& settings,
         return std::format("ACCELERATE {}, {}",
                            to_string(settings.accelerate.ordering), form);
     }
-    return std::format("PARDISO {} {}{}, {}", to_string(settings.pardiso.level),
-                       to_string(settings.pardiso.ordering),
-                       settings.reuse_factors ? ", reusing factors" : "", form);
+    return std::format(
+        "PARDISO {} {}{}, {}", to_string(settings.pardiso.level),
+        to_string(settings.pardiso.ordering),
+        reused_factors(settings.reuse_factors,
+                       in_single(pardiso_iparm(settings, symmetric))),
+        form);
 }
 
 }  // namespace
@@ -321,21 +353,22 @@ std::string describe(const ResolvedSettings& settings, bool symmetric) {
            (settings.fixed_couplings ? ", fixed couplings" : "");
 }
 
-int pardiso_matrix_type(bool symmetric) noexcept { return symmetric ? 2 : 1; }
-
-int reuse_digits(double reuse_tolerance) noexcept {
-    // The decade at or below the tolerance; the margin keeps 1e-4 at 4
-    // despite its rounding.
-    constexpr double margin = 1e-9;
-    constexpr int fewest = 1;
-    constexpr int most = 15;
-    if (reuse_tolerance <= 0.0) {
-        return most;
+int factor_threads(int requested, double entries) noexcept {
+    if (requested > 0) {
+        return requested;
     }
-    const auto digits =
-        static_cast<int>(std::ceil(-std::log10(reuse_tolerance) - margin));
-    return std::clamp(digits, fewest, most);
+    if (entries >= 0.0 && entries < one_thread_factor_entries) {
+        return 1;
+    }
+    return pycanha::solver_threads();
 }
+
+bool iterates_on_single(const ResolvedSettings& settings) noexcept {
+    return settings.reuse_factors &&
+           settings.solver_type == SolverType::CRANK_NICOLSON;
+}
+
+int pardiso_matrix_type(bool symmetric) noexcept { return symmetric ? 2 : 1; }
 
 int pardiso_iterative_control(int iparm_3, bool symmetric) noexcept {
     constexpr int decimal = 10;
@@ -350,31 +383,42 @@ int pardiso_iterative_control(int iparm_3, bool symmetric) noexcept {
 std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
                                       bool symmetric) {
     constexpr int parallel_nested_dissection = 3;
+    // 10 L + 3: parallel nested dissection with the factor-phase
+    // optimizations of level L, which MKL 2026 applies to the one-level
+    // factorization only (up to 1.3 times as fast on large synthetic
+    // networks as without them, no gain on small ones).
+    constexpr int optimized_nested_dissection = 43;
     constexpr int minimum_degree = 0;
 
     const bool min_degree =
         settings.pardiso.ordering == PardisoOrdering::MIN_DEGREE;
     const bool two_level = settings.pardiso.level == PardisoLevel::TWO_LEVEL;
     std::map<int, IparmEntry> entries;
-    entries[iparm_ordering] = {
-        .index = iparm_ordering,
-        .value = min_degree ? minimum_degree : parallel_nested_dissection,
-        .meaning = min_degree ? "minimum degree ordering"
-                              : "parallel nested dissection ordering"};
-    // iparm[3] = 10 L + 1: iterate on the previous factors (CGS, or CG for
-    // Cholesky) down to a relative residual of 1e-L before refactorizing.
-    const int digits = reuse_digits(settings.reuse_tolerance);
-    constexpr int decimal = 10;
+    if (min_degree) {
+        entries[iparm_ordering] = {.index = iparm_ordering,
+                                   .value = minimum_degree,
+                                   .meaning = "minimum degree ordering"};
+    } else if (two_level) {
+        entries[iparm_ordering] = {
+            .index = iparm_ordering,
+            .value = parallel_nested_dissection,
+            .meaning = "parallel nested dissection ordering"};
+    } else {
+        entries[iparm_ordering] = {
+            .index = iparm_ordering,
+            .value = optimized_nested_dissection,
+            .meaning =
+                "parallel nested dissection ordering, with the "
+                "factor-phase optimizations of level 4"};
+    }
+    // reuse_factors iterates with FGMRES on the factors held; PARDISO's own
+    // CGS (iparm[3] = 10 L + 1) only when pardiso.iparm asks for it.
     entries[iparm_iterative] = {
         .index = iparm_iterative,
-        .value = settings.reuse_factors ? pardiso_iterative_control(
-                                              (decimal * digits) + 1, symmetric)
-                                        : 0,
+        .value = 0,
         .meaning = settings.reuse_factors
-                       ? std::format("iterate on the previous factors down "
-                                     "to a relative residual of 1e-{} "
-                                     "(reuse_tolerance)",
-                                     digits)
+                       ? "no iteration in PARDISO: reuse_factors iterates "
+                         "with FGMRES on the factors"
                        : "no iteration on the previous factors"};
     entries[iparm_two_level] = {.index = iparm_two_level,
                                 .value = two_level ? 1 : 0,
@@ -389,6 +433,30 @@ std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
                          : value,
             .meaning = "set by pardiso.iparm"};
     }
+    // pardisoinit() asks for two steps of iterative refinement in every solve
+    // phase, and PARDISO takes both even on the factors of the matrix it is
+    // given: each costs a product and a solve, so a solve takes two to three
+    // times as long, for a scaled residual of 5e-16 instead of 5e-15. On
+    // earlier factors, inside FGMRES, they repeat what FGMRES does itself.
+    // PardisoSolver takes them all the same after perturbed pivots.
+    // PARDISO's own iteration (iparm[3]) keeps PARDISO's default.
+    if (entries[iparm_iterative].value == 0 &&
+        !settings.pardiso.iparm.contains(iparm_refinement)) {
+        entries[iparm_refinement] = {
+            .index = iparm_refinement,
+            .value = 0,
+            .meaning =
+                "no iterative refinement, except two steps after "
+                "perturbed pivots"};
+        if (iterates_on_single(settings) &&
+            !settings.pardiso.iparm.contains(iparm_single)) {
+            entries[iparm_single] = {
+                .index = iparm_single,
+                .value = 1,
+                .meaning =
+                    "factors in FP32, their solutions corrected in FP64"};
+        }
+    }
     std::vector<IparmEntry> result;
     result.reserve(entries.size());
     for (auto& [index, entry] : entries) {
@@ -400,13 +468,16 @@ std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
 std::optional<std::string> min_degree_hint(const Factorizer& factorizer,
                                            const ResolvedSettings& settings,
                                            bool symmetric, Eigen::Index size) {
+    // The advice is to leave the two-level factorization, so there is none
+    // on the one-level one.
     if (settings.backend != Backend::PARDISO ||
-        settings.pardiso.ordering == PardisoOrdering::MIN_DEGREE || size <= 0) {
+        settings.pardiso.ordering == PardisoOrdering::MIN_DEGREE ||
+        settings.pardiso.level == PardisoLevel::ONE_LEVEL || size <= 0) {
         return std::nullopt;
     }
     // A factor of more than 5e7 non-zeros filling more than a quarter of the
-    // dense matrix: many radiative couplings per node, where the minimum
-    // degree ordering seems to factorize much faster than nested dissection.
+    // dense matrix: many radiative couplings per node, where the one-level
+    // factorization is faster than the two-level one.
     constexpr double large_factor = 5.0e7;
     constexpr double near_dense = 0.25;
     const auto factor = static_cast<double>(factorizer.factor_nonzeros());
@@ -417,8 +488,8 @@ std::optional<std::string> min_degree_hint(const Factorizer& factorizer,
         return std::format(
             "the factor will have {:.3g} non-zeros, {:.0f} % of a dense "
             "matrix. For such nearly dense models (many radiative couplings "
-            "per node) pardiso.ordering = MIN_DEGREE can factorize several "
-            "times faster.",
+            "per node) pardiso.level = ONE_LEVEL usually factorizes "
+            "faster.",
             factor, 100.0 * fraction);
     }
     return std::nullopt;

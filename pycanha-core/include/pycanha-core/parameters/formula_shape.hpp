@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,9 +34,11 @@ struct ParsedExpression {
 // Parses a formula expression. Python's `**` is accepted for powers and
 // GL(i,j) / GR(i,j) for couplings. Throws std::invalid_argument when the text
 // does not parse or uses array access; the message quotes `display`, or the
-// expression itself when `display` is empty.
-[[nodiscard]] ParsedExpression parse_expression(const std::string& expression,
-                                                std::string_view display = {});
+// expression itself when `display` is empty. The names in `symbols` are read
+// as symbols where the parser has a constant of that name, such as `pi`.
+[[nodiscard]] ParsedExpression parse_expression(
+    const std::string& expression, std::string_view display = {},
+    std::span<const std::string> symbols = {});
 
 // A node of an entity in a formula shape: one of the formula's own nodes
 // (`slot` true, `value` is the slot), or a node fixed by the shape (`value`
@@ -80,9 +83,16 @@ struct ShapeText {
     std::vector<std::pair<std::string, EntityPattern>> entities;
     std::vector<std::string> numbers;
     std::uint32_t node_slots{0U};
+    // The names in the expression of constants of the parser, such as `pi`,
+    // that it reads as parameters. Kept, so that a copy means the same
+    // whatever parameters there are by then.
+    std::vector<std::string> symbols;
+
+    // Fills `symbols` with those that are parameters now.
+    void find_symbols(const Parameters& parameters);
 
     // Identifies the shape: its target and printed expression without
-    // blanks.
+    // blanks, and its symbols.
     [[nodiscard]] std::string key() const;
 };
 
@@ -132,6 +142,18 @@ struct ShapeInput {
     std::uint32_t index{0U};
 };
 
+// The derivatives of a shape with respect to each of its inputs, in LOAD
+// order. An input without a closed-form derivative (a function the lowering
+// cannot differentiate) has an empty expression and the reason in `missing`.
+struct ShapeDerivatives {
+    std::vector<LoweredExpression> lowered;
+    std::vector<std::string> missing;
+
+    [[nodiscard]] bool has(std::size_t input) const noexcept {
+        return missing[input].empty();
+    }
+};
+
 // A parsed and lowered formula shape, shared by the formulas of that shape.
 struct FormulaShape {
     ShapeText text;
@@ -149,7 +171,7 @@ struct FormulaShape {
     // The parameters' structure version the shape was built against.
     std::uint64_t parameters_version{0U};
     // The derivatives with respect to each input, lowered on first use.
-    mutable std::shared_ptr<const std::vector<LoweredExpression>> derivatives;
+    mutable std::shared_ptr<const ShapeDerivatives> derivatives;
 };
 
 // Parses and lowers a shape. Every name that is not a placeholder must be a
@@ -159,9 +181,47 @@ struct FormulaShape {
     ShapeText text, const Parameters* parameters, ThermalNetwork* network,
     std::string_view display);
 
-// Throws std::runtime_error for an input without a derivative.
-[[nodiscard]] const std::vector<LoweredExpression>& shape_derivatives(
+// The derivatives of `shape`, built on the first call for any formula of the
+// shape and kept with it.
+[[nodiscard]] const ShapeDerivatives& shape_derivatives(
     const FormulaShape& shape);
+// The derivative with respect to input `input` (LOAD order). Throws
+// std::runtime_error, naming the shape and the input, when it has none.
+[[nodiscard]] const LoweredExpression& require_derivative(
+    const FormulaShape& shape, std::size_t input);
+
+// A table call of a shape whose argument is a line in the model time,
+// rate * time + offset. Both are expressions of the shape's numbers and of
+// other parameters.
+struct TimedCall {
+    std::string table;
+    SymEngine::RCP<const SymEngine::Basic> rate;
+    SymEngine::RCP<const SymEngine::Basic> offset;
+    // What the formula changes by per unit of the table, an expression
+    // without the table; null when it follows the table in any other way.
+    SymEngine::RCP<const SymEngine::Basic> factor;
+    // Whether any of them holds a number of the shape, which differs between
+    // its formulas.
+    bool own_numbers{false};
+    // The parameters that the shape reads, `time` apart, with their symbols.
+    std::vector<std::pair<SymEngine::RCP<const SymEngine::Symbol>, std::string>>
+        parameters;
+};
+// The arguments of a table mean count one by one. Parses the shape again.
+[[nodiscard]] std::vector<TimedCall> timed_calls(const FormulaShape& shape);
+
+// What `call` is in one formula of `shape`. `factor` is empty unless the
+// numbers of the formula alone give it, and are not 0: a parameter may change
+// during a solve.
+struct TimedLine {
+    double rate{0.0};
+    double offset{0.0};
+    std::optional<double> factor;
+};
+// Nothing when the rate and the offset have no number.
+[[nodiscard]] std::optional<TimedLine> line_in_time(
+    const FormulaShape& shape, const TimedCall& call,
+    std::span<const double> numbers, const Parameters& parameters);
 
 // The expression of one formula of `shape`. Negative numbers are put in
 // parentheses; a node of a submodel is written with the name `names` gives

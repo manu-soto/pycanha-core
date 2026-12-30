@@ -2,11 +2,20 @@
 
 #include <symengine/basic.h>
 #include <symengine/derivative.h>
+#include <symengine/dict.h>
+#include <symengine/eval_double.h>
+#include <symengine/functions.h>
+#include <symengine/integer.h>
 #include <symengine/parser.h>
+#include <symengine/real_double.h>
 #include <symengine/symbol.h>
+#include <symengine/symengine_casts.h>
+#include <symengine/symengine_exception.h>
 #include <symengine/symengine_rcp.h>
+#include <symengine/visitor.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
@@ -25,6 +34,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -293,13 +303,15 @@ struct CouplingCall {
     return text.substr(begin, end - begin);
 }
 
-// A coupling GL(a, b) / GR(a, b) whose name is text[position, name_end).
+// A coupling GL(a, b) / GR(a, b) / GF(a, b) whose name is
+// text[position, name_end).
 [[nodiscard]] std::optional<CouplingCall> parse_coupling(std::string_view text,
                                                          std::size_t position,
                                                          std::size_t name_end,
                                                          bool named) {
-    const auto name = upper(text.substr(position, name_end - position));
-    if ((name != "GL") && (name != "GR")) {
+    const auto type =
+        lookup_entity_type(upper(text.substr(position, name_end - position)));
+    if (!type.has_value() || (entity_ops(*type).node_count != 2U)) {
         return std::nullopt;
     }
     std::size_t cursor = skip_blanks(text, name_end);
@@ -315,10 +327,8 @@ struct CouplingCall {
     if (!node_2.has_value()) {
         return std::nullopt;
     }
-    return CouplingCall{.type = name == "GL" ? EntityType::gl : EntityType::gr,
-                        .node_1 = *node_1,
-                        .node_2 = *node_2,
-                        .end = cursor};
+    return CouplingCall{
+        .type = *type, .node_1 = *node_1, .node_2 = *node_2, .end = cursor};
 }
 
 // Writes the two texts of a shape as the formula is read.
@@ -809,6 +819,11 @@ struct SymbolRole {
     return inputs;
 }
 
+// The names that SymEngine's parser reads as constants.
+constexpr std::array<std::string_view, 13> parser_constants = {
+    "e",  "E",   "EulerGamma", "Catalan", "GoldenRatio", "pi",   "I",
+    "oo", "inf", "zoo",        "nan",     "True",        "False"};
+
 [[nodiscard]] FormulaKind kind_of(const FormulaShape& shape) {
     if (!shape.entities.empty()) {
         return FormulaKind::Entities;
@@ -822,13 +837,19 @@ struct SymbolRole {
 }  // namespace
 
 ParsedExpression parse_expression(const std::string& expression,
-                                  std::string_view display) {
+                                  std::string_view display,
+                                  std::span<const std::string> symbols) {
     const auto normalized =
         preprocess_expression(preprocess_formula_symbols(expression));
 
+    std::map<const std::string, const ExpressionNode> own;
+    for (const auto& name : symbols) {
+        own.emplace(name, SymEngine::symbol(name));
+    }
+
     ParsedExpression parsed;
     try {
-        parsed.tree = SymEngine::parse(normalized);
+        parsed.tree = SymEngine::parse(normalized, /*convert_xor=*/true, own);
     } catch (const std::exception& exception) {
         throw std::invalid_argument(
             "Formula could not parse '" +
@@ -845,11 +866,40 @@ Entity EntityPattern::resolve(ThermalNetwork& network,
                              node_2.node(nodes));
 }
 
+void ShapeText::find_symbols(const Parameters& parameters) {
+    symbols.clear();
+    const std::string_view text = expression;
+    std::size_t position = 0U;
+    while (position < text.size()) {
+        if (is_digit(text[position])) {
+            position = scan_number(text, position);
+            continue;
+        }
+        if (!starts_identifier(text[position])) {
+            ++position;
+            continue;
+        }
+        const auto end = scan_identifier(text, position);
+        const auto name = text.substr(position, end - position);
+        position = end;
+        if ((std::ranges::find(parser_constants, name) !=
+             parser_constants.end()) &&
+            (std::ranges::find(symbols, name) == symbols.end()) &&
+            parameters.contains(std::string(name))) {
+            symbols.emplace_back(name);
+        }
+    }
+}
+
 std::string ShapeText::key() const {
     std::string result = entity_text(target);
     result += '=';
     std::ranges::copy_if(print, std::back_inserter(result),
                          [](char ch) { return !is_blank(ch); });
+    for (const auto& name : symbols) {
+        result += '|';
+        result += name;
+    }
     return result;
 }
 
@@ -860,7 +910,11 @@ TemplatedFormula templatize(const Entity& target, std::string_view expression,
     while (true) {
         Templatizer reader(expression, parameters, network, prefix);
         if (reader.run(target)) {
-            return reader.take();
+            auto formula = reader.take();
+            if (parameters != nullptr) {
+                formula.text.find_symbols(*parameters);
+            }
+            return formula;
         }
         prefix.insert(0U, "_");
     }
@@ -893,7 +947,8 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
                                                 const Parameters* parameters,
                                                 ThermalNetwork* network,
                                                 std::string_view display) {
-    const auto parsed = parse_expression(text.expression, display);
+    const auto parsed =
+        parse_expression(text.expression, display, text.symbols);
     auto shape = std::make_shared<FormulaShape>();
     const auto inputs = input_symbols(text, parsed);
     for (const auto& symbol : inputs) {
@@ -932,31 +987,185 @@ std::shared_ptr<const FormulaShape> build_shape(ShapeText text,
     return shape;
 }
 
-const std::vector<LoweredExpression>& shape_derivatives(
-    const FormulaShape& shape) {
+namespace {
+
+// What `tree` changes by per unit of `call`, a function call in it, or null
+// unless that is one expression whatever the call gives.
+[[nodiscard]] ExpressionNode factor_of(const ExpressionNode& tree,
+                                       const ExpressionNode& call) {
+    const SymbolNode unit = SymEngine::symbol("the value of the table");
+    try {
+        const ExpressionNode factor =
+            SymEngine::diff(tree->subs({{call, unit}}), unit);
+        if (!SymEngine::free_symbols(*factor).contains(unit)) {
+            return factor;
+        }
+    } catch (const SymEngine::SymEngineException&) {
+        // It has no derivative.
+        return {};
+    }
+    return {};
+}
+
+// Nothing when it reads what is not in `values`: a node, a coupling or a
+// table.
+[[nodiscard]] std::optional<double> number_of(
+    const ExpressionNode& expression,
+    const SymEngine::map_basic_basic& values) {
+    try {
+        return SymEngine::eval_double(*expression->subs(values));
+    } catch (const SymEngine::SymEngineException&) {
+        return std::nullopt;
+    }
+}
+
+}  // namespace
+
+std::vector<TimedCall> timed_calls(const FormulaShape& shape) {
+    std::vector<TimedCall> calls;
+    if (shape.lowered.tables.empty() ||
+        std::ranges::find(shape.parameter_names, "time") ==
+            shape.parameter_names.end()) {
+        return calls;
+    }
+    const auto parsed =
+        parse_expression(shape.text.expression, {}, shape.text.symbols);
+    const auto inputs = input_symbols(shape.text, parsed);
+    SymEngine::RCP<const SymEngine::Basic> time;
+    TimedCall call;
+    for (std::size_t input = 0U; input < inputs.size(); ++input) {
+        if (shape.inputs[input].kind != ShapeInput::Kind::Parameter) {
+            continue;
+        }
+        const std::string& name =
+            shape.parameter_names[shape.inputs[input].index];
+        if (name == "time") {
+            time = inputs[input];
+        } else {
+            call.parameters.emplace_back(inputs[input], name);
+        }
+    }
+
+    const SymEngine::RCP<const SymEngine::Basic> zero = SymEngine::integer(0);
+    std::vector<SymEngine::RCP<const SymEngine::Basic>> open{parsed.tree};
+    SymEngine::set_basic done;
+    while (!open.empty()) {
+        const SymEngine::RCP<const SymEngine::Basic> node = open.back();
+        open.pop_back();
+        const auto arguments = node->get_args();
+        open.insert(open.end(), arguments.begin(), arguments.end());
+        // The same call at two places is one: its factor has both.
+        if (node->get_type_code() != SymEngine::SYMENGINE_FUNCTIONSYMBOL ||
+            !done.insert(node).second) {
+            continue;
+        }
+        call.table =
+            SymEngine::down_cast<const SymEngine::FunctionSymbol&>(*node)
+                .get_name();
+        // The mean of a table between two arguments is not one value of it.
+        call.factor = {};
+        if (arguments.size() == 1U) {
+            call.factor = factor_of(parsed.tree, node);
+        }
+        for (const auto& argument : arguments) {
+            auto symbols = SymEngine::free_symbols(*argument);
+            if (!symbols.contains(time)) {
+                continue;
+            }
+            if (!call.factor.is_null()) {
+                symbols.merge(SymEngine::free_symbols(*call.factor));
+            }
+            call.own_numbers = std::ranges::any_of(
+                shape.text.numbers, [&symbols](const std::string& number) {
+                    return symbols.contains(SymEngine::symbol(number));
+                });
+            call.rate = SymEngine::diff(
+                argument,
+                SymEngine::rcp_static_cast<const SymEngine::Symbol>(time));
+            if (!SymEngine::free_symbols(*call.rate).contains(time)) {
+                call.offset = argument->subs({{time, zero}});
+                calls.push_back(call);
+            }
+        }
+    }
+    return calls;
+}
+
+std::optional<TimedLine> line_in_time(const FormulaShape& shape,
+                                      const TimedCall& call,
+                                      std::span<const double> numbers,
+                                      const Parameters& parameters) {
+    SymEngine::map_basic_basic values;
+    for (std::size_t slot = 0U; slot < numbers.size(); ++slot) {
+        values[SymEngine::symbol(shape.text.numbers[slot])] =
+            SymEngine::real_double(numbers[slot]);
+    }
+    TimedLine line;
+    if (!call.factor.is_null()) {
+        line.factor = number_of(call.factor, values);
+        if (line.factor == 0.0) {
+            line.factor.reset();
+        }
+    }
+    for (const auto& [symbol, name] : call.parameters) {
+        const auto value = parameters.get_parameter_optional(name);
+        if (!value.has_value()) {
+            return std::nullopt;
+        }
+        if (const auto* real = std::get_if<double>(&*value); real != nullptr) {
+            values[symbol] = SymEngine::real_double(*real);
+        } else if (const auto* whole = std::get_if<std::int64_t>(&*value);
+                   whole != nullptr) {
+            values[symbol] =
+                SymEngine::real_double(static_cast<double>(*whole));
+        }
+    }
+    const auto rate = number_of(call.rate, values);
+    const auto offset = number_of(call.offset, values);
+    if (!rate.has_value() || !offset.has_value()) {
+        return std::nullopt;
+    }
+    line.rate = *rate;
+    line.offset = *offset;
+    return line;
+}
+
+const ShapeDerivatives& shape_derivatives(const FormulaShape& shape) {
     if (shape.derivatives != nullptr) {
         return *shape.derivatives;
     }
     // Parsed again: derivatives are rarely needed, so nothing is kept for
     // them until they are.
-    const auto parsed = parse_expression(shape.text.expression);
+    const auto parsed =
+        parse_expression(shape.text.expression, {}, shape.text.symbols);
     const auto inputs = input_symbols(shape.text, parsed);
-    auto derivatives = std::make_shared<std::vector<LoweredExpression>>();
-    derivatives->reserve(inputs.size());
-    for (const auto& symbol : inputs) {
+    auto derivatives = std::make_shared<ShapeDerivatives>();
+    derivatives->lowered.resize(inputs.size());
+    derivatives->missing.resize(inputs.size());
+    for (std::size_t input = 0U; input < inputs.size(); ++input) {
+        const auto& symbol = inputs[input];
         const auto derivative = SymEngine::diff(parsed.tree, symbol);
         try {
-            derivatives->push_back(lower_expression(
-                *derivative, inputs, shape.text.numbers, shape.parameters));
+            derivatives->lowered[input] = lower_expression(
+                *derivative, inputs, shape.text.numbers, shape.parameters);
         } catch (const std::invalid_argument& exception) {
-            throw std::runtime_error("Formula '" + shape.key +
-                                     "' has no derivative with respect to '" +
-                                     symbol->get_name() +
-                                     "': " + exception.what());
+            derivatives->missing[input] =
+                "Formula '" + shape.key +
+                "' has no derivative with respect to '" + symbol->get_name() +
+                "': " + exception.what();
         }
     }
     shape.derivatives = std::move(derivatives);
     return *shape.derivatives;
+}
+
+const LoweredExpression& require_derivative(const FormulaShape& shape,
+                                            std::size_t input) {
+    const auto& derivatives = shape_derivatives(shape);
+    if (!derivatives.has(input)) {
+        throw std::runtime_error(derivatives.missing[input]);
+    }
+    return derivatives.lowered[input];
 }
 
 std::string print_expression(const FormulaShape& shape,

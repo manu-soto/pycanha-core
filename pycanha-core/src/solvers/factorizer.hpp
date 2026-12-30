@@ -3,6 +3,7 @@
 #include <Eigen/Core>
 #include <Eigen/Sparse>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,6 +35,13 @@ class Factorizer {
     /// Several right-hand sides (columns) with the current factors.
     virtual void solve(const SparseMatrix& matrix, Eigen::MatrixXd& b,
                        Eigen::MatrixXd& x) = 0;
+    /// The same with one solve on the factors, which leaves FP32's rounding
+    /// in x when they are in FP32: for a caller that iterates on them in FP64
+    /// (CrankNicolsonSet).
+    virtual void apply(const SparseMatrix& matrix, Eigen::MatrixXd& b,
+                       Eigen::MatrixXd& x) {
+        solve(matrix, b, x);
+    }
     /// Factorize and solve. With reuse, the previous factors may be iterated
     /// on instead (see factors_recomputed()).
     virtual void factorize_and_solve(const SparseMatrix& matrix,
@@ -64,6 +72,33 @@ class Factorizer {
     /// Whether factorize_and_solve() may iterate on the previous factors.
     [[nodiscard]] virtual bool reuses_factors() const noexcept { return false; }
 
+    /// out = A in, for iterate().
+    using Product = std::function<void(const Eigen::Map<Eigen::VectorXd>& in,
+                                       Eigen::Map<Eigen::VectorXd>& out)>;
+
+    /// Whether iterate() is available: the iteration on the previous factors
+    /// reads the current matrix only through its products (FGMRES on
+    /// PARDISO's factors without iterative refinement), so the matrix need
+    /// not be written.
+    [[nodiscard]] virtual bool iterates_with_products() const noexcept {
+        return false;
+    }
+
+    /// Solves A x = b from the x given by iterating on the factors held,
+    /// with A applied by `product`; `factorized` is the matrix those factors
+    /// were computed from (the solves on them read it). False when there are
+    /// no factors or the iteration does not converge: the factors are then
+    /// left as they are.
+    [[nodiscard]] virtual bool iterate(const SparseMatrix& /*factorized*/,
+                                       const Product& /*product*/,
+                                       Eigen::VectorXd& /*b*/,
+                                       Eigen::VectorXd& /*x*/) {
+        return false;
+    }
+    /// The threads its factorizations and solves use (1 for a library that
+    /// pycanha does not run on several threads).
+    [[nodiscard]] virtual int threads() const noexcept { return 1; }
+
     /// Memory of the factors [bytes] after analyze_pattern(): PARDISO's
     /// figure, or Eigen's factor non-zeros (counted after factorize(),
     /// predicted before).
@@ -85,6 +120,18 @@ class Factorizer {
 [[nodiscard]] std::unique_ptr<Factorizer> make_factorizer(
     const ResolvedSettings& settings, bool symmetric);
 
+/// Factors with fewer entries than this are computed and used on one thread
+/// when the threads setting is 0: below it the threads cost more than they
+/// save (measured with PARDISO and LAPACK on conduction grids and radiative
+/// networks of 500 to 64 000 nodes).
+inline constexpr double one_thread_factor_entries = 1.0e6;
+
+/// The threads of the calls on factors of `entries` values (negative when
+/// not known yet) for a threads setting `requested`: that count when it is
+/// positive; for 0, one thread for factors below one_thread_factor_entries,
+/// pycanha::solver_threads() otherwise.
+[[nodiscard]] int factor_threads(int requested, double entries) noexcept;
+
 /// For the logs: "PARDISO TWO_LEVEL NESTED_DISSECTION, Cholesky",
 /// "LAPACK dense, LU, fixed couplings".
 [[nodiscard]] std::string describe(const ResolvedSettings& settings,
@@ -97,13 +144,16 @@ struct IparmEntry {
     std::string meaning;
 };
 
+/// Whether the factors are in FP32 unless pardiso.iparm says otherwise: in a
+/// Crank-Nicolson transient with reuse_factors, which solves on factors many
+/// times and corrects each solve in FP64. The other solvers factorize at
+/// almost every solve and keep FP64.
+[[nodiscard]] bool iterates_on_single(
+    const ResolvedSettings& settings) noexcept;
+
 /// PARDISO matrix type: 2 (symmetric positive definite) for the Cholesky
 /// form, 1 (structurally symmetric) otherwise.
 [[nodiscard]] int pardiso_matrix_type(bool symmetric) noexcept;
-
-/// L of iparm[3] for a reuse tolerance: the decade 1e-L at or below it, from
-/// 1 to 15.
-[[nodiscard]] int reuse_digits(double reuse_tolerance) noexcept;
 
 /// iparm[3] = 10 * L + K stops the iteration on the previous factors at a
 /// relative residual of 10^-L, with CGS (K = 1) for the unsymmetric types
@@ -113,8 +163,10 @@ struct IparmEntry {
                                             bool symmetric) noexcept;
 
 /// The iparm entries make_factorizer() passes for the settings: ordering
-/// (1), iteration on the previous factors (3), two-level factorization (23),
-/// then the pardiso.iparm entries, which replace them. In index order.
+/// (1), iteration on the previous factors (3), iterative refinement (7, not
+/// with PARDISO's own iteration), two-level factorization (23), factors in
+/// FP32 (27, see iterates_on_single()), then the pardiso.iparm entries, which
+/// replace them. In index order.
 [[nodiscard]] std::vector<IparmEntry> pardiso_iparm(
     const ResolvedSettings& settings, bool symmetric);
 

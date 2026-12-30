@@ -6,11 +6,13 @@
 #include <cctype>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -18,15 +20,20 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/cutting/cutter.hpp"
+#include "pycanha-core/gmm/edge_interface.hpp"
 #include "pycanha-core/gmm/ids.hpp"
+#include "pycanha-core/gmm/lumped_solid.hpp"
 #include "pycanha-core/gmm/materials/bulk_material.hpp"
 #include "pycanha-core/gmm/materials/optical_material.hpp"
 #include "pycanha-core/gmm/mesh/mesh_options.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
+#include "pycanha-core/gmm/mesh/trimesh.hpp"
+#include "pycanha-core/gmm/non_geometric_node.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
 #include "pycanha-core/gmm/scene/geometry_group.hpp"
 #include "pycanha-core/gmm/scene/geometry_group_cutted.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
+#include "pycanha-core/thermaldata/lookup_table.hpp"
 #include "pycanha-core/utils/logger.hpp"
 
 namespace pycanha::gmm {
@@ -52,6 +59,12 @@ class SceneCopy {
     [[nodiscard]] const std::shared_ptr<Geometry>& copy_of(
         const Geometry& object) const {
         return _copies.at(&object);
+    }
+
+    // The copy of a bulk material, shared with every item that shares it.
+    [[nodiscard]] std::shared_ptr<BulkMaterial> bulk(
+        const std::shared_ptr<BulkMaterial>& material) {
+        return copied(material, _bulk);
     }
 
   private:
@@ -96,6 +109,8 @@ class SceneCopy {
         mesh.set_side2_material(copied(mesh.get_side2_material(), _bulk));
         mesh.set_side1_optical(copied(mesh.get_side1_optical(), _optical));
         mesh.set_side2_optical(copied(mesh.get_side2_optical(), _optical));
+        mesh.renew_face_opticals(
+            [this](const auto& optical) { return copied(optical, _optical); });
         auto item_copy = std::make_shared<GeometryItem>(
             item.name(), item.primitive(), std::move(mesh), item.transform());
         item_copy->set_mesh_options_override(item.mesh_options_override());
@@ -131,6 +146,13 @@ GeometryModel::GeometryModel(std::string name)
     _root->_owning_model = this;
 }
 
+GeometryModel::~GeometryModel() {
+    _root->_owning_model = nullptr;
+    for (const auto& [id, object] : _by_id) {
+        object->_owning_model = nullptr;
+    }
+}
+
 const std::string& GeometryModel::name() const noexcept { return _name; }
 
 std::shared_ptr<GeometryModel> GeometryModel::copy(std::string new_name) const {
@@ -149,7 +171,108 @@ std::shared_ptr<GeometryModel> GeometryModel::copy(std::string new_name) const {
         }
         model->add(scene.copy_of(*child));
     }
+    for (NonGeometricNode node : _non_geometric_nodes) {
+        node.bulk = scene.bulk(node.bulk);
+        model->_non_geometric_nodes.push_back(std::move(node));
+    }
+    model->_edge_interfaces = _edge_interfaces;
+    for (LumpedSolid solid : _lumped_solids) {
+        solid.set_bulk(scene.bulk(solid.bulk()));
+        model->_lumped_solids.push_back(std::move(solid));
+    }
+    model->_temperature_tables = _temperature_tables;
     return model;
+}
+
+namespace {
+
+// Adds `entry` to `entries` unless its name is taken.
+template <typename Entry>
+void add_named(std::vector<Entry>& entries, Entry entry,
+               const std::string& name, const char* kind) {
+    if (std::ranges::any_of(entries, [&name](const Entry& other) {
+            if constexpr (std::is_same_v<Entry, LumpedSolid>) {
+                return other.name() == name;
+            } else {
+                return other.name == name;
+            }
+        })) {
+        throw std::invalid_argument(std::string("GeometryModel: a ") + kind +
+                                    " named '" + name + "' already exists");
+    }
+    entries.push_back(std::move(entry));
+}
+
+template <typename Entry>
+bool remove_named(std::vector<Entry>& entries, const std::string& name) {
+    const auto removed = std::erase_if(entries, [&name](const Entry& entry) {
+        if constexpr (std::is_same_v<Entry, LumpedSolid>) {
+            return entry.name() == name;
+        } else {
+            return entry.name == name;
+        }
+    });
+    return removed > 0U;
+}
+
+}  // namespace
+
+void GeometryModel::add_non_geometric_node(NonGeometricNode node) {
+    const std::string key = node.name;
+    add_named(_non_geometric_nodes, std::move(node), key, "non-geometric node");
+}
+
+std::span<const NonGeometricNode> GeometryModel::non_geometric_nodes()
+    const noexcept {
+    return _non_geometric_nodes;
+}
+
+bool GeometryModel::remove_non_geometric_node(const std::string& name) {
+    return remove_named(_non_geometric_nodes, name);
+}
+
+void GeometryModel::add_edge_interface(EdgeInterface joint) {
+    const std::string key = joint.name;
+    add_named(_edge_interfaces, std::move(joint), key, "edge interface");
+}
+
+std::span<const EdgeInterface> GeometryModel::edge_interfaces() const noexcept {
+    return _edge_interfaces;
+}
+
+bool GeometryModel::remove_edge_interface(const std::string& name) {
+    return remove_named(_edge_interfaces, name);
+}
+
+void GeometryModel::add_lumped_solid(LumpedSolid solid) {
+    const std::string key = solid.name();
+    add_named(_lumped_solids, std::move(solid), key, "lumped solid");
+}
+
+std::span<const LumpedSolid> GeometryModel::lumped_solids() const noexcept {
+    return _lumped_solids;
+}
+
+bool GeometryModel::remove_lumped_solid(const std::string& name) {
+    return remove_named(_lumped_solids, name);
+}
+
+void GeometryModel::set_temperature_table(std::string name,
+                                          LookupTable1D table) {
+    if (name.empty()) {
+        throw std::invalid_argument(
+            "GeometryModel: a temperature table needs a name");
+    }
+    _temperature_tables.insert_or_assign(std::move(name), std::move(table));
+}
+
+const std::map<std::string, LookupTable1D>& GeometryModel::temperature_tables()
+    const noexcept {
+    return _temperature_tables;
+}
+
+bool GeometryModel::remove_temperature_table(const std::string& name) {
+    return _temperature_tables.erase(name) > 0U;
 }
 
 std::string GeometryModel::canonicalize(const std::string& name) {
@@ -200,6 +323,12 @@ void GeometryModel::add(const std::shared_ptr<Geometry>& object,
         }
     }
 
+    adopt(object, parent);
+    parent->_children.push_back(object);
+}
+
+void GeometryModel::adopt(const std::shared_ptr<Geometry>& object,
+                          const std::shared_ptr<Geometry>& parent) {
     std::vector<std::shared_ptr<Geometry>> nodes;
     collect_subtree(object, nodes);
 
@@ -223,14 +352,12 @@ void GeometryModel::add(const std::shared_ptr<Geometry>& object,
         }
     }
 
-    parent->_children.push_back(object);
-
-    // Recursive registration with parent-group tracking.
+    // Recursive registration with parent tracking.
     struct Frame {
         std::shared_ptr<Geometry> node;
-        std::shared_ptr<GeometryGroup> parent_group;
+        std::shared_ptr<Geometry> parent;
     };
-    std::vector<Frame> stack{{.node = object, .parent_group = parent}};
+    std::vector<Frame> stack{{.node = object, .parent = parent}};
     while (!stack.empty()) {
         const Frame frame = stack.back();
         stack.pop_back();
@@ -254,15 +381,13 @@ void GeometryModel::add(const std::shared_ptr<Geometry>& object,
         _name_to_id.emplace(canonicalize(frame.node->_name), id);
         _id_to_name.emplace(raw(id), frame.node->_name);
         _by_id.emplace(raw(id), frame.node);
-        _parent_of.emplace(raw(id), frame.parent_group);
+        _parent_of.emplace(raw(id), frame.parent);
 
-        const auto as_group =
-            std::dynamic_pointer_cast<GeometryGroup>(frame.node);
         const auto child_nodes = frame.node->children();
         static_cast<void>(std::ranges::transform(
             child_nodes, std::back_inserter(stack),
-            [&as_group](const std::shared_ptr<Geometry>& child) {
-                return Frame{.node = child, .parent_group = as_group};
+            [&frame](const std::shared_ptr<Geometry>& child) {
+                return Frame{.node = child, .parent = frame.node};
             }));
     }
 
@@ -312,6 +437,25 @@ void GeometryModel::unregister_node(const std::shared_ptr<Geometry>& node) {
     node->_owning_model = nullptr;
 }
 
+void GeometryModel::adopt(const std::shared_ptr<Geometry>& object,
+                          const Geometry& parent) {
+    adopt(object, &parent == _root.get() ? _root : _by_id.at(raw(parent.id())));
+}
+
+void GeometryModel::detach(const std::shared_ptr<Geometry>& node) {
+    const auto found = _parent_of.find(raw(node->id()));
+    if (found == _parent_of.end()) {
+        return;
+    }
+    if (const auto cut =
+            std::dynamic_pointer_cast<GeometryGroupCutted>(found->second)) {
+        cut->drop(node);
+    } else if (const auto group =
+                   std::dynamic_pointer_cast<GeometryGroup>(found->second)) {
+        group->drop(node);
+    }
+}
+
 void GeometryModel::remove(const std::string& name) {
     const auto node = find(name);
     if (node == nullptr) {
@@ -327,15 +471,13 @@ void GeometryModel::remove(const std::shared_ptr<Geometry>& object) {
         return;
     }
 
-    const auto parent_it = _parent_of.find(raw(object->id()));
-    if (parent_it != _parent_of.end() && parent_it->second != nullptr) {
-        parent_it->second->remove_child(object);
-    } else {
-        _root->remove_child(object);
-    }
+    // `object` may be an entry of the very list it is taken out of.
+    // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+    const std::shared_ptr<Geometry> removed = object;
+    detach(removed);
 
     std::vector<std::shared_ptr<Geometry>> nodes;
-    collect_subtree(object, nodes);
+    collect_subtree(removed, nodes);
     for (const auto& node : nodes) {
         if (node->owning_model() != nullptr) {
             unregister_node(node);
@@ -399,12 +541,7 @@ void GeometryModel::reparent(const std::string& name,
         ancestor = (it == _parent_of.end()) ? nullptr : it->second;
     }
 
-    const auto parent_it = _parent_of.find(raw(node->id()));
-    if (parent_it != _parent_of.end() && parent_it->second != nullptr) {
-        parent_it->second->remove_child(node);
-    } else {
-        _root->remove_child(node);
-    }
+    detach(node);
     new_parent->_children.push_back(node);
     _parent_of[raw(node->id())] = new_parent;
     mark_structural_change();
@@ -435,8 +572,16 @@ const MeshOptions& GeometryModel::default_mesh_options() const noexcept {
     return _default_mesh_options;
 }
 
-std::uint64_t GeometryModel::get_structure_version() const noexcept {
+std::uint64_t GeometryModel::get_structure_version() const {
+    notice_edits();
     return _structure_version;
+}
+
+void GeometryModel::notice_edits() const {
+    _root->notice_edits();
+    for (const auto& node : std::views::values(_by_id)) {
+        node->notice_edits();
+    }
 }
 
 void GeometryModel::mark_structural_change() noexcept {
@@ -449,14 +594,20 @@ void GeometryModel::notify_content_changed() noexcept {
     mark_structural_change();
 }
 
+bool GeometryModel::mesh_is_current() const noexcept {
+    return !_mesh_dirty && _cached_mesh_options == _default_mesh_options;
+}
+
 void GeometryModel::rebuild_mesh() const {
-    _cached_mesh = _root->mesh().cast<float>();
+    detail::renew_mesh(_cached_mesh, _root->mesh().cast<float>());
+    _cached_mesh_options = _default_mesh_options;
     _mesh_dirty = false;
     _faces_of_node_dirty = true;
 }
 
-const TriMeshF& GeometryModel::mesh() const {
-    if (_mesh_dirty) {
+std::shared_ptr<const TriMeshF> GeometryModel::mesh_ptr() const {
+    notice_edits();
+    if (!mesh_is_current()) {
         rebuild_mesh();
     }
     return _cached_mesh;
@@ -480,11 +631,11 @@ const std::shared_ptr<GeometryGroup>& GeometryModel::root_group()
 }
 
 void GeometryModel::rebuild_faces_of_node() const {
-    if (_mesh_dirty) {
+    if (!mesh_is_current()) {
         rebuild_mesh();
     }
     _cached_faces_of_node.clear();
-    const auto& node_numbers = _cached_mesh.node_numbers;
+    const auto& node_numbers = _cached_mesh->node_numbers;
     for (Eigen::Index face = 0; face < node_numbers.rows(); ++face) {
         const NodeNum node_num = node_numbers(face);
         if (node_num != NO_NODE) {
@@ -496,7 +647,8 @@ void GeometryModel::rebuild_faces_of_node() const {
 }
 
 std::span<const FaceId> GeometryModel::faces_of_node(NodeNum node_num) const {
-    if (_faces_of_node_dirty) {
+    notice_edits();
+    if (_faces_of_node_dirty || !mesh_is_current()) {
         rebuild_faces_of_node();
     }
     const auto it = _cached_faces_of_node.find(node_num);

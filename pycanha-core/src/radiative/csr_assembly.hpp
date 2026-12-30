@@ -10,6 +10,7 @@
 // row, so the arrays are a valid CSR image as they stand.
 
 #include <Eigen/Sparse>
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <span>
@@ -46,9 +47,14 @@ inline void check_sparse_capacity(std::size_t entries) {
     if (values.empty()) {
         return matrix;  // default-constructed is compressed and empty
     }
-    return Eigen::Map<const SparseMatrix>(
-        rows, cols, static_cast<Eigen::Index>(values.size()), row_starts.data(),
-        columns.data(), values.data());
+    // The three arrays as they are: a plain copy each, not Eigen's generic
+    // sparse assignment, which inserts the entries one by one.
+    matrix.resizeNonZeros(static_cast<Eigen::Index>(values.size()));
+    std::ranges::copy(row_starts.first(static_cast<std::size_t>(rows) + 1),
+                      matrix.outerIndexPtr());
+    std::ranges::copy(columns.first(values.size()), matrix.innerIndexPtr());
+    std::ranges::copy(values, matrix.valuePtr());
+    return matrix;
 }
 
 }  // namespace pycanha::radiative::detail

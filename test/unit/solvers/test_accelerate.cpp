@@ -4,6 +4,7 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <limits>
 #include <memory>
 
 #include "pycanha-core/solvers/settings.hpp"
@@ -103,4 +104,29 @@ TEST_CASE("Accelerate solves every right-hand side", "[solver][accelerate]") {
     factorizer->solve(matrix, b, x);
     REQUIRE(factorizer->succeeded());
     REQUIRE((x - expected).cwiseAbs().maxCoeff() < 1e-10);
+}
+
+TEST_CASE("Accelerate does not take a NaN for a singular matrix",
+          "[solver][accelerate][nan]") {
+    if (!pycanha::solvers::accelerate_available()) {
+        SKIP("Accelerate not available");
+    }
+    constexpr double not_a_number = std::numeric_limits<double>::quiet_NaN();
+    SparseMatrix matrix = grid_matrix(3, /*unsymmetric=*/true);
+    ResolvedSettings settings;
+    settings.backend = Backend::ACCELERATE;
+    settings.factorization = Factorization::LU;
+    const auto factorizer = pycanha::solvers::detail::make_factorizer(
+        settings, /*symmetric=*/false);
+    factorizer->analyze_pattern(matrix);
+    Eigen::VectorXd b = Eigen::VectorXd::Ones(matrix.rows());
+    Eigen::VectorXd x;
+
+    SECTION("in the right-hand side") { b(4) = not_a_number; }
+    SECTION("in the matrix") { matrix.coeffRef(4, 4) = not_a_number; }
+    factorizer->factorize(matrix);
+    factorizer->solve(matrix, b, x);
+    CHECK(factorizer->succeeded());
+    CHECK_FALSE(factorizer->zero_pivot());
+    CHECK_FALSE(x.allFinite());
 }

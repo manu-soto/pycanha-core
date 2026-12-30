@@ -17,6 +17,7 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/tmm/conductivecouplings.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/radiativecouplings.hpp"
 #include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -33,6 +34,7 @@ enum class EntityType : std::uint8_t {
     qr,
     gl,
     gr,
+    gf,
 };
 
 namespace detail {
@@ -52,6 +54,10 @@ struct EntityOps {
     GetValueRefFn get_value_ref;
     SetValueFn set_value;
     ExistsFn exists;
+    /// The two nodes are kept in the order given (a one-way coupling goes
+    /// from the first to the second); otherwise the lower number comes
+    /// first.
+    bool ordered = false;
 };
 
 // A key no node can have: it reads as a ROOT number outside the node number
@@ -120,9 +126,16 @@ template <typename Call>
     });
 }
 
+[[nodiscard]] inline bool one_way_coupling_exists(ThermalNetwork& network,
+                                                  NodeNum upstream,
+                                                  NodeNum downstream) {
+    return network.one_way_couplings().get_coupling_value_ref(
+               upstream, downstream) != nullptr;
+}
+
 using std::literals::string_view_literals::operator""sv;
 
-constexpr std::array<EntityOps, 9> entity_ops_table{{
+constexpr std::array<EntityOps, 10> entity_ops_table{{
     {.token = "T"sv,
      .node_count = 1U,
      .writable = true,
@@ -375,6 +388,32 @@ constexpr std::array<EntityOps, 9> entity_ops_table{{
                  });
          },
      .exists = radiative_coupling_exists},
+    {.token = "GF"sv,
+     .node_count = 2U,
+     .writable = true,
+     .get_value =
+         [](ThermalNetwork& network, NodeNum upstream, NodeNum downstream) {
+             return network.one_way_couplings().get_coupling_value(upstream,
+                                                                   downstream);
+         },
+     .get_value_ref =
+         [](ThermalNetwork& network, NodeNum upstream, NodeNum downstream) {
+             return network.one_way_couplings().get_coupling_value_ref(
+                 upstream, downstream);
+         },
+     .set_value =
+         [](ThermalNetwork& network, NodeNum upstream, NodeNum downstream,
+            double value) {
+             if (network.one_way_couplings().get_coupling_value_ref(
+                     upstream, downstream) == nullptr) {
+                 return false;
+             }
+             network.one_way_couplings().set_coupling_value(upstream,
+                                                            downstream, value);
+             return true;
+         },
+     .exists = one_way_coupling_exists,
+     .ordered = true},
 }};
 
 [[nodiscard]] constexpr const EntityOps& entity_ops(EntityType type) {
@@ -472,7 +511,8 @@ parse_internal_coupling_symbol(std::string_view input, std::size_t position) {
         std::toupper(static_cast<unsigned char>(input[position])));
     const char second = static_cast<char>(
         std::toupper(static_cast<unsigned char>(input[position + 1U])));
-    if (first != 'G' || ((second != 'L') && (second != 'R'))) {
+    if (first != 'G' ||
+        ((second != 'L') && (second != 'R') && (second != 'F'))) {
         return std::nullopt;
     }
 
@@ -623,7 +663,8 @@ class Entity {
         entity._type = type;
         entity._ops = &detail::entity_ops(type);
 
-        if (entity._ops->node_count == 2U && key_1 > key_2) {
+        if (entity._ops->node_count == 2U && !entity._ops->ordered &&
+            key_1 > key_2) {
             std::swap(key_1, key_2);
         }
 
@@ -760,6 +801,12 @@ class Entity {
         return make(network, EntityType::gr, node_1, node_2);
     }
 
+    /// The one-way coupling from `upstream` to `downstream`.
+    [[nodiscard]] static Entity gf(ThermalNetwork& network, NodeNum upstream,
+                                   NodeNum downstream) {
+        return make(network, EntityType::gf, upstream, downstream);
+    }
+
     // The same, for nodes of a submodel.
     [[nodiscard]] static Entity t(ThermalNetwork& network, NodeNum node,
                                   SubmodelId submodel) {
@@ -860,6 +907,11 @@ class Entity {
     [[nodiscard]] static Entity radiative(ThermalNetwork& network,
                                           NodeNum node_1, NodeNum node_2) {
         return gr(network, node_1, node_2);
+    }
+
+    [[nodiscard]] static Entity one_way(ThermalNetwork& network,
+                                        NodeNum upstream, NodeNum downstream) {
+        return gf(network, upstream, downstream);
     }
 
     [[nodiscard]] EntityType type() const noexcept { return _type; }

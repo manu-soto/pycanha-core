@@ -158,9 +158,10 @@ std::optional<Origin> Couplings::source(NodeNum node_num_1, NodeNum node_num_2,
 }
 
 void Couplings::link_formulas(std::weak_ptr<Formulas> formulas,
-                              EntityType target) noexcept {
+                              EntityType target, bool higher_first) noexcept {
     _formulas = std::move(formulas);
     _formula_target = target;
+    _higher_first = higher_first;
 }
 
 std::shared_ptr<Formulas> Couplings::formulas_to_release(Origin source) const {
@@ -177,8 +178,12 @@ std::shared_ptr<Formulas> Couplings::formulas_to_release(Origin source) const {
 
 void Couplings::release_formula(Formulas& formulas, Index idx1, Index idx2,
                                 Origin source) {
-    const auto release = formulas.remove_formula_below(
-        _formula_target, key_at(idx1), key_at(idx2), rank(source));
+    auto [first, second] = std::minmax({key_at(idx1), key_at(idx2)});
+    if (_higher_first) {
+        std::swap(first, second);
+    }
+    const auto release = formulas.remove_formula_below(_formula_target, first,
+                                                       second, rank(source));
     // A user write dropped the mark already (see
     // CouplingMatrices::write_user_value).
     if ((rank(source) != OriginRank::user) &&
@@ -601,6 +606,18 @@ void Couplings::remap_both_blocks(std::span<const Index> diff_old_to_new,
     remap(2, bound_old_to_new, bound_old_to_new, bound_count, bound_count);
     _matrices.note_structure_change();
     _synced_version = _nodes->structure_version();
+}
+
+void Couplings::remove_all() {
+    synchronize_structure();
+    const Index diff_count = to_idx(_nodes->_diff_node_keys.size());
+    const Index bound_count = to_idx(_nodes->_bound_node_keys.size());
+    const std::vector<Index> no_diffusive(to_sizet(diff_count), Index{-1});
+    const std::vector<Index> no_boundary(to_sizet(bound_count), Index{-1});
+    _matrices.remap_block(0, no_diffusive, {}, diff_count, diff_count);
+    _matrices.remap_block(1, no_diffusive, {}, diff_count, bound_count);
+    _matrices.remap_block(2, no_boundary, {}, bound_count, bound_count);
+    _matrices.note_structure_change();
 }
 
 void Couplings::reorder_nodes(std::span<const Index> old_to_new,

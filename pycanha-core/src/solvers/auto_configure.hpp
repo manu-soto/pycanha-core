@@ -41,9 +41,8 @@ struct NetworkShape {
     const Eigen::SparseMatrix<double, Eigen::RowMajor>& radiative);
 
 /// Why dense storage suits this solver type and model; empty when it does
-/// not. A steady state needs at least 100 couplings per node and at most
-/// 5000 nodes; a transient, whose sparse analysis is spread over many steps,
-/// a matrix at least 20 % filled and at most 2000 nodes.
+/// not. Every solver type needs a matrix at least 20 % filled and at most
+/// 2000 nodes.
 [[nodiscard]] std::string dense_reason(SolverType type,
                                        const NetworkShape& shape);
 

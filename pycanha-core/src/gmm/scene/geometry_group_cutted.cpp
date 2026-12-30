@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <numbers>
 #include <span>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "pycanha-core/gmm/cutting/cutter.hpp"
+#include "pycanha-core/gmm/geometrymodel.hpp"
 #include "pycanha-core/gmm/mesh/trimesh.hpp"
 #include "pycanha-core/gmm/primitives/cone.hpp"
 #include "pycanha-core/gmm/primitives/cube.hpp"
@@ -106,10 +108,24 @@ void GeometryGroupCutted::cut_with(std::shared_ptr<GeometryItem> cutter,
     if (std::ranges::find(_cutters, cutter) != _cutters.end()) {
         throw std::invalid_argument("GeometryGroupCutted: duplicate cutter");
     }
+    if (_owning_model != nullptr) {
+        _owning_model->adopt(cutter, *this);
+    }
     _all_children.push_back(cutter);
     _cutters.push_back(std::move(cutter));
     _cut_senses.push_back(sense);
     on_geometry_mutated();
+}
+
+void GeometryGroupCutted::drop(const std::shared_ptr<Geometry>& child) {
+    std::erase(_targets, child);
+    if (const auto cutter = std::ranges::find(_cutters, child);
+        cutter != _cutters.end()) {
+        _cut_senses.erase(_cut_senses.begin() +
+                          std::distance(_cutters.begin(), cutter));
+        _cutters.erase(cutter);
+    }
+    std::erase(_all_children, child);
 }
 
 std::span<const std::shared_ptr<Geometry>> GeometryGroupCutted::targets()
@@ -131,11 +147,11 @@ std::span<const std::shared_ptr<Geometry>> GeometryGroupCutted::children()
     return _all_children;
 }
 
-const TriMeshD& GeometryGroupCutted::mesh() const {
+std::shared_ptr<const TriMeshD> GeometryGroupCutted::mesh_ptr() const {
     // Resolved with this group as the resolution root, so its own cutters and
     // any nested ones apply to the whole target subtree at once. Targets may
     // be any Geometry; only the items inside them produce faces.
-    _walk_result = detail::resolve_subtree(*this);
+    detail::renew_mesh(_walk_result, detail::resolve_subtree(*this));
     return _walk_result;
 }
 

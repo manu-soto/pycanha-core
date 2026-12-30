@@ -250,6 +250,17 @@ TEST_CASE(
             "GR(1,2)");
 }
 
+TEST_CASE("ThermalMathematicalModel sets the constant of its network",
+          "[thermalmathematicalmodel][stefan_boltzmann]") {
+    ThermalMathematicalModel model("stefan-boltzmann");
+    REQUIRE(std::as_const(model).stefan_boltzmann() == STF_BOLTZ);
+
+    model.set_stefan_boltzmann(2.0 * STF_BOLTZ);
+    REQUIRE(model.network().stefan_boltzmann() == 2.0 * STF_BOLTZ);
+    REQUIRE_THROWS_AS(model.set_stefan_boltzmann(-1.0), std::invalid_argument);
+    REQUIRE(model.stefan_boltzmann() == 2.0 * STF_BOLTZ);
+}
+
 TEST_CASE("ThermalMathematicalModel callback flags gate every callback family",
           "[thermalmathematicalmodel]") {
     ThermalMathematicalModel model("callback-flags");

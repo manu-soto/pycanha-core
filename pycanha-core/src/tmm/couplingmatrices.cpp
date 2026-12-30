@@ -11,6 +11,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -52,16 +53,16 @@ inline Index CouplingMatrices::get_num_nodes() const {
 }
 
 const CouplingMatrices::SparseRowMatrix& CouplingMatrices::sparse(
-    CouplingBlock block) const noexcept {
+    CouplingBlock block) const {
     switch (block) {
         case CouplingBlock::dd:
-            return _sparse_dd;
+            return sparse_dd();
         case CouplingBlock::db:
-            return _sparse_db;
+            return sparse_db();
         case CouplingBlock::bb:
-            return _sparse_bb;
+            return sparse_bb();
     }
-    return _sparse_dd;
+    return sparse_dd();
 }
 
 const CouplingSources& CouplingMatrices::sources(
@@ -90,6 +91,20 @@ CouplingMatrices::BlockStorage CouplingMatrices::value_storage(
         .values = std::span<double>(matrix.valuePtr(), stored)};
 }
 
+void CouplingMatrices::give_up(Origin maker, Origin next) {
+    for (std::size_t block_id = 0; block_id < _sources.size(); ++block_id) {
+        const std::span<double> values =
+            value_storage(static_cast<CouplingBlock>(block_id)).values;
+        const std::span<Origin> origins(_sources.at(block_id)._origins);
+        for (std::size_t entry = 0; entry < values.size(); ++entry) {
+            if (detail::origin_in(origins[entry]) == maker) {
+                values[entry] = 0.0;
+                origins[entry] = detail::with_mark_of(next, origins[entry]);
+            }
+        }
+    }
+}
+
 const Eigen::SparseMatrix<double, Eigen::RowMajor>*
 CouplingMatrices::return_sparse_dd() {
     compress_block(0);
@@ -98,7 +113,7 @@ CouplingMatrices::return_sparse_dd() {
 
 Eigen::SparseMatrix<double, Eigen::RowMajor> CouplingMatrices::get_sparse_dd()
     const {
-    return _sparse_dd;
+    return sparse_dd();
 }
 
 bool CouplingMatrices::add_ovw_coupling_from_node_idxs(Index idx1, Index idx2,
@@ -132,7 +147,10 @@ double CouplingMatrices::get_conductor_value_from_idx(Index idx1, Index idx2) {
         SPDLOG_LOGGER_ERROR(pycanha::get_logger(), "Invalid indexes.");
         return nan("");
     }
-    return sp_ptr->coeff(sp_idx1, sp_idx2);
+    // A coupling that does not exist reads as zero.
+    const double* const value =
+        find_coupling(block_id_of(sp_ptr), sp_idx1, sp_idx2);
+    return value != nullptr ? *value : 0.0;
 }
 
 std::optional<Origin> CouplingMatrices::get_source_from_idx(Index idx1,
@@ -235,7 +253,7 @@ bool CouplingMatrices::set_conductor_value_from_idx(Index idx1, Index idx2,
         return false;
     }
 
-    double* const stored = find_value(*sp_ptr, sp_idx1, sp_idx2);
+    double* const stored = find_coupling(block_id_of(sp_ptr), sp_idx1, sp_idx2);
     if (stored == nullptr) {
         SPDLOG_LOGGER_WARN(pycanha::get_logger(),
                            "Conductor does not exist. Value has not been set. "
@@ -259,12 +277,12 @@ double* CouplingMatrices::get_conductor_value_ref_from_idx(Index idx1,
         return nullptr;
     }
 
-    // Get the memory address of the value of a conductor.
-    if (!sparse_utils::is_trivial_zero(*sp_ptr, sp_idx1, sp_idx2)) {
-        return &(sp_ptr->coeffRef(sp_idx1, sp_idx2));
-    } else {
-        return nullptr;
-    }
+    // The pointer is into the stored values of its block, which only move
+    // again for an insertion into that block (a new structure version): the
+    // block's pending couplings are stored first.
+    store_pending(block_id_of(sp_ptr));
+    sp_ptr->makeCompressed();
+    return find_value(*sp_ptr, sp_idx1, sp_idx2);
 }
 
 IntAddress CouplingMatrices::get_conductor_value_address_from_idx(Index idx1,
@@ -303,21 +321,22 @@ void CouplingMatrices::compress() {
 }
 
 void CouplingMatrices::compress_block(int block_id) {
+    store_pending(block_id);
     SparseRowMatrix& matrix = block(block_id);
     matrix.makeCompressed();
     sources_of(block_id).apply_pending(matrix);
 }
 
 Index CouplingMatrices::get_num_diff_diff_couplings() const {
-    return _sparse_dd.nonZeros();
+    return _sparse_dd.nonZeros() + std::ssize(_pending[0].entries);
 }
 
 Index CouplingMatrices::get_num_diff_bound_couplings() const {
-    return _sparse_db.nonZeros();
+    return _sparse_db.nonZeros() + std::ssize(_pending[1].entries);
 }
 
 Index CouplingMatrices::get_num_bound_bound_couplings() const {
-    return _sparse_bb.nonZeros();
+    return _sparse_bb.nonZeros() + std::ssize(_pending[2].entries);
 }
 
 Index CouplingMatrices::get_num_total_couplings() const {
@@ -338,7 +357,8 @@ CouplingMatrices::get_idxs_and_coupling_value_from_coupling_idx(
     if (cidx < get_num_diff_diff_couplings()) {
         // The cidx is less than the number of dd couplings, so return value
         // from sparse_dd
-        return sparse_utils::get_row_col_value_from_value_idx(_sparse_dd, cidx);
+        return sparse_utils::get_row_col_value_from_value_idx(sparse_dd(),
+                                                              cidx);
     }
 
     cidx -= get_num_diff_diff_couplings();
@@ -347,7 +367,7 @@ CouplingMatrices::get_idxs_and_coupling_value_from_coupling_idx(
         // The cidx is between dd couplings and dd + db couplings, so return
         // value from sparse_
         auto [row, col, val] =
-            sparse_utils::get_row_col_value_from_value_idx(_sparse_db, cidx);
+            sparse_utils::get_row_col_value_from_value_idx(sparse_db(), cidx);
 
         // Col need to be increased to the number of diffusive nodes
         return std::make_tuple(row, col + _sparse_dd.cols(), val);
@@ -358,7 +378,7 @@ CouplingMatrices::get_idxs_and_coupling_value_from_coupling_idx(
         // The cidx is between dd couplings and dd + db couplings, so return
         // value from sparse_
         auto [row, col, val] =
-            sparse_utils::get_row_col_value_from_value_idx(_sparse_bb, cidx);
+            sparse_utils::get_row_col_value_from_value_idx(sparse_bb(), cidx);
 
         // Col need to be increased to the number of diffusive nodes
         return std::make_tuple(row + _sparse_dd.rows(), col + _sparse_dd.cols(),
@@ -374,12 +394,10 @@ CouplingMatrices::get_idxs_and_coupling_value_from_coupling_idx(
 }
 
 bool CouplingMatrices::coupling_exists_from_idxs(Index idx1, Index idx2) {
-    // The function get_conductor_value_ref_from_idx return nullptr if
-    //  wrong indices or if the coupling doesn't exists. Maybe is not the most
-    //  efficcient way of checking this, but it works for now
-
-    const auto* val_ptr = get_conductor_value_ref_from_idx(idx1, idx2);
-    return val_ptr != nullptr;
+    // Stored or pending; wrong indices do not exist.
+    auto [sp_ptr, sp_idx1, sp_idx2] = _get_sp_ptr_and_sp_idx(idx1, idx2);
+    return sp_ptr != nullptr &&
+           find_coupling(block_id_of(sp_ptr), sp_idx1, sp_idx2) != nullptr;
 }
 
 void CouplingMatrices::_move_node([[maybe_unused]] Index to_idx,
@@ -391,13 +409,109 @@ void CouplingMatrices::_move_node([[maybe_unused]] Index to_idx,
 // dump, so it must appear whatever the log thresholds are set to.
 void CouplingMatrices::print_sparse() const {
     std::cout << "     Kdd matrix\n-------------------\n";
-    sparse_utils::print_sparse(_sparse_dd);
+    sparse_utils::print_sparse(sparse_dd());
 
     std::cout << "     Kdb matrix\n-------------------\n";
-    sparse_utils::print_sparse(_sparse_db);
+    sparse_utils::print_sparse(sparse_db());
 
     std::cout << "     Kbb matrix\n-------------------\n";
-    sparse_utils::print_sparse(_sparse_bb);
+    sparse_utils::print_sparse(sparse_bb());
+}
+
+// ---------------------------------------------------------------------------
+// Single insertions
+// ---------------------------------------------------------------------------
+
+const std::uint32_t* CouplingMatrices::PendingIndex::find(
+    std::uint64_t key) const noexcept {
+    if (_count == 0) {
+        return nullptr;
+    }
+    const std::size_t mask = _keys.size() - 1;
+    for (std::size_t slot = first_slot(key);; slot = (slot + 1) & mask) {
+        if (_keys[slot] == key) {
+            return &_entries[slot];
+        }
+        if (_keys[slot] == empty_key) {
+            return nullptr;
+        }
+    }
+}
+
+void CouplingMatrices::PendingIndex::insert(std::uint64_t key,
+                                            std::uint32_t entry) {
+    if (2 * (_count + 1) > _keys.size()) {
+        // Twice the table, every key placed again.
+        constexpr std::size_t smallest = 16;
+        std::vector<std::uint64_t> keys(std::max(smallest, 2 * _keys.size()),
+                                        empty_key);
+        std::vector<std::uint32_t> entries(keys.size(), 0U);
+        keys.swap(_keys);
+        entries.swap(_entries);
+        for (std::size_t slot = 0; slot < keys.size(); ++slot) {
+            if (keys[slot] != empty_key) {
+                place(keys[slot], entries[slot]);
+            }
+        }
+    }
+    place(key, entry);
+    ++_count;
+}
+
+std::size_t CouplingMatrices::PendingIndex::first_slot(
+    std::uint64_t key) const noexcept {
+    // Fibonacci hashing, with the high bits folded onto the low ones that
+    // the mask keeps.
+    constexpr std::uint64_t golden = 0x9E3779B97F4A7C15U;
+    std::uint64_t mixed = key * golden;
+    mixed ^= mixed >> 32U;
+    return static_cast<std::size_t>(mixed) & (_keys.size() - 1);
+}
+
+void CouplingMatrices::PendingIndex::place(std::uint64_t key,
+                                           std::uint32_t entry) noexcept {
+    const std::size_t mask = _keys.size() - 1;
+    std::size_t slot = first_slot(key);
+    while (_keys[slot] != empty_key) {
+        slot = (slot + 1) & mask;
+    }
+    _keys[slot] = key;
+    _entries[slot] = entry;
+}
+
+std::uint64_t CouplingMatrices::pending_key(Index row, Index col) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(row))
+            << 32U) |
+           static_cast<std::uint32_t>(col);
+}
+
+double* CouplingMatrices::find_pending(int block_id, Index row, Index col) {
+    PendingBlock& pending = _pending.at(to_sizet(block_id));
+    const std::uint32_t* const entry =
+        pending.where.find(pending_key(row, col));
+    return entry != nullptr ? &pending.values[*entry] : nullptr;
+}
+
+double* CouplingMatrices::find_coupling(int block_id, Index row, Index col) {
+    double* const stored = find_value(block(block_id), row, col);
+    return stored != nullptr ? stored : find_pending(block_id, row, col);
+}
+
+void CouplingMatrices::store_pending(int block_id) const {
+    PendingBlock& pending = _pending.at(to_sizet(block_id));
+    if (pending.entries.empty()) {
+        return;
+    }
+    // Every position is new to the block and given once, so the merge only
+    // inserts, and lays the user as their source: the sources have no insert
+    // left to place. The memory of the list is released.
+    CouplingSources& block_sources = sources_of(block_id);
+    block_sources._pending.clear();
+    BulkReport report;
+    static_cast<void>(merge_entries(block(block_id), block_sources,
+                                    pending.entries, pending.values,
+                                    MergeRule{}, report));
+    pending = PendingBlock{};
 }
 
 inline std::tuple<Eigen::SparseMatrix<double, Eigen::RowMajor>*, Index, Index>
@@ -460,14 +574,26 @@ bool CouplingMatrices::add_single(Index idx1, Index idx2, double val,
         return false;
     }
 
-    double* const stored = find_value(*sp_ptr, sp_idx1, sp_idx2);
+    const int block_id = block_id_of(sp_ptr);
+    double* const stored = find_coupling(block_id, sp_idx1, sp_idx2);
     if (stored == nullptr) {
-        sp_ptr->coeffRef(sp_idx1, sp_idx2) = val;
-        // Eigen's insert may leave the block uncompressed: the source is
-        // laid into place at the next compress.
-        sources_of(block_id_of(sp_ptr))
-            .record_insert(static_cast<StorageIndex>(sp_idx1),
-                           static_cast<StorageIndex>(sp_idx2), Origin::user);
+        // Not there yet: it joins the pending insertions of its block, which
+        // are stored together, with their sources, at the first access that
+        // needs them. One list holds at most 2^32 - 1 entries (their
+        // positions are 32-bit).
+        PendingBlock& pending = _pending.at(to_sizet(block_id));
+        if (pending.values.size() >=
+            std::numeric_limits<std::uint32_t>::max()) {
+            store_pending(block_id);
+        }
+        const auto value_id = static_cast<std::uint32_t>(pending.values.size());
+        const auto row = static_cast<StorageIndex>(sp_idx1);
+        const auto col = static_cast<StorageIndex>(sp_idx2);
+        pending.entries.push_back(
+            {.row = row, .col = col, .value_id = value_id});
+        pending.values.push_back(val);
+        pending.where.insert(pending_key(sp_idx1, sp_idx2), value_id);
+        sources_of(block_id).record_insert(row, col, Origin::user);
         note_structure_change();
         return true;
     }
@@ -574,7 +700,7 @@ void CouplingMatrices::Appender::finish() noexcept {
 }
 
 CouplingMatrices::BlockAppenders::BlockAppenders(
-    CouplingMatrices& matrices, const std::array<Index, 3>& counts) {
+    const CouplingMatrices& matrices, const std::array<Index, 3>& counts) {
     for (std::size_t block_id = 0; block_id < counts.size(); ++block_id) {
         if (counts.at(block_id) > 0) {
             _appenders.at(block_id).emplace(
@@ -602,14 +728,14 @@ void CouplingMatrices::BlockAppenders::finish() noexcept {
     }
 }
 
-SpMat& CouplingMatrices::block(int block_id) noexcept {
+SpMat& CouplingMatrices::block(int block_id) const noexcept {
     if (block_id == 0) {
         return _sparse_dd;
     }
     return block_id == 1 ? _sparse_db : _sparse_bb;
 }
 
-CouplingSources& CouplingMatrices::sources_of(int block_id) noexcept {
+CouplingSources& CouplingMatrices::sources_of(int block_id) const noexcept {
     if (block_id == 0) {
         return _sources[0];
     }
@@ -659,6 +785,11 @@ void CouplingMatrices::write_user_value(SpMat& matrix, Index row, Index col,
         return;
     }
     const int block_id = block_id_of(&matrix);
+    if (find_pending(block_id, row, col) != nullptr) {
+        // Not stored yet: it is the user's already, and no formula marked it.
+        _write_marked = false;
+        return;
+    }
     CouplingSources& block_sources = sources_of(block_id);
     if (matrix.isCompressed() && block_sources.is_laid_out()) {
         // A user value drops the formula mark: Couplings releases the
@@ -685,6 +816,7 @@ CouplingMatrices::ValueWrite CouplingMatrices::write_value(Index idx1,
     if (sp_ptr == nullptr) {
         return ValueWrite::missing;
     }
+    store_pending(block_id_of(sp_ptr));
     double* stored = find_value(*sp_ptr, sp_idx1, sp_idx2);
     if (stored == nullptr) {
         return ValueWrite::missing;
@@ -717,19 +849,13 @@ CouplingMatrices::RowGuard::RowGuard(const BlockStorage& storage,
     : _sources(&sources),
       _generator(generator),
       _outer(storage.outer),
+      _inner(storage.inner),
       _values(storage.values),
       _next(find_protected(0U)),
       _next_row(find_row(0)) {}
 
 std::size_t CouplingMatrices::RowGuard::find_protected(std::size_t from) const {
-    const auto origins = _sources->laid_out();
-    std::size_t position = _sources->find_other(_generator, from);
-    while (position < origins.size() &&
-           CouplingSources::may_overwrite(
-               _generator, detail::origin_in(origins[position]))) {
-        position = _sources->find_other(_generator, position + 1U);
-    }
-    return position;
+    return _sources->find_other(_generator, from);
 }
 
 Index CouplingMatrices::RowGuard::find_row(Index from) const {
@@ -757,14 +883,20 @@ void CouplingMatrices::RowGuard::before_row(Index row) {
     }
     const auto row_end = to_sizet(_outer[to_sizet(row) + 1U]);
     while (_next < row_end) {
-        _kept.push_back({.position = _next, .value = _values[_next]});
+        const Origin made_by = detail::origin_in(_sources->laid_out()[_next]);
+        _kept.push_back({.position = _next,
+                         .value = _values[_next],
+                         .generated = rank(made_by) == OriginRank::generated});
         _next = find_protected(_next + 1U);
     }
     _next_row = find_row(row + 1);
 }
 
-void CouplingMatrices::RowGuard::after_row() {
+void CouplingMatrices::RowGuard::after_row(const HandOver& hand_over) {
     for (const Kept& kept : _kept) {
+        if (kept.generated && _values[kept.position] != 0.0) {
+            hand_over(Index{_inner[kept.position]}, _values[kept.position]);
+        }
         _values[kept.position] = kept.value;
     }
     _kept.clear();

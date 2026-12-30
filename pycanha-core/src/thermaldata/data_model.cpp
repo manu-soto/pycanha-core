@@ -211,23 +211,26 @@ double conductive_pair_flow(const DenseTimeSeries& temperature,
     return coupling_value * (temperature_2 - temperature_1);
 }
 
-double radiative_pair_flow(const DenseTimeSeries& temperature,
-                           const SparseMatrixType& conductance,
-                           Index temperature_row, Index node_column_1,
-                           Index node_column_2) {
-    if (node_column_1 == node_column_2) {
-        return 0.0;
-    }
+// The flow function of the radiative couplings, with the Stefan-Boltzmann
+// constant `sigma`.
+auto radiative_pair_flow(double sigma) {
+    return [sigma](const DenseTimeSeries& temperature,
+                   const SparseMatrixType& conductance, Index temperature_row,
+                   Index node_column_1, Index node_column_2) {
+        if (node_column_1 == node_column_2) {
+            return 0.0;
+        }
 
-    const double temperature_1 =
-        temperature.values()(temperature_row, node_column_1);
-    const double temperature_2 =
-        temperature.values()(temperature_row, node_column_2);
-    const double coupling_value =
-        conductance.coeff(node_column_1, node_column_2);
+        const double temperature_1 =
+            temperature.values()(temperature_row, node_column_1);
+        const double temperature_2 =
+            temperature.values()(temperature_row, node_column_2);
+        const double coupling_value =
+            conductance.coeff(node_column_1, node_column_2);
 
-    return coupling_value * STF_BOLTZ *
-           (std::pow(temperature_2, 4) - std::pow(temperature_1, 4));
+        return coupling_value * sigma *
+               (std::pow(temperature_2, 4) - std::pow(temperature_1, 4));
+    };
 }
 
 template <typename FlowFunction>
@@ -754,6 +757,19 @@ Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
                           ROOT_SUBMODEL, ROOT_SUBMODEL);
 }
 
+double DataModel::stefan_boltzmann() const noexcept {
+    return _stefan_boltzmann;
+}
+
+void DataModel::set_stefan_boltzmann(double value) {
+    if (!std::isfinite(value) || value <= 0.0) {
+        throw std::invalid_argument(
+            "DataModel: the Stefan-Boltzmann constant must be finite and "
+            "positive");
+    }
+    _stefan_boltzmann = value;
+}
+
 Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
                                           SubmodelId submodel_1,
                                           SubmodelId submodel_2) const {
@@ -770,7 +786,7 @@ Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
         *this, radiative_couplings(),
         {.numbers = node_nums_1, .submodel = submodel_1},
         {.numbers = node_nums_2, .submodel = submodel_2}, 0,
-        "Radiative coupling", radiative_pair_flow);
+        "Radiative coupling", radiative_pair_flow(_stefan_boltzmann));
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
@@ -791,7 +807,7 @@ Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
         {.numbers = node_nums_1, .submodel = submodel_1},
         {.numbers = node_nums_2, .submodel = submodel_2},
         find_floor_time_index(T().times(), time), "Radiative coupling",
-        radiative_pair_flow);
+        radiative_pair_flow(_stefan_boltzmann));
 }
 
 Eigen::MatrixXd DataModel::flow_radiative(Index node_num_1, Index node_num_2,
@@ -812,7 +828,7 @@ Eigen::MatrixXd DataModel::flow_radiative(const std::vector<Index>& node_nums_1,
                               {.numbers = node_nums_1, .submodel = submodel_1},
                               {.numbers = node_nums_2, .submodel = submodel_2},
                               start_time, end_time, "Radiative coupling",
-                              radiative_pair_flow);
+                              radiative_pair_flow(_stefan_boltzmann));
 }
 
 }  // namespace pycanha

@@ -6,6 +6,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -15,10 +16,6 @@
 using namespace pycanha;  // NOLINT(build/namespaces)
 
 namespace {
-
-[[nodiscard]] int logical_cpus() {
-    return std::max(static_cast<int>(std::thread::hardware_concurrency()), 1);
-}
 
 // Leaves both counts at their defaults, also when an assertion fails.
 class RestoreThreads {
@@ -35,9 +32,49 @@ class RestoreThreads {
 
 TEST_CASE("The default solver threads are at least one", "[threads]") {
     const RestoreThreads restore;
+    REQUIRE(logical_cpus() ==
+            std::max(static_cast<int>(std::thread::hardware_concurrency()), 1));
     REQUIRE(physical_cores() >= 1);
     REQUIRE(physical_cores() <= logical_cpus());
     REQUIRE(solver_threads() >= 1);
+}
+
+TEST_CASE("The CPUs other processes keep busy are measured", "[threads]") {
+    using Clock = std::chrono::steady_clock;
+    // More than 0.1 s after the previous measurement.
+    constexpr std::chrono::milliseconds pause{150};
+    std::optional<double> busy;
+    // Right after it there is nothing to measure over, and the call returns
+    // at once: waiting there made the first initialize() of each process
+    // 0.1 s slower. On a loaded machine this thread may leave the CPU between
+    // the two calls, so one prompt pair out of several is enough: a call that
+    // waits never makes one.
+    constexpr int attempts = 20;
+    bool prompt = false;
+    for (int attempt = 0; attempt < attempts && !prompt; ++attempt) {
+        std::this_thread::sleep_for(pause);
+        busy = other_busy_cpus();
+        const auto start = Clock::now();
+        const std::optional<double> again = other_busy_cpus();
+        const std::chrono::duration<double> took = Clock::now() - start;
+#ifdef __APPLE__
+        // The load average there, known at every call.
+        prompt = took.count() < 0.05 && again.has_value();
+#else
+        prompt = took.count() < 0.05 && !again.has_value();
+#endif
+    }
+    REQUIRE(prompt);
+#if defined(_WIN32) || defined(__linux__)
+    // This process's own CPU time is left out, and the rest cannot exceed
+    // every CPU busy for the whole interval (with room for the system's
+    // clock ticks). A missing value reads as -1.
+    const double measured = busy.value_or(-1.0);
+    REQUIRE(measured >= 0.0);
+    REQUIRE(measured <= 2.0 * static_cast<double>(logical_cpus()));
+#else
+    REQUIRE(busy.value_or(0.0) >= 0.0);
+#endif
 }
 
 TEST_CASE("The default application threads are the logical CPUs", "[threads]") {

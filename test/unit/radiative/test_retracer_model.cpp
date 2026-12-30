@@ -6,10 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -20,6 +23,7 @@
 #include "pycanha-core/gmm/materials/optical_material.hpp"
 #include "pycanha-core/gmm/mesh/thermal_mesh.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
+#include "pycanha-core/gmm/primitives/sphere.hpp"
 #include "pycanha-core/gmm/scene/geometry_item.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/origin.hpp"
@@ -396,6 +400,128 @@ TEST_CASE("A trace written by hand gives the couplings of a retracer",
     REQUIRE(later.statistics().existing.user_values_kept == 0U);
     REQUIRE(coupling(by_hand, 1, 2) == computed);
     REQUIRE(coupling(by_hand, 1, space_node) == coupling(model, 1, space_node));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("A blanket keeps its effective emittance under a retracer",
+          "[radiative][gpu][retracer][conduction]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    // A blanket, node 1 on its front and 2 on its back, inside a gray shell,
+    // node 3, on which each side sees the other by reflection.
+    constexpr double emittance = 0.05;
+    ThermalMesh blanket({0.0, 1.0}, {0.0, 1.0});
+    blanket.set_side1_optical(
+        std::make_shared<OpticalMaterial>("black", 0.8, 0.8));
+    blanket.set_side2_optical(blanket.get_side1_optical());
+    blanket.set_node1_start(1);
+    blanket.set_node2_start(2);
+    blanket.set_radiative_active_side(ActiveSide::Both);
+    blanket.set_conductive_active_side(ActiveSide::None);
+    blanket.set_through_thickness(pycanha::gmm::ThroughThickness::Effective);
+    blanket.set_through_emittance(emittance);
+    ThermalMesh shell({0.0, 0.5, 1.0}, {0.0, 0.5, 1.0});
+    shell.set_side2_optical(
+        std::make_shared<OpticalMaterial>("shiny", 0.1, 0.1));
+    shell.set_node2_start(3);
+    shell.set_radiative_active_side(ActiveSide::Side2);
+    shell.set_conductive_active_side(ActiveSide::None);
+    auto gmm = std::make_shared<GeometryModel>("blanket");
+    gmm->add(std::make_shared<GeometryItem>(
+        "blanket",
+        Rectangle({-0.5, -0.5, 0.0}, {0.5, -0.5, 0.0}, {-0.5, 0.5, 0.0}),
+        blanket));
+    gmm->add(std::make_shared<GeometryItem>(
+        "shell",
+        pycanha::gmm::Sphere({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0},
+                             1.0, -1.0, 1.0, 0.0,
+                             2.0 * std::numbers::pi_v<double>),
+        shell));
+
+    Model tmm = std::make_shared<pycanha::ThermalMathematicalModel>("blanket");
+    pycanha::ThermalModel model{"blanket", tmm, gmm};
+    pycanha::conduction::TmmBuildOptions build;
+    build.initial_temperature = 300.0;
+    static_cast<void>(model.build_tmm_from_gmm(build));
+    pycanha::Node space(space_node);
+    space.set_type(pycanha::BOUNDARY_NODE);
+    space.set_T(280.0);
+    tmm->add_node(space);
+    tmm->add_conductive_coupling(3, space_node, 5.0);
+    tmm->nodes().set_qi(1, 100.0);
+    REQUIRE(holds(tmm, 1, 2, emittance, Origin::conduction_builder));
+
+    // The same trace by hand, and the two paths across the blanket added.
+    const rad::RetracerOptions options = few_ray_options();
+    rad::Device device = rad::Device::create();
+    const Model by_hand = tmm->copy();
+    add_trace_by_hand(device, *gmm, options.trace, by_hand);
+    const double reflected = coupling(by_hand, 1, 2);
+    REQUIRE(reflected > 0.0);
+    by_hand->radiative_couplings().set_coupling_value(1, 2,
+                                                      reflected + emittance);
+    SteadyState reference(by_hand);
+    reference.set_settings(converging(200, tolerance));
+    reference.initialize();
+    reference.solve();
+    REQUIRE(reference.converged());
+
+    const auto retracer = std::make_shared<rad::RadiativeRetracer>(
+        device, gmm, tmm, space_node, options);
+    retracer->initialize();
+    const auto solver = make_steady(tmm, retracer);
+    solver->initialize();
+    for (int solve = 0; solve < 2; ++solve) {
+        solver->solve();
+        REQUIRE(solver->converged());
+        for (const int node : {1, 2, 3}) {
+            REQUIRE(tmm->nodes().get_T(node) ==
+                    Catch::Approx(by_hand->nodes().get_T(node))
+                        .epsilon(0.0)
+                        .margin(10.0 * tolerance));
+        }
+        REQUIRE(holds(tmm, 1, 2, emittance, Origin::conduction_builder));
+        REQUIRE(retracer->statistics().overflow_couplings == 1);
+        REQUIRE(solver->is_initialized());
+    }
+
+    // The derivatives have both paths too.
+    const Eigen::MatrixXd heat = Eigen::MatrixXd::Identity(3, 3);
+    const Eigen::MatrixXd response = solver->linear_response(heat);
+    const Eigen::MatrixXd expected = reference.linear_response(heat);
+    CAPTURE(response, expected);
+    REQUIRE((response - expected).cwiseAbs().maxCoeff() <
+            1e-4 * expected.cwiseAbs().maxCoeff());
+
+    // Only the retracer adds the reflected path: a solve without it says so.
+    REQUIRE(tmm->network().traced_aside() == 1U);
+    const auto names_retracer = [](const std::string& warning) {
+        return warning.contains("RadiativeRetracer");
+    };
+    REQUIRE(std::ranges::none_of(solver->report().warnings, names_retracer));
+    SteadyState alone(tmm);
+    alone.set_settings(converging(200, tolerance));
+    alone.initialize();
+    alone.solve();
+    REQUIRE(std::ranges::any_of(alone.report().warnings, names_retracer));
+
+    // A formula of the user gives the whole coupling.
+    tmm->formulas().add_formula("GR(1,2)", 0.1);
+    by_hand->radiative_couplings().set_coupling_value(1, 2, 0.1);
+    solver->initialize();
+    solver->solve();
+    REQUIRE(solver->converged());
+    REQUIRE(retracer->statistics().overflow_couplings == 0);
+    REQUIRE(tmm->network().traced_aside() == 0U);
+    reference.solve();
+    for (const int node : {1, 2, 3}) {
+        REQUIRE(tmm->nodes().get_T(node) ==
+                Catch::Approx(by_hand->nodes().get_T(node))
+                    .epsilon(0.0)
+                    .margin(10.0 * tolerance));
+    }
 }
 
 TEST_CASE("A solver is not initialized before its retracer",

@@ -40,6 +40,24 @@ constexpr double infinite_potential = std::numeric_limits<double>::infinity();
     return std::log(std::tan((latitude / 2.0) + quarter_pi));
 }
 
+// Area-weighted mean of ln(rho_max / rho) over an annular band of radii
+// ratio * rho_max and rho_max: 1/2 - ratio^2 ln(1/ratio) / (1 - ratio^2), how
+// far below its outer parallel a band's mean potential sits, per unit of
+// ln(rho). One half for a band that reaches the centre. A thin band takes the
+// series, where the closed form cancels.
+[[nodiscard]] double mean_log_depth(double ratio) noexcept {
+    constexpr double thin_band = 1e-3;
+    if (ratio <= 0.0) {
+        return 0.5;
+    }
+    const double log_span = -std::log(ratio);
+    if (log_span < thin_band) {
+        const double square = log_span * log_span;
+        return log_span * (0.5 - (log_span / 6.0) + (square * log_span / 90.0));
+    }
+    return 0.5 - (log_span / std::expm1(2.0 * log_span));
+}
+
 }  // namespace
 
 MeridianProfile MeridianProfile::make_planar(double dir1_length,
@@ -231,6 +249,79 @@ double MeridianProfile::meridian_length(double low,
     return 0.0;
 }
 
+double MeridianProfile::arc_fraction(double low, double high,
+                                     double share) const noexcept {
+    if (_kind != Kind::Paraboloid || share <= 0.0 || share >= 1.0) {
+        return share >= 1.0 ? high : lerp(low, high, std::max(share, 0.0));
+    }
+    // With param = sqrt(fraction) the radius is R * param and the height
+    // H * param^2: the arc grows by hypot(R, 2 H param) per unit of param,
+    // smooth down to the apex, so Newton's steps close in at once.
+    const double target = share * meridian_length(low, high);
+    const double param_low = std::sqrt(std::max(low, 0.0));
+    const double param_high = std::sqrt(std::max(high, 0.0));
+    double param = lerp(param_low, param_high, share);
+    constexpr int most_steps = 30;
+    for (int step = 0; step < most_steps; ++step) {
+        const double slope = std::hypot(_radius, 2.0 * _height * param);
+        if (!(slope > 0.0)) {
+            break;
+        }
+        const double error = meridian_length(low, param * param) - target;
+        const double next =
+            std::clamp(param - (error / slope), param_low, param_high);
+        const bool settled = std::abs(next - param) <= 1e-15;
+        param = next;
+        if (settled) {
+            break;
+        }
+    }
+    return param * param;
+}
+
+std::optional<double> MeridianProfile::sector_angle_ratio() const noexcept {
+    switch (_kind) {
+        case Kind::Disc:
+            return 1.0;
+        case Kind::Cone: {
+            const double delta_radius = _radius_end - _radius;
+            const double scale =
+                std::max(std::abs(_radius), std::abs(_radius_end));
+            if (_height <= LENGTH_TOL ||
+                std::abs(delta_radius) <= LENGTH_TOL * std::max(scale, 1.0)) {
+                return std::nullopt;  // the same cylinder test as potential()
+            }
+            // d(rho) / d(meridian arc): the sine of the semi-vertex angle.
+            return std::abs(delta_radius) / (_slant * _height);
+        }
+        case Kind::Planar:
+        case Kind::Cylinder:
+        case Kind::Sphere:
+        case Kind::Paraboloid:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+double MeridianProfile::reference_potential(double low,
+                                            double high) const noexcept {
+    const std::optional<double> ratio = sector_angle_ratio();
+    const double rho_low = rho(low);
+    const double rho_high = rho(high);
+    const double outer = std::max(rho_low, rho_high);
+    if (!ratio.has_value() || outer <= LENGTH_TOL) {
+        return potential(0.5 * (low + high));
+    }
+    // The potential grows with the cut fraction on both kinds (on a narrowing
+    // cone its scale is negative), so the mean sits that far below the outer
+    // parallel's potential when the outer parallel is the high cut, and above
+    // it when it is the low one.
+    const double depth =
+        mean_log_depth(std::min(rho_low, rho_high) / outer) / *ratio;
+    return rho_high >= rho_low ? potential(high) - depth
+                               : potential(low) + depth;
+}
+
 std::optional<MeridianProfile> profile_of(const gmm::Primitive& primitive) {
     return std::visit(
         [](const auto& concrete) -> std::optional<MeridianProfile> {
@@ -274,8 +365,8 @@ std::optional<MeridianProfile> profile_of(const gmm::Primitive& primitive) {
                                           concrete.end_angle()),
                     concrete.radius(), (concrete.p2() - concrete.p1()).norm());
             } else {
-                // Triangle and Quadrilateral (handled by the discrete
-                // shared-edge path) and Cube and TriangularPrism (cutter-only,
+                // Triangle and Quadrilateral (handled by the far field of
+                // each face pair) and Cube and TriangularPrism (cutter-only,
                 // never meshed).
                 return std::nullopt;
             }
