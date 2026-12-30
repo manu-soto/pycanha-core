@@ -91,17 +91,24 @@ namespace {
     const TriangularPrism& prism) {
     // Vertices 0-2 are the base, 3-5 the extruded copy in the same order.
     const Vector3D extrusion = prism.height();
+    // A base in the other order encloses the same solid: taken as it comes,
+    // its mesh would be inside out and add what it has to cut.
+    const Vector3D base_normal =
+        (prism.p2() - prism.p1()).cross(prism.p3() - prism.p1());
+    const bool ordered = base_normal.dot(extrusion) > 0.0;
+    const Point3D second = ordered ? prism.p2() : prism.p3();
+    const Point3D third = ordered ? prism.p3() : prism.p2();
     const std::array<Point3D, 6> corners{prism.p1(),
-                                         prism.p2(),
-                                         prism.p3(),
+                                         second,
+                                         third,
                                          Point3D{prism.p1() + extrusion},
-                                         Point3D{prism.p2() + extrusion},
-                                         Point3D{prism.p3() + extrusion}};
+                                         Point3D{second + extrusion},
+                                         Point3D{third + extrusion}};
 
-    // The base is ordered so (p2 - p1) x (p3 - p1) points ALONG the extrusion,
-    // so the base triangle faces into the solid and is wound backwards here;
-    // the top keeps the base order. Each wall is the quad between one base
-    // edge and its extruded copy, split into two triangles.
+    // (second - p1) x (third - p1) points ALONG the extrusion, so the base
+    // triangle faces into the solid and is wound backwards here; the top keeps
+    // the base order. Each wall is the quad between one base edge and its
+    // extruded copy, split into two triangles.
     std::vector<std::uint64_t> tri_verts{
         0U, 2U, 1U,  // base, reversed to face outward
         3U, 4U, 5U,  // top
