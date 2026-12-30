@@ -286,6 +286,48 @@ TEST_CASE("submodel formulas: unknown submodels are refused",
     REQUIRE_FALSE(model.formulas.contains(model.entity("QI1")));
 }
 
+TEST_CASE("submodel formulas: a formula of another model reads the same names",
+          "[submodels][formulas]") {
+    const SubmodelFormulaModel source;
+    Formulas written(source.network, source.parameters);
+    written.add_formula("QI1", "0.1 * T:panel:2 * p");
+
+    // The same submodels, registered the other way round.
+    const auto network = std::make_shared<ThermalNetwork>();
+    const auto radiator = network->nodes().add_submodel("radiator");
+    const auto panel = network->nodes().add_submodel("panel");
+    pycanha::Node loaded(1);
+    network->add_node(loaded);
+    pycanha::Node cold(2);
+    cold.set_T(200.0);
+    network->add_node(cold, radiator);
+    pycanha::Node hot(2);
+    hot.set_T(300.0);
+    network->add_node(hot, panel);
+    Formulas formulas(network, source.parameters);
+    formulas.add_formula(written.find("QI1"));
+    formulas.apply_formulas();
+    CHECK(network->nodes().get_qi(1) == Catch::Approx(90.0));
+
+    // One without the submodel refuses it, by its name.
+    const auto bare = std::make_shared<ThermalNetwork>();
+    pycanha::Node alone(1);
+    bare->add_node(alone);
+    Formulas other(bare, source.parameters);
+    REQUIRE_THROWS_WITH(other.add_formula(written.find("QI1")),
+                        Catch::Matchers::ContainsSubstring("panel"));
+
+    // So for a target, of an expression and of a callable: the node of this
+    // model is written, and the one of the other model is left alone.
+    written.add_callable_formula("QI:panel:2", [] { return 7.0; });
+    formulas.add_formula(written.find("QI:panel:2"));
+    formulas.add_formula(source.entity("QI:radiator:2"), "2 * QI:panel:2");
+    formulas.apply_formulas();
+    CHECK(network->nodes().get_qi(2, panel) == Catch::Approx(7.0));
+    CHECK(network->nodes().get_qi(2, radiator) == Catch::Approx(14.0));
+    CHECK(source.network->nodes().get_qi(2, source.panel) == 0.0);
+}
+
 TEST_CASE("submodel formulas: a renamed submodel keeps its formulas",
           "[submodels][formulas]") {
     SubmodelFormulaModel model;

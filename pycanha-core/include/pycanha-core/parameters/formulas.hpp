@@ -256,7 +256,8 @@ class Formulas {
     void add_callable_formula(std::string_view entity,
                               CallableFormula::Function function);
     // A clone or formula of another origin added here becomes a user
-    // formula.
+    // formula. One of another model is read again by its text; a callable
+    // writes to the same target of this model.
     void add_formula(const Formula& formula);
     void add_formula(const std::shared_ptr<Formula>& formula);
     // Adds one formula per slot value, all of the template's shape. Every
@@ -518,6 +519,9 @@ class Formulas {
                                  Collisions& collisions);
 
     [[nodiscard]] Entity resolve_entity(std::string_view entity) const;
+    // `entity` in this model: one of another model holds the submodel numbers
+    // of that one, and is read again by the names of its submodels.
+    [[nodiscard]] Entity own_entity(const Entity& entity) const;
     [[nodiscard]] std::optional<Entity> try_resolve_entity(
         std::string_view entity) const;
     // The status of what the formulas point into: the parameters and the
