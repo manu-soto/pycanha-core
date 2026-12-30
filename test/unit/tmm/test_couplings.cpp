@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <cmath>
@@ -97,6 +98,29 @@ TEST_CASE("Couplings stores and retrieves conductances", "[couplings]") {
             couplings.get_coupling_from_coupling_idx(1);
         REQUIRE_THAT(second_coupling.get_value(),
                      Catch::Matchers::WithinAbs(3.0, 1e-12));
+    }
+
+    SECTION("Retrieving coupling by index after a node is added") {
+        // Before anything else brings the couplings up to date: a diffusive
+        // node goes before the boundary ones.
+        couplings.add_new_coupling(10, 30, 4.0);
+        Node added(25);
+        nodes->add_node(added);
+        const bool with_submodel = GENERATE(true, false);
+        if (with_submodel) {
+            const auto coupling =
+                couplings.get_coupling_sm_from_coupling_idx(0);
+            REQUIRE(coupling.has_value());
+            CHECK(coupling->node_1 == 10);
+            CHECK(coupling->node_2 == 30);
+            CHECK(coupling->value == 4.0);
+        } else {
+            const Coupling coupling =
+                couplings.get_coupling_from_coupling_idx(0);
+            CHECK(coupling.get_node_1() == 10);
+            CHECK(coupling.get_node_2() == 30);
+            CHECK(coupling.get_value() == 4.0);
+        }
     }
 
     SECTION("Invalid nodes return safe defaults") {
