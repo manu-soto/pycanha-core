@@ -891,6 +891,7 @@ TEST_CASE("An integral heater comes back from above its set point",
           Catch::Approx(5.0).margin(0.05));
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("SteadyState warns of an integral heater far from its set point",
           "[solver][steady][heaters]") {
     // 1 W/K to a 300 K sink: with ki alone each iteration moves the node by
