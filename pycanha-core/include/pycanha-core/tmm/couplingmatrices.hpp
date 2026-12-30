@@ -105,6 +105,11 @@ class CouplingMatrices {
     /// Compresses the block first (see compress()).
     [[nodiscard]] BlockStorage value_storage(CouplingBlock block);
 
+    /// Gives every coupling of a block the maker it had when `kept` was
+    /// copied from the sources of the same stored couplings; one that a
+    /// compiled formula of a generator or a file gives now keeps its own.
+    void restore_sources(CouplingBlock block, std::span<const Origin> kept);
+
     /// Sets to 0 every coupling that `maker` made and leaves it to the
     /// generator `next`. The couplings stay stored: no structure changes.
     void give_up(Origin maker, Origin next);

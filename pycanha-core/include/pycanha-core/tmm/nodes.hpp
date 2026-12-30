@@ -671,6 +671,11 @@ class Nodes {
 
     /// Who made every node and quantity, in internal order.
     [[nodiscard]] const NodeSources& sources() const noexcept;
+    /// Gives the temperature, the capacity and the loads of every node the
+    /// maker they had when `kept` was copied from the sources of the same
+    /// nodes; a value that a compiled formula of a generator or a file gives
+    /// now keeps its own.
+    void restore_sources(const NodeSources& kept);
 
     /// Between enter_solve() and leave_solve(), which a solver calls once
     /// per solve, a write changes values only (see source()).

@@ -98,6 +98,13 @@ inline constexpr std::uint8_t origin_bits = 0x7FU;
         static_cast<std::uint8_t>(std::to_underlying(stored) & formula_mark);
     return static_cast<Origin>(std::to_underlying(maker) | mark);
 }
+// What is stored once a value that has `stored` now gets back the maker held
+// in `kept`: `stored` when a compiled formula of a generator or a file gives
+// the value, whose mark it carries.
+[[nodiscard]] constexpr Origin restored_maker(Origin stored,
+                                              Origin kept) noexcept {
+    return has_formula_mark(stored) ? stored : origin_in(kept);
+}
 
 }  // namespace detail
 

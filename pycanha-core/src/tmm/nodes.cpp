@@ -3237,6 +3237,20 @@ std::optional<Origin> Nodes::source(NodeNum node_num, NodeAttribute attribute,
 
 const NodeSources& Nodes::sources() const noexcept { return _sources; }
 
+void Nodes::restore_sources(const NodeSources& kept) {
+    for (const auto quantity :
+         {NodeQuantity::T, NodeQuantity::C, NodeQuantity::QS, NodeQuantity::QA,
+          NodeQuantity::QE, NodeQuantity::QI, NodeQuantity::QR}) {
+        std::vector<std::uint8_t>& stored = _sources.of(quantity);
+        std::ranges::transform(
+            stored, kept.of(quantity), stored.begin(),
+            [](std::uint8_t now, std::uint8_t then) {
+                return std::to_underlying(detail::restored_maker(
+                    static_cast<Origin>(now), static_cast<Origin>(then)));
+            });
+    }
+}
+
 void Nodes::link_formulas(const std::weak_ptr<Formulas>& formulas) noexcept {
     _formulas = formulas;
     const auto linked = _formulas.lock();
