@@ -416,6 +416,7 @@ TEST_CASE("A formula is written with the names its parameters have now",
     }
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("A model is copied after some of its formulas are removed",
           "[formulas]") {
     pycanha::ThermalMathematicalModel model("m");
