@@ -71,9 +71,9 @@ struct EdgeHash {
     }
 
     manifold::MeshGL64 proxy;
-    proxy.numProp = 3U;
+    proxy.numProp = PROXY_PROPERTIES;
     proxy.vertProperties.reserve(
-        static_cast<std::size_t>(mesh.vertices.rows() * 2 * 3));
+        static_cast<std::size_t>(mesh.vertices.rows() * 2) * PROXY_PROPERTIES);
     for (Eigen::Index vertex_idx = 0; vertex_idx < mesh.vertices.rows();
          ++vertex_idx) {
         const Vector3D vertex = mesh.vertices.row(vertex_idx).transpose();
@@ -82,7 +82,8 @@ struct EdgeHash {
             vertex_normals[static_cast<std::size_t>(vertex_idx)];
         const Vector3D outer = vertex + offset;
         proxy.vertProperties.insert(proxy.vertProperties.end(),
-                                    {outer.x(), outer.y(), outer.z()});
+                                    {outer.x(), outer.y(), outer.z(),
+                                     -offset.x(), -offset.y(), -offset.z()});
     }
     for (Eigen::Index vertex_idx = 0; vertex_idx < mesh.vertices.rows();
          ++vertex_idx) {
@@ -92,7 +93,8 @@ struct EdgeHash {
             vertex_normals[static_cast<std::size_t>(vertex_idx)];
         const Vector3D inner = vertex - offset;
         proxy.vertProperties.insert(proxy.vertProperties.end(),
-                                    {inner.x(), inner.y(), inner.z()});
+                                    {inner.x(), inner.y(), inner.z(),
+                                     offset.x(), offset.y(), offset.z()});
     }
 
     const auto inner_offset = static_cast<std::uint64_t>(mesh.vertices.rows());

@@ -54,6 +54,7 @@ namespace {
     return original_ids;
 }
 
+// What is left of a skin of a proxy shell, on the surface of the primitive.
 [[nodiscard]] TriMeshD extract_by_original_id(const manifold::MeshGL64& mesh,
                                               std::uint32_t original_id) {
     const auto original_ids = triangle_original_ids(mesh);
@@ -93,10 +94,12 @@ namespace {
          std::cmp_less(vertex_idx, used_vertices.size()); ++vertex_idx) {
         const auto source_vertex =
             used_vertices[static_cast<std::size_t>(vertex_idx)];
+        const auto point = source_vertex * mesh.numProp;
+        const auto way = point + PROXY_TO_SURFACE;
         tri_mesh.vertices.row(vertex_idx) = Eigen::RowVector3d(
-            mesh.vertProperties[(source_vertex * mesh.numProp) + 0U],
-            mesh.vertProperties[(source_vertex * mesh.numProp) + 1U],
-            mesh.vertProperties[(source_vertex * mesh.numProp) + 2U]);
+            mesh.vertProperties[point] + mesh.vertProperties[way],
+            mesh.vertProperties[point + 1U] + mesh.vertProperties[way + 1U],
+            mesh.vertProperties[point + 2U] + mesh.vertProperties[way + 2U]);
     }
 
     for (Eigen::Index tri_idx = 0; std::cmp_less(tri_idx, triangles.size());
