@@ -146,6 +146,13 @@ GeometryModel::GeometryModel(std::string name)
     _root->_owning_model = this;
 }
 
+GeometryModel::~GeometryModel() {
+    _root->_owning_model = nullptr;
+    for (const auto& [id, object] : _by_id) {
+        object->_owning_model = nullptr;
+    }
+}
+
 const std::string& GeometryModel::name() const noexcept { return _name; }
 
 std::shared_ptr<GeometryModel> GeometryModel::copy(std::string new_name) const {
