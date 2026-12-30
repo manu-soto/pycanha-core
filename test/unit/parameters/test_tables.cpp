@@ -557,3 +557,31 @@ TEST_CASE("Orbital load tables have their own origin", "[tables]") {
     REQUIRE(to_string(Origin::orbital_loads) == "orbital_loads");
     REQUIRE(published(parameters, "qs_1") == 8.0);
 }
+
+TEST_CASE("A chain of evaluated tables is up to date after one update",
+          "[tables]") {
+    // Each table adds one to the value of the one before it.
+    Parameters parameters;
+    parameters.add_parameter("angle", 0.0);
+    const LookupTable1D plus_one{Eigen::Vector2d(0.0, 100.0),
+                                 Eigen::Vector2d(1.0, 101.0)};
+    const std::vector<std::string> names{"first",   "second", "third",
+                                         "fourth",  "fifth",  "sixth",
+                                         "seventh", "eighth"};
+    std::string argument = "angle";
+    for (const auto& name : names) {
+        parameters.add_table(name, plus_one, argument);
+        argument = name;
+    }
+
+    for (const double angle : {10.0, 20.0}) {
+        parameters.set_parameter("angle", angle);
+        parameters.update_evaluated_tables();
+        double expected = angle;
+        for (const auto& name : names) {
+            expected += 1.0;
+            CAPTURE(angle, name);
+            CHECK(published(parameters, name) == Catch::Approx(expected));
+        }
+    }
+}

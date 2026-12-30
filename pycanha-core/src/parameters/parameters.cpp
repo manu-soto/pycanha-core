@@ -995,13 +995,20 @@ void Parameters::set_table_x(const std::string& name,
 }
 
 void Parameters::update_evaluated_tables() {
-    for (const auto& entry : _tables) {
-        const auto& evaluated = entry.second;
-        if (evaluated._evaluated_at.empty()) {
-            continue;
+    // A table may be evaluated at the value of another one. Its own value is
+    // published after the parameter it is evaluated at, so the order of
+    // publication gives every table the argument of this update.
+    std::vector<std::pair<Index, const Table*>> order;
+    for (const auto& [key, table] : _tables) {
+        if (!table._evaluated_at.empty()) {
+            order.emplace_back(table._published_idx, &table);
         }
+    }
+    std::ranges::sort(order);
+    for (const auto& [published_idx, table] : order) {
+        const auto& evaluated = *table;
         const double* argument = get_double_ptr(evaluated._argument_idx);
-        auto* slot = find_slot(evaluated._published_idx);
+        auto* slot = find_slot(published_idx);
         double* published =
             slot == nullptr ? nullptr : std::get_if<double>(&slot->value);
         if ((argument == nullptr) || (published == nullptr)) {
