@@ -1,5 +1,9 @@
+#include <H5Cpp.h>  // NOLINT(misc-include-cleaner)
+
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -27,6 +31,36 @@
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 
 namespace {
+
+// A copy of the transient .TMD file with some of its columns of node
+// quantities named otherwise.
+// NOLINTBEGIN(misc-include-cleaner): of the umbrella header of HDF5.
+std::filesystem::path with_columns_renamed(
+    const std::filesystem::path& source,
+    const std::vector<std::pair<std::string, std::string>>& renamed) {
+    auto path = std::filesystem::temp_directory_path() / "pycanha_columns.TMD";
+    std::filesystem::copy_file(
+        source, path, std::filesystem::copy_options::overwrite_existing);
+    const H5::H5File file(path.string(), H5F_ACC_RDWR);
+    const H5::DataSet dataset =
+        file.openDataSet("AnalysisSet1/thermalNodesRealAttributes");
+    const H5::StrType type = dataset.getStrType();
+    const std::size_t width = type.getSize();
+    const auto count =
+        static_cast<std::size_t>(dataset.getSpace().getSimpleExtentNpoints());
+    std::string names(count * width, ' ');
+    dataset.read(names.data(), type);
+    std::string written = names;
+    for (auto [from, to] : renamed) {
+        const auto place = names.find(from);
+        REQUIRE(place != std::string::npos);
+        to.resize(width, ' ');
+        written.replace(place, width, to);
+    }
+    dataset.write(written.data(), type);
+    return path;
+}
+// NOLINTEND(misc-include-cleaner)
 
 // The iteration limit and the convergence tolerance [K] of a solver.
 pycanha::solvers::Settings iteration_settings(int max_iterations,
@@ -205,6 +239,49 @@ TEST_CASE("read_tmd_transient can load only requested attributes",
     REQUIRE(model_data.QI().num_timesteps() == 0);
     REQUIRE(model_data.QR().num_timesteps() == 0);
     REQUIRE(model_data.QS().num_timesteps() == 0);
+}
+
+TEST_CASE("The columns of a .TMD file are found by their names",
+          "[tmm][esatan][thermaldata]") {
+    using pycanha::DataModelAttribute;
+    const std::filesystem::path reference = get_reference_tmd_path();
+    REQUIRE(std::filesystem::exists(reference));
+
+    SECTION("whatever their order") {
+        const auto path = with_columns_renamed(
+            reference, {{"Capacitance", "Area"}, {"Area", "Capacitance"}});
+        pycanha::ThermalData data;
+        const std::vector<DataModelAttribute> both{DataModelAttribute::C,
+                                                   DataModelAttribute::A};
+        static_cast<void>(pycanha::read_tmd_transient(
+            reference.string(), data, "whole", /*overwrite=*/false, both));
+        const auto numbers = pycanha::read_tmd_transient(
+            path.string(), data, "exchanged", /*overwrite=*/false, both);
+        const auto& whole = data.models().get_model("whole");
+        const auto& exchanged = data.models().get_model("exchanged");
+        const auto& area = whole.get_dense_attribute(DataModelAttribute::A);
+        REQUIRE(area.values() != whole.C().values());
+        CHECK(exchanged.C().values() == area.values());
+        CHECK(exchanged.get_dense_attribute(DataModelAttribute::A).values() ==
+              whole.C().values());
+
+        pycanha::ThermalMathematicalModel model("exchanged");
+        pycanha::ESATANReader(model).read_tmd(path.string());
+        const auto node = static_cast<pycanha::NodeNum>(numbers.front());
+        CHECK(model.nodes().get_C(node) == area.values()(0, 0));
+        CHECK(model.nodes().get_a(node) == whole.C().values()(0, 0));
+        std::filesystem::remove(path);
+    }
+    SECTION("and one the file does not hold is refused by its name") {
+        const auto path =
+            with_columns_renamed(reference, {{"Capacitance", "Another"}});
+        pycanha::ThermalData data;
+        CHECK_THROWS_WITH(
+            pycanha::read_tmd_transient(path.string(), data, "part"),
+            Catch::Matchers::ContainsSubstring("holds no Capacitance"));
+        CHECK_FALSE(data.models().has_model("part"));
+        std::filesystem::remove(path);
+    }
 }
 
 TEST_CASE("read_tmd_transient rejects unsupported JAC attribute",

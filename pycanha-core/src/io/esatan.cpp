@@ -49,6 +49,26 @@ enum class RealNodeAttrIndex : std::uint8_t {
     FZ = 15,
 };
 
+// The name of each quantity of the nodes, at the column it has in a file that
+// holds them all.
+constexpr std::array<std::string_view, k_num_real_node_attrs> k_node_quantities{
+    "Temperature",
+    "Capacitance",
+    "Total_Albedo_Heat_Source",
+    "Total_Earth_Heat_Source",
+    "Total_Internal_Heat_Source",
+    "Total_Rest_Heat_Source",
+    "Total_Solar_Heat_Source",
+    "Area",
+    "Solar_Absorptivity",
+    "Infra-Red_Emissivity",
+    "Incident_Albedo_Heat_Source",
+    "Incident_Earth_Heat_Source",
+    "Incident_Solar_Heat_Source",
+    "X_Coordinate",
+    "Y_Coordinate",
+    "Z_Coordinate"};
+
 struct TMDNodeAttributeInfo {
     RealNodeAttrIndex attr_index;
 };
@@ -387,6 +407,53 @@ std::string extract_fixed_string(std::string_view raw) {
     return std::string(raw);
 }
 
+// The quantities of the nodes a file holds, in the order of the columns of
+// thermalNodesRealData. A file may hold some of them only, as the one of
+// DMPTMD with 'NODES(T, QI)'; one that does not name them holds them all.
+std::vector<std::string> read_node_quantities(const H5::Group& analysis_group) {
+    const char* const name = "thermalNodesRealAttributes";
+    if (!link_exists(analysis_group, name)) {
+        return {k_node_quantities.begin(), k_node_quantities.end()};
+    }
+    const H5::DataSet dataset = analysis_group.openDataSet(name);
+    require_rank(dataset, 1, name);
+    hsize_t count = 0;
+    dataset.getSpace().getSimpleExtentDims(&count, nullptr);
+    const H5::StrType type = dataset.getStrType();
+    if (type.isVariableStr()) {
+        throw std::runtime_error(
+            "Dataset 'thermalNodesRealAttributes' does not hold fixed-width "
+            "names.");
+    }
+    const std::size_t width = type.getSize();
+    std::vector<char> buffer(count * width, '\0');
+    std::vector<std::string> held;
+    held.reserve(count);
+    if (!buffer.empty()) {
+        dataset.read(buffer.data(), type);
+        for (std::size_t i = 0; i < count; ++i) {
+            held.push_back(extract_fixed_string({&buffer[i * width], width}));
+        }
+    }
+    return held;
+}
+
+// The column of a quantity among those a file holds, by its name.
+hsize_t node_column(const std::vector<std::string>& held,
+                    RealNodeAttrIndex quantity) {
+    const auto name = k_node_quantities.at(static_cast<std::size_t>(quantity));
+    const auto found = std::ranges::find(held, name);
+    if (found == held.end()) {
+        std::string message = "The .TMD file holds no " + std::string(name) +
+                              " of its nodes, only";
+        for (const auto& other : held) {
+            message += " " + other;
+        }
+        throw std::runtime_error(message + ".");
+    }
+    return static_cast<hsize_t>(std::distance(held.begin(), found));
+}
+
 // Reads the "name" field of a compound (name, modelId) dataset such as
 // userConstantsReal, returning one trimmed name per entry.
 std::vector<std::string> read_constant_names(const H5::Group& group,
@@ -604,6 +671,7 @@ std::vector<Index> read_tmd_transient(
         data_group.openDataSet("thermalNodesStringData");
     H5::DataSet times_dataset = data_group.openDataSet("times");
     const double tabs = read_tabs(analysis_group);
+    const auto held = read_node_quantities(analysis_group);
 
     const std::vector<int> node_numbers =
         read_int_column_2d(nodes_dataset, 0, "thermalNodes");
@@ -633,8 +701,7 @@ std::vector<Index> read_tmd_transient(
     for (const auto attribute : attributes) {
         const auto info = get_tmd_node_attribute_info(attribute);
         const auto values = read_double_attr_3d_all_timesteps(
-            node_real_data_dataset,
-            static_cast<hsize_t>(static_cast<std::uint8_t>(info.attr_index)),
+            node_real_data_dataset, node_column(held, info.attr_index),
             "thermalNodesRealData");
 
         auto& series = model.get_dense_attribute(attribute);
@@ -693,12 +760,17 @@ void ESATANReader::read_tmd(const std::string& filepath) {
             "Mismatch between thermalNodes and thermalNodesStringData sizes.");
     }
 
+    const auto held = read_node_quantities(analysis_group);
     std::array<std::vector<double>, k_num_real_node_attrs> node_attrs;
-    for (std::size_t i = 0; i < node_attrs.size(); ++i) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
-        node_attrs[i] =
-            read_double_attr_3d(node_real_data_dataset, static_cast<hsize_t>(i),
-                                "thermalNodesRealData");
+    for (const auto quantity :
+         {RealNodeAttrIndex::T, RealNodeAttrIndex::C, RealNodeAttrIndex::QA,
+          RealNodeAttrIndex::QE, RealNodeAttrIndex::QI, RealNodeAttrIndex::QR,
+          RealNodeAttrIndex::QS, RealNodeAttrIndex::A, RealNodeAttrIndex::APH,
+          RealNodeAttrIndex::EPS, RealNodeAttrIndex::FX, RealNodeAttrIndex::FY,
+          RealNodeAttrIndex::FZ}) {
+        node_attrs.at(static_cast<std::size_t>(quantity)) = read_double_attr_3d(
+            node_real_data_dataset, node_column(held, quantity),
+            "thermalNodesRealData");
     }
 
     std::unordered_set<int> inactive_nodes;
