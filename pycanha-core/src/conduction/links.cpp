@@ -726,7 +726,9 @@ struct LinkDirections {
         const double first = fractions(piece[0], along_cell[0], across_cell)[1];
         double second = fractions(piece[1], along_cell[0], across_cell)[1];
         if (whole_turn) {
-            second = first + std::remainder(second - first, 1.0);
+            // std::remainder would tie a Linux wheel to glibc 2.43.
+            const double turn = second - first;
+            second = first + (turn - std::round(turn));
         }
         extent += edge_span(profile, along_dir1, reaches_axis,
                             std::min(first, second), std::max(first, second));
