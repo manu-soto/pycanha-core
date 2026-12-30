@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -952,12 +953,12 @@ void Solver::discard_weakened_factors(detail::LinearizedNetwork& network) {
 }
 
 std::int64_t detail::FactoredConductances::bytes() const noexcept {
-    std::int64_t bytes = bytes_of(capacities);
-    for (const Part& part : couplings) {
-        bytes += bytes_of(part.starts) + bytes_of(part.columns) +
-                 bytes_of(part.values);
-    }
-    return bytes;
+    return std::accumulate(
+        couplings.begin(), couplings.end(), bytes_of(capacities),
+        [](std::int64_t bytes, const Part& part) {
+            return bytes + bytes_of(part.starts) + bytes_of(part.columns) +
+                   bytes_of(part.values);
+        });
 }
 
 namespace {
@@ -1014,9 +1015,9 @@ void Solver::keep_conductances(detail::FactoredConductances& kept) const {
         part.starts.assign(entries.starts.begin(), entries.starts.end());
         part.columns.assign(entries.columns.begin(), entries.columns.end());
         part.values.assign(entries.values.begin(), entries.values.end());
-        for (const double value : entries.values) {
-            largest = std::max(largest, value);
-        }
+        largest = std::accumulate(
+            entries.values.begin(), entries.values.end(), largest,
+            [](double most, double value) { return std::max(most, value); });
     }
     kept.negligible = rounding * largest;
 }
