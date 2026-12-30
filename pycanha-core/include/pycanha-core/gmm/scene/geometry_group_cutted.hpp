@@ -39,7 +39,9 @@ class GeometryGroupCutted final : public Geometry {
 
     // Adds a cutter that keeps the given side of it. Throws
     // std::invalid_argument on nullptr, an already-registered cutter, a
-    // duplicate, or a non-closed-solid primitive.
+    // duplicate, or a non-closed-solid primitive. In a cut group that is part
+    // of a model the cutter becomes part of it too, and a name the model
+    // already has is refused.
     void cut_with(std::shared_ptr<GeometryItem> cutter,
                   CutSense sense = CutSense::KeepOutside);
 
@@ -59,7 +61,7 @@ class GeometryGroupCutted final : public Geometry {
     friend class GeometryModel;
 
     // Drops a target or a cutter, the latter with its sense.
-    void remove_child(const std::shared_ptr<Geometry>& child);
+    void drop(const std::shared_ptr<Geometry>& child);
 
     std::vector<std::shared_ptr<Geometry>> _targets;
     std::vector<std::shared_ptr<GeometryItem>> _cutters;
