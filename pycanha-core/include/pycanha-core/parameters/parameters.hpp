@@ -179,6 +179,15 @@ class Parameters {
 
     // Looks up every table evaluated at a parameter and publishes its value.
     void update_evaluated_tables();
+    // A table evaluated at a parameter, and the index of that parameter.
+    struct EvaluatedTable {
+        const Table* table = nullptr;
+        Index argument = -1;
+    };
+    // Those tables by the index of the parameter each one publishes. The
+    // pointers hold until a table is added or removed.
+    [[nodiscard]] std::unordered_map<Index, EvaluatedTable> evaluated_tables()
+        const;
     // The tables queried outside their range since the last reset, by name.
     [[nodiscard]] std::vector<TableRange> table_ranges() const;
     void reset_table_ranges() const noexcept;

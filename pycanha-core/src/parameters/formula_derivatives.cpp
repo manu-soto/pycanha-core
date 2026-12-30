@@ -34,6 +34,9 @@ void FormulaDerivatives::evaluate() {
             static_cast<void>(detail::run_formulas(program, run));
         }
     }
+    for (const auto& [value, table, argument] : _table_slopes) {
+        _values[value] *= table->slope(*argument);
+    }
 }
 
 }  // namespace pycanha

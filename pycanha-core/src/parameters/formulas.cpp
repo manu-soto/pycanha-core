@@ -1709,20 +1709,53 @@ FormulaDependencies Formulas::dependencies() const {
     return dependencies;
 }
 
+namespace {
+
+using EvaluatedTables = std::unordered_map<Index, Parameters::EvaluatedTable>;
+
+// Calls visit(table) for the table that publishes `parameter`, for the one
+// that publishes the parameter this is evaluated at, and so on, until it
+// returns true. Returns whether it did.
+template <typename Visit>
+bool visit_tables_behind(const EvaluatedTables& tables, Index parameter,
+                         Visit visit) {
+    // A table is published after the parameter it is evaluated at, so there
+    // are no more steps than tables.
+    for (std::size_t step = 0U; step < tables.size(); ++step) {
+        const auto found = tables.find(parameter);
+        if (found == tables.end()) {
+            return false;
+        }
+        if (visit(found->second)) {
+            return true;
+        }
+        parameter = found->second.argument;
+    }
+    return false;
+}
+
+}  // namespace
+
 bool Formulas::reads_parameter(const std::string& name) const {
     if (_parameters == nullptr) {
         return false;
     }
     const auto index = _parameters->get_idx(name);
-    return index.has_value() &&
-           std::ranges::any_of(_batches, [&index](const auto& batch) {
-               return (batch.shape != nullptr) &&
-                      std::ranges::contains(batch.shape->parameter_indices,
-                                            *index) &&
-                      std::ranges::any_of(batch.alive, [](std::uint8_t alive) {
-                          return alive != 0U;
-                      });
-           });
+    if (!index.has_value()) {
+        return false;
+    }
+    const EvaluatedTables tables = _parameters->evaluated_tables();
+    const auto follows = [&index, &tables](const Index parameter) {
+        return parameter == *index ||
+               visit_tables_behind(tables, parameter,
+                                   [&index](const auto& table) {
+                                       return table.argument == *index;
+                                   });
+    };
+    return std::ranges::any_of(_batches, [&follows](const auto& batch) {
+        return (batch.shape != nullptr) && (batch.live > 0U) &&
+               std::ranges::any_of(batch.shape->parameter_indices, follows);
+    });
 }
 
 namespace {
@@ -2637,6 +2670,8 @@ struct Formulas::DerivativeGraph {
         std::uint32_t input{0U};
     };
     std::vector<Slot> slots;
+    // The tables evaluated at a parameter, by the parameter they publish.
+    std::unordered_map<Index, Parameters::EvaluatedTable> tables;
 };
 
 Formulas::DerivativeGraph Formulas::derivative_graph(
@@ -2653,6 +2688,14 @@ Formulas::DerivativeGraph Formulas::derivative_graph(
                          to_u32(graph.formulas.size()));
         graph.formulas.push_back(formula);
     }
+    graph.tables = _parameters->evaluated_tables();
+    const auto follows = [&selected, &graph](const Index parameter) {
+        return selected.contains(parameter) ||
+               visit_tables_behind(graph.tables, parameter,
+                                   [&selected](const auto& table) {
+                                       return selected.contains(table.argument);
+                                   });
+    };
     const std::size_t count = graph.formulas.size();
     graph.read_first.reserve(count + 1U);
     graph.seeds.assign(count, 0U);
@@ -2662,10 +2705,7 @@ Formulas::DerivativeGraph Formulas::derivative_graph(
         const auto& shape = *batch.shape;
         const auto nodes = batch.nodes_of(ref.instance);
         graph.read_first.push_back(to_u32(graph.reads.size()));
-        bool seed = std::ranges::any_of(shape.parameter_indices,
-                                        [&selected](const Index parameter) {
-                                            return selected.contains(parameter);
-                                        });
+        bool seed = std::ranges::any_of(shape.parameter_indices, follows);
         for (const auto& pattern : shape.entities) {
             const Entity read = pattern.resolve(*_network, nodes);
             const auto found = by_value.find(read.get_value_ref());
@@ -2710,40 +2750,85 @@ std::optional<FormulaDerivatives::Input> Formulas::derivative_input(
     return std::nullopt;
 }
 
+bool Formulas::add_derivative_input(const detail::FormulaShape& shape,
+                                    std::size_t input,
+                                    const FormulaDerivatives::Input& found,
+                                    std::uint32_t formula,
+                                    DerivativeGraph& graph,
+                                    FormulaDerivatives& result) {
+    using Kind = FormulaDerivatives::Input::Kind;
+    const auto& derivatives = detail::shape_derivatives(shape);
+    if (!derivatives.has(input)) {
+        // A selected parameter needs its derivative; a temperature left out
+        // only loses that part of the sensitivity.
+        if (found.kind == Kind::PARAMETER) {
+            throw std::runtime_error(derivatives.missing[input]);
+        }
+        if (result._left_out.count++ == 0U) {
+            result._left_out.example = derivatives.missing[input];
+        }
+        return false;
+    }
+    result._reads_temperatures =
+        result._reads_temperatures || (found.kind == Kind::TEMPERATURE);
+    result._inputs.push_back(found);
+    graph.slots.push_back({.formula = formula, .input = to_u32(input)});
+    return true;
+}
+
+void Formulas::add_table_inputs(const detail::FormulaShape& shape,
+                                std::size_t input, std::uint32_t formula,
+                                const SelectedParameters& selected,
+                                DerivativeGraph& graph,
+                                FormulaDerivatives& result) const {
+    const auto& where = shape.inputs[input];
+    if (where.kind != detail::ShapeInput::Kind::Parameter) {
+        return;
+    }
+    std::vector<Parameters::EvaluatedTable> passed;
+    static_cast<void>(visit_tables_behind(
+        graph.tables, shape.parameter_indices[where.index],
+        [&](const Parameters::EvaluatedTable& table) {
+            passed.push_back(table);
+            const auto found = selected.find(table.argument);
+            if (found == selected.end() ||
+                !add_derivative_input(
+                    shape, input,
+                    {.kind = FormulaDerivatives::Input::Kind::PARAMETER,
+                     .index = found->second},
+                    formula, graph, result)) {
+                return false;
+            }
+            for (const auto& [slope_of, argument] : passed) {
+                result._table_slopes.push_back(
+                    {.value = result._inputs.size() - 1U,
+                     .table = slope_of,
+                     .argument = detail::ParameterAccess::value(*_parameters,
+                                                                argument)});
+            }
+            return false;
+        }));
+}
+
 void Formulas::add_derivative_items(DerivativeGraph& graph,
                                     std::span<const std::uint32_t> order,
                                     const SelectedParameters& selected,
                                     FormulaDerivatives& result) const {
-    using Kind = FormulaDerivatives::Input::Kind;
     std::vector<std::uint32_t> position(graph.formulas.size(), no_formula);
     for (std::size_t item = 0U; item < order.size(); ++item) {
         position[order[item]] = to_u32(item);
     }
     for (const std::uint32_t formula : order) {
         const auto& shape = *_batches[graph.formulas[formula].batch].shape;
-        const auto& derivatives = detail::shape_derivatives(shape);
         const auto first = to_u32(result._inputs.size());
         for (std::size_t input = 0U; input < shape.inputs.size(); ++input) {
             const auto found = derivative_input(graph, formula, shape, input,
                                                 selected, position);
-            if (!found.has_value()) {
-                continue;
+            if (found.has_value()) {
+                static_cast<void>(add_derivative_input(shape, input, *found,
+                                                       formula, graph, result));
             }
-            if (!derivatives.has(input)) {
-                // A selected parameter needs its derivative; a temperature
-                // left out only loses that part of the sensitivity.
-                if (found->kind == Kind::PARAMETER) {
-                    throw std::runtime_error(derivatives.missing[input]);
-                }
-                if (result._left_out.count++ == 0U) {
-                    result._left_out.example = derivatives.missing[input];
-                }
-                continue;
-            }
-            result._reads_temperatures = result._reads_temperatures ||
-                                         (found->kind == Kind::TEMPERATURE);
-            result._inputs.push_back(*found);
-            graph.slots.push_back({.formula = formula, .input = to_u32(input)});
+            add_table_inputs(shape, input, formula, selected, graph, result);
         }
         result._items.push_back(
             {.target = graph.targets[formula],
