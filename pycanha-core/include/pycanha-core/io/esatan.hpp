@@ -29,7 +29,8 @@ class ESATANReader {
 
     // The model takes the Stefan-Boltzmann constant of the file, when the
     // file has one, and the submodels of a file that uses a node number
-    // twice, as read_tmd_transient().
+    // twice, as read_tmd_transient(). Several conductors of one kind between
+    // the same two nodes become one coupling with the sum of their values.
     void read_tmd(const std::string& filepath);
 
     bool verbose{false};

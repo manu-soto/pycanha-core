@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -650,11 +651,18 @@ struct TmdNodes {
     }
 };
 
-// The couplings of one kind, "GL" or "GR". The file names their nodes by row,
-// which tells two nodes of one number apart.
+// The couplings of one kind, "GL" or "GR", none when the file has none. The
+// file names their nodes by row, which tells two nodes of one number apart.
+// Conductors of the same two nodes are parallel paths, a row each: a coupling
+// is their sum.
 ActiveCouplings read_couplings(const H5::Group& analysis_group,
                                const H5::Group& data_group,
                                const std::string& kind, const TmdNodes& nodes) {
+    ActiveCouplings active;
+    if (!link_exists(analysis_group, ("conductors" + kind).c_str()) ||
+        !link_exists(data_group, ("conductorData" + kind).c_str())) {
+        return active;
+    }
     H5::DataSet links = analysis_group.openDataSet("conductors" + kind);
     H5::DataSet data = data_group.openDataSet("conductorData" + kind);
     const std::size_t count = nodes.numbers.size();
@@ -666,7 +674,7 @@ ActiveCouplings read_couplings(const H5::Group& analysis_group,
         throw std::runtime_error("Mismatch in " + kind + " dataset sizes.");
     }
 
-    ActiveCouplings active;
+    std::map<std::pair<std::size_t, std::size_t>, std::size_t> place_of;
     active.node_1.reserve(values.size());
     active.node_2.reserve(values.size());
     active.submodel_1.reserve(values.size());
@@ -676,6 +684,12 @@ ActiveCouplings read_couplings(const H5::Group& analysis_group,
         const std::size_t row_1 = rows_1[i];
         const std::size_t row_2 = rows_2[i];
         if (!nodes.active(row_1) || !nodes.active(row_2)) {
+            continue;
+        }
+        const auto [place, is_new] =
+            place_of.try_emplace(std::minmax({row_1, row_2}), place_of.size());
+        if (!is_new) {
+            active.values[place->second] += values[i];
             continue;
         }
         active.node_1.push_back(nodes.numbers[row_1]);
