@@ -29,6 +29,7 @@
 #include "pycanha-core/solvers/retracer.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver.hpp"
+#include "pycanha-core/tmm/heaters.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
@@ -54,6 +55,25 @@ namespace {
                                    .one_way = &one_way,
                                    .stefan_boltzmann = stefan_boltzmann},
                                   td, tb, qd);
+}
+
+// Whether the integral of a PID goes on moving at this `error`: not inside its
+// dead band, nor at the limit of the power that the error pushes it to.
+[[nodiscard]] bool integral_moves(const PidHeater& pid,
+                                  const HeaterStatus& status, double error) {
+    const double push = pid.integral_gain * error;
+    if (push == 0.0 || std::abs(error) < pid.dead_band) {
+        return false;
+    }
+    const double power =
+        status.proportional + status.integral + status.derivative;
+    // The integral that meets a limit comes from a subtraction.
+    const double rounding =
+        1.0e-9 * (std::abs(status.proportional) + std::abs(status.integral) +
+                  std::abs(status.derivative));
+    const double lower = pid.allow_cooling ? -pid.max_power : 0.0;
+    return push > 0.0 ? power < pid.max_power - rounding
+                      : power > lower + rounding;
 }
 
 using SparseRowMatrix = Eigen::SparseMatrix<double, Eigen::RowMajor>;
@@ -368,6 +388,9 @@ void SteadyState::solve() {
     }
 
     warn_of_held_node(converged);
+    if (converged) {
+        warn_of_slow_controllers();
+    }
     record_steady_iterations(iterations_done, converged);
     record_balance();
     record_retracer();
@@ -421,6 +444,37 @@ void SteadyState::warn_of_held_node(bool converged) {
         warn(std::format(
             "not converged: the last iteration takes node {} below 0 K",
             tmm.nodes().node_label_from_idx(_held_node)));
+    }
+}
+
+void SteadyState::warn_of_slow_controllers() {
+    // An iteration moves the temperature by about ki times the error over the
+    // conductance around the node: the solve ends this far from the set point
+    // where ki is a tenth of that conductance.
+    constexpr double tolerances = 10.0;
+    constexpr double negligible = 1.0e-3;
+    const Heaters& heaters = tmm.heaters();
+    if (heaters.empty() || !heaters.active) {
+        return;
+    }
+    const double accepted =
+        std::max(tolerances * _resolved.tolerance, negligible);
+    for (const std::string& name : heaters.names()) {
+        const PidHeater* pid = heaters.find_pid(name);
+        if (pid == nullptr) {
+            continue;
+        }
+        const HeaterStatus status = heaters.status(name);
+        const double error = pid->set_point - status.measured_temperature;
+        if (std::abs(error) > accepted && integral_moves(*pid, status, error)) {
+            warn(std::format(
+                "converged, but the PID '{}' is still moving its power: it "
+                "measures {:.6g} K, {:.3g} K from its set point, and its "
+                "integral gain of {:g} W/(K s) changes the temperatures by "
+                "less than the tolerance per iteration",
+                name, status.measured_temperature, std::abs(error),
+                pid->integral_gain));
+        }
     }
 }
 

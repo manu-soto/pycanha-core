@@ -107,7 +107,9 @@ struct ThermostatHeater {
 /// step ends; the iterations of a step see the values the step would give.
 /// The integral goes no further than the limit of the power (no windup): a
 /// step that would pass it leaves the power at the limit. In a steady state,
-/// as in ESATAN-TMS, each evaluation is one unit of pseudo-time. Every solve
+/// as in ESATAN-TMS, each evaluation is one unit of pseudo-time: with a small
+/// ki the temperatures may change by less than the tolerance while they are
+/// still far from the set point, and the solver warns of it. Every solve
 /// starts the integral and the derivative from zero, but for the periods of a
 /// PeriodicState, which follow each other as one transient.
 struct PidHeater {

@@ -164,6 +164,9 @@ class SteadyState : public Solver {
     // Whether any radiative coupling has a value.
     [[nodiscard]] bool radiates() const;
     void warn_of_held_node(bool converged);
+    // A PID whose integral grows by less than the tolerance per iteration
+    // meets it far from its set point.
+    void warn_of_slow_controllers();
     // The relative residual of the energy balance at the current
     // temperatures and loads (see the setting residual_tolerance).
     [[nodiscard]] double relative_residual_now();
