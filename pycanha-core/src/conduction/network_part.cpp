@@ -1197,8 +1197,7 @@ double PartBuilder::trimmed_link(const FacePairLink& link) {
                 ? Point3D{from_root.apply(_centroid[face_pair])}
                 : whole;
     }
-    return cut_link_conductance(_item->primitive(), mesh(), *_options, link,
-                                geometry);
+    return cut_link_conductance(_item->primitive(), mesh(), link, geometry);
 }
 
 void PartBuilder::report_outcome() {

@@ -79,7 +79,7 @@ using detail::side_conductance_thickness;
 // Away from the axis that is the band's potential span, which assumes the
 // around-the-axis temperature difference is the same at every rho of the band.
 // That assumption fails where the band reaches the axis (a paraboloid apex, a
-// sphere pole; only the trimmed estimate of a cut link still asks for it): the
+// sphere pole; profile_cut_share follows the same law there): the
 // temperature field is analytic there, so the difference between two
 // neighbouring angular face pairs vanishes linearly with rho instead of
 // staying constant, and the naive integral diverges. Imposing the correct
@@ -613,25 +613,54 @@ struct LinkCells {
     return std::clamp(value, low, high);
 }
 
-// A link of a surface of revolution (or a rectangle) between trimmed face
-// pairs, in the profile's coordinates. "Along" is the direction the link
-// crosses, "across" the direction of its shared edge.
-[[nodiscard]] double profile_cut_link(const gmm::Primitive& primitive,
-                                      const MeridianProfile& profile,
-                                      const gmm::ThermalMesh& thermal_mesh,
-                                      const LinkCells& cells,
-                                      const CutLinkGeometry& cut,
-                                      double conductance_thickness) {
+// The cuts of the thermal mesh and the cells of a link, by its own directions:
+// "along" is the direction the link crosses, "across" that of its shared edge.
+struct LinkDirections {
+    std::span<const double> along_cuts;
+    std::span<const double> across_cuts;
+    std::array<std::size_t, 2> along_cell{};
+    std::size_t across_cell = 0U;
+};
+
+[[nodiscard]] LinkDirections link_directions(
+    const gmm::ThermalMesh& thermal_mesh, const LinkCells& cells) {
+    if (cells.along_dir1) {
+        return {.along_cuts = thermal_mesh.get_dir1_mesh(),
+                .across_cuts = thermal_mesh.get_dir2_mesh(),
+                .along_cell = cells.dir1,
+                .across_cell = cells.dir2[0]};
+    }
+    return {.along_cuts = thermal_mesh.get_dir2_mesh(),
+            .across_cuts = thermal_mesh.get_dir1_mesh(),
+            .along_cell = cells.dir2,
+            .across_cell = cells.dir1[0]};
+}
+
+// What a piece of the shared edge spans across the link, in a measure whose
+// pieces add up to the whole. In a band that reaches the axis, where the
+// potential does not, the temperature difference around it falls with rho, and
+// that measure is the length along the meridian (see band_transverse_extent).
+[[nodiscard]] double edge_span(const MeridianProfile& profile, bool along_dir1,
+                               bool reaches_axis, double low, double high) {
+    if (reaches_axis) {
+        return profile.meridian_length(low, high);
+    }
+    return along_dir1
+               ? profile.potential(high) - profile.potential(low)
+               : profile.dir1_coordinate(high) - profile.dir1_coordinate(low);
+}
+
+// What a cut leaves of a link of a surface of revolution (or a rectangle): the
+// estimate between the trimmed face pairs over the same estimate between the
+// whole ones, in the profile's coordinates (see LinkDirections).
+[[nodiscard]] double profile_cut_share(const gmm::Primitive& primitive,
+                                       const MeridianProfile& profile,
+                                       const gmm::ThermalMesh& thermal_mesh,
+                                       const LinkCells& cells,
+                                       const CutLinkGeometry& cut) {
     const bool along_dir1 = cells.along_dir1;
-    const std::span<const double> along_cuts =
-        along_dir1 ? thermal_mesh.get_dir1_mesh()
-                   : thermal_mesh.get_dir2_mesh();
-    const std::span<const double> across_cuts =
-        along_dir1 ? thermal_mesh.get_dir2_mesh()
-                   : thermal_mesh.get_dir1_mesh();
-    const std::array<std::size_t, 2> along_cell =
-        along_dir1 ? cells.dir1 : cells.dir2;
-    const std::size_t across_cell = along_dir1 ? cells.dir2[0] : cells.dir1[0];
+    const auto [along_cuts, across_cuts, along_cell, across_cell] =
+        link_directions(thermal_mesh, cells);
     const auto coordinate = [&profile, along_dir1](double fraction) {
         return along_dir1 ? profile.dir1_coordinate(fraction)
                           : profile.potential(fraction);
@@ -654,32 +683,56 @@ struct LinkCells {
     // Each reference moves as far as the cut moves its face pair's centroid;
     // a is on the low side of the shared edge, b on the high side.
     std::array<double, 2> half{};
+    std::array<double, 2> whole_half{};
     for (std::size_t end = 0; end < 2U; ++end) {
         const std::size_t cell = along_cell.at(end);
-        const double reference =
-            coordinate(midpoint(along_cuts[cell], along_cuts[cell + 1U])) +
+        const double whole_reference =
+            coordinate(midpoint(along_cuts[cell], along_cuts[cell + 1U]));
+        // The centroid of a whole turn around the axis lies on it, where the
+        // potential has no value: that reference stays.
+        const double moved =
             coordinate(fractions(cut.centroid.at(end), cell, across_cell)[0]) -
             coordinate(
                 fractions(cut.whole_centroid.at(end), cell, across_cell)[0]);
+        const double reference =
+            whole_reference + (std::isfinite(moved) ? moved : 0.0);
         const double edge =
             coordinate(end == 0U ? along_cuts[cell + 1U] : along_cuts[cell]);
         half.at(end) =
             std::max(end == 0U ? edge - reference : reference - edge, 0.0);
+        whole_half.at(end) =
+            end == 0U ? edge - whole_reference : whole_reference - edge;
     }
 
-    // What the shared edge still spans across the link.
+    // What the shared edge spans across the link, whole and as the cut leaves
+    // it.
+    const double low_cut = across_cuts[across_cell];
+    const double high_cut = across_cuts[across_cell + 1U];
+    const bool reaches_axis =
+        along_dir1 && (profile.on_axis(low_cut) || profile.on_axis(high_cut));
+    double whole_extent =
+        edge_span(profile, along_dir1, reaches_axis, low_cut, high_cut);
+    if (along_dir1 && profile.closes_ring() && along_cuts.size() == 3U) {
+        // The two face pairs of a full revolution border along both seams, and
+        // the pieces are those of both.
+        whole_extent *= 2.0;
+    }
+    // On the seam of a face pair that goes all the way around, a point has the
+    // fractions 0 and 1 alike: a piece runs the short way between its ends.
+    const bool whole_turn =
+        !along_dir1 && profile.closes_ring() && across_cuts.size() == 2U;
     double extent = 0.0;
     for (const auto& piece : cut.shared_edge) {
         const double first = fractions(piece[0], along_cell[0], across_cell)[1];
-        const double second =
-            fractions(piece[1], along_cell[0], across_cell)[1];
-        const double low = std::min(first, second);
-        const double high = std::max(first, second);
-        extent += along_dir1 ? band_transverse_extent(profile, low, high)
-                             : profile.dir1_coordinate(high) -
-                                   profile.dir1_coordinate(low);
+        double second = fractions(piece[1], along_cell[0], across_cell)[1];
+        if (whole_turn) {
+            second = first + std::remainder(second - first, 1.0);
+        }
+        extent += edge_span(profile, along_dir1, reaches_axis,
+                            std::min(first, second), std::max(first, second));
     }
-    return series_conductance(half[0], half[1], conductance_thickness, extent);
+    return series_conductance(half[0], half[1], 1.0, extent) /
+           series_conductance(whole_half[0], whole_half[1], 1.0, whole_extent);
 }
 
 // The point of a planar primitive at the given cut fractions.
@@ -700,13 +753,13 @@ struct LinkCells {
         primitive, gmm::cutting::normalized_coordinates(primitive, point));
 }
 
-// The discrete shared-edge form between trimmed face pairs: the length of the
-// surviving pieces, from each moved reference point to their midpoint.
-[[nodiscard]] double discrete_cut_link(const gmm::Primitive& primitive,
-                                       const gmm::ThermalMesh& thermal_mesh,
-                                       const LinkCells& cells,
-                                       const CutLinkGeometry& cut,
-                                       double conductance_thickness) {
+// The same share for a planar primitive without a profile, from the discrete
+// shared-edge form: the length of the edge, or of its surviving pieces, from
+// each reference point, or where the cut moves it, to their midpoint.
+[[nodiscard]] double discrete_cut_share(const gmm::Primitive& primitive,
+                                        const gmm::ThermalMesh& thermal_mesh,
+                                        const LinkCells& cells,
+                                        const CutLinkGeometry& cut) {
     double shared_length = 0.0;
     Point3D weighted_middle = Point3D::Zero();
     for (const auto& piece : cut.shared_edge) {
@@ -722,20 +775,36 @@ struct LinkCells {
     const Point3D edge_middle = weighted_middle / shared_length;
     const std::span<const double> dir1_cuts = thermal_mesh.get_dir1_mesh();
     const std::span<const double> dir2_cuts = thermal_mesh.get_dir2_mesh();
+    // The whole edge runs from the high side of face pair a.
+    const double fixed = cells.along_dir1 ? dir1_cuts[cells.dir1[0] + 1U]
+                                          : dir2_cuts[cells.dir2[0] + 1U];
+    const auto corner = [&](std::size_t end) {
+        return surface_point(
+            primitive, cells.along_dir1
+                           ? Point2D{fixed, dir2_cuts[cells.dir2[0] + end]}
+                           : Point2D{dir1_cuts[cells.dir1[0] + end], fixed});
+    };
+    const Point3D whole_start = corner(0U);
+    const Point3D whole_end = corner(1U);
+    const Point3D whole_middle = 0.5 * (whole_start + whole_end);
     std::array<double, 2> distance{};
+    std::array<double, 2> whole_distance{};
     for (std::size_t end = 0; end < 2U; ++end) {
         const std::size_t dir1 = cells.dir1.at(end);
         const std::size_t dir2 = cells.dir2.at(end);
         const Point2D middle{midpoint(dir1_cuts[dir1], dir1_cuts[dir1 + 1U]),
                              midpoint(dir2_cuts[dir2], dir2_cuts[dir2 + 1U])};
+        const Point3D whole_reference = surface_point(primitive, middle);
         const Point3D reference =
-            surface_point(primitive, middle) +
+            whole_reference +
             (on_surface(primitive, cut.centroid.at(end)) -
              on_surface(primitive, cut.whole_centroid.at(end)));
         distance.at(end) = (reference - edge_middle).norm();
+        whole_distance.at(end) = (whole_reference - whole_middle).norm();
     }
-    return series_conductance(distance[0], distance[1], conductance_thickness,
-                              shared_length);
+    return series_conductance(distance[0], distance[1], 1.0, shared_length) /
+           series_conductance(whole_distance[0], whole_distance[1], 1.0,
+                              (whole_end - whole_start).norm());
 }
 
 // The half-conductance from face pair (dir1_idx, dir2_idx) to the grid edge
@@ -1085,25 +1154,20 @@ void for_each_intra_primitive_link(const gmm::Primitive& primitive,
 
 double cut_link_conductance(const gmm::Primitive& primitive,
                             const gmm::ThermalMesh& thermal_mesh,
-                            const TmmBuildOptions& options,
                             const FacePairLink& link,
                             const CutLinkGeometry& cut) {
-    const double conductance_thickness =
-        side_conductance_thickness(thermal_mesh, link.side, options);
-    if (!thermal_mesh.is_valid() || conductance_thickness <= 0.0 ||
+    if (!thermal_mesh.is_valid() || link.conductance <= 0.0 ||
         cut.shared_edge.empty()) {
         return 0.0;
     }
     const LinkCells cells =
         link_cells(link, thermal_mesh.get_dir1_mesh().size() - 1U);
     const std::optional<MeridianProfile> profile = profile_of(primitive);
-    const double conductance =
+    const double share =
         profile.has_value()
-            ? profile_cut_link(primitive, *profile, thermal_mesh, cells, cut,
-                               conductance_thickness)
-            : discrete_cut_link(primitive, thermal_mesh, cells, cut,
-                                conductance_thickness);
-    return std::isfinite(conductance) ? conductance : 0.0;
+            ? profile_cut_share(primitive, *profile, thermal_mesh, cells, cut)
+            : discrete_cut_share(primitive, thermal_mesh, cells, cut);
+    return std::isfinite(share) ? link.conductance * share : 0.0;
 }
 
 double far_field_cut_shape(const gmm::Primitive& primitive,

@@ -70,10 +70,12 @@ struct TmmBuildOptions {
     ConductivityMean conductivity_mean = ConductivityMean::ARITHMETIC;
     /// How the in-plane conductors of face pairs that a cut leaves in part
     /// are taken. Off, the default: as ESATAN does, from the far fields of what
-    /// the cut keeps of the two face pairs (far_field_cut_shape). On: over the
-    /// part of the shared edge that both face pairs still border, between
-    /// references moved as far as the cut moves each face pair's centroid (see
-    /// cut_link_conductance), exact for a cut along the grid of a rectangle.
+    /// the cut keeps of the two face pairs (far_field_cut_shape). On: the
+    /// conductor of the whole face pairs in proportion to an estimate over the
+    /// part of the shared edge that both still border, between references
+    /// moved as far as the cut moves each face pair's centroid (see
+    /// cut_link_conductance), exact for a cut along the grid of a rectangle
+    /// and poor along the radius for a large cut of a wide sector.
     /// Either way a face pair cut away completely has none.
     bool cut_face_pair_links = false;
     /// How the area of a face pair that a cut leaves in part is measured.
