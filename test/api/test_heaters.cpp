@@ -26,6 +26,7 @@
 #include "pycanha-core/tmm/modelstate.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalmodel.hpp"
 
@@ -40,6 +41,7 @@ using pycanha::NodeNum;
 using pycanha::PidHeater;
 using pycanha::PowerDependence;
 using pycanha::SteadyMode;
+using pycanha::SubmodelId;
 using pycanha::ThermalModel;
 using pycanha::ThermostatHeater;
 using pycanha::TransientMode;
@@ -743,6 +745,78 @@ TEST_CASE("Adaptive steps count what the heaters did in both halves",
         REQUIRE(temperature(adaptive, 1) ==
                 Catch::Approx(temperature(fixed, 1)).margin(0.05));
     }
+}
+
+TEST_CASE("A heater follows its nodes through flatten and unflatten",
+          "[heaters][flatten]") {
+    ThermalModel tm("submodels");
+    auto& tmm = tm.tmm();
+    add_boundary(tm, 9, 250.0);
+    // Node 1 of a and of b, 1 W/K to node 9 each.
+    std::vector<SubmodelId> ids;
+    for (const char* name : {"a", "b"}) {
+        ids.push_back(tmm.add_submodel(name));
+        pycanha::Node node(1);
+        node.set_T(250.0);
+        node.set_C(100.0);
+        tmm.add_node(node, ids.back());
+        tmm.add_conductive_coupling(1, 9, 1.0, ids.back(),
+                                    pycanha::ROOT_SUBMODEL);
+    }
+
+    const auto mapping =
+        tmm.flatten(ids, std::vector<NodeNum>{100, 200});  // a:1 is 101
+    tmm.heaters().define("heater", thermostat({101}, {101}, 300.0, 310.0, 5.0));
+    solve_steady(tm);
+    REQUIRE(tmm.nodes().get_T(101) == Catch::Approx(255.0));
+
+    tmm.unflatten(mapping);
+    REQUIRE_THROWS_AS(solve_steady(tm), std::invalid_argument);
+    // A copy keeps the heater on the same node.
+    const auto copied =
+        tmm.flattened(ids, std::vector<NodeNum>{300, 400}).first;
+    REQUIRE(copied->heaters().find_thermostat("heater")->nodes.loads ==
+            std::vector<NodeNum>{301});
+
+    // 101 is now b:1, and the heater stays on a:1.
+    tmm.nodes().set_qi(1, 0.0, ids.front());
+    static_cast<void>(tmm.flatten(ids, std::vector<NodeNum>{200, 100}));
+    const auto* heater = tmm.heaters().find_thermostat("heater");
+    REQUIRE(heater != nullptr);
+    REQUIRE(heater->nodes.sensors == std::vector<NodeNum>{201});
+    REQUIRE(heater->nodes.loads == std::vector<NodeNum>{201});
+    solve_steady(tm);
+    REQUIRE(tmm.nodes().get_T(201) == Catch::Approx(255.0));
+    REQUIRE(tmm.nodes().get_T(101) == Catch::Approx(250.0));
+}
+
+TEST_CASE("A restored model keeps the nodes of a heater defined since",
+          "[heaters][flatten][modelstate]") {
+    ThermalModel tm("restored");
+    auto& tmm = tm.tmm();
+    add_boundary(tm, 9, 250.0);
+    const std::vector<SubmodelId> ids{tmm.add_submodel("a")};
+    for (const auto submodel : {pycanha::ROOT_SUBMODEL, ids.front()}) {
+        pycanha::Node node(1);
+        node.set_T(250.0);
+        tmm.add_node(node, submodel);
+        tmm.add_conductive_coupling(1, 9, 1.0, submodel,
+                                    pycanha::ROOT_SUBMODEL);
+    }
+    const auto mapping = tmm.flatten(ids, std::vector<NodeNum>{100});
+    tmm.heaters().define("heater", thermostat({101}, {101}, 300.0, 310.0, 5.0));
+    const pycanha::ModelState state(tmm);
+    tmm.heaters().define("heater", thermostat({1}, {1}, 300.0, 310.0, 5.0));
+    state.restore(tmm);
+
+    // The heater is on node 1 of ROOT, whatever happens to a:1.
+    tmm.unflatten(mapping);
+    static_cast<void>(tmm.flatten(ids, std::vector<NodeNum>{100}));
+    REQUIRE(tmm.heaters().find_thermostat("heater")->nodes.loads ==
+            std::vector<NodeNum>{1});
+    solve_steady(tm);
+    REQUIRE(tmm.nodes().get_T(1) == Catch::Approx(255.0));
+    REQUIRE(tmm.nodes().get_T(101) == Catch::Approx(250.0));
 }
 
 TEST_CASE("A restored model solves again as the first time",
