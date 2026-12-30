@@ -261,6 +261,26 @@ TEST_CASE("ThermalMathematicalModel sets the constant of its network",
     REQUIRE(model.stefan_boltzmann() == 2.0 * STF_BOLTZ);
 }
 
+TEST_CASE("A function given to a model without a ThermalModel is called",
+          "[thermalmathematicalmodel]") {
+    ThermalMathematicalModel model("lone");
+    model.callback_solver_loop();  // nothing to call yet
+    REQUIRE_FALSE(model.runs_callbacks());
+
+    int calls = 0;
+    model.python_extern_callback_solver_loop = [&calls]() { ++calls; };
+    REQUIRE(model.runs_callbacks());
+    model.callback_solver_loop();
+    model.callback_transient_time_change();
+    model.callback_transient_after_timestep();
+    REQUIRE(calls == 1);
+
+    model.python_callbacks_active = false;
+    REQUIRE_FALSE(model.runs_callbacks());
+    model.callback_solver_loop();
+    REQUIRE(calls == 1);
+}
+
 TEST_CASE("ThermalMathematicalModel callback flags gate every callback family",
           "[thermalmathematicalmodel]") {
     ThermalMathematicalModel model("callback-flags");
