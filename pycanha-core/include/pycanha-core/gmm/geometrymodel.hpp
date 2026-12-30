@@ -36,12 +36,15 @@ namespace pycanha::gmm {
 class GeometryModel {
   public:
     explicit GeometryModel(std::string name);
-    ~GeometryModel() = default;
+    // The objects that outlive the model belong to none, and can be added to
+    // another one.
+    ~GeometryModel();
 
+    // Every object of the model points to it, so it stays where it is.
     GeometryModel(const GeometryModel&) = delete;
     GeometryModel& operator=(const GeometryModel&) = delete;
-    GeometryModel(GeometryModel&&) noexcept = default;
-    GeometryModel& operator=(GeometryModel&&) noexcept = default;
+    GeometryModel(GeometryModel&&) = delete;
+    GeometryModel& operator=(GeometryModel&&) = delete;
 
     [[nodiscard]] const std::string& name() const noexcept;
 
