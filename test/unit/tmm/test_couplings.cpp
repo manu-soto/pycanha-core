@@ -1,3 +1,4 @@
+// NOLINTBEGIN(readability-function-cognitive-complexity)
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -132,3 +133,4 @@ TEST_CASE("Couplings stores and retrieves conductances", "[couplings]") {
         REQUIRE((couplings.get_coupling_value_address(99, 100) == 0U));
     }
 }
+// NOLINTEND(readability-function-cognitive-complexity)

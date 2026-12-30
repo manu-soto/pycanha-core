@@ -1,3 +1,4 @@
+// NOLINTBEGIN(readability-function-cognitive-complexity)
 #include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
@@ -179,3 +180,4 @@ TEST_CASE("Quadrilateral is a bilinear patch on all four corners",
         REQUIRE(worst_round_trip_error(skewed) < 1.0e-9);
     }
 }
+// NOLINTEND(readability-function-cognitive-complexity)
