@@ -115,7 +115,8 @@ class Solver {
      * one, whatever the state of the solver.
      */
     [[nodiscard]] bool is_initialized() const noexcept;
-    /// The last solve() converged in every iteration loop.
+    /// The last solve() converged in every iteration loop; false after a
+    /// solve() that was refused, and from initialize() to the next solve().
     [[nodiscard]] bool converged() const noexcept { return _converged; }
 
     /// Attaches a retracer, or detaches it with nullptr. Throws

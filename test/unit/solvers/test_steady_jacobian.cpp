@@ -18,6 +18,9 @@
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/parameters.hpp"
+#include "pycanha-core/solvers/crank_nicolson.hpp"
+#include "pycanha-core/solvers/model_changed_error.hpp"
+#include "pycanha-core/solvers/periodic_state.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/steady_state.hpp"
 #include "pycanha-core/thermaldata/lookup_table.hpp"
@@ -30,9 +33,12 @@ namespace {
 
 using pycanha::solvers::Backend;
 using pycanha::solvers::Factorization;
+using pycanha::solvers::ModelChangedError;
 using pycanha::solvers::Settings;
 using pycanha::solvers::Storage;
 using pycanha::solvers::steady::SteadyState;
+using pycanha::solvers::transient::CrankNicolson;
+using pycanha::solvers::transient::PeriodicState;
 using pycanha::test_models::Model;
 namespace models = pycanha::test_models;
 
@@ -473,6 +479,78 @@ TEST_CASE("SteadyState jacobian follows the tables evaluated at a parameter",
         CHECK(jacobian(0, 0) == Catch::Approx(3.0));
         CHECK(jacobian(1, 0) == Catch::Approx(3.0));
     }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("SteadyState refuses the tangent of a model whose structure changed",
+          "[solver][steady][jacobian]") {
+    const auto model = make_parametric_radiative_model();
+    SteadyState solver(model);
+    configure(solver, {});
+    solver.initialize();
+    solve(solver, model, 250.0);
+
+    const int change = GENERATE(0, 1, 2);
+    CAPTURE(change);
+    if (change == 0) {
+        pycanha::Node node(30);
+        node.set_C(1.0);
+        model->add_node(node);
+    } else if (change == 1) {
+        model->add_conductive_coupling(10, 25, 3.0);
+    } else {
+        model->nodes().set_type(25, pycanha::BOUNDARY_NODE);
+    }
+    const Eigen::MatrixXd heat = Eigen::MatrixXd::Ones(4, 1);
+    REQUIRE_THROWS_AS(solver.linear_response(heat), ModelChangedError);
+    REQUIRE_THROWS_AS(solver.jacobian(), ModelChangedError);
+    REQUIRE_THROWS_AS(solver.solve(), ModelChangedError);
+    REQUIRE_FALSE(solver.converged());
+}
+
+TEST_CASE("SteadyState has not converged until it solves again",
+          "[solver][steady][jacobian]") {
+    const auto model = make_parametric_radiative_model();
+    SteadyState solver(model);
+    configure(solver, {});
+    solver.initialize();
+    solve(solver, model, 250.0);
+
+    // Temperatures that are not a steady state have no response to give.
+    model->nodes().set_T(10, 500.0);
+    solver.initialize();
+    REQUIRE_FALSE(solver.converged());
+    const Eigen::MatrixXd heat = Eigen::MatrixXd::Ones(4, 1);
+    REQUIRE_THROWS_AS(solver.linear_response(heat), std::logic_error);
+
+    solver.solve();
+    REQUIRE(solver.converged());
+    solver.deinitialize();
+    solver.solve();
+    REQUIRE_FALSE(solver.converged());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a refused solve of a transient is not converged",
+          "[solver][transient]") {
+    const auto model = pycanha::test_models::make_settling_model();
+    const auto refused = [&](auto& solver, auto solve_it) {
+        Settings settings;
+        settings.end_time = 100.0;
+        settings.time_step = 10.0;
+        settings.output_interval = 100.0;
+        solver.set_settings(settings);
+        solver.initialize();
+        solve_it(solver);
+        REQUIRE(solver.converged());
+        solver.deinitialize();
+        REQUIRE_THROWS_AS(solver.solve(), std::invalid_argument);
+        return solver.converged();
+    };
+    CrankNicolson transient(model);
+    REQUIRE_FALSE(refused(transient, [](auto& solver) { solver.solve(); }));
+    PeriodicState periodic(model);
+    REQUIRE_FALSE(refused(periodic, [](auto& solver) { solver.solve(); }));
 }
 
 TEST_CASE("SteadyState jacobian needs a converged solve",

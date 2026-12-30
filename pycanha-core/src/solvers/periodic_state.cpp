@@ -966,6 +966,7 @@ void PeriodicState::settle(const PeriodicSettings& options,
 }
 
 void PeriodicState::solve() {
+    _converged = false;
     if (!_initialized) {
         throw std::invalid_argument(
             std::string(name()) +
