@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pycanha-core/conduction/options.hpp"
@@ -27,6 +28,7 @@
 #include "pycanha-core/gmm/primitives/quadrilateral.hpp"
 #include "pycanha-core/gmm/primitives/rectangle.hpp"
 #include "pycanha-core/gmm/primitives/sphere.hpp"
+#include "pycanha-core/gmm/primitives/triangle.hpp"
 #include "pycanha-core/gmm/primitives/triangular_prism.hpp"
 #include "pycanha-core/gmm/scene/coordinate_transformation.hpp"
 #include "pycanha-core/gmm/scene/geometry.hpp"
@@ -48,6 +50,7 @@ namespace {
 
 using pycanha::LookupTable1D;
 using pycanha::NodeNum;
+using pycanha::Point2D;
 using pycanha::Point3D;
 using pycanha::ThermalModel;
 using pycanha::conduction::BulkTables;
@@ -516,21 +519,110 @@ TEST_CASE("cut links: a small hole changes little on a ring of few face pairs",
     }
 }
 
+TEST_CASE("cut links: a small hole changes little with cut_face_pair_links",
+          "[conduction][cut_links]") {
+    // A hole of 0.02 m in the middle of a face pair takes less than 2 % of it
+    // and nothing of its edges, also where it reaches the axis or the tip, or
+    // goes all the way around.
+    struct Case {
+        std::string name;
+        pycanha::gmm::Primitive primitive;
+        int around;
+    };
+    const Point3D origin{0.0, 0.0, 0.0};
+    const Point3D axis{0.0, 0.0, 1.0};
+    const Point3D reference{1.0, 0.0, 0.0};
+    const pycanha::gmm::Disc disc(origin, axis, reference, 0.0, 1.0, 0.0,
+                                  2.0 * pi);
+    const std::vector<Case> cases{
+        {.name = "disc", .primitive = disc, .around = 4},
+        {.name = "disc in two halves", .primitive = disc, .around = 2},
+        {.name = "disc in rings", .primitive = disc, .around = 1},
+        {.name = "annulus in rings",
+         .primitive = pycanha::gmm::Disc(origin, axis, reference, 0.2, 1.0, 0.0,
+                                         2.0 * pi),
+         .around = 1},
+        {.name = "cone in bands",
+         .primitive = pycanha::gmm::Cone(origin, axis, reference, 0.6, 1.0, 0.0,
+                                         2.0 * pi),
+         .around = 1},
+        {.name = "sphere in bands",
+         .primitive = pycanha::gmm::Sphere(origin, axis, reference, 1.0, -0.5,
+                                           0.5, 0.0, 2.0 * pi),
+         .around = 1},
+        {.name = "cylinder in bands",
+         .primitive = Cylinder(origin, axis, reference, 1.0, 0.0, 2.0 * pi),
+         .around = 1},
+        {.name = "cone",
+         .primitive = pycanha::gmm::Cone(origin, axis, reference, 0.0, 1.0, 0.0,
+                                         2.0 * pi),
+         .around = 4},
+        {.name = "sphere",
+         .primitive = pycanha::gmm::Sphere(origin, axis, reference, 1.0, -1.0,
+                                           1.0, 0.0, 2.0 * pi),
+         .around = 4},
+        {.name = "triangle",
+         .primitive =
+             pycanha::gmm::Triangle(origin, reference, Point3D{0.2, 0.9, 0.0}),
+         .around = 4},
+        {.name = "quadrilateral",
+         .primitive = Quadrilateral({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0},
+                                    {0.7, 1.0, 0.0}, {0.0, 0.5, 0.0}),
+         .around = 4},
+        {.name = "rectangle",
+         .primitive = Rectangle(origin, reference, {0.0, 1.0, 0.0}),
+         .around = 4}};
+    for (const Case& shape : cases) {
+        CAPTURE(shape.name, shape.around);
+        ThermalModel whole("whole");
+        whole.gmm().add(std::make_shared<GeometryItem>(
+            "shape", shape.primitive, grid(shape.around, 2, 1)));
+        static_cast<void>(whole.build_tmm_from_gmm());
+        // The middle of the first face pair of the row at the axis.
+        const Point2D middle{0.5 / shape.around, 0.25};
+        const Point3D hole = std::visit(
+            [&middle](const auto& primitive) -> Point3D {
+                return primitive.to_cartesian(middle);
+            },
+            shape.primitive);
+        ThermalModel holed("holed");
+        holed.gmm().add(
+            cut_item("shape", shape.primitive, grid(shape.around, 2, 1),
+                     Cube(hole, {0.02, 0.02, 0.02}), CutSense::KeepOutside));
+        REQUIRE(build_keeping_cut_links(holed).face_pairs_cut == 1U);
+        const PairValues links = couplings(holed);
+        const PairValues whole_links = couplings(whole);
+        REQUIRE(pairs_of(links) == pairs_of(whole_links));
+        for (const auto& [pair, value] : whole_links) {
+            INFO(pair.first << "-" << pair.second);
+            CHECK(links.at(pair) == Catch::Approx(value).epsilon(0.02));
+        }
+    }
+}
+
 TEST_CASE("cut links: the discrete shared-edge path",
           "[conduction][cut_links]") {
     // A unit square as a quadrilateral, two face pairs along x, that keeps
     // x < 0.75: the second face pair is half of itself.
+    const Quadrilateral square({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0},
+                               {1.0, 1.0, 0.0}, {0.0, 1.0, 0.0});
+    ThermalModel whole("whole");
+    whole.gmm().add(
+        std::make_shared<GeometryItem>("quad", square, grid(2, 1, 1)));
+    static_cast<void>(whole.build_tmm_from_gmm());
     ThermalModel model("quad");
-    model.gmm().add(cut_item("quad",
-                             Quadrilateral({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0},
-                                           {1.0, 1.0, 0.0}, {0.0, 1.0, 0.0}),
-                             grid(2, 1, 1),
+    model.gmm().add(cut_item("quad", square, grid(2, 1, 1),
                              Cube({1.375, 0.5, 0.0}, {1.25, 3.0, 1.0}),
                              CutSense::KeepOutside));
     const TmmBuildReport report = build_keeping_cut_links(model);
     REQUIRE(report.links_trimmed == 1U);
-    REQUIRE(couplings(model).at({1, 2}) ==
-            Catch::Approx(thickness * 1.0 / 0.375).epsilon(1e-9));
+    // From 0.5 m between the references to 0.375 m; the whole link is a far
+    // field, exact to some 1e-4.
+    const double link = couplings(model).at({1, 2});
+    REQUIRE(
+        link ==
+        Catch::Approx(couplings(whole).at({1, 2}) * 0.5 / 0.375).epsilon(1e-9));
+    REQUIRE(link == Catch::Approx(thickness * 1.0 / 0.375).epsilon(1e-3));
 }
 
 namespace {

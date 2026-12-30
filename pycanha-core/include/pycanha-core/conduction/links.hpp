@@ -108,32 +108,33 @@ struct CutLinkGeometry {
  * @brief The conductance of an in-plane link once a cut has trimmed one or
  * both of its face pairs.
  *
- * The link keeps the form intra_primitive_links gives it -- two
- * half-resistances in series, each from a face pair's reference to the shared
- * edge -- with two changes:
+ * The link's own conductance, times what the cut leaves of a simple estimate
+ * of it -- two half-resistances in series, each from a face pair's reference
+ * to the shared edge -- when
  * - the transverse extent is taken over the pieces of the shared edge that
  *   survive, instead of the whole edge;
  * - each reference moves, along the link, as far as the cut moves the face
  *   pair's centroid. A face pair the cut leaves whole keeps its reference.
+ * So a cut that takes almost nothing leaves the link almost as it was.
  *
  * For a surface of revolution (and the rectangle) both are measured in the
  * profile's coordinates: the angle or in-plane length around the axis, the
- * potential along the meridian. A cut along constant-parameter lines leaves
- * face pairs that are face pairs of a finer grid, and the conductance is then
- * exactly that grid's. A Triangle or a Quadrilateral goes through the
- * discrete shared-edge form, from the moved reference points to the midpoint
- * of the surviving pieces. Elsewhere the result is the same estimate the
- * uncut grid makes, not a solution of the field in what is left.
+ * potential along the meridian. A cut along constant-parameter lines of a
+ * rectangle or a cylinder leaves face pairs that are face pairs of a finer
+ * grid, and the conductance is then exactly that grid's. A Triangle or a
+ * Quadrilateral goes through the discrete shared-edge form, from the moved
+ * reference points to the midpoint of the surviving pieces. Elsewhere the
+ * result is an estimate, not a solution of the field in what is left. It is a
+ * poor one along the meridian of a disc or a cone when a cut takes a large part
+ * of a face pair that is wide around the axis: the centroid of a wide sector
+ * lies nearer the axis than the sector does.
  *
- * @p link gives the face pairs and the side, its conductance is not read.
- * Returns zero when nothing of the shared edge survives or the side does not
- * conduct. Like intra_primitive_links, a side whose conductivity follows a
- * table (options.bulk_tables = FORMULAS) gives the conductance per unit
- * conductivity.
+ * @p link is the link of the whole face pairs, as intra_primitive_links gives
+ * it (per unit conductivity where that is). Returns zero when nothing of the
+ * shared edge survives or the link does not conduct.
  */
 [[nodiscard]] double cut_link_conductance(const gmm::Primitive& primitive,
                                           const gmm::ThermalMesh& thermal_mesh,
-                                          const TmmBuildOptions& options,
                                           const FacePairLink& link,
                                           const CutLinkGeometry& cut);
 
