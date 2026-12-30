@@ -41,6 +41,8 @@ using pycanha::gmm::ThermalMesh;
     return pycanha::gmm::mesh::ops::compute_areas(model.mesh()).sum();
 }
 
+}  // namespace
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("A group of a model edited by itself tells the model",
           "[gmm][geometrymodel]") {
@@ -139,5 +141,3 @@ TEST_CASE("Groups that outlive their model are edited on their own",
         "hole", Cube({0.5, 0.5, 0.0}, {0.5, 0.5, 2.0}), ThermalMesh{}));
     CHECK(cut->cutters().size() == 1U);
 }
-
-}  // namespace
