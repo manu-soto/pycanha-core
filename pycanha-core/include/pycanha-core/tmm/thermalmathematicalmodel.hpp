@@ -180,8 +180,8 @@ class ThermalMathematicalModel {
      * submodels; solving needs no flattening. ROOT nodes keep their
      * numbers; node n of the j-th submodel (j = 1, 2, ... in id order)
      * becomes j * 10^k + n, where k is the number of decimal digits of the
-     * largest |number| of the model. Couplings and formulas follow their
-     * nodes. The submodels stay registered, empty, so unflatten() returns
+     * largest |number| of the model. Couplings, formulas and heaters follow
+     * their nodes. The submodels stay registered, empty, so unflatten() returns
      * the nodes to the same ids. Returns what moved, for unflatten().
      *
      * Throws std::invalid_argument, changing nothing, when a new number
@@ -199,6 +199,7 @@ class ThermalMathematicalModel {
      * Returns to its submodel every ROOT node whose number `mapping` lists.
      * Nodes added since flatten() stay in ROOT, and nodes removed since are
      * skipped; so are nodes whose submodel was removed (with a warning).
+     * A heater of a node that returns cannot solve until the next flatten().
      * Throws std::invalid_argument, changing nothing, for a mapping that is
      * not sorted by number or maps to ROOT, when a node already has the key
      * a node would get back, or for a formula conflict as in flatten().

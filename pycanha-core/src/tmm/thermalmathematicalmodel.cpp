@@ -522,13 +522,7 @@ std::shared_ptr<ThermalMathematicalModel> ThermalMathematicalModel::copy(
         std::move(copied_thermal_data));
     model->time = time;
     // The heaters' definitions; their state and totals start again.
-    for (const std::string& heater : _heaters->names()) {
-        if (const auto* thermostat = _heaters->find_thermostat(heater)) {
-            model->_heaters->define(heater, *thermostat);
-        } else if (const auto* pid = _heaters->find_pid(heater)) {
-            model->_heaters->define(heater, *pid);
-        }
-    }
+    model->_heaters->copy_definitions(*_heaters);
     model->_heaters->active = _heaters->active;
     SPDLOG_LOGGER_INFO(get_logger(), "copy: model '{}' copied as '{}'", name,
                        model->name);
@@ -715,7 +709,7 @@ void ThermalMathematicalModel::renumber(std::span<const NodeKey> new_keys,
 
     const bool with_formulas = formulas().size() != 0U;
     detail::NodeRenumbering renumbering;
-    if (with_formulas) {
+    if (with_formulas || !_heaters->empty()) {
         const std::vector<NodeKey> old_keys =
             joined(stored._diff_node_keys, stored._bound_node_keys);
         const auto [diffusive, boundary] =
@@ -730,6 +724,8 @@ void ThermalMathematicalModel::renumber(std::span<const NodeKey> new_keys,
             renumbering.taken_keys.push_back(new_number);
             renumbering.taken_from.push_back(old_number);
         }
+    }
+    if (with_formulas) {
         if (const auto conflict =
                 formulas().renumbering_conflict(renumbering)) {
             throw std::invalid_argument(std::string(operation) + ": " +
@@ -754,6 +750,7 @@ void ThermalMathematicalModel::renumber(std::span<const NodeKey> new_keys,
     if (with_formulas) {
         formulas().renumber_nodes(renumbering);
     }
+    _heaters->renumber_nodes(renumbering);
 }
 
 BulkReport ThermalMathematicalModel::add_conductive_couplings(

@@ -29,6 +29,7 @@
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/onewaycouplings.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 #include "pycanha-core/tmm/thermalmathematicalmodel.hpp"
 #include "pycanha-core/tmm/thermalnetwork.hpp"
 
@@ -111,6 +112,30 @@ std::vector<HeaterSlope::Term> measure_slopes(
             : std::ranges::max_element(sensors, {}, temperature);
     slopes.push_back({.node = *extreme, .value = 1.0});
     return slopes;
+}
+
+// The keys of the nodes of ROOT with these numbers.
+std::vector<NodeKey> root_keys(const std::vector<NodeNum>& numbers) {
+    std::vector<NodeKey> keys(numbers.size());
+    std::ranges::transform(numbers, keys.begin(), [](NodeNum number) {
+        return node_key::make(number, ROOT_SUBMODEL);
+    });
+    return keys;
+}
+
+// Gives the nodes their new keys, and to those in ROOT their new numbers.
+void follow_nodes(std::vector<NodeKey>& keys, std::vector<NodeNum>& numbers,
+                  const detail::NodeRenumbering& renumbering) {
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const auto moved = renumbering.find(keys[i]);
+        if (!moved.has_value()) {
+            continue;
+        }
+        keys[i] = *moved;
+        if (!node_key::in_submodel(*moved)) {
+            numbers[i] = node_key::number(*moved);
+        }
+    }
 }
 
 void check_nodes(const std::string& name, const HeaterNodes& nodes) {
@@ -362,6 +387,10 @@ struct Heaters::Entry {
     PidHeater pid;
     HeaterStatus status;
 
+    // The nodes of the definition by key, see renumber_nodes().
+    std::vector<NodeKey> sensor_keys;
+    std::vector<NodeKey> load_keys;
+
     // Resolved for the model's structure.
     std::vector<Index> sensor_index;
     std::vector<Index> load_index;
@@ -460,6 +489,27 @@ struct Heaters::Entry {
     [[nodiscard]] const HeaterNodes& nodes() const noexcept {
         return is_pid ? pid.nodes : thermostat.nodes;
     }
+    [[nodiscard]] HeaterNodes& nodes() noexcept {
+        return is_pid ? pid.nodes : thermostat.nodes;
+    }
+    // Throws std::invalid_argument when a node is in a submodel.
+    void check_in_root(const Nodes& model_nodes) const {
+        for (const auto* keys : {&sensor_keys, &load_keys}) {
+            const auto found =
+                std::ranges::find_if(*keys, &node_key::in_submodel);
+            if (found == keys->end()) {
+                continue;
+            }
+            const NodeNum number =
+                (keys == &sensor_keys ? nodes().sensors
+                                      : nodes().loads)[static_cast<std::size_t>(
+                    found - keys->begin())];
+            throw std::invalid_argument(std::format(
+                "heater '{}': its node {} is now {}, and a heater takes nodes "
+                "of ROOT only: flatten the model again to solve it",
+                name, number, detail::node_key_label(&model_nodes, *found)));
+        }
+    }
     [[nodiscard]] bool holds_set_point() const noexcept {
         return !is_pid && thermostat.steady_mode == SteadyMode::SET_POINT;
     }
@@ -482,6 +532,7 @@ void Heaters::Entry::resolve(ThermalMathematicalModel& tmm,
                              std::unordered_set<Index>& qi,
                              std::unordered_set<Index>& qr) {
     auto& model_nodes = tmm.nodes();
+    check_in_root(model_nodes);
     const auto& heater_nodes = nodes();
     sensor_index.resize(heater_nodes.sensors.size());
     std::ranges::transform(
@@ -827,11 +878,36 @@ void Heaters::add(const std::string& name, std::unique_ptr<Entry> entry) {
     existing->is_pid = entry->is_pid;
     existing->thermostat = std::move(entry->thermostat);
     existing->pid = std::move(entry->pid);
+    existing->sensor_keys = std::move(entry->sensor_keys);
+    existing->load_keys = std::move(entry->load_keys);
+}
+
+void Heaters::copy_definitions(const Heaters& other) {
+    for (const auto& held : other._entries) {
+        auto entry = std::make_unique<Entry>();
+        entry->is_pid = held->is_pid;
+        entry->thermostat = held->thermostat;
+        entry->pid = held->pid;
+        entry->sensor_keys = held->sensor_keys;
+        entry->load_keys = held->load_keys;
+        add(held->name, std::move(entry));
+    }
+}
+
+void Heaters::renumber_nodes(const detail::NodeRenumbering& renumbering) {
+    for (const auto& entry : _entries) {
+        HeaterNodes& nodes = entry->nodes();
+        follow_nodes(entry->sensor_keys, nodes.sensors, renumbering);
+        follow_nodes(entry->load_keys, nodes.loads, renumbering);
+    }
+    _resolved_nodes = unresolved;
 }
 
 void Heaters::define(const std::string& name, ThermostatHeater heater) {
     check_thermostat(name, heater);
     auto entry = std::make_unique<Entry>();
+    entry->sensor_keys = root_keys(heater.nodes.sensors);
+    entry->load_keys = root_keys(heater.nodes.loads);
     entry->thermostat = std::move(heater);
     add(name, std::move(entry));
 }
@@ -840,6 +916,8 @@ void Heaters::define(const std::string& name, PidHeater heater) {
     check_pid(name, heater);
     auto entry = std::make_unique<Entry>();
     entry->is_pid = true;
+    entry->sensor_keys = root_keys(heater.nodes.sensors);
+    entry->load_keys = root_keys(heater.nodes.loads);
     entry->pid = std::move(heater);
     add(name, std::move(entry));
 }
@@ -904,6 +982,7 @@ void Heaters::reset_all(double time) {
 void Heaters::check(ThermalMathematicalModel& tmm) const {
     std::unordered_map<NodeNum, const Entry*> held;
     for (const auto& entry : _entries) {
+        entry->check_in_root(tmm.nodes());
         const bool holds = _steady && entry->holds_set_point();
         check_heater_nodes(tmm, entry->name, entry->nodes(), holds);
         if (holds) {
@@ -1140,6 +1219,8 @@ void Heaters::restore(const State& state) {
         Entry restored = kept;
         restored.thermostat = std::move(entry->thermostat);
         restored.pid = std::move(entry->pid);
+        restored.sensor_keys = std::move(entry->sensor_keys);
+        restored.load_keys = std::move(entry->load_keys);
         *entry = std::move(restored);
     }
     // The indexes copied with the state may be older than the model.

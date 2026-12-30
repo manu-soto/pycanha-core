@@ -11,6 +11,7 @@
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/thermaldata/timed_table.hpp"
+#include "pycanha-core/tmm/submodels.hpp"
 
 namespace pycanha {
 
@@ -259,6 +260,13 @@ class Heaters {
     void define(const std::string& name, PidHeater heater);
     /// Removes a heater; the loads it wrote keep their last values.
     bool remove(std::string_view name) noexcept;
+    /// Defines the heaters of `other` here too; their state starts again.
+    void copy_definitions(const Heaters& other);
+    // Keeps every heater on its nodes when the model gives them new keys
+    // (flatten, unflatten). Heaters take nodes of ROOT: one whose node goes
+    // to a submodel keeps its last number, cannot solve while the node is
+    // there, and has the new number once it is in ROOT again.
+    void renumber_nodes(const detail::NodeRenumbering& renumbering);
     [[nodiscard]] bool contains(std::string_view name) const noexcept;
     [[nodiscard]] std::size_t size() const noexcept;
     [[nodiscard]] bool empty() const noexcept { return size() == 0U; }
