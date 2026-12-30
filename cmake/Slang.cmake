@@ -25,8 +25,10 @@ function(pycanha_fetch_slang)
         set(_sha256 "e72344f7b0323cec8b039c534caaf4680e7ba629489fc796ea4c7f7adb7deb68")
         set(_slangc_name "slangc.exe")
     elseif(UNIX AND NOT APPLE)
-        set(_archive "slang-${_version}-linux-x86_64.tar.gz")
-        set(_sha256 "37156099ebaabf62cd92522eba55eb93b8663e65ea3be618ce015d9a8edda6bc")
+        # The archive built against glibc 2.28: slangc in the plain one needs
+        # 2.34 and does not start inside manylinux_2_28. Same SPIR-V from both.
+        set(_archive "slang-${_version}-linux-x86_64-glibc-2.28.tar.gz")
+        set(_sha256 "0c0e243ac15b7878237e6854313f45c791408227d5bc634f3ad1ac487edbfaf5")
         set(_slangc_name "slangc")
     elseif(APPLE)
         if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
