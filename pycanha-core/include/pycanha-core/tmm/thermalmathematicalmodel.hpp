@@ -331,7 +331,9 @@ class ThermalMathematicalModel {
     // formulas have their own switch, Formulas::active.
     bool callbacks_active = true;
     bool c_callbacks_active = false;
-    bool python_callbacks_active = false;
+    // On from the start: a function given to one of the three
+    // python_extern_callback_* below is called.
+    bool python_callbacks_active = true;
     // Whether a solve runs any callback of the user, which may change any
     // value of the model.
     [[nodiscard]] bool runs_callbacks() const;
@@ -362,11 +364,10 @@ class ThermalMathematicalModel {
     void (*c_extern_callback_transient_after_timestep)(
         ThermalMathematicalModel*) = [](ThermalMathematicalModel*) {};
 
-    std::function<void()> python_extern_callback_solver_loop = []() {};
-    std::function<void()> python_extern_callback_transient_time_change = []() {
-    };
-    std::function<void()> python_extern_callback_transient_after_timestep =
-        []() {};
+    // Empty: nothing to call.
+    std::function<void()> python_extern_callback_solver_loop;
+    std::function<void()> python_extern_callback_transient_time_change;
+    std::function<void()> python_extern_callback_transient_after_timestep;
 
   private:
     std::shared_ptr<ThermalNetwork> _network;

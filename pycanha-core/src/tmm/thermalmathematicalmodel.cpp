@@ -937,7 +937,8 @@ bool ThermalMathematicalModel::runs_callbacks() const {
                            &python_extern_callback_transient_after_timestep};
     return std::ranges::any_of(calls, [](const std::function<void()>* call) {
         const auto* registered = call->target<CallbackRegistry::Call>();
-        return registered == nullptr || registered->runs();
+        return static_cast<bool>(*call) &&
+               (registered == nullptr || registered->runs());
     });
 }
 
@@ -954,7 +955,7 @@ void ThermalMathematicalModel::callback_solver_loop() {
     if (c_callbacks_active) {
         c_extern_callback_solver_loop(this);
     }
-    if (python_callbacks_active) {
+    if (python_callbacks_active && python_extern_callback_solver_loop) {
         python_extern_callback_solver_loop();
     }
 }
@@ -972,7 +973,8 @@ void ThermalMathematicalModel::callback_transient_time_change() {
     if (c_callbacks_active) {
         c_extern_callback_transient_time_change(this);
     }
-    if (python_callbacks_active) {
+    if (python_callbacks_active &&
+        python_extern_callback_transient_time_change) {
         python_extern_callback_transient_time_change();
     }
 }
@@ -990,7 +992,8 @@ void ThermalMathematicalModel::callback_transient_after_timestep() {
     if (c_callbacks_active) {
         c_extern_callback_transient_after_timestep(this);
     }
-    if (python_callbacks_active) {
+    if (python_callbacks_active &&
+        python_extern_callback_transient_after_timestep) {
         python_extern_callback_transient_after_timestep();
     }
 }
