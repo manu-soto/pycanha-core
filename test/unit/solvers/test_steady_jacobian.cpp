@@ -359,6 +359,7 @@ TEST_CASE("SteadyState jacobian leaves the next solve as it was",
             1e-9);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("SteadyState jacobian follows a parameter that is renamed",
           "[solver][steady][jacobian]") {
     // Two nodes, each with a load and 1 W/K to 280 K: T1 = 280 + load^2 and
