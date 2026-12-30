@@ -36,6 +36,14 @@ namespace {
 // node-level adjoint path is the intended tool.
 constexpr Eigen::Index max_dense_faces = 20'000;
 
+void check_area(Eigen::Index face, double area) {
+    if (!std::isfinite(area) || area < 0.0) {
+        throw std::invalid_argument("pycanha::radiative: the area of face " +
+                                    std::to_string(face) +
+                                    " must be finite and not negative");
+    }
+}
+
 void validate_gebhart_inputs(const SparseMatrix& vf,
                              const Eigen::VectorXd& emissivity,
                              std::span<const double> face_areas,
@@ -62,6 +70,7 @@ void validate_gebhart_inputs(const SparseMatrix& vf,
                 "pycanha::radiative: emissivity of face " +
                 std::to_string(face) + " is outside [0, 1]");
         }
+        check_area(face, face_areas[static_cast<std::size_t>(face)]);
     }
     if (std::isnan(space_fraction_policy) || space_fraction_policy < 0.0 ||
         space_fraction_policy > 1.0) {
@@ -94,6 +103,22 @@ void validate_gebhart_inputs(const SparseMatrix& vf,
                     ") duplicates a coupling and would be counted twice");
             }
             const double coupling = entry.value();
+            if (!std::isfinite(coupling) || coupling < 0.0) {
+                throw std::invalid_argument(
+                    "pycanha::radiative: the VF matrix entry (" +
+                    std::to_string(row) + ", " + std::to_string(col) +
+                    ") must be finite and not negative");
+            }
+            if (coupling == 0.0) {
+                continue;
+            }
+            if (face_areas[static_cast<std::size_t>(row)] == 0.0 ||
+                face_areas[static_cast<std::size_t>(col)] == 0.0) {
+                throw std::invalid_argument(
+                    "pycanha::radiative: faces " + std::to_string(row) +
+                    " and " + std::to_string(col) +
+                    " see each other, and one of them has no area");
+            }
             triplets.emplace_back(
                 row, col, coupling / face_areas[static_cast<std::size_t>(row)]);
             if (col != row) {
@@ -283,6 +308,7 @@ namespace {
         detail::band_emissivity(materials, exchange.band);
     for (Eigen::Index face = 0; face < faces; ++face) {
         const auto index = static_cast<std::size_t>(face);
+        check_area(face, face_areas[index]);
         weights[index] *= face_areas[index];
         const double source = sources(face);
         if (!std::isfinite(source) || source < 0.0) {
