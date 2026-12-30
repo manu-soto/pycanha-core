@@ -55,6 +55,14 @@ TEST_CASE("Paraboloid supports intrinsic shell operations",
                             Point3D(0.5, 0.0, 0.25)});
     }
 
+    SECTION("a point inside the surface gets its own angle") {
+        // Half of the radius of 2 at z = 4, at 2 rad about the axis.
+        const Point3D inside(std::cos(2.0), std::sin(2.0), 4.0);
+        const auto uv = paraboloid.to_uv(inside);
+        REQUIRE(paraboloid.to_cartesian(uv).isApprox(
+            Point3D(2.0 * std::cos(2.0), 2.0 * std::sin(2.0), 4.0)));
+    }
+
     SECTION("surface area matches the analytic formula") {
         const double expected = pi * ((std::pow(68.0, 1.5)) - 8.0) / 48.0;
         REQUIRE(paraboloid.surface_area() == Catch::Approx(expected));

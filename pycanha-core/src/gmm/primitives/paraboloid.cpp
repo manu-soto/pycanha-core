@@ -87,7 +87,10 @@ Point2D Paraboloid::to_uv(const Point3D& point) const {
                                 : radial_reference;
     const double theta =
         detail::angle_about_axis(radial, radial_reference, tangent);
-    return {theta * radial_distance, height};
+    // On the surface at the point's height, not at the point's own radius: a
+    // mesh is made of chords, and the angle of a point of one is read back
+    // with the surface's radius.
+    return {theta * paraboloid_radius_at_height(*this, height), height};
 }
 
 Point3D Paraboloid::to_cartesian(const Point2D& uv) const {

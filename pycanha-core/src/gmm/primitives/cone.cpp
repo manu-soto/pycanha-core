@@ -89,7 +89,10 @@ Point2D Cone::to_uv(const Point3D& point) const {
         radius > LENGTH_TOL ? radial_vector / radius : radial_reference;
     const double theta =
         detail::angle_about_axis(radial, radial_reference, tangent);
-    return {theta * radius, height};
+    // On the surface at the point's height, not at the point's own radius: a
+    // mesh is made of chords, and the angle of a point of one is read back
+    // with the surface's radius.
+    return {theta * cone_radius_at_height(*this, height), height};
 }
 
 Point3D Cone::to_cartesian(const Point2D& uv) const {
