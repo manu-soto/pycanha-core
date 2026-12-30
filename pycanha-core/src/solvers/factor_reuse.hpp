@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
@@ -84,6 +85,9 @@ class FactorReuse {
         if (!divide_work(size, b, x)) {
             return false;
         }
+        // FGMRES first asks for the matrix times the x given: zero for an x
+        // of zeros, from which every solve for a temperature change starts.
+        bool from_zero = x.isZero(0.0);
         while (true) {
             dfgmres(&size, x.data(), b.data(), &request, _ipar.data(),
                     _dpar.data(), work.data());
@@ -96,7 +100,10 @@ class FactorReuse {
             Eigen::Map<Eigen::VectorXd> output(
                 work.subspan(to_sizet(_ipar[output_position] - 1)).data(),
                 size);
-            if (request == multiply_request) {
+            if (request == multiply_request &&
+                std::exchange(from_zero, false)) {
+                output.setZero();
+            } else if (request == multiply_request) {
                 multiply(input, output);
             } else if (!precondition(input, output)) {
                 return false;

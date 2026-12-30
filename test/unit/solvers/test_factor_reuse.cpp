@@ -102,6 +102,31 @@ TEST_CASE("FGMRES on earlier factors solves small and large systems",
     REQUIRE(reuse.iterations() > 0);
 }
 
+// FGMRES first asks for the matrix times the x given. From an x of zeros that
+// product is zero and is not computed; from another x it is.
+TEST_CASE("FGMRES on earlier factors does not multiply zeros",
+          "[solver][reuse][fgmres]") {
+    constexpr Eigen::Index size = 1000;
+    const double start = GENERATE(0.0, 1.0);
+    CAPTURE(start);
+    FactorReuse reuse = tight_reuse();
+    Eigen::VectorXd b = Eigen::VectorXd::Ones(size);
+    Eigen::VectorXd x = Eigen::VectorXd::Constant(size, start);
+    int products = 0;
+    int zeros = 0;
+    const auto counted = [&products, &zeros](
+                             const Eigen::Map<Eigen::VectorXd>& in,
+                             Eigen::Map<Eigen::VectorXd>& out) {
+        ++products;
+        zeros += in.isZero(0.0) ? 1 : 0;
+        multiply(in, out);
+    };
+    REQUIRE(reuse.solve(b, x, 1, counted, precondition));
+    REQUIRE(zeros == 0);
+    // One per iteration, and the first residual when x is not zero.
+    REQUIRE(products == reuse.iterations() + (start == 0.0 ? 0 : 1));
+}
+
 #ifndef _WIN32
 
 // MKL divides its work array for its default restart when it starts, and
