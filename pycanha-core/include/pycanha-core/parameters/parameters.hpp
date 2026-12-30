@@ -106,6 +106,9 @@ class Parameters {
         const std::string& name) const;
     [[nodiscard]] std::optional<ThermalValue> get_parameter_optional(
         Index idx) const;
+    /// The value keeps the type and the shape it was added with: another is
+    /// refused with a logged warning, except a whole number for a parameter
+    /// that holds a double.
     void set_parameter(const std::string& name, ThermalValue value);
     void set_internal_parameter(const std::string& name, ThermalValue value);
 
