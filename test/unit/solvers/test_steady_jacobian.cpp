@@ -422,6 +422,7 @@ TEST_CASE("SteadyState jacobian needs a solve", "[solver][steady][jacobian]") {
     REQUIRE_THROWS_AS(solver.jacobian(), std::logic_error);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("SteadyState jacobian follows the tables evaluated at a parameter",
           "[solver][steady][jacobian][table]") {
     // Two nodes, each with 1 W/K to a sink. `k` is 2 p and `m` is 3 k, read
