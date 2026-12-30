@@ -345,6 +345,32 @@ TEST_CASE("Pending couplings follow node insertions, removals and moves",
     REQUIRE(pending.get_coupling_matrices().get_num_total_couplings() > 100);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("A coupling of a node with itself is refused by index",
+          "[couplings][single]") {
+    pycanha::ThermalNetwork network;
+    for (int number = 1; number <= 3; ++number) {
+        Node node(number);
+        node.set_T(300.0);
+        network.add_node(node);
+    }
+    auto& conductive = network.conductive_couplings();
+    conductive.add_coupling(1, 2, 3.0);
+    conductive.add_coupling(2, 3, 4.0);
+    auto& matrices = network.conductive_matrices();
+    REQUIRE_FALSE(matrices.add_ovw_coupling_from_node_idxs(1, 1, 9.0));
+    REQUIRE_FALSE(matrices.add_ovw_coupling_from_node_idxs_verbose(1, 1, 9.0));
+    REQUIRE_FALSE(matrices.add_sum_coupling_from_node_idxs(1, 1, 9.0));
+    REQUIRE_FALSE(matrices.add_sum_coupling_from_node_idxs_verbose(1, 1, 9.0));
+    REQUIRE_FALSE(matrices.add_new_coupling_from_node_idxs(1, 1, 9.0));
+    REQUIRE(matrices.get_num_total_couplings() == 2);
+
+    // Moving a node to the boundary writes every coupling again.
+    network.nodes().set_type(3, pycanha::BOUNDARY_NODE);
+    REQUIRE(conductive.get_coupling_value(1, 2) == 3.0);
+    REQUIRE(conductive.get_coupling_value(2, 3) == 4.0);
+}
+
 TEST_CASE("Formulas write couplings that were added one at a time",
           "[couplings][single][formulas]") {
     auto network = std::make_shared<pycanha::ThermalNetwork>();

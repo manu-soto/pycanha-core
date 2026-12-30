@@ -181,7 +181,8 @@ class CouplingMatrices {
     // the value; see CouplingSources for what it does to the source. A new
     // value for a stored coupling is written in place; a coupling that is not
     // stored yet joins the pending insertions, in amortised constant time,
-    // and changes structure_version() at once.
+    // and changes structure_version() at once. Indices out of range, the same
+    // index twice and a negative value are refused: false, with a log message.
     bool add_ovw_coupling_from_node_idxs(
         Index idx1, Index idx2,
         double val);  ///< Add coupling, overwriting if already exists.
