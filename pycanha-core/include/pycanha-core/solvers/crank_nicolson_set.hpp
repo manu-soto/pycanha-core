@@ -81,7 +81,9 @@ struct CrankNicolsonSetReport {
  * flexible GMRES, preconditioned with factors that all cases share. The
  * Krylov steps of the cases run together, so the factors are applied to the
  * right-hand sides of every case still iterating at once (one multiple
- * right-hand-side solve). A solve stops at a relative residual of
+ * right-hand-side solve). They are in FP32 when the library can (PARDISO,
+ * LAPACK or a GPU) and the matrix allows it: GMRES corrects them in FP64.
+ * A solve stops at a relative residual of
  * reuse_tolerance, as an iteration on earlier factors does with
  * reuse_factors, and lower for a case with a conductive or one-way coupling,
  * or a heat capacity, below half of what the factors hold; a step is accepted

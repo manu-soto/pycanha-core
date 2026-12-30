@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -172,6 +173,10 @@ std::vector<Configuration> configurations(bool radiation) {
         add("PARDISO", Storage::SPARSE, Backend::PARDISO, std::nullopt, false);
         add("PARDISO reuse", Storage::SPARSE, Backend::PARDISO, std::nullopt,
             true);
+        // Factors in FP32: its rounding must not reach the derivatives.
+        add("PARDISO FP32", Storage::SPARSE, Backend::PARDISO, std::nullopt,
+            false);
+        list.back().settings.pardiso.iparm = std::map<int, int>{{27, 1}};
         add("LAPACK", Storage::DENSE, Backend::LAPACK, std::nullopt, false);
         add("LAPACK reuse", Storage::DENSE, Backend::LAPACK, std::nullopt,
             true);

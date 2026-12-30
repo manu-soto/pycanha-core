@@ -230,20 +230,34 @@ constexpr int iparm_ordering = 1;
 constexpr int iparm_iterative = 3;
 constexpr int iparm_refinement = 7;
 constexpr int iparm_two_level = 23;
+constexpr int iparm_single = 27;
+
+// The value of iparm entry `index`; 0 when the settings do not decide it.
+int entry_value(const std::vector<IparmEntry>& entries, int index) {
+    const auto found = std::ranges::find(entries, index, &IparmEntry::index);
+    return found == entries.end() ? 0 : found->value;
+}
+
+// Factors in FP32; never with PARDISO's own iteration, which corrects
+// nothing in FP64.
+bool in_single(const std::vector<IparmEntry>& entries) {
+    return entry_value(entries, iparm_single) != 0 &&
+           entry_value(entries, iparm_iterative) == 0;
+}
 
 #if PYCANHA_USE_MKL
 std::unique_ptr<Factorizer> make_pardiso(const ResolvedSettings& settings,
                                          bool symmetric) {
     const std::vector<IparmEntry> entries = pardiso_iparm(settings, symmetric);
-    const auto iterative =
-        std::ranges::find(entries, iparm_iterative, &IparmEntry::index);
+    const int iterative = entry_value(entries, iparm_iterative);
     auto pardiso = std::make_unique<PardisoSolver>(
         symmetric ? PardisoSolver::MatrixType::SYMMETRIC_POSITIVE_DEFINITE
                   : PardisoSolver::MatrixType::STRUCTURALLY_SYMMETRIC,
-        iterative == entries.end() ? 0 : iterative->value);
+        iterative);
     for (const IparmEntry& entry : entries) {
-        if (entry.index == iparm_iterative) {
-            continue;  // passed to the constructor
+        // Passed to the constructor, and set_single_precision() below.
+        if (entry.index == iparm_iterative || entry.index == iparm_single) {
+            continue;
         }
         if (entry.index < 0 ||
             std::cmp_greater_equal(entry.index, PardisoSolver::iparm_size)) {
@@ -254,9 +268,11 @@ std::unique_ptr<Factorizer> make_pardiso(const ResolvedSettings& settings,
         pardiso->set_iparm(to_sizet(entry.index), entry.value);
     }
     // FGMRES iterates on the factors whenever PARDISO does not (iparm[3]).
-    if (settings.reuse_factors &&
-        (iterative == entries.end() || iterative->value == 0)) {
+    if (settings.reuse_factors && iterative == 0) {
         pardiso->set_factor_reuse(settings.reuse_tolerance);
+    }
+    if (in_single(entries)) {
+        pardiso->set_single_precision();
     }
     pardiso->apply_live_settings(settings);
     return pardiso;
@@ -298,13 +314,20 @@ std::unique_ptr<Factorizer> make_factorizer(const ResolvedSettings& settings,
 
 namespace {
 
+std::string_view reused_factors(bool reuse, bool single) {
+    if (reuse) {
+        return single ? ", reusing FP32 factors" : ", reusing factors";
+    }
+    return single ? ", FP32 factors" : "";
+}
+
 std::string describe_factorization(const ResolvedSettings& settings,
                                    bool symmetric) {
     const std::string_view form = symmetric ? "Cholesky" : "LU";
     if (settings.storage == Storage::DENSE) {
-        return std::format(
-            "{} dense, {}{}", to_string(settings.backend), form,
-            settings.reuse_factors ? ", reusing factors (FGMRES)" : "");
+        return std::format("{} dense, {}{}", to_string(settings.backend), form,
+                           reused_factors(settings.reuse_factors,
+                                          iterates_on_single(settings)));
     }
     if (settings.backend == Backend::EIGEN) {
         return std::format(
@@ -315,9 +338,12 @@ std::string describe_factorization(const ResolvedSettings& settings,
         return std::format("ACCELERATE {}, {}",
                            to_string(settings.accelerate.ordering), form);
     }
-    return std::format("PARDISO {} {}{}, {}", to_string(settings.pardiso.level),
-                       to_string(settings.pardiso.ordering),
-                       settings.reuse_factors ? ", reusing factors" : "", form);
+    return std::format(
+        "PARDISO {} {}{}, {}", to_string(settings.pardiso.level),
+        to_string(settings.pardiso.ordering),
+        reused_factors(settings.reuse_factors,
+                       in_single(pardiso_iparm(settings, symmetric))),
+        form);
 }
 
 }  // namespace
@@ -335,6 +361,11 @@ int factor_threads(int requested, double entries) noexcept {
         return 1;
     }
     return pycanha::solver_threads();
+}
+
+bool iterates_on_single(const ResolvedSettings& settings) noexcept {
+    return settings.reuse_factors &&
+           settings.solver_type == SolverType::CRANK_NICOLSON;
 }
 
 int pardiso_matrix_type(bool symmetric) noexcept { return symmetric ? 2 : 1; }
@@ -417,6 +448,14 @@ std::vector<IparmEntry> pardiso_iparm(const ResolvedSettings& settings,
             .meaning =
                 "no iterative refinement, except two steps after "
                 "perturbed pivots"};
+        if (iterates_on_single(settings) &&
+            !settings.pardiso.iparm.contains(iparm_single)) {
+            entries[iparm_single] = {
+                .index = iparm_single,
+                .value = 1,
+                .meaning =
+                    "factors in FP32, their solutions corrected in FP64"};
+        }
     }
     std::vector<IparmEntry> result;
     result.reserve(entries.size());

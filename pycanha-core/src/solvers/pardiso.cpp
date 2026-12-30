@@ -5,16 +5,20 @@
 #include <mkl_pardiso.h>
 #include <mkl_service.h>
 #include <mkl_types.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <type_traits>
 
 #include "factorizer.hpp"
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/utils/logger.hpp"
+#include "single_precision.hpp"
 #include "thread_scope.hpp"
 
 namespace pycanha::solvers::detail {
@@ -44,6 +48,7 @@ constexpr std::size_t iparm_factor_nnz = 17;
 constexpr std::size_t iparm_mflops = 18;
 constexpr std::size_t iparm_cgs_diagnostic = 19;
 constexpr std::size_t iparm_two_level = 23;
+constexpr std::size_t iparm_single = 27;
 constexpr std::size_t iparm_zero_based = 34;
 
 constexpr MKL_INT ordering_parallel_metis = 3;
@@ -59,7 +64,33 @@ constexpr std::size_t iparm_permanent_analysis = 15;
 constexpr std::size_t iparm_factorization_memory = 16;
 constexpr std::int64_t kilobyte = 1024;
 
+// Each value converted to the precision of `to`.
+template <typename From, typename To>
+void copy_as(std::span<const From> from, std::span<To> to) {
+    std::ranges::transform(from, to.begin(),
+                           [](From value) { return static_cast<To>(value); });
+}
+
 }  // namespace
+
+auto PardisoSolver::product_with(const SparseMatrix& matrix) const {
+    // Type 2 stores the upper triangle only.
+    return [&matrix,
+            upper_only = _type == MatrixType::SYMMETRIC_POSITIVE_DEFINITE](
+               const auto& in, auto& out) {
+        if (upper_only) {
+            out.noalias() = matrix.selfadjointView<Eigen::Upper>() * in;
+        } else {
+            out.noalias() = matrix * in;
+        }
+    };
+}
+
+auto PardisoSolver::solve_on_factors(const SparseMatrix& matrix) {
+    return [this, &matrix](Eigen::VectorXd& in, Eigen::VectorXd& out) {
+        run_phase(phase_solve, matrix, one, in.data(), out.data());
+    };
+}
 
 PardisoSolver::PardisoSolver(MatrixType type, MKL_INT iparm_3) : _type(type) {
     auto mtype = static_cast<MKL_INT>(_type);
@@ -107,7 +138,6 @@ void PardisoSolver::run_phase(MKL_INT phase, const SparseMatrix& matrix,
     // the later phases.
     const ThreadScope thread_scope(phase == phase_analysis ? _analysis_threads
                                                            : threads());
-    auto mtype = static_cast<MKL_INT>(_type);
     _last_phase = phase;
     // With iparm[3] set, once PARDISO has solved on its factors it keeps
     // them through phase 22, and phase 33 iterates on them down to 1e-L
@@ -132,14 +162,51 @@ void PardisoSolver::run_phase(MKL_INT phase, const SparseMatrix& matrix,
         _iparm[iparm_perturbed_pivots] > 0) {
         _iparm[iparm_refinement] = refinement_steps;
     }
-    pardiso(static_cast<void*>(_pt.data()), &one, &one, &mtype, &phase, &_size,
-            matrix.valuePtr(), matrix.outerIndexPtr(), matrix.innerIndexPtr(),
-            _perm.data(), &nrhs, _iparm.data(), &_message_level, b, x, &_error);
+    if (_single) {
+        run_single(phase, matrix, nrhs, b, x);
+    } else {
+        call_pardiso(phase, matrix, nrhs, matrix.valuePtr(), b, x);
+    }
     _iparm[iparm_iterative] = iterative;
     _iparm[iparm_refinement] = refinement;
 }
 
+void PardisoSolver::call_pardiso(MKL_INT phase, const SparseMatrix& matrix,
+                                 MKL_INT nrhs, const void* values, void* b,
+                                 void* x) {
+    auto mtype = static_cast<MKL_INT>(_type);
+    pardiso(static_cast<void*>(_pt.data()), &one, &one, &mtype, &phase, &_size,
+            values, matrix.outerIndexPtr(), matrix.innerIndexPtr(),
+            _perm.data(), &nrhs, _iparm.data(), &_message_level, b, x, &_error);
+}
+
+void PardisoSolver::run_single(MKL_INT phase, const SparseMatrix& matrix,
+                               MKL_INT nrhs, const double* b, double* x) {
+    if (phase != phase_solve) {
+        _single_values.resize(to_sizet(matrix.nonZeros()));
+        copy_as(
+            std::span<const double>(matrix.valuePtr(), _single_values.size()),
+            std::span<float>(_single_values));
+    }
+    const std::size_t count =
+        b == nullptr ? 0 : to_sizet(_size) * to_sizet(nrhs);
+    _single_b.resize(count);
+    _single_x.resize(count);
+    copy_as(std::span<const double>(b, count), std::span<float>(_single_b));
+    {
+        const FlushSubnormals no_subnormals;
+        call_pardiso(phase, matrix, nrhs, _single_values.data(),
+                     _single_b.data(), _single_x.data());
+    }
+    copy_as(std::span<const float>(_single_x), std::span<double>(x, count));
+}
+
 void PardisoSolver::analyze_pattern(const SparseMatrix& matrix) {
+    _single = _wants_single;
+    analyze_threads(matrix);
+}
+
+void PardisoSolver::analyze_threads(const SparseMatrix& matrix) {
     analyze(matrix, factor_threads(_threads, -1.0));
     // The later phases run on the threads of the analysis: MKL 2025.3 did
     // not end the first factorization of a radiative lattice of 1728 nodes
@@ -163,6 +230,7 @@ void PardisoSolver::analyze(const SparseMatrix& matrix, int thread_count) {
     // negative on entry, and the report overwrites it: ask again at every
     // analysis.
     _iparm.at(iparm_factor_nnz) = report_on;
+    _iparm.at(iparm_single) = _single ? 1 : 0;
     run_phase(phase_analysis, matrix, one, nullptr, nullptr);
     _analyzed = _error == 0;
     if (_analyzed) {
@@ -171,9 +239,41 @@ void PardisoSolver::analyze(const SparseMatrix& matrix, int thread_count) {
 }
 
 void PardisoSolver::factorize(const SparseMatrix& matrix) {
+    // A return to FP64 whose analysis failed left none.
+    if (!_analyzed) {
+        analyze_threads(matrix);
+        if (_error != 0) {
+            return;
+        }
+    }
+    compute_factors(matrix);
+    if (_single && !resolves(matrix)) {
+        use_double(matrix);
+    }
+}
+
+void PardisoSolver::compute_factors(const SparseMatrix& matrix) {
     run_phase(phase_factorization, matrix, one, nullptr, nullptr);
     _recomputed = true;
     _has_factors = _error == 0;
+}
+
+bool PardisoSolver::resolves(const SparseMatrix& matrix) {
+    return _error == 0 && _iparm[iparm_perturbed_pivots] == 0 &&
+           resolved_in_single(matrix, product_with(matrix),
+                              solve_on_factors(matrix)) &&
+           _error == 0;
+}
+
+void PardisoSolver::use_double(const SparseMatrix& matrix) {
+    SPDLOG_LOGGER_INFO(pycanha::get_logger(), lost_in_single);
+    _single = false;
+    _single_values = {};
+    // The precision belongs to the analysis.
+    analyze_threads(matrix);
+    if (_error == 0) {
+        compute_factors(matrix);
+    }
 }
 
 void PardisoSolver::factorize_and_solve(const SparseMatrix& matrix,
@@ -207,10 +307,37 @@ void PardisoSolver::factorize_and_solve(const SparseMatrix& matrix,
 
 void PardisoSolver::solve(const SparseMatrix& matrix, Eigen::VectorXd& b,
                           Eigen::VectorXd& x) {
+    if (_single) {
+        if (solve_corrected(b, x, product_with(matrix),
+                            solve_on_factors(matrix)) &&
+            _error == 0) {
+            return;
+        }
+        use_double(matrix);
+        if (_error != 0) {
+            return;
+        }
+    }
     run_phase(phase_solve, matrix, one, b.data(), x.data());
 }
 
 void PardisoSolver::solve(const SparseMatrix& matrix, Eigen::MatrixXd& b,
+                          Eigen::MatrixXd& x) {
+    if (_single) {
+        if (solve_columns_corrected(b, x, product_with(matrix),
+                                    solve_on_factors(matrix)) &&
+            _error == 0) {
+            return;
+        }
+        use_double(matrix);
+        if (_error != 0) {
+            return;
+        }
+    }
+    apply(matrix, b, x);
+}
+
+void PardisoSolver::apply(const SparseMatrix& matrix, Eigen::MatrixXd& b,
                           Eigen::MatrixXd& x) {
     x.resize(b.rows(), b.cols());
     run_phase(phase_solve, matrix, static_cast<MKL_INT>(b.cols()), b.data(),
@@ -269,18 +396,8 @@ MKL_INT PardisoSolver::reuse_iterations() const noexcept {
 
 bool PardisoSolver::iterate_on_factors(const SparseMatrix& matrix,
                                        Eigen::VectorXd& b, Eigen::VectorXd& x) {
-    // Type 2 stores the upper triangle only.
-    const bool upper_only = _type == MatrixType::SYMMETRIC_POSITIVE_DEFINITE;
     const bool converged = _factor_reuse.solve(
-        b, x, threads(),
-        [&matrix, upper_only](const Eigen::Map<Eigen::VectorXd>& in,
-                              Eigen::Map<Eigen::VectorXd>& out) {
-            if (upper_only) {
-                out.noalias() = matrix.selfadjointView<Eigen::Upper>() * in;
-            } else {
-                out.noalias() = matrix * in;
-            }
-        },
+        b, x, threads(), product_with(matrix),
         [this, &matrix](Eigen::Map<Eigen::VectorXd>& in,
                         Eigen::Map<Eigen::VectorXd>& out) {
             run_phase(phase_solve, matrix, one, in.data(), out.data());
@@ -337,7 +454,13 @@ std::int64_t PardisoSolver::factor_bytes() const noexcept {
         static_cast<std::int64_t>(_iparm[iparm_factorization_memory]);
     const std::int64_t reuse =
         fgmres_reuse() ? FactorReuse::bytes(_size) : std::int64_t{0};
-    return (kilobyte * std::max(peak_analysis, factorization)) + reuse;
+    // The matrix, a right-hand side and a solution in FP32.
+    const std::int64_t copies =
+        _single ? (static_cast<std::int64_t>(_analyzed_non_zeros) +
+                   (2 * static_cast<std::int64_t>(_size))) *
+                      static_cast<std::int64_t>(sizeof(float))
+                : std::int64_t{0};
+    return (kilobyte * std::max(peak_analysis, factorization)) + reuse + copies;
 }
 
 bool PardisoSolver::factor_bytes_exact() const noexcept {

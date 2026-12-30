@@ -78,6 +78,15 @@ class PardisoSolver : public Factorizer {
     void set_factor_reuse(double tolerance) noexcept {
         _factor_reuse.set_tolerance(tolerance);
     }
+    /// Factors in FP32 (iparm[27] = 1), from the next analyze_pattern() on:
+    /// about half the memory, and faster to compute and to solve on. solve()
+    /// corrects its solutions in FP64 (solve_corrected()), and FGMRES its
+    /// own; apply() does not. A matrix FP32 does not resolve is factorized in
+    /// FP64, and so are the later ones until the next analyze_pattern(). Not
+    /// with an iterating iparm[3].
+    void set_single_precision() noexcept { _wants_single = true; }
+    /// The factors are in FP32.
+    [[nodiscard]] bool single_precision() const noexcept { return _single; }
 
     void analyze_pattern(const SparseMatrix& matrix) override;  // phase 11
     void factorize(const SparseMatrix& matrix) override;        // phase 22
@@ -87,6 +96,8 @@ class PardisoSolver : public Factorizer {
                Eigen::VectorXd& x) override;  // phase 33
     void solve(const SparseMatrix& matrix, Eigen::MatrixXd& b,
                Eigen::MatrixXd& x) override;  // phase 33, several columns
+    void apply(const SparseMatrix& matrix, Eigen::MatrixXd& b,
+               Eigen::MatrixXd& x) override;  // the same, not corrected
     /// Phase -1 (frees the factors) if a pattern was analysed. Idempotent.
     void release() noexcept;
 
@@ -156,6 +167,14 @@ class PardisoSolver : public Factorizer {
     // reuse_iterations() reports them.
     FactorReuse _factor_reuse;
     MKL_INT _fgmres_iterations = 0;
+    // set_single_precision(), whether the factors are in FP32 now, and what
+    // PARDISO reads and writes then: the values last factorized, the
+    // right-hand sides and the solutions.
+    bool _wants_single = false;
+    bool _single = false;
+    std::vector<float> _single_values;
+    std::vector<float> _single_b;
+    std::vector<float> _single_x;
 
     [[nodiscard]] bool fgmres_reuse() const noexcept {
         return _factor_reuse.tolerance() > 0.0;
@@ -166,6 +185,23 @@ class PardisoSolver : public Factorizer {
 
     void run_phase(MKL_INT phase, const SparseMatrix& matrix, MKL_INT nrhs,
                    double* b, double* x);
+    // run_phase() on the FP32 copies.
+    void call_pardiso(MKL_INT phase, const SparseMatrix& matrix, MKL_INT nrhs,
+                      const void* values, void* b, void* x);
+    void run_single(MKL_INT phase, const SparseMatrix& matrix, MKL_INT nrhs,
+                    const double* b, double* x);
+    // analyze_pattern() in the precision _single.
+    void analyze_threads(const SparseMatrix& matrix);
+    // Whether the FP32 factors just computed resolve the matrix.
+    [[nodiscard]] bool resolves(const SparseMatrix& matrix);
+    // Phase 22, in the precision of the analysis.
+    void compute_factors(const SparseMatrix& matrix);
+    // The factors of matrix in FP64, and the later ones too.
+    void use_double(const SparseMatrix& matrix);
+    // Callables (in, out): out = matrix in, and out = the solve of in on the
+    // factors.
+    [[nodiscard]] auto product_with(const SparseMatrix& matrix) const;
+    [[nodiscard]] auto solve_on_factors(const SparseMatrix& matrix);
     // Phase 11 on thread_count threads, after releasing what the handle
     // holds.
     void analyze(const SparseMatrix& matrix, int thread_count);

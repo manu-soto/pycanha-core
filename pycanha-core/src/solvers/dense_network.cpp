@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "factorizer.hpp"
@@ -22,8 +23,11 @@
 #if PYCANHA_USE_MKL
 #include <mkl_lapack.h>
 #include <mkl_types.h>
+#include <spdlog/spdlog.h>
 
 #include "factor_reuse.hpp"
+#include "pycanha-core/utils/logger.hpp"
+#include "single_precision.hpp"
 #include "thread_scope.hpp"
 #else
 #include <stdexcept>
@@ -43,10 +47,11 @@ using ConstVectorRef = Eigen::Ref<const Eigen::VectorXd>;
 // PARDISO perturbs pivots below the same fraction.
 constexpr double singular_pivot = 1e-13;
 
-// n x n doubles [bytes].
+// n x n numbers [bytes].
+template <typename Scalar>
 [[nodiscard]] std::int64_t square_bytes(Index size) noexcept {
     return static_cast<std::int64_t>(size) * size *
-           static_cast<std::int64_t>(sizeof(double));
+           static_cast<std::int64_t>(sizeof(Scalar));
 }
 
 [[nodiscard]] bool has_tiny_pivot(double largest_diagonal,
@@ -56,20 +61,22 @@ constexpr double singular_pivot = 1e-13;
 
 // Writes the sparse matrix (the upper triangle in the Cholesky form, then
 // mirrored) into a dense array, every other entry zero.
-void scatter(const SparseMatrix& matrix, bool symmetric, DenseMatrix& dense) {
+template <typename Matrix>
+void scatter(const SparseMatrix& matrix, bool symmetric, Matrix& dense) {
+    using Scalar = Matrix::Scalar;
     dense.setZero();
     for (Index row = 0; row < matrix.outerSize(); ++row) {
         for (SparseMatrix::InnerIterator entry(matrix, row); entry; ++entry) {
-            dense(row, entry.col()) = entry.value();
+            const auto value = static_cast<Scalar>(entry.value());
+            dense(row, entry.col()) = value;
             if (symmetric) {
-                dense(entry.col(), row) = entry.value();
+                dense(entry.col(), row) = value;
             }
         }
     }
 }
 
-// The factors of one matrix, computed in the array the matrix is written
-// into.
+// The factors of one matrix.
 class DenseFactors {
   public:
     DenseFactors() = default;
@@ -79,21 +86,17 @@ class DenseFactors {
     DenseFactors(DenseFactors&&) = delete;
     DenseFactors& operator=(DenseFactors&&) = delete;
 
-    virtual void allocate(Index size) { _factors.resize(size, size); }
+    virtual void allocate(Index size) = 0;
     // Factorizes the matrix (its upper triangle when symmetric); false when
     // it is singular.
-    [[nodiscard]] bool factorize(const SparseMatrix& matrix, bool symmetric) {
-        scatter(matrix, symmetric, _factors);
-        return factorize_in_place(_factors.diagonal().cwiseAbs().maxCoeff());
-    }
+    [[nodiscard]] virtual bool factorize(const SparseMatrix& matrix,
+                                         bool symmetric) = 0;
     virtual void solve(ConstVectorRef b, VectorRef x) const = 0;
     virtual void solve(const DenseMatrix& b, DenseMatrix& x) const = 0;
     virtual void set_threads([[maybe_unused]] int threads) noexcept {}
     // Whether its calls run on the threads of set_threads().
     [[nodiscard]] virtual bool multithreaded() const noexcept { return false; }
-    [[nodiscard]] virtual std::int64_t bytes(Index size) const noexcept {
-        return square_bytes(size);
-    }
+    [[nodiscard]] virtual std::int64_t bytes(Index size) const noexcept = 0;
     // "LAPACK dgetrf"
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
     // Whether the last factorize() failed on a matrix with NaN or infinity.
@@ -110,21 +113,36 @@ class DenseFactors {
             "{} found a pivot below {} of the largest diagonal entry", name(),
             singular_pivot);
     }
+};
+
+// Factors computed in the array the matrix is written into.
+template <typename Scalar>
+class StoredFactors : public DenseFactors {
+  public:
+    void allocate(Index size) override { _factors.resize(size, size); }
+    bool factorize(const SparseMatrix& matrix, bool symmetric) override {
+        scatter(matrix, symmetric, _factors);
+        return factorize_in_place(
+            static_cast<double>(_factors.diagonal().cwiseAbs().maxCoeff()));
+    }
+    [[nodiscard]] std::int64_t bytes(Index size) const noexcept override {
+        return square_bytes<Scalar>(size);
+    }
 
   protected:
+    using Matrix = Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic>;
+
     // Replaces the matrix in factors() by its factors; `largest` is its
     // largest diagonal entry.
     [[nodiscard]] virtual bool factorize_in_place(double largest) = 0;
-    [[nodiscard]] DenseMatrix& factors() noexcept { return _factors; }
-    [[nodiscard]] const DenseMatrix& factors() const noexcept {
-        return _factors;
-    }
+    [[nodiscard]] Matrix& factors() noexcept { return _factors; }
+    [[nodiscard]] const Matrix& factors() const noexcept { return _factors; }
 
   private:
-    DenseMatrix _factors;
+    Matrix _factors;
 };
 
-class EigenLu final : public DenseFactors {
+class EigenLu final : public StoredFactors<double> {
   public:
     void solve(ConstVectorRef b, VectorRef x) const override {
         x = _lu->solve(b);
@@ -137,8 +155,9 @@ class EigenLu final : public DenseFactors {
     }
     // The factors and two permutations of int indices.
     [[nodiscard]] std::int64_t bytes(Index size) const noexcept override {
-        return square_bytes(size) + (2 * static_cast<std::int64_t>(size) *
-                                     static_cast<std::int64_t>(sizeof(int)));
+        return StoredFactors::bytes(size) +
+               (2 * static_cast<std::int64_t>(size) *
+                static_cast<std::int64_t>(sizeof(int)));
     }
     [[nodiscard]] std::string_view name() const noexcept override {
         return "Eigen PartialPivLU";
@@ -163,7 +182,7 @@ class EigenLu final : public DenseFactors {
     bool _not_finite = false;
 };
 
-class EigenLlt final : public DenseFactors {
+class EigenLlt final : public StoredFactors<double> {
   public:
     void solve(ConstVectorRef b, VectorRef x) const override {
         x = _llt->solve(b);
@@ -190,113 +209,176 @@ class EigenLlt final : public DenseFactors {
 
 #if PYCANHA_USE_MKL
 
-class LapackLu final : public DenseFactors {
+// LAPACK's calls in either precision.
+void getrf(MKL_INT size, double* a, MKL_INT* pivots, MKL_INT& info) {
+    dgetrf(&size, &size, a, &size, pivots, &info);
+}
+void getrf(MKL_INT size, float* a, MKL_INT* pivots, MKL_INT& info) {
+    const FlushSubnormals no_subnormals;
+    sgetrf(&size, &size, a, &size, pivots, &info);
+}
+void getrs(MKL_INT size, MKL_INT columns, const double* a,
+           const MKL_INT* pivots, double* x) {
+    const char no_transpose = 'N';
+    MKL_INT info = 0;
+    dgetrs(&no_transpose, &size, &columns, a, &size, pivots, x, &size, &info);
+}
+void getrs(MKL_INT size, MKL_INT columns, const float* a, const MKL_INT* pivots,
+           float* x) {
+    const char no_transpose = 'N';
+    MKL_INT info = 0;
+    const FlushSubnormals no_subnormals;
+    sgetrs(&no_transpose, &size, &columns, a, &size, pivots, x, &size, &info);
+}
+
+// The lower triangle; the matrix is symmetric, so either one would do.
+constexpr char lower = 'L';
+
+void potrf(MKL_INT size, double* a, MKL_INT& info) {
+    dpotrf(&lower, &size, a, &size, &info);
+}
+void potrf(MKL_INT size, float* a, MKL_INT& info) {
+    const FlushSubnormals no_subnormals;
+    spotrf(&lower, &size, a, &size, &info);
+}
+void potrs(MKL_INT size, MKL_INT columns, const double* a, double* x) {
+    MKL_INT info = 0;
+    dpotrs(&lower, &size, &columns, a, &size, x, &size, &info);
+}
+void potrs(MKL_INT size, MKL_INT columns, const float* a, float* x) {
+    MKL_INT info = 0;
+    const FlushSubnormals no_subnormals;
+    spotrs(&lower, &size, &columns, a, &size, x, &size, &info);
+}
+
+// LAPACK solves in place, on threads of its own.
+template <typename Scalar>
+class LapackFactors : public StoredFactors<Scalar> {
   public:
-    void allocate(Index size) override {
-        DenseFactors::allocate(size);
-        _pivots.resize(to_sizet(size));
-    }
     void solve(ConstVectorRef b, VectorRef x) const override {
-        x = b;
-        solve_in_place(x.data(), 1);
+        if constexpr (std::is_same_v<Scalar, double>) {
+            x = b;
+            solve_on_threads(x.data(), 1);
+        } else {
+            Eigen::Vector<Scalar, Eigen::Dynamic> single =
+                b.template cast<Scalar>();
+            solve_on_threads(single.data(), 1);
+            x = single.template cast<double>();
+        }
     }
     void solve(const DenseMatrix& b, DenseMatrix& x) const override {
-        x = b;
-        solve_in_place(x.data(), static_cast<MKL_INT>(x.cols()));
+        const auto columns = static_cast<MKL_INT>(b.cols());
+        if constexpr (std::is_same_v<Scalar, double>) {
+            x = b;
+            solve_on_threads(x.data(), columns);
+        } else {
+            typename StoredFactors<Scalar>::Matrix single =
+                b.template cast<Scalar>();
+            solve_on_threads(single.data(), columns);
+            x = single.template cast<double>();
+        }
     }
     void set_threads(int threads) noexcept override { _threads = threads; }
     [[nodiscard]] bool multithreaded() const noexcept override { return true; }
+
+  protected:
+    virtual void solve_in_place(Scalar* x, MKL_INT columns) const = 0;
+    [[nodiscard]] MKL_INT size() const noexcept {
+        return static_cast<MKL_INT>(this->factors().rows());
+    }
+    [[nodiscard]] int threads() const noexcept { return _threads; }
+
+  private:
+    void solve_on_threads(Scalar* x, MKL_INT columns) const {
+        const ThreadScope thread_scope(_threads);
+        solve_in_place(x, columns);
+    }
+
+    int _threads = 0;
+};
+
+template <typename Scalar>
+class LapackLu final : public LapackFactors<Scalar> {
+  public:
+    void allocate(Index size) override {
+        StoredFactors<Scalar>::allocate(size);
+        _pivots.resize(to_sizet(size));
+    }
     [[nodiscard]] std::int64_t bytes(Index size) const noexcept override {
-        return square_bytes(size) +
+        return StoredFactors<Scalar>::bytes(size) +
                (static_cast<std::int64_t>(size) *
                 static_cast<std::int64_t>(sizeof(MKL_INT)));
     }
     [[nodiscard]] std::string_view name() const noexcept override {
-        return "LAPACK dgetrf";
+        return std::is_same_v<Scalar, double> ? "LAPACK dgetrf"
+                                              : "LAPACK sgetrf";
     }
 
   protected:
     bool factorize_in_place(double largest) override {
-        const auto size = static_cast<MKL_INT>(factors().rows());
         MKL_INT info = 0;
         {
-            const ThreadScope thread_scope(_threads);
-            dgetrf(&size, &size, factors().data(), &size, _pivots.data(),
-                   &info);
+            const ThreadScope thread_scope(this->threads());
+            getrf(this->size(), this->factors().data(), _pivots.data(), info);
         }
         return info == 0 &&
-               !has_tiny_pivot(largest,
-                               factors().diagonal().cwiseAbs().minCoeff());
+               !has_tiny_pivot(
+                   largest,
+                   static_cast<double>(
+                       this->factors().diagonal().cwiseAbs().minCoeff()));
+    }
+    void solve_in_place(Scalar* x, MKL_INT columns) const override {
+        getrs(this->size(), columns, this->factors().data(), _pivots.data(), x);
     }
 
   private:
-    void solve_in_place(double* x, MKL_INT columns) const {
-        const auto size = static_cast<MKL_INT>(factors().rows());
-        const char no_transpose = 'N';
-        MKL_INT info = 0;
-        const ThreadScope thread_scope(_threads);
-        dgetrs(&no_transpose, &size, &columns, factors().data(), &size,
-               _pivots.data(), x, &size, &info);
-    }
-
     std::vector<MKL_INT> _pivots;
-    int _threads = 0;
 };
 
-class LapackCholesky final : public DenseFactors {
+template <typename Scalar>
+class LapackCholesky final : public LapackFactors<Scalar> {
   public:
-    void solve(ConstVectorRef b, VectorRef x) const override {
-        x = b;
-        solve_in_place(x.data(), 1);
-    }
-    void solve(const DenseMatrix& b, DenseMatrix& x) const override {
-        x = b;
-        solve_in_place(x.data(), static_cast<MKL_INT>(x.cols()));
-    }
-    void set_threads(int threads) noexcept override { _threads = threads; }
-    [[nodiscard]] bool multithreaded() const noexcept override { return true; }
     [[nodiscard]] std::string_view name() const noexcept override {
-        return "LAPACK dpotrf";
+        return std::is_same_v<Scalar, double> ? "LAPACK dpotrf"
+                                              : "LAPACK spotrf";
     }
 
   protected:
     bool factorize_in_place(double largest) override {
-        const auto size = static_cast<MKL_INT>(factors().rows());
         MKL_INT info = 0;
         {
-            const ThreadScope thread_scope(_threads);
-            dpotrf(&lower, &size, factors().data(), &size, &info);
+            const ThreadScope thread_scope(this->threads());
+            potrf(this->size(), this->factors().data(), info);
         }
         return info == 0 &&
-               !has_tiny_pivot(largest,
-                               factors().diagonal().cwiseAbs2().minCoeff());
+               !has_tiny_pivot(
+                   largest,
+                   static_cast<double>(
+                       this->factors().diagonal().cwiseAbs2().minCoeff()));
     }
-
-  private:
-    // The lower triangle; the matrix is symmetric, so either one would do.
-    static constexpr char lower = 'L';
-
-    void solve_in_place(double* x, MKL_INT columns) const {
-        const auto size = static_cast<MKL_INT>(factors().rows());
-        MKL_INT info = 0;
-        const ThreadScope thread_scope(_threads);
-        dpotrs(&lower, &size, &columns, factors().data(), &size, x, &size,
-               &info);
+    void solve_in_place(Scalar* x, MKL_INT columns) const override {
+        potrs(this->size(), columns, this->factors().data(), x);
     }
-
-    int _threads = 0;
 };
 
 #endif
 
-std::unique_ptr<DenseFactors> make_factors(const ResolvedSettings& settings,
-                                           bool symmetric) {
-    if (settings.backend == Backend::LAPACK) {
 #if PYCANHA_USE_MKL
-        if (symmetric) {
-            return std::make_unique<LapackCholesky>();
-        }
-        return std::make_unique<LapackLu>();
+template <typename Scalar>
+std::unique_ptr<DenseFactors> make_lapack(bool symmetric) {
+    if (symmetric) {
+        return std::make_unique<LapackCholesky<Scalar>>();
+    }
+    return std::make_unique<LapackLu<Scalar>>();
+}
+#endif
+
+std::unique_ptr<DenseFactors> make_factors(Backend backend, bool symmetric,
+                                           [[maybe_unused]] bool single) {
+    if (backend == Backend::LAPACK) {
+#if PYCANHA_USE_MKL
+        return single ? make_lapack<float>(symmetric)
+                      : make_lapack<double>(symmetric);
 #else
         throw std::invalid_argument(
             "backend = LAPACK needs a build with MKL; use backend = EIGEN");
@@ -307,6 +389,99 @@ std::unique_ptr<DenseFactors> make_factors(const ResolvedSettings& settings,
     }
     return std::make_unique<EigenLu>();
 }
+
+// The factors of the settings' backend, in FP32 when their solves are
+// `corrected` in FP64 (LAPACK), until a matrix comes that FP32 does not
+// resolve: that one and the later ones are then factorized in FP64.
+class DenseFactorization {
+  public:
+    DenseFactorization(const ResolvedSettings& settings, bool symmetric,
+                       Index size, bool corrected)
+        : _backend(settings.backend),
+          _symmetric(symmetric),
+          _size(size),
+          _corrected(corrected && settings.backend == Backend::LAPACK),
+          _single(_corrected),
+          _factors(make_factors(_backend, symmetric, _single)) {}
+
+    void allocate() {
+        if (_single != _corrected) {
+            replace(_corrected);
+        }
+        _factors->allocate(_size);
+    }
+
+    // False when the matrix is singular.
+    template <typename Multiply>
+    [[nodiscard]] bool factorize(const SparseMatrix& matrix,
+                                 const Multiply& multiply) {
+        if (_factors->factorize(matrix, _symmetric) &&
+            resolves(matrix, multiply)) {
+            return true;
+        }
+        if (!_single) {
+            return false;
+        }
+        use_double();
+        return _factors->factorize(matrix, _symmetric);
+    }
+
+    // The later factorizations in FP64.
+    void use_double() {
+#if PYCANHA_USE_MKL
+        SPDLOG_LOGGER_INFO(pycanha::get_logger(), lost_in_single);
+#endif
+        replace(/*single=*/false);
+        _factors->allocate(_size);
+    }
+
+    [[nodiscard]] bool single() const noexcept { return _single; }
+    // In FP32, the solutions carry its rounding.
+    [[nodiscard]] const DenseFactors& factors() const noexcept {
+        return *_factors;
+    }
+    void set_threads(int threads) noexcept {
+        _threads = threads;
+        _factors->set_threads(threads);
+    }
+    [[nodiscard]] int threads() const noexcept { return _threads; }
+    [[nodiscard]] std::int64_t bytes() const noexcept {
+        return _factors->bytes(_size);
+    }
+
+  private:
+    void replace(bool single) {
+        _single = single;
+        // The old ones first: both would be the peak of the run.
+        _factors.reset();
+        _factors = make_factors(_backend, _symmetric, single);
+        _factors->set_threads(_threads);
+    }
+
+    template <typename Multiply>
+    [[nodiscard]] bool resolves(
+        [[maybe_unused]] const SparseMatrix& matrix,
+        [[maybe_unused]] const Multiply& multiply) const {
+#if PYCANHA_USE_MKL
+        if (_single) {
+            return resolved_in_single(
+                matrix, multiply,
+                [this](const Eigen::VectorXd& b, Eigen::VectorXd& x) {
+                    _factors->solve(b, x);
+                });
+        }
+#endif
+        return true;
+    }
+
+    Backend _backend;
+    bool _symmetric;
+    Index _size;
+    bool _corrected;
+    bool _single;
+    int _threads = 0;
+    std::unique_ptr<DenseFactors> _factors;
+};
 
 // The matrix in compressed row-major storage, as the sparse network keeps
 // it, and its factors as a dense n x n array. The assembly, the products and
@@ -323,7 +498,8 @@ class DenseNetwork final : public LinearizedNetwork {
           _compare(options.skip_unchanged && !options.fixed_couplings),
           _size(couplings.conductive->rows()),
           _reuse(settings.reuse_factors),
-          _factors(make_factors(settings, options.symmetric)),
+          _factors(settings, options.symmetric, _size,
+                   iterates_on_single(settings)),
           _matrix(sparse_pattern(couplings, options)),
           _assembly(make_sparse_assembly(_matrix, couplings, options)),
           _blocks(_matrix) {
@@ -336,7 +512,7 @@ class DenseNetwork final : public LinearizedNetwork {
     bool analyze() override { return true; }
 
     void allocate() override {
-        _factors->allocate(_size);
+        _factors.allocate();
 #if PYCANHA_USE_MKL
         if (_reuse) {
             _factor_reuse.allocate(_size);
@@ -367,10 +543,11 @@ class DenseNetwork final : public LinearizedNetwork {
 
     SolveOutcome solve(Eigen::VectorXd& b, Eigen::VectorXd& x) override {
         if (_has_factors && (_factors_current || equals_factorized())) {
-            _factors->solve(b, x);
-            return {.succeeded = true, .factorized = false};
-        }
-        if (_has_factors && _reuse && iterate(b, x)) {
+            if (solve_current(b, x)) {
+                return {.succeeded = true, .factorized = false};
+            }
+            use_double();
+        } else if (_has_factors && _reuse && iterate(b, x)) {
             return {.succeeded = true, .factorized = false, .iterated = true};
         }
         if (_compare) {
@@ -378,20 +555,26 @@ class DenseNetwork final : public LinearizedNetwork {
                                                  to_sizet(_matrix.nonZeros()));
             _factorized_values.assign(values.begin(), values.end());
         }
-        _has_factors = _factors->factorize(_matrix, _options.symmetric);
-        if (!_has_factors) {
-            return {.succeeded = false, .factorized = true};
+        bool solved = factorize_current() && solve_current(b, x);
+        if (!solved && _has_factors) {
+            use_double();
+            solved = factorize_current() && solve_current(b, x);
         }
-        _factors_current = true;
-        _factors->solve(b, x);
-        return {.succeeded = true, .factorized = true};
+        return {.succeeded = solved, .factorized = true};
     }
 
     bool solve(Eigen::MatrixXd& b, Eigen::MatrixXd& x) override {
         if (!_has_factors) {
             return false;
         }
-        _factors->solve(b, x);
+        // On the factors of an earlier matrix the caller iterates in FP64.
+        if (_factors_current && !solve_current(b, x)) {
+            use_double();
+            return factorize_current() && solve_current(b, x);
+        }
+        if (!_factors_current) {
+            _factors.factors().solve(b, x);
+        }
         return true;
     }
 
@@ -400,24 +583,23 @@ class DenseNetwork final : public LinearizedNetwork {
     void apply_live_settings(const ResolvedSettings& settings) override {
         // A factor of n^2 entries.
         const auto size = static_cast<double>(_size);
-        _threads = factor_threads(settings.threads, size * size);
-        _factors->set_threads(_threads);
+        _factors.set_threads(factor_threads(settings.threads, size * size));
         _assembly_threads = settings.threads;
         _assembly->set_threads(_assembly_threads);
     }
 
     [[nodiscard]] int threads() const noexcept override {
-        return _factors->multithreaded() ? _threads : 1;
+        return _factors.factors().multithreaded() ? _factors.threads() : 1;
     }
 
     // The only failure is a singular matrix.
     [[nodiscard]] bool zero_pivot() const noexcept override { return true; }
     [[nodiscard]] std::string error_message() const override {
-        return _factors->error_message();
+        return _factors.factors().error_message();
     }
 
     [[nodiscard]] std::int64_t factor_bytes() const noexcept override {
-        return _factors->bytes(_size);
+        return _factors.bytes();
     }
     [[nodiscard]] bool factor_bytes_exact() const noexcept override {
         return true;
@@ -467,14 +649,62 @@ class DenseNetwork final : public LinearizedNetwork {
                     });
     }
 
-    // Iterates on the current factors; false when it does not converge.
+    // Callables (in, out): out = matrix in, and out = the solve of in on the
+    // factors.
+    [[nodiscard]] auto multiplier() const {
+        return [this](const auto& in, auto& out) { product(in, out); };
+    }
+    [[nodiscard]] auto solver_on_factors() const {
+        // The factors write the solve into it.
+        // cppcheck-suppress constParameterReference
+        return [this](const Eigen::VectorXd& in, Eigen::VectorXd& out) {
+            _factors.factors().solve(in, out);
+        };
+    }
+
+    // The later factorizations in FP64; no factors until then, even when the
+    // allocation throws.
+    void use_double() {
+        _has_factors = false;
+        _factors.use_double();
+    }
+
+    // The factors of the matrix as it is; false when it is singular.
+    bool factorize_current() {
+        _has_factors = false;
+        _has_factors = _factors.factorize(_matrix, multiplier());
+        _factors_current = _has_factors;
+        return _has_factors;
+    }
+
+    // Solves on the factors of the matrix as it is; false when they are in
+    // FP32 and too coarse for it.
+    bool solve_current(Eigen::VectorXd& b, Eigen::VectorXd& x) {
+#if PYCANHA_USE_MKL
+        if (_factors.single()) {
+            return solve_corrected(b, x, multiplier(), solver_on_factors());
+        }
+#endif
+        _factors.factors().solve(b, x);
+        return true;
+    }
+    bool solve_current(const Eigen::MatrixXd& b, Eigen::MatrixXd& x) {
+#if PYCANHA_USE_MKL
+        if (_factors.single()) {
+            return solve_columns_corrected(b, x, multiplier(),
+                                           solver_on_factors());
+        }
+#endif
+        _factors.factors().solve(b, x);
+        return true;
+    }
+
+    // Iterates on earlier factors; false when it does not converge.
     bool iterate(Eigen::VectorXd& b, Eigen::VectorXd& x) {
 #if PYCANHA_USE_MKL
-        const DenseFactors& factors = *_factors;
+        const DenseFactors& factors = _factors.factors();
         return _factor_reuse.solve(
-            b, x, _threads,
-            [this](const Eigen::Map<Eigen::VectorXd>& in,
-                   Eigen::Map<Eigen::VectorXd>& out) { product(in, out); },
+            b, x, _factors.threads(), multiplier(),
             [&factors](const Eigen::Map<Eigen::VectorXd>& in,
                        // The factors write the solve into it.
                        // cppcheck-suppress constParameterReference
@@ -495,7 +725,7 @@ class DenseNetwork final : public LinearizedNetwork {
     bool _compare;
     Index _size;
     bool _reuse;
-    std::unique_ptr<DenseFactors> _factors;
+    DenseFactorization _factors;
     SparseMatrix _matrix;
     std::unique_ptr<SparseAssembly> _assembly;
     RowBlocks _blocks;
@@ -504,8 +734,6 @@ class DenseNetwork final : public LinearizedNetwork {
 #if PYCANHA_USE_MKL
     FactorReuse _factor_reuse;
 #endif
-    // Of the factors.
-    int _threads = 0;
     // The solver's `threads` setting (0: pycanha::solver_threads()).
     int _assembly_threads = 0;
     bool _has_factors = false;
@@ -513,44 +741,53 @@ class DenseNetwork final : public LinearizedNetwork {
     bool _factors_current = false;
 };
 
-// The dense factors of a network's sparse matrix.
+// The dense factors of a network's sparse matrix. The set iterates every
+// solve on them in FP64.
 class DenseSharedFactors final : public SharedFactors {
   public:
     DenseSharedFactors(const ResolvedSettings& settings, bool symmetric,
                        Index size)
         : _symmetric(symmetric),
           _size(size),
-          _factors(make_factors(settings, symmetric)) {
-        _factors->allocate(size);
+          _factors(settings, symmetric, size, /*corrected=*/true) {
+        _factors.allocate();
         apply_live_settings(settings);
     }
 
     bool factorize(const SparseMatrix& matrix) override {
-        return _factors->factorize(matrix, _symmetric);
+        return _factors.factorize(
+            matrix,
+            [this, &matrix](const Eigen::VectorXd& in, Eigen::VectorXd& out) {
+                if (_symmetric) {
+                    out.noalias() = matrix.selfadjointView<Eigen::Upper>() * in;
+                } else {
+                    out.noalias() = matrix * in;
+                }
+            });
     }
 
     void solve(const Eigen::MatrixXd& b, Eigen::MatrixXd& x) override {
-        _factors->solve(b, x);
+        _factors.factors().solve(b, x);
     }
 
     void apply_live_settings(const ResolvedSettings& settings) override {
         // A factor of n^2 entries.
         const auto size = static_cast<double>(_size);
-        _factors->set_threads(factor_threads(settings.threads, size * size));
+        _factors.set_threads(factor_threads(settings.threads, size * size));
     }
 
     [[nodiscard]] std::string error_message() const override {
-        return _factors->error_message();
+        return _factors.factors().error_message();
     }
 
     [[nodiscard]] std::int64_t bytes() const noexcept override {
-        return _factors->bytes(_size);
+        return _factors.bytes();
     }
 
   private:
     bool _symmetric;
     Index _size;
-    std::unique_ptr<DenseFactors> _factors;
+    DenseFactorization _factors;
 };
 
 }  // namespace
