@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "emitter_rows.hpp"
 #include "face_record.hpp"
 #include "mtl_accum.hpp"
 #include "mtl_device.hpp"
@@ -701,7 +702,7 @@ void SceneImpl::accumulate_vf(VfAccumImpl& acc, const TraceSettings& settings,
             acc.clear_block_scratch();
             kernel.row_offset = row_offset;
             dispatch_rows(kernel, block, settings);
-            acc.absorb_block(block, row_offset);
+            acc.absorb_block(written_rows(std::move(block)), row_offset);
         }
     }
 
@@ -743,7 +744,7 @@ void SceneImpl::accumulate_exchange(ExchangeAccumImpl& acc, const TraceSettings&
             acc.clear_block_scratch();
             kernel.row_offset = row_offset;
             dispatch_rows(kernel, block, settings);
-            acc.absorb_block(block, row_offset);
+            acc.absorb_block(written_rows(std::move(block)), row_offset);
         }
     }
 

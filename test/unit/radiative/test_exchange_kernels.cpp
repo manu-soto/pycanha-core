@@ -174,6 +174,42 @@ TEST_CASE(
     }
 }
 
+TEST_CASE("radiative exchange: an emitter listed twice counts twice",
+          "[radiative][gpu][exchange][tiled]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    const auto model = make_parallel_plates(1.0);
+    const std::array<std::array<float, 6>, 1> rows{gray_row(0.5F)};
+    const std::array<int, 2> pair_rows{0, 0};
+    rad::Device device = rad::Device::create();
+    rad::RadiativeScene scene(device, model->mesh_parts(),
+                              make_materials(rows, pair_rows));
+    rad::TraceSettings settings;
+    settings.rays_per_face = 5'000;
+    settings.seed = 1;
+    const std::vector<std::uint32_t> emitters{0, 0, 2};
+    const rad::AccumConfig tiles{.layout = rad::AccumLayout::Tiled,
+                                 .tile_rows = 2,
+                                 .sparse_threshold = 0.0,
+                                 .triangulation = {}};
+
+    // The rays of face 0 twice, over twice the rays: what it gives once.
+    rad::ExchangeAccumulator dense(scene, rad::Band::IR);
+    scene.accumulate_exchange(dense, settings, emitters);
+    rad::ExchangeAccumulator tiled(scene, rad::Band::IR, tiles);
+    scene.accumulate_exchange(tiled, settings, emitters);
+    REQUIRE(csr_bit_identical(tiled.result().factors, dense.result().factors));
+    REQUIRE(tiled.conservation_error() == 0);
+
+    rad::VfAccumulator dense_vf(scene);
+    scene.accumulate_vf(dense_vf, settings, emitters);
+    rad::VfAccumulator tiled_vf(scene, tiles);
+    scene.accumulate_vf(tiled_vf, settings, emitters);
+    REQUIRE(csr_bit_identical(tiled_vf.result().vf, dense_vf.result().vf));
+}
+
 TEST_CASE("radiative exchange: the solar band scores every bounce",
           "[radiative][gpu][exchange]") {
     if (!rad::is_available()) {
