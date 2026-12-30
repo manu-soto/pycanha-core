@@ -76,6 +76,12 @@ bool Quadrilateral::is_valid() const noexcept {
         if (cosine <= -1.0 + ANGLE_TOL || cosine >= 1.0 - ANGLE_TOL) {
             return false;
         }
+
+        // Every corner turns the way the first one does. Over one that turns
+        // inwards the bilinear patch folds, and covers more than the shape.
+        if (edge_1.cross(edge_2).dot(normal) <= 0.0) {
+            return false;
+        }
     }
 
     return true;
