@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>  // NOLINT(misc-include-cleaner)
 #include <string_view>
@@ -63,6 +64,27 @@ std::filesystem::path with_columns_renamed(
         written.replace(place, width, to);
     }
     dataset.write(written.data(), type);
+    return path;
+}
+
+// A copy of a .TMD file whose second linear conductor joins the nodes of the
+// first, in the other order, and that has no radiative conductors.
+std::filesystem::path with_parallel_conductors(
+    const std::filesystem::path& source) {
+    auto path = std::filesystem::temp_directory_path() / "pycanha_parallel.TMD";
+    std::filesystem::copy_file(
+        source, path, std::filesystem::copy_options::overwrite_existing);
+    const H5::H5File file(path.string(), H5F_ACC_RDWR);
+    const H5::Group group = file.openGroup("AnalysisSet1");
+    const H5::DataSet links = group.openDataSet("conductorsGL");
+    std::array<hsize_t, 2> size{};
+    links.getSpace().getSimpleExtentDims(size.data(), nullptr);
+    std::vector<int> table(size[0] * size[1]);
+    links.read(table.data(), H5::PredType::NATIVE_INT);
+    table[size[1]] = table[1];
+    table[size[1] + 1U] = table[0];
+    links.write(table.data(), H5::PredType::NATIVE_INT);
+    group.unlink("conductorsGR");
     return path;
 }
 
@@ -352,6 +374,24 @@ TEST_CASE("a .TMD file whose submodels share node numbers keeps every node",
         REQUIRE(data.submodel_names().at(id) == places[column].submodel);
     }
     std::filesystem::remove(path);
+}
+
+TEST_CASE("the parallel conductors of a .TMD file are added", "[tmm][esatan]") {
+    const auto source = get_steady_tmd_path();
+    const auto path = with_parallel_conductors(source);
+    pycanha::ThermalMathematicalModel whole("whole");
+    pycanha::ESATANReader(whole).read_tmd(source.string());
+    pycanha::ThermalMathematicalModel model("parallel");
+    pycanha::ESATANReader(model).read_tmd(path.string());
+    std::filesystem::remove(path);
+
+    const auto expected = whole.conductive_couplings().to_arrays();
+    const auto got = model.conductive_couplings().to_arrays();
+    REQUIRE(got.values.size() == expected.values.size() - 1U);
+    REQUIRE(std::accumulate(got.values.begin(), got.values.end(), 0.0) ==
+            Catch::Approx(std::accumulate(expected.values.begin(),
+                                          expected.values.end(), 0.0)));
+    REQUIRE(model.radiative_couplings().to_arrays().values.empty());
 }
 
 TEST_CASE("read_tmd_transient can load only requested attributes",
