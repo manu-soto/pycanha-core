@@ -3,6 +3,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <cstddef>
 
 #include "pycanha-core/globals.hpp"
 #include "pycanha-core/gmm/primitives/quadrilateral.hpp"
@@ -47,6 +48,32 @@ TEST_CASE("Quadrilateral preserves planar value semantics",
             quadrilateral.p3().isApprox(Point3D(4.0, 3.0, 0.0), LENGTH_TOL));
         REQUIRE(
             quadrilateral.p4().isApprox(Point3D(2.0, 2.0, 0.0), LENGTH_TOL));
+    }
+
+    SECTION("validity rejects a corner that turns inwards, wherever it is") {
+        const std::array<Point3D, 4> corners{
+            Point3D(0.0, 0.0, 0.0), Point3D(2.0, 0.0, 0.0),
+            Point3D(0.5, 0.5, 0.0), Point3D(0.0, 2.0, 0.0)};
+        for (std::size_t first = 0; first < corners.size(); ++first) {
+            const auto corner = [&corners, first](std::size_t i) {
+                return corners.at((first + i) % corners.size());
+            };
+            CHECK_FALSE(
+                Quadrilateral(corner(0), corner(1), corner(2), corner(3))
+                    .is_valid());
+            CHECK_FALSE(
+                Quadrilateral(corner(3), corner(2), corner(1), corner(0))
+                    .is_valid());
+        }
+        // With that corner outwards the shape is a good one, both ways round.
+        CHECK(Quadrilateral(corners[0], corners[1], {1.5, 1.5, 0.0}, corners[3])
+                  .is_valid());
+        CHECK(Quadrilateral(corners[3], {1.5, 1.5, 0.0}, corners[1], corners[0])
+                  .is_valid());
+        // Two of its edges cross.
+        CHECK_FALSE(Quadrilateral({0.0, 0.0, 0.0}, {1.0, 1.0, 0.0},
+                                  {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0})
+                        .is_valid());
     }
 
     SECTION("validity rejects degenerate and non-planar cases") {
