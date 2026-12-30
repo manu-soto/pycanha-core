@@ -197,8 +197,14 @@ void HeaterTangent::end_step(const FormulaTangent& formulas,
         const Eigen::RowVectorXd error =
             slope.error * measured_change(slope, formulas, change,
                                           /*with_parameters=*/true);
-        memory.integral += slope.half_step() * (memory.error + error);
         memory.derivative = (error - memory.error) / slope.step;
+        if (slope.reaches_limit) {
+            memory.integral =
+                (slope.integral_per_error * error) +
+                (slope.integral_per_derivative * memory.derivative);
+        } else {
+            memory.integral += slope.half_step() * (memory.error + error);
+        }
         memory.error = error;
     }
 }
