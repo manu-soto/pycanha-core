@@ -189,12 +189,25 @@ bool within_limits(const PidHeater& pid, double power) {
            std::abs(power) >= pid.min_power;
 }
 
-// Whether the unlimited power is saturated in the direction the error
-// pushes, so that integrating the error would wind up.
-bool winds_up(const PidHeater& pid, double power, double error) {
+// The integral after a step that takes it from `before` to `after`: with
+// `rest`, the power of the other two terms, it goes as far as the limit of the
+// power and no further, so that it does not wind up. Where the power is past
+// the limit already with the integral as it was, it stays at `before`.
+double without_windup(const PidHeater& pid, double before, double after,
+                      double rest) {
     const double lower = pid.allow_cooling ? -pid.max_power : 0.0;
-    return (power > pid.max_power && error > 0.0) ||
-           (power < lower && error < 0.0);
+    const double gain = pid.integral_gain;
+    const double power = rest + (gain * after);
+    const double change = gain * (after - before);
+    if (change > 0.0 && power > pid.max_power) {
+        return rest + (gain * before) >= pid.max_power
+                   ? before
+                   : (pid.max_power - rest) / gain;
+    }
+    if (change < 0.0 && power < lower) {
+        return rest + (gain * before) <= lower ? before : (lower - rest) / gain;
+    }
+    return after;
 }
 
 // The nominal power [W] of a load node, before the multiplier, the fraction
@@ -386,8 +399,11 @@ struct Heaters::Entry {
     double trial_error{0.0};
     double trial_integral{0.0};
     double trial_derivative{0.0};
-    // The integral grew over the current step (no windup).
+    // Over the current step the integral took the whole of the error; if not,
+    // the power is at its limit, and the integral went as far as that or did
+    // not move (without_windup).
     bool trial_integrates{false};
+    bool trial_reaches_limit{false};
 
     // What a step changes, at the start of one that may be taken again.
     struct StepStart {
@@ -583,14 +599,13 @@ class Heaters::Evaluation {
             derivative = (error - entry.pid_error) / step;
         }
         const double proportional = controller.proportional_gain * error;
-        entry.trial_integrates =
-            !winds_up(controller,
-                      proportional + (controller.integral_gain * integral) +
-                          (controller.derivative_gain * derivative),
-                      error);
-        if (!entry.trial_integrates) {
-            integral = entry.pid_integral;
-        }
+        const double taken = without_windup(
+            controller, entry.pid_integral, integral,
+            proportional + (controller.derivative_gain * derivative));
+        entry.trial_integrates = taken == integral;
+        entry.trial_reaches_limit =
+            !entry.trial_integrates && taken != entry.pid_integral;
+        integral = taken;
         const double power = limit_power(
             controller, proportional + (controller.integral_gain * integral) +
                             (controller.derivative_gain * derivative));
@@ -674,8 +689,10 @@ class Heaters::Evaluation {
         const HeaterStatus& last = entry.status;
         // At a limit the power is constant.
         const double free =
-            within_limits(controller,
-                          last.proportional + last.integral + last.derivative)
+            entry.trial_integrates &&
+                    within_limits(
+                        controller,
+                        last.proportional + last.integral + last.derivative)
                 ? 1.0
                 : 0.0;
         const bool dead =
@@ -689,12 +706,6 @@ class Heaters::Evaluation {
                 return;
             }
             slope.holds = controller.integral_gain != 0.0;
-            // An integral that no longer grows has reached a limit with the
-            // power just inside it: the heater holds nothing, and its power
-            // is constant.
-            if (slope.holds && !entry.trial_integrates) {
-                return;
-            }
             slope.integral = controller.integral_gain;
         } else {
             slope.remembers = true;
@@ -702,6 +713,13 @@ class Heaters::Evaluation {
             slope.derivative = free * controller.derivative_gain;
             slope.step = entry.trial_time - entry.pid_time;
             slope.integrates = entry.trial_integrates;
+            if (entry.trial_reaches_limit) {
+                slope.reaches_limit = true;
+                slope.integral_per_error =
+                    -controller.proportional_gain / controller.integral_gain;
+                slope.integral_per_derivative =
+                    -controller.derivative_gain / controller.integral_gain;
+            }
         }
         slope.sensors = measure_slopes(tmm.nodes().T_vector, entry.sensor_index,
                                        controller.nodes.measure);

@@ -14,6 +14,7 @@
 
 #include "pycanha-core/config.hpp"
 #include "pycanha-core/solvers/callback_registry.hpp"
+#include "pycanha-core/solvers/crank_nicolson.hpp"
 #include "pycanha-core/solvers/model_changed_error.hpp"
 #include "pycanha-core/solvers/settings.hpp"
 #include "pycanha-core/solvers/solver_registry.hpp"
@@ -37,6 +38,7 @@ using pycanha::solvers::PardisoOrdering;
 using pycanha::solvers::Settings;
 using pycanha::solvers::Storage;
 using pycanha::solvers::steady::SteadyState;
+using pycanha::solvers::transient::CrankNicolson;
 using pycanha::test_models::Model;
 namespace models = pycanha::test_models;
 
@@ -821,6 +823,71 @@ TEST_CASE("SteadyState ends with the load an integral heater sets",
     solver.solve();
     REQUIRE(solver.converged());
     REQUIRE(model->nodes().get_T(1) == Catch::Approx(310.0));
+}
+
+TEST_CASE("An integral heater goes as far as the limit of its power",
+          "[solver][steady][transient][heaters]") {
+    // 1 W/K to a 300 K sink. The first integral, of 15 W, is past the limit
+    // of 2 W: the heater gives 2 W, not what it gave before.
+    const auto model = models::make_settling_model();
+    pycanha::PidHeater heater;
+    heater.nodes.sensors = {1};
+    heater.nodes.loads = {1};
+    heater.max_power = 2.0;
+    const bool too_cold = GENERATE(true, false);
+    heater.set_point = too_cold ? 310.0 : 290.0;
+    heater.allow_cooling = !too_cold;
+    heater.proportional_gain = 0.05;
+    const double limit = too_cold ? 2.0 : -2.0;
+    model->nodes().set_T(1, 300.0);
+
+    SECTION("In a steady state") {
+        heater.integral_gain = 1.5;
+        model->heaters().define("heater", heater);
+        SteadyState solver(model);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+    }
+
+    SECTION("In a transient") {
+        heater.integral_gain = 0.025;
+        model->heaters().define("heater", heater);
+        model->nodes().set_C(1, 1000.0);
+        CrankNicolson solver(model);
+        solver.set_simulation_time(0.0, 60000.0, 60.0, 60000.0);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+    }
+
+    CHECK(model->heaters().status("heater").power == Catch::Approx(limit));
+    CHECK(model->nodes().get_T(1) == Catch::Approx(300.0 + limit));
+}
+
+TEST_CASE("An integral heater comes back from above its set point",
+          "[solver][transient][heaters]") {
+    // It passes 305 K with some 45 W of integral, against the 5 W that hold
+    // the node there. Steps that would take the power below 0 W take it to
+    // 0 W: with the integral left as it was the heater stays on at 311.6 K.
+    const auto model = models::make_settling_model();
+    pycanha::PidHeater heater;
+    heater.nodes.sensors = {1};
+    heater.nodes.loads = {1};
+    heater.set_point = 305.0;
+    heater.proportional_gain = 2.0;
+    heater.integral_gain = 0.02;
+    model->heaters().define("heater", heater);
+    model->nodes().set_T(1, 290.0);
+    model->nodes().set_C(1, 1000.0);
+    CrankNicolson solver(model);
+    solver.set_simulation_time(0.0, 48000.0, 120.0, 48000.0);
+    solver.initialize();
+    solver.solve();
+    REQUIRE(solver.converged());
+    CHECK(model->nodes().get_T(1) == Catch::Approx(305.0).margin(0.01));
+    CHECK(model->heaters().status("heater").power ==
+          Catch::Approx(5.0).margin(0.05));
 }
 
 TEST_CASE("SteadyState picks up a load first set during the solve",

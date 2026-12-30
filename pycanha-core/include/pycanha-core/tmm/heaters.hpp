@@ -105,11 +105,11 @@ struct ThermostatHeater {
 /// In a transient the integral and the derivative are taken over each time
 /// step (trapezoidal integral, difference quotient) and kept only when the
 /// step ends; the iterations of a step see the values the step would give.
-/// The integral does not grow while the power is saturated in the direction
-/// the error pushes (no windup). In a steady state, as in ESATAN-TMS, each
-/// evaluation is one unit of pseudo-time. Every solve starts the integral and
-/// the derivative from zero, but for the periods of a PeriodicState, which
-/// follow each other as one transient.
+/// The integral goes no further than the limit of the power (no windup): a
+/// step that would pass it leaves the power at the limit. In a steady state,
+/// as in ESATAN-TMS, each evaluation is one unit of pseudo-time. Every solve
+/// starts the integral and the derivative from zero, but for the periods of a
+/// PeriodicState, which follow each other as one transient.
 struct PidHeater {
     HeaterNodes nodes;
     double set_point = 0.0;          ///< [K]
@@ -199,6 +199,12 @@ struct HeaterSlope {
     /// unless the power is saturated.
     double step = 0.0;
     bool integrates = false;
+    /// The power reached its limit within the step, and the integral is what
+    /// the other two terms leave of it: d(integral)/d(error) and
+    /// d(integral)/d(derivative of the error).
+    bool reaches_limit = false;
+    double integral_per_error = 0.0;
+    double integral_per_derivative = 0.0;
 
     /// d(integral)/d(error at either end of the step).
     [[nodiscard]] double half_step() const noexcept {

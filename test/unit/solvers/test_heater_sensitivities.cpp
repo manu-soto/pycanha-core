@@ -228,6 +228,17 @@ std::vector<Case> transient_cases() {
                  boundary.integral_gain = 0.01;
                  heaters.define("boundary", boundary);
              }},
+        {.name = "controller that reaches its limit and leaves it",
+         .define =
+             [](Heaters& heaters) {
+                 // At 12 W as it warms up and off after passing 300 K.
+                 auto heater = pid({1}, {1}, 300.0);
+                 heater.proportional_gain = 0.5;
+                 heater.integral_gain = 0.05;
+                 heater.derivative_gain = 2.0;
+                 heater.max_power = 12.0;
+                 heaters.define("h", heater);
+             }},
         {.name = "controller beside a thermostat that crosses its band",
          .define =
              [](Heaters& heaters) {
@@ -355,8 +366,8 @@ TEST_CASE("SteadyState derivatives follow the heaters",
 
 TEST_CASE("A controller at its limit is a constant load for the derivatives",
           "[solver][steady][jacobian][heaters]") {
-    // The integral stops growing with the power just inside the limit, of
-    // 5 W or, on a node warmer than its set point, of 0 W.
+    // The integral stops with the power at the limit, of 5 W or, on a node
+    // warmer than its set point, of 0 W.
     const double set_point = GENERATE(400.0, 200.0);
     const Model heated = make_model();
     auto heater = pid({1}, {1}, set_point);
