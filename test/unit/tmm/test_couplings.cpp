@@ -111,9 +111,11 @@ TEST_CASE("Couplings stores and retrieves conductances", "[couplings]") {
             const auto coupling =
                 couplings.get_coupling_sm_from_coupling_idx(0);
             REQUIRE(coupling.has_value());
-            CHECK(coupling->node_1 == 10);
-            CHECK(coupling->node_2 == 30);
-            CHECK(coupling->value == 4.0);
+            if (coupling.has_value()) {
+                CHECK(coupling->node_1 == 10);
+                CHECK(coupling->node_2 == 30);
+                CHECK(coupling->value == 4.0);
+            }
         } else {
             const Coupling coupling =
                 couplings.get_coupling_from_coupling_idx(0);
