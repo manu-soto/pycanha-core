@@ -102,6 +102,12 @@ function(pycanha_add_metal_kernel _name _source _kernel_dir _embed_dir _depends)
     set(_metallib "${_work}/${_name}.metallib")
     set(_lib_header "${_embed_dir}/${_name}_metallib.h")
     set(_bindings_header "${_embed_dir}/${_name}_bindings.h")
+    # Without it the metallib targets the macOS of the SDK, and an older system
+    # refuses to load it even when the rest of the library runs there.
+    set(_min_version "")
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(_min_version "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
 
     add_custom_command(
         OUTPUT "${_metallib}" "${_lib_header}" "${_bindings_header}"
@@ -119,7 +125,7 @@ function(pycanha_add_metal_kernel _name _source _kernel_dir _embed_dir _depends)
         # -Wno-unused-variable applies to GENERATED MSL: slangc assigns every
         # InterlockedAdd result and every bool-returning helper to a temporary
         # nothing reads, and that noise buries real diagnostics.
-        COMMAND "${PYCANHA_XCRUN}" metal -Wno-unused-variable
+        COMMAND "${PYCANHA_XCRUN}" metal -Wno-unused-variable ${_min_version}
                 -c "${_msl}" -o "${_air}"
         COMMAND "${PYCANHA_XCRUN}" metallib "${_air}" -o "${_metallib}"
         COMMAND "${CMAKE_COMMAND}"
