@@ -1004,11 +1004,11 @@ std::unordered_map<Index, Parameters::EvaluatedTable>
 Parameters::evaluated_tables() const {
     std::unordered_map<Index, EvaluatedTable> published;
     for (const auto& entry : _tables) {
-        const Table& table = entry.second;
-        if (!table._evaluated_at.empty()) {
-            published.emplace(table._published_idx,
-                              EvaluatedTable{.table = &table,
-                                             .argument = table._argument_idx});
+        const Table& stored = entry.second;
+        if (!stored._evaluated_at.empty()) {
+            published.emplace(stored._published_idx,
+                              EvaluatedTable{.table = &stored,
+                                             .argument = stored._argument_idx});
         }
     }
     return published;
@@ -1019,14 +1019,14 @@ void Parameters::update_evaluated_tables() {
     // published after the parameter it is evaluated at, so the order of
     // publication gives every table the argument of this update.
     std::vector<std::pair<Index, const Table*>> order;
-    for (const auto& [key, table] : _tables) {
-        if (!table._evaluated_at.empty()) {
-            order.emplace_back(table._published_idx, &table);
+    for (const auto& [key, stored] : _tables) {
+        if (!stored._evaluated_at.empty()) {
+            order.emplace_back(stored._published_idx, &stored);
         }
     }
     std::ranges::sort(order);
-    for (const auto& [published_idx, table] : order) {
-        const auto& evaluated = *table;
+    for (const auto& [published_idx, stored] : order) {
+        const auto& evaluated = *stored;
         const double* argument = get_double_ptr(evaluated._argument_idx);
         auto* slot = find_slot(published_idx);
         double* published =

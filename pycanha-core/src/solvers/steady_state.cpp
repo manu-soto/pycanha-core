@@ -469,12 +469,12 @@ void SteadyState::warn_of_slow_controllers() {
     }
     const double accepted =
         std::max(tolerances * _resolved.tolerance, negligible);
-    for (const std::string& name : heaters.names()) {
-        const PidHeater* pid = heaters.find_pid(name);
+    for (const std::string& heater : heaters.names()) {
+        const PidHeater* pid = heaters.find_pid(heater);
         if (pid == nullptr) {
             continue;
         }
-        const HeaterStatus status = heaters.status(name);
+        const HeaterStatus status = heaters.status(heater);
         const double error = pid->set_point - status.measured_temperature;
         if (std::abs(error) > accepted && integral_moves(*pid, status, error)) {
             warn(std::format(
@@ -482,7 +482,7 @@ void SteadyState::warn_of_slow_controllers() {
                 "measures {:.6g} K, {:.3g} K from its set point, and its "
                 "integral gain of {:g} W/(K s) changes the temperatures by "
                 "less than the tolerance per iteration",
-                name, status.measured_temperature, std::abs(error),
+                heater, status.measured_temperature, std::abs(error),
                 pid->integral_gain));
         }
     }

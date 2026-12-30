@@ -95,10 +95,10 @@ void CouplingMatrices::restore_sources(CouplingBlock block,
                                        std::span<const Origin> kept) {
     const auto block_id = static_cast<int>(block);
     compress_block(block_id);
-    CouplingSources& sources = sources_of(block_id);
-    std::ranges::transform(sources._origins, kept, sources._origins.begin(),
+    CouplingSources& stored = sources_of(block_id);
+    std::ranges::transform(stored._origins, kept, stored._origins.begin(),
                            &detail::restored_maker);
-    sources._has_other_than_user.reset();
+    stored._has_other_than_user.reset();
 }
 
 void CouplingMatrices::give_up(Origin maker, Origin next) {

@@ -1,6 +1,7 @@
 #include "formula_tangent.hpp"
 
 #include <Eigen/Core>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -44,11 +45,13 @@ std::vector<std::string> selected_parameters(
     const ThermalMathematicalModel& model, std::string_view solver) {
     const auto& formulas = model.formulas();
     auto names = formulas.parameters_with_derivatives().parameter_names();
-    for (const auto& name : names) {
-        if (!formulas.reads_parameter(name)) {
-            throw std::invalid_argument("Derivative parameter '" + name +
-                                        "' is not read by any formula");
-        }
+    const auto unread =
+        std::ranges::find_if_not(names, [&formulas](const std::string& name) {
+            return formulas.reads_parameter(name);
+        });
+    if (unread != names.end()) {
+        throw std::invalid_argument("Derivative parameter '" + *unread +
+                                    "' is not read by any formula");
     }
     if (names.empty()) {
         throw std::invalid_argument(
