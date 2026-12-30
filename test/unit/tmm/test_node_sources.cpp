@@ -13,8 +13,12 @@
 #include <vector>
 
 #include "pycanha-core/globals.hpp"
+#include "pycanha-core/parameters/formulas.hpp"
 #include "pycanha-core/parameters/origin.hpp"
+#include "pycanha-core/parameters/parameters.hpp"
 #include "pycanha-core/tmm/bulk.hpp"
+#include "pycanha-core/tmm/conductivecouplings.hpp"
+#include "pycanha-core/tmm/modelstate.hpp"
 #include "pycanha-core/tmm/node.hpp"
 #include "pycanha-core/tmm/nodes.hpp"
 #include "pycanha-core/tmm/nodesources.hpp"
@@ -533,6 +537,73 @@ TEST_CASE("copies and moves keep the makers", "[nodes][sources]") {
     nodes.remove_node(15);
     REQUIRE(nodes.set_C(13, 1.0));
     REQUIRE(records_of(moved) == before);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a restored model gives its values back to their makers",
+          "[nodes][sources][couplings][modelstate]") {
+    ThermalMathematicalModel tmm("restored");
+    for (const NodeNum number : {1, 2}) {
+        tmm.add_node(Node(number));
+    }
+    const std::vector<NodeNum> one{1};
+    const std::vector<NodeNum> two{2};
+    // What a generator gives: a load of node 1 and a coupling.
+    const auto generate = [&](double load, double coupling) {
+        static_cast<void>(
+            tmm.nodes().set_values(NodeAttribute::QS, one, std::vector{load},
+                                   ROOT_SUBMODEL, Origin::orbital_loads));
+        static_cast<void>(tmm.add_conductive_couplings(
+            one, two, std::vector{coupling}, pycanha::CouplingMerge::OVERWRITE,
+            Origin::conduction_builder));
+    };
+    generate(10.0, 2.0);
+    const pycanha::ModelState state(tmm);
+    tmm.nodes().set_qs(1, 3.0);
+    tmm.nodes().set_qi(1, 4.0);
+    auto& couplings = tmm.conductive_couplings();
+    couplings.set_coupling_value(1, 2, 5.0);
+
+    state.restore(tmm);
+    REQUIRE(tmm.nodes().get_qs(1) == 10.0);
+    REQUIRE(tmm.nodes().source(1, NodeAttribute::QS) == Origin::orbital_loads);
+    REQUIRE(tmm.nodes().source(1, NodeAttribute::QI) == Origin::none);
+    REQUIRE(couplings.get_coupling_value(1, 2) == 2.0);
+    REQUIRE(couplings.source(1, 2) == Origin::conduction_builder);
+
+    // The generators write their own values again.
+    generate(20.0, 6.0);
+    REQUIRE(tmm.nodes().get_qs(1) == 20.0);
+    REQUIRE(couplings.get_coupling_value(1, 2) == 6.0);
+
+    // A formula given since stays, and its value is not the generator's.
+    tmm.parameters().add_parameter("load", 7.0);
+    tmm.formulas().add_formula("QS1", "load");
+    state.restore(tmm);
+    generate(30.0, 8.0);
+    tmm.formulas().apply_formulas();
+    REQUIRE(tmm.nodes().get_qs(1) == 7.0);
+
+    // Under a formula of a file, compiled, the maker is not touched, and a
+    // value of the user still takes the place of the formula.
+    static_cast<void>(tmm.nodes().set_values(NodeAttribute::QS, two,
+                                             std::vector{3.0}, ROOT_SUBMODEL,
+                                             Origin::esatan_tmm_reader));
+    const std::vector<pycanha::GeneratedFormula> given{
+        {.target = pycanha::Entity::qs(tmm.network(), 2),
+         .expression = "load"}};
+    REQUIRE(tmm.formulas()
+                .add_generated_formulas(Origin::esatan_tmm_reader, given)
+                .added == 1U);
+    tmm.formulas().compile_formulas();
+    state.restore(tmm);
+    REQUIRE(tmm.nodes().source(2, NodeAttribute::QS) ==
+            Origin::esatan_tmm_reader);
+    tmm.formulas().apply_formulas();
+    REQUIRE(tmm.nodes().get_qs(2) == 7.0);
+    tmm.nodes().set_qs(2, 4.0);
+    tmm.formulas().apply_formulas();
+    REQUIRE(tmm.nodes().get_qs(2) == 4.0);
 }
 
 TEST_CASE("a model copy, flatten and unflatten keep the makers",
