@@ -246,42 +246,43 @@ TEST_CASE("The columns of a .TMD file are found by their names",
     using pycanha::DataModelAttribute;
     const std::filesystem::path reference = get_reference_tmd_path();
     REQUIRE(std::filesystem::exists(reference));
+    const auto path = with_columns_renamed(
+        reference, {{"Capacitance", "Area"}, {"Area", "Capacitance"}});
+    pycanha::ThermalData data;
+    const std::vector<DataModelAttribute> both{DataModelAttribute::C,
+                                               DataModelAttribute::A};
+    static_cast<void>(pycanha::read_tmd_transient(
+        reference.string(), data, "whole", /*overwrite=*/false, both));
+    const auto numbers = pycanha::read_tmd_transient(
+        path.string(), data, "exchanged", /*overwrite=*/false, both);
+    const auto& whole = data.models().get_model("whole");
+    const auto& exchanged = data.models().get_model("exchanged");
+    const auto& area = whole.get_dense_attribute(DataModelAttribute::A);
+    REQUIRE(area.values() != whole.C().values());
+    CHECK(exchanged.C().values() == area.values());
+    CHECK(exchanged.get_dense_attribute(DataModelAttribute::A).values() ==
+          whole.C().values());
 
-    SECTION("whatever their order") {
-        const auto path = with_columns_renamed(
-            reference, {{"Capacitance", "Area"}, {"Area", "Capacitance"}});
-        pycanha::ThermalData data;
-        const std::vector<DataModelAttribute> both{DataModelAttribute::C,
-                                                   DataModelAttribute::A};
-        static_cast<void>(pycanha::read_tmd_transient(
-            reference.string(), data, "whole", /*overwrite=*/false, both));
-        const auto numbers = pycanha::read_tmd_transient(
-            path.string(), data, "exchanged", /*overwrite=*/false, both);
-        const auto& whole = data.models().get_model("whole");
-        const auto& exchanged = data.models().get_model("exchanged");
-        const auto& area = whole.get_dense_attribute(DataModelAttribute::A);
-        REQUIRE(area.values() != whole.C().values());
-        CHECK(exchanged.C().values() == area.values());
-        CHECK(exchanged.get_dense_attribute(DataModelAttribute::A).values() ==
-              whole.C().values());
+    pycanha::ThermalMathematicalModel model("exchanged");
+    pycanha::ESATANReader(model).read_tmd(path.string());
+    const auto node = static_cast<pycanha::NodeNum>(numbers.front());
+    CHECK(model.nodes().get_C(node) == area.values()(0, 0));
+    CHECK(model.nodes().get_a(node) == whole.C().values()(0, 0));
+    std::filesystem::remove(path);
+}
 
-        pycanha::ThermalMathematicalModel model("exchanged");
-        pycanha::ESATANReader(model).read_tmd(path.string());
-        const auto node = static_cast<pycanha::NodeNum>(numbers.front());
-        CHECK(model.nodes().get_C(node) == area.values()(0, 0));
-        CHECK(model.nodes().get_a(node) == whole.C().values()(0, 0));
-        std::filesystem::remove(path);
-    }
-    SECTION("and one the file does not hold is refused by its name") {
-        const auto path =
-            with_columns_renamed(reference, {{"Capacitance", "Another"}});
-        pycanha::ThermalData data;
-        CHECK_THROWS_WITH(
-            pycanha::read_tmd_transient(path.string(), data, "part"),
-            Catch::Matchers::ContainsSubstring("holds no Capacitance"));
-        CHECK_FALSE(data.models().has_model("part"));
-        std::filesystem::remove(path);
-    }
+TEST_CASE("A quantity that a .TMD file does not hold is refused by its name",
+          "[tmm][esatan][thermaldata]") {
+    const std::filesystem::path reference = get_reference_tmd_path();
+    REQUIRE(std::filesystem::exists(reference));
+    const auto path =
+        with_columns_renamed(reference, {{"Capacitance", "Another"}});
+    pycanha::ThermalData data;
+    CHECK_THROWS_WITH(
+        pycanha::read_tmd_transient(path.string(), data, "part"),
+        Catch::Matchers::ContainsSubstring("holds no Capacitance"));
+    CHECK_FALSE(data.models().has_model("part"));
+    std::filesystem::remove(path);
 }
 
 TEST_CASE("read_tmd_transient rejects unsupported JAC attribute",
