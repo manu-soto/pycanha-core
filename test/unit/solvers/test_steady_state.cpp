@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -888,6 +889,93 @@ TEST_CASE("An integral heater comes back from above its set point",
     CHECK(model->nodes().get_T(1) == Catch::Approx(305.0).margin(0.01));
     CHECK(model->heaters().status("heater").power ==
           Catch::Approx(5.0).margin(0.05));
+}
+
+TEST_CASE("SteadyState warns of an integral heater far from its set point",
+          "[solver][steady][heaters]") {
+    // 1 W/K to a 300 K sink: with ki alone each iteration moves the node by
+    // about ki times the error.
+    const auto model = models::make_settling_model();
+    model->nodes().set_T(1, 300.0);
+    pycanha::PidHeater heater;
+    heater.nodes.sensors = {1};
+    heater.nodes.loads = {1};
+    heater.set_point = 310.0;
+    const auto of_the_heater = [](const std::string& text) {
+        return text.contains("'slow'");
+    };
+    const auto warnings = [&](SteadyState& solver) {
+        const auto& report = solver.report();
+        return std::ranges::count_if(report.warnings, of_the_heater);
+    };
+    SteadyState solver(model);
+
+    SECTION("Its power still grows") {
+        heater.integral_gain = 1.0e-5;
+        model->heaters().define("slow", heater);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        CHECK(model->nodes().get_T(1) < 301.0);
+        CHECK(warnings(solver) == 1);
+    }
+
+    SECTION("Its power has not reached the least it applies") {
+        heater.integral_gain = 0.01;
+        heater.min_power = 1.0;
+        model->heaters().define("slow", heater);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        CHECK(model->nodes().get_T(1) == Catch::Approx(300.0));
+        CHECK(warnings(solver) == 1);
+    }
+
+    SECTION("At its set point") {
+        heater.integral_gain = 0.2;
+        model->heaters().define("slow", heater);
+        Settings settings;
+        settings.max_iterations = 100;
+        solver.set_settings(settings);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        CHECK(warnings(solver) == 0);
+    }
+
+    SECTION("At the limit of its power") {
+        heater.proportional_gain = 1.0;
+        heater.integral_gain = 0.01;
+        heater.max_power = 2.0;
+        model->heaters().define("slow", heater);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        CHECK(model->nodes().get_T(1) == Catch::Approx(302.0));
+        CHECK(warnings(solver) == 0);
+    }
+
+    SECTION("Off above its set point") {
+        heater.set_point = 290.0;
+        heater.integral_gain = 0.01;
+        model->heaters().define("slow", heater);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        CHECK(model->nodes().get_T(1) == Catch::Approx(300.0));
+        CHECK(warnings(solver) == 0);
+    }
+
+    SECTION("With no integral gain") {
+        // 0.5 W/K of gain against 1 W/K of network: a third of the way.
+        heater.proportional_gain = 0.5;
+        model->heaters().define("slow", heater);
+        solver.initialize();
+        solver.solve();
+        REQUIRE(solver.converged());
+        CHECK(model->nodes().get_T(1) == Catch::Approx(310.0 - (20.0 / 3.0)));
+        CHECK(warnings(solver) == 0);
+    }
 }
 
 TEST_CASE("SteadyState picks up a load first set during the solve",
