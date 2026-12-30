@@ -98,7 +98,8 @@ namespace pycanha::solvers::transient {
  * of the step do not show. What a callback
  * or a callable formula does to the model at a time of its own is not known
  * here: with a pulse in one, set max_time_step to less than its length.
- * Outputs come at start_time + k output_interval and at the end. The
+ * Outputs come at start_time + k output_interval and at the end; with
+ * end_time equal to start_time there is no step and one output. The
  * time_change callback runs at the end of the step taken whole, then at the
  * middle and at the end of the halves, solver_loop at the start of each half
  * and before each iteration; a rejected attempt runs them again.

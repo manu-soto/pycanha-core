@@ -40,6 +40,7 @@
 
 namespace {
 
+using pycanha::DataModelAttribute;
 using pycanha::solvers::Backend;
 using pycanha::solvers::CapacityScheme;
 using pycanha::solvers::IterationMethod;
@@ -346,6 +347,29 @@ TEST_CASE("Adaptive steps end at every output time and at end_time",
     REQUIRE(report.max_step <= 30.0 + 1.0e-9);
     REQUIRE(report.max_step_error <= 1.0e-3);
     REQUIRE(largest_error(solver) < 1.0e-2);
+}
+
+TEST_CASE("An adaptive run of no length has its start as its only output",
+          "[solver][transient][adaptive]") {
+    auto model = make_linear_model();
+    CrankNicolson solver(model);
+    Settings settings = adaptive_settings(5.0, 7.0, 30.0);
+    settings.start_time = 5.0;
+    settings.output_attributes = {DataModelAttribute::T,
+                                  DataModelAttribute::KL};
+    solver.set_settings(settings);
+    solver.initialize();
+    solver.solve();
+
+    const auto& temperatures = solver.output_model().T();
+    REQUIRE(output_times(temperatures) == std::vector<double>{5.0});
+    REQUIRE(temperatures.values()(0, 0) == start_temperature);
+    const auto& couplings =
+        solver.output_model().get_sparse_attribute(DataModelAttribute::KL);
+    REQUIRE(couplings.num_timesteps() == 1);
+    REQUIRE(solver.report().steps == 0);
+    REQUIRE(model->nodes().get_T(1) == start_temperature);
+    REQUIRE(model->time == 5.0);
 }
 
 TEST_CASE("A tighter step tolerance takes more steps and errs less",
