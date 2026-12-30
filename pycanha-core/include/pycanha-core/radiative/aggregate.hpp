@@ -36,8 +36,13 @@ struct AggregateResult {
 // reduction is a plain sum — there is no area weighting to apply, and
 // applying one anyway would scale every entry by a further A_i and yield a
 // dimensionally meaningless m^4 matrix that still solves and still looks
-// plausible. To condense an INTENSIVE matrix (Gebhart factors, say), scale
-// its rows by the face areas first.
+// plausible. An INTENSIVE matrix is made extensive first: the factors of
+// gebhart_factors() with row i times A_i eps_i.
+//
+// Every entry is summed, so a pair stored in both triangles counts twice. A
+// VF or an exchange result stores each pair once; a full matrix, such as that
+// of the Gebhart factors, gives its upper triangle only. gebhart_node_factors()
+// gives the node couplings directly.
 //
 // Two things do not survive the mapping from faces to nodes, and both are
 // handled here:
