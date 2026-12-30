@@ -33,6 +33,8 @@ class CouplingClaim;
 class NetworkMerge;
 }  // namespace detail
 
+// The parameters selected for the sensitivities, in the order they were
+// added. A parameter renamed after it was selected stays selected.
 class DerivativeParameterRegistry {
   public:
     DerivativeParameterRegistry() = default;
@@ -41,21 +43,25 @@ class DerivativeParameterRegistry {
 
     void associate(std::shared_ptr<Parameters> parameters) noexcept {
         _parameters = std::move(parameters);
-        _parameter_names.clear();
+        _selected.clear();
     }
 
     void add_parameter(const std::string& parameter_name);
     bool remove_parameter(const std::string& parameter_name) noexcept;
     [[nodiscard]] bool contains(
         const std::string& parameter_name) const noexcept;
-    [[nodiscard]] const std::vector<std::string>& parameter_names()
-        const noexcept {
-        return _parameter_names;
-    }
+    // Their names as they are now; one removed since has the name it was
+    // selected by.
+    [[nodiscard]] std::vector<std::string> parameter_names() const;
 
   private:
+    struct Selected {
+        Index parameter{0};
+        std::string name;
+    };
+
     std::shared_ptr<Parameters> _parameters;
-    std::vector<std::string> _parameter_names;
+    std::vector<Selected> _selected;
 };
 
 // The targets of the formulas grouped by what they read, as built by
@@ -374,6 +380,9 @@ class Formulas {
 
     // Built on each call by one pass over the formulas.
     [[nodiscard]] FormulaDependencies dependencies() const;
+    // True when a formula reads the parameter named `name` now, also one
+    // written before the parameter had that name.
+    [[nodiscard]] bool reads_parameter(const std::string& name) const;
 
     // The tables of time between `start` and `end`, for a solver that
     // chooses its steps: those evaluated at `time`, whoever reads them, and,
@@ -614,21 +623,23 @@ class Formulas {
     // What compile_derivatives() works on: the expression formulas, what
     // each reads and which formula set it (defined in formulas.cpp).
     struct DerivativeGraph;
+    // The position in the selection of each selected parameter, by its index:
+    // the name in a formula is the one the parameter had when it was written.
+    using SelectedParameters = std::unordered_map<Index, std::uint32_t>;
     [[nodiscard]] DerivativeGraph derivative_graph(
-        const std::unordered_map<std::string, std::uint32_t>& selected) const;
+        const SelectedParameters& selected) const;
     // The input `input` (LOAD order) of formula `formula` as a derivative
     // input, or none when it is a constant to the sensitivities. `position`
     // gives each kept formula's position in the result.
     [[nodiscard]] static std::optional<FormulaDerivatives::Input>
-    derivative_input(
-        const DerivativeGraph& graph, std::uint32_t formula,
-        const detail::FormulaShape& shape, std::size_t input,
-        const std::unordered_map<std::string, std::uint32_t>& selected,
-        std::span<const std::uint32_t> position);
-    void add_derivative_items(
-        DerivativeGraph& graph, std::span<const std::uint32_t> order,
-        const std::unordered_map<std::string, std::uint32_t>& selected,
-        FormulaDerivatives& result) const;
+    derivative_input(const DerivativeGraph& graph, std::uint32_t formula,
+                     const detail::FormulaShape& shape, std::size_t input,
+                     const SelectedParameters& selected,
+                     std::span<const std::uint32_t> position);
+    void add_derivative_items(DerivativeGraph& graph,
+                              std::span<const std::uint32_t> order,
+                              const SelectedParameters& selected,
+                              FormulaDerivatives& result) const;
     void derivative_pointers(const DerivativeGraph& graph,
                              std::uint32_t formula,
                              std::vector<const double*>& pointers) const;

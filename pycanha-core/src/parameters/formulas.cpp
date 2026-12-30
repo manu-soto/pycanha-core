@@ -81,7 +81,18 @@ void DerivativeParameterRegistry::add_parameter(
         return;
     }
 
-    _parameter_names.push_back(*resolved_name);
+    _selected.push_back({.parameter = *parameter_idx, .name = *resolved_name});
+}
+
+std::vector<std::string> DerivativeParameterRegistry::parameter_names() const {
+    std::vector<std::string> names;
+    names.reserve(_selected.size());
+    std::ranges::transform(
+        _selected, std::back_inserter(names), [this](const Selected& entry) {
+            return _parameters->get_parameter_name(entry.parameter)
+                .value_or(entry.name);
+        });
+    return names;
 }
 
 bool DerivativeParameterRegistry::remove_parameter(
@@ -100,12 +111,13 @@ bool DerivativeParameterRegistry::remove_parameter(
         return false;
     }
 
-    const auto iterator = std::ranges::find(_parameter_names, *resolved_name);
-    if (iterator == _parameter_names.end()) {
+    const auto names = parameter_names();
+    const auto found = std::ranges::find(names, *resolved_name);
+    if (found == names.end()) {
         return false;
     }
 
-    _parameter_names.erase(iterator);
+    _selected.erase(_selected.begin() + std::distance(names.begin(), found));
     return true;
 }
 
@@ -125,8 +137,8 @@ bool DerivativeParameterRegistry::contains(
         return false;
     }
 
-    return std::ranges::find(_parameter_names, *resolved_name) !=
-           _parameter_names.end();
+    const auto names = parameter_names();
+    return std::ranges::find(names, *resolved_name) != names.end();
 }
 
 namespace {
@@ -1677,8 +1689,13 @@ FormulaDependencies Formulas::dependencies() const {
         const auto& shape = *batch.shape;
         const auto nodes = batch.nodes_of(formula.instance);
         const auto target = shape.text.target.resolve(*_network, nodes);
-        for (const auto& name : shape.parameter_names) {
-            append_once(dependencies.parameters[name], target);
+        for (std::size_t i = 0U; i < shape.parameter_names.size(); ++i) {
+            const auto name =
+                _parameters->get_parameter_name(shape.parameter_indices[i]);
+            append_once(
+                dependencies
+                    .parameters[name.value_or(shape.parameter_names[i])],
+                target);
         }
         for (const auto& pattern : shape.entities) {
             append_once(
@@ -1690,6 +1707,22 @@ FormulaDependencies Formulas::dependencies() const {
         }
     }
     return dependencies;
+}
+
+bool Formulas::reads_parameter(const std::string& name) const {
+    if (_parameters == nullptr) {
+        return false;
+    }
+    const auto index = _parameters->get_idx(name);
+    return index.has_value() &&
+           std::ranges::any_of(_batches, [&index](const auto& batch) {
+               return (batch.shape != nullptr) &&
+                      std::ranges::contains(batch.shape->parameter_indices,
+                                            *index) &&
+                      std::ranges::any_of(batch.alive, [](std::uint8_t alive) {
+                          return alive != 0U;
+                      });
+           });
 }
 
 namespace {
@@ -2607,7 +2640,7 @@ struct Formulas::DerivativeGraph {
 };
 
 Formulas::DerivativeGraph Formulas::derivative_graph(
-    const std::unordered_map<std::string, std::uint32_t>& selected) const {
+    const SelectedParameters& selected) const {
     DerivativeGraph graph;
     std::unordered_map<const double*, std::uint32_t> by_value;
     for (const auto formula : _order) {
@@ -2629,9 +2662,9 @@ Formulas::DerivativeGraph Formulas::derivative_graph(
         const auto& shape = *batch.shape;
         const auto nodes = batch.nodes_of(ref.instance);
         graph.read_first.push_back(to_u32(graph.reads.size()));
-        bool seed = std::ranges::any_of(shape.parameter_names,
-                                        [&selected](const std::string& name) {
-                                            return selected.contains(name);
+        bool seed = std::ranges::any_of(shape.parameter_indices,
+                                        [&selected](const Index parameter) {
+                                            return selected.contains(parameter);
                                         });
         for (const auto& pattern : shape.entities) {
             const Entity read = pattern.resolve(*_network, nodes);
@@ -2650,12 +2683,12 @@ Formulas::DerivativeGraph Formulas::derivative_graph(
 std::optional<FormulaDerivatives::Input> Formulas::derivative_input(
     const DerivativeGraph& graph, std::uint32_t formula,
     const detail::FormulaShape& shape, std::size_t input,
-    const std::unordered_map<std::string, std::uint32_t>& selected,
+    const SelectedParameters& selected,
     std::span<const std::uint32_t> position) {
     using Kind = FormulaDerivatives::Input::Kind;
     const auto& where = shape.inputs[input];
     if (where.kind == detail::ShapeInput::Kind::Parameter) {
-        const auto found = selected.find(shape.parameter_names[where.index]);
+        const auto found = selected.find(shape.parameter_indices[where.index]);
         if (found == selected.end()) {
             return std::nullopt;
         }
@@ -2677,10 +2710,10 @@ std::optional<FormulaDerivatives::Input> Formulas::derivative_input(
     return std::nullopt;
 }
 
-void Formulas::add_derivative_items(
-    DerivativeGraph& graph, std::span<const std::uint32_t> order,
-    const std::unordered_map<std::string, std::uint32_t>& selected,
-    FormulaDerivatives& result) const {
+void Formulas::add_derivative_items(DerivativeGraph& graph,
+                                    std::span<const std::uint32_t> order,
+                                    const SelectedParameters& selected,
+                                    FormulaDerivatives& result) const {
     using Kind = FormulaDerivatives::Input::Kind;
     std::vector<std::uint32_t> position(graph.formulas.size(), no_formula);
     for (std::size_t item = 0U; item < order.size(); ++item) {
@@ -2793,9 +2826,12 @@ FormulaDerivatives Formulas::compile_derivatives(
     validate_for_execution();
     FormulaDerivatives result;
     result._parameter_names.assign(parameters.begin(), parameters.end());
-    std::unordered_map<std::string, std::uint32_t> selected;
-    for (std::size_t index = 0U; index < parameters.size(); ++index) {
-        selected.emplace(parameters[index], to_u32(index));
+    SelectedParameters selected;
+    for (std::size_t position = 0U; position < parameters.size(); ++position) {
+        if (const auto index = _parameters->get_idx(parameters[position]);
+            index.has_value()) {
+            selected.emplace(*index, to_u32(position));
+        }
     }
 
     DerivativeGraph graph = derivative_graph(selected);
