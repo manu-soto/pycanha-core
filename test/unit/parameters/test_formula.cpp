@@ -1,6 +1,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <cstddef>
 #include <memory>
@@ -413,6 +414,41 @@ TEST_CASE("A formula is written with the names its parameters have now",
         parameters.rename_parameter("e", "eps");
         check(model, expression(model), 100.25);
     }
+}
+
+TEST_CASE("A model is copied after some of its formulas are removed",
+          "[formulas]") {
+    pycanha::ThermalMathematicalModel model("m");
+    model.add_node(pycanha::Node(1));
+    model.add_node(pycanha::Node(2));
+    model.add_node(pycanha::Node(3));
+    model.nodes().set_T(1, 6.0);
+    auto& formulas = model.formulas();
+    formulas.add_formula("QI1", "T1 / 3");
+    formulas.add_formula("QS1", "5 + T1");
+    formulas.add_formula("QI3", "4 * T1");
+    formulas.add_formula("QI2", "4 * T1");
+
+    // Of each written form: the first stays, the second loses its only
+    // formula and the third one of two.
+    formulas.remove_formula("QS1");
+    formulas.remove_formula("QI3");
+    const bool packed = GENERATE(true, false);
+    CAPTURE(packed);
+    if (packed) {
+        formulas.validate_for_execution();
+    }
+    const auto copied =
+        GENERATE(true, false) ? model.copy() : model.flattened().first;
+    CHECK(copied->formulas().size() == 2U);
+    CHECK_FALSE(copied->formulas().contains("QS1"));
+    CHECK_FALSE(copied->formulas().contains("QI3"));
+    copied->formulas().add_formula("QS1", "5 + T1");
+    copied->formulas().apply_formulas();
+    CHECK(copied->formulas().size() == 3U);
+    CHECK(copied->nodes().get_qi(1) == Catch::Approx(2.0));
+    CHECK(copied->nodes().get_qs(1) == Catch::Approx(11.0));
+    CHECK(copied->nodes().get_qi(2) == Catch::Approx(24.0));
 }
 
 TEST_CASE("Parameter-only expressions report a removed parameter",

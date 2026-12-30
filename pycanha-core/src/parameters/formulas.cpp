@@ -552,11 +552,14 @@ Formulas::Formulas(CopyKey /*key*/, const Formulas& other,
     _batches.reserve(other._batches.size());
     for (std::size_t batch = 0U; batch < other._batches.size(); ++batch) {
         const auto& stored = other._batches[batch];
+        // One whose formulas are all removed has nothing to copy, and once
+        // packed it has no shape either.
+        if (stored.live == 0U) {
+            continue;
+        }
         if (stored.callable != nullptr) {
-            if (stored.live > 0U) {
-                callables.push_back(
-                    stored.callable->entity().string_representation());
-            }
+            callables.push_back(
+                stored.callable->entity().string_representation());
             continue;
         }
         new_batch[batch] = to_u32(_batches.size());
