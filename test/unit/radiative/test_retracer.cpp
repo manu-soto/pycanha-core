@@ -101,6 +101,12 @@ void raise_paint_table(pycanha::ThermalMathematicalModel* model) {
     model->parameters().set_table_values("eps_paint", raised_paint);
 }
 
+// A solver-loop callback that raises the lower end of the paint's table.
+void raise_paint_low_end(pycanha::ThermalMathematicalModel* model) {
+    static const std::vector<double> values{0.9, eps_high};
+    model->parameters().set_table_values("eps_paint", values);
+}
+
 // A closed unit cube, side 1 facing inward, each wall one node (1 to 6, in
 // the order of box_gebhart_deviation) split into `divisions` x `divisions`
 // faces; wall w takes materials[w]. With `node_per_face`, every face is a
@@ -1199,6 +1205,57 @@ TEST_CASE("A transient with the Gebhart method keeps the couplings exact",
         CHECK(std::abs(model->nodes().get_T(node) -
                        traced->nodes().get_T(node)) < 1.0);
     }
+}
+
+TEST_CASE("The Gebhart method follows the table of a face without a node",
+          "[radiative][gpu][retracer][gebhart]") {
+    if (!rad::is_available()) {
+        SUCCEED("no RT-capable GPU device: skipped");
+        return;
+    }
+    rad::Device device = rad::Device::create();
+    // A grey plate, node 1, below a painted one that has no node: what the
+    // painted one reflects reaches the grey one again or goes to space.
+    const auto gmm = std::make_shared<GeometryModel>("pair");
+    gmm->add(std::make_shared<GeometryItem>(
+        "grey", Rectangle({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}),
+        one_sided(std::make_shared<OpticalMaterial>("grey", 0.6, 0.3), 1)));
+    gmm->add(std::make_shared<GeometryItem>(
+        "painted", Rectangle({0.0, 0.0, 0.3}, {0.0, 1.0, 0.3}, {1.0, 0.0, 0.3}),
+        one_sided(paint(), pycanha::gmm::NO_NODE)));
+    constexpr std::array<std::pair<int, double>, 1> nodes{{{1, 300.0}}};
+    rad::RetracerOptions options = few_ray_options();
+    options.method = rad::RetraceMethod::GEBHART;
+    const auto to_space = [](const Model& model) {
+        return model->radiative_couplings().get_coupling_value(1, space_node);
+    };
+
+    auto edited = make_tmm(nodes);
+    add_paint_table(*edited);
+    edited->nodes().set_qi(1, 100.0);
+    auto retracer = std::make_shared<rad::RadiativeRetracer>(
+        device, gmm, edited, space_node, options);
+    retracer->initialize();
+    SteadyState solver(edited);
+    solver.set_settings(converging(50, 1e-6));
+    solver.set_retracer(retracer);
+    solver.initialize();
+    const double before = to_space(edited);
+    REQUIRE(retracer->statistics().traces == 1);
+    // The table is written at every iteration, and changes at the first.
+    edited->c_extern_callback_solver_loop = &raise_paint_low_end;
+    edited->c_callbacks_active = true;
+    solver.solve();
+    REQUIRE(solver.converged());
+    REQUIRE(retracer->statistics().traces == 2);
+
+    auto fresh = make_tmm(nodes);
+    add_paint_table(*fresh);
+    raise_paint_low_end(fresh.get());
+    rad::RadiativeRetracer other(device, gmm, fresh, space_node, options);
+    other.initialize();
+    CHECK(to_space(edited) == Catch::Approx(to_space(fresh)));
+    CHECK(to_space(edited) < before - 0.001);
 }
 
 TEST_CASE("The Gebhart method follows specular reflections",

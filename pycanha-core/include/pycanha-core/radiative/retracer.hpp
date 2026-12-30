@@ -10,6 +10,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -147,7 +148,9 @@ struct RetracerStatistics {
     /// RetraceMethod::GEBHART: the recomputes since initialize(), those of
     /// initialize() not included; the faces whose emissivity changes, which
     /// each recompute solves for; the faces of fixed emissivity that
-    /// reflect, eliminated once by initialize().
+    /// reflect, eliminated once by initialize(). A tabled face without a node
+    /// is one of these, at 273.15 K: when its table is edited they are
+    /// eliminated again, which counts as one more of `traces`.
     int recomputes = 0;
     std::int64_t variable_faces = 0;
     std::int64_t eliminated_faces = 0;
@@ -222,10 +225,11 @@ struct RetracerStatistics {
  * face absorbs all it does not reflect specularly or transmit, and every
  * later "trace" (pattern states, retraces) is a recompute from it: the
  * radiosity equations solved on the CPU, with the faces of fixed emissivity
- * eliminated once. The triggers, thresholds, pattern and overflow are those
- * of a trace. The sparse threshold of AccumConfig also drops node couplings
- * whose intensive value GR / min(sum of A eps of either node) is at or
- * below it.
+ * eliminated once, and again with one more trace when a callback edits the
+ * table of a face without a node. The triggers, thresholds, pattern and
+ * overflow are those of a trace. The sparse threshold of AccumConfig also drops
+ * node couplings whose intensive value GR / min(sum of A eps of either node) is
+ * at or below it.
  */
 class RadiativeRetracer final : public solvers::Retracer {
   public:
@@ -328,6 +332,9 @@ class RadiativeRetracer final : public solvers::Retracer {
     // RetraceMethod::GEBHART: the trace of the paths without diffuse
     // reflection and the system built from it, and a recompute in `state`.
     void prepare_gebhart();
+    // Whether a face that prepare_gebhart() took as of fixed emissivity has
+    // another one now.
+    [[nodiscard]] bool fixed_emissivity_changed() const;
     [[nodiscard]] SparseMatrix recompute_nodes(RowState state);
     // Totals and cut-off of the node couplings of a trace or recompute.
     [[nodiscard]] SparseMatrix finish_nodes(detail::NodeCouplings nodes);
@@ -397,6 +404,9 @@ class RadiativeRetracer final : public solvers::Retracer {
     // RetraceMethod::GEBHART, built by initialize().
     std::unique_ptr<detail::CondensedGebhart> _gebhart;
     std::vector<double> _variable_emissivity;
+    // The active tabled faces without a node, whose temperature is fixed but
+    // not their table, and the emissivity that _gebhart has for them.
+    std::vector<std::pair<std::size_t, double>> _tabled_without_node;
 };
 
 }  // namespace pycanha::radiative

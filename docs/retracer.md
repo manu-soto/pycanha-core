@@ -217,11 +217,11 @@ The traced couplings carry the noise of single-precision sums, about 1e-6 relati
 
 ## Recomputing instead of tracing
 
-With `RetraceMethod::GEBHART` the retracer traces once and never again. `initialize()` traces the paths the light takes when no face reflects diffusely: every face absorbs all it does not reflect specularly or transmit, `c = 1 - specular - transmissivity`. Those paths, specular reflections and transmissions included, do not depend on the emissivities. Each later update (the pattern states, then every retrace a trigger asks for) solves the radiosity equations for the current emissivities on the CPU:
+With `RetraceMethod::GEBHART` the retracer traces once, in `initialize()`. It traces the paths the light takes when no face reflects diffusely: every face absorbs all it does not reflect specularly or transmit, `c = 1 - specular - transmissivity`. Those paths, specular reflections and transmissions included, do not depend on the emissivities. Each later update (the pattern states, then every retrace a trigger asks for) solves the radiosity equations for the current emissivities on the CPU:
 
     GR = diag(A eps) (I - E diag(c - eps))^-1 E diag(eps)
 
-with `E` the share of a face's diffuse emission that reaches each face, directly or through specular paths, summed over the faces of each node. The system is solved in a symmetric positive definite form by Cholesky. The faces whose emissivity never changes (no table, or no node) are eliminated once in `initialize()`; an update then factorizes only the system on the tabled faces. The result is exact for the traced paths: it does not depend on which faces were eliminated, and an update brings no new rays and no new noise.
+with `E` the share of a face's diffuse emission that reaches each face, directly or through specular paths, summed over the faces of each node. The system is solved in a symmetric positive definite form by Cholesky. The faces whose emissivity does not follow a temperature (no table, or no node) are eliminated once in `initialize()`; an update then factorizes only the system on the tabled faces. When a callback edits the table of a face without a node, whose emissivity is the table's at 273.15 K, the next update traces again and eliminates them with the new value. The result is exact for the traced paths: it does not depend on which faces were eliminated, and an update brings no new rays and no new noise.
 
 ```cpp
 auto retracer = std::make_shared<rad::RadiativeRetracer>(
@@ -241,9 +241,9 @@ What differs from a trace:
 - The sparse threshold of `AccumConfig` also drops node couplings whose intensive value, `GR / min(sum of A eps of either node)`, is at or below it. Every pair of nodes that light can join through diffuse reflections has a coupling, however small; the coupling cut-off (`AccumConfig::cutoff`) keeps the pattern to the pairs that matter.
 - An update does not depend on the number of rays, but its memory and time grow with the square and the cube of the number of tabled faces, where a trace grows about in proportion to the faces. The fewer the tabled faces, the more the recompute gains. More than 20 000 faces that reflect diffusely, or radiating nodes, are refused.
 
-`RetracerStatistics` gives, for this method, `recomputes` (the updates since `initialize()`), `variable_faces` (the tabled faces each update solves for) and `eliminated_faces`; `traces` stays 1, and `last_trace_time` and `trace_time` time the recomputes. The solver report's `retraces` counts the recomputes.
+`RetracerStatistics` gives, for this method, `recomputes` (the updates since `initialize()`), `variable_faces` (the tabled faces each update solves for) and `eliminated_faces`; `traces` stays 1 unless the table of a face without a node is edited, and `last_trace_time` and `trace_time` time the recomputes. The solver report's `retraces` counts the recomputes.
 
-Only one trace is made, so it can take the rays of a final run: the noise of that trace is the only noise the couplings ever carry.
+With one trace it can take the rays of a final run: the noise of that trace is the only noise the couplings ever carry. A trace made again after an edit has the same rays.
 
 Measured on a closed unit cube whose walls are split into equal faces, painted with an emissivity going from 0.2 to 0.9 over 200-400 K (the hidden test case `[.bench_gebhart]` of `test_retracer.cpp`). Accuracy, as the largest relative difference of the 15 wall-to-wall couplings (one node per wall) from a trace of 100 000 rays per face:
 
